@@ -513,23 +513,23 @@ mod tests {
                 .prepare_sample(1, 2, samples[0].0, samples[0].2)
                 .unwrap()
                 .unwrap();
-            batch.push(first).unwrap();
-            replay.collect_stack(user, &mut batch).unwrap();
+            batch.push(user, first).unwrap();
+            replay.collect_batch(&mut batch).unwrap();
 
             let filtered = replay.prepare_stack(&filtered_stack).unwrap().unwrap();
             let second = replay
                 .prepare_sample(1, 2, samples[1].0, samples[1].2)
                 .unwrap()
                 .unwrap();
-            batch.push(second).unwrap();
-            replay.collect_stack(filtered, &mut batch).unwrap();
+            batch.push(filtered, second).unwrap();
+            replay.collect_batch(&mut batch).unwrap();
 
             let third = replay
                 .prepare_sample(1, 2, samples[2].0, samples[2].2)
                 .unwrap()
                 .unwrap();
-            batch.push(third).unwrap();
-            replay.collect_stack(user, &mut batch).unwrap();
+            batch.push(user, third).unwrap();
+            replay.collect_batch(&mut batch).unwrap();
             replay.finish(path.to_str().unwrap()).unwrap();
         } else {
             for (timestamp, frames, status) in samples {

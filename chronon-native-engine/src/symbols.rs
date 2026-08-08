@@ -432,6 +432,18 @@ impl ImageKey {
             mtime: (meta.mtime(), meta.mtime_nsec()),
         })
     }
+
+    fn matches_path_metadata(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        self.path == path
+            && self.dev == meta.dev()
+            && self.inode == meta.ino()
+            && self.size == meta.size()
+            && self.mtime == (meta.mtime(), meta.mtime_nsec())
+    }
 }
 
 /// Debug info that depends only on the file on disk, so it can be shared by
@@ -1656,7 +1668,11 @@ impl SymbolizerWrapper {
             Err(_) => LoadState::Failed,
         };
         if let Some((maps, key)) = shared {
-            maps.store(key, &state.symbol_map);
+            // Do not publish a map under stale metadata if the image was
+            // replaced while wholesym was opening it.
+            if key.matches_path_metadata(path) {
+                maps.store(key, &state.symbol_map);
+            }
         }
         tracing::debug!(
             target: "chronon::native::symbols",

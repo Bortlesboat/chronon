@@ -45,6 +45,7 @@ perfetto_protos = "0.51.1"
 protobuf = "3.7.2"
 rustc-hash = "2.1"
 scroll = "0.12"
+tempfile = "3.10"
 thiserror = "2"
 tracing = "0.1"
 
@@ -105,7 +106,7 @@ divan = "0.1"
 perfetto_protos.workspace = true
 protobuf.workspace = true
 scopeguard = "1.2.0"
-tempfile = "3.10"
+tempfile.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 
 [[bench]]

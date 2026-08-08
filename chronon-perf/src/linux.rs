@@ -21,13 +21,13 @@ use chronon_unwind::{
     NativeSymbolFlags as UnwindNativeSymbolFlags, SourceLocation as UnwindSourceLocation,
     ThreadStatus,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use stackpulse::process::{RunningProcess, SuspendedLaunchedProcess};
 use stackpulse::{
     AttachMode, FrameFlags, FrameKind, FrameRecord, NativeSymbolizer, PerfRecorder,
-    PerfRecorderOptions, PerfSpoolReader, PerfSymbolizer, PerfSymbolizerBuilder, ResolvedFrame,
-    SampleStack, SourceLocation as StackpulseSourceLocation, SymModule as StackpulseSymModule,
-    SymbolsRc as StackpulseSymbolsRc, MAX_SAMPLE_USER_STACK,
+    PerfRecorderOptions, PerfSpoolReplayReader, PerfSymbolizer, PerfSymbolizerBuilder,
+    ReplaySampleStack, ResolvedFrame, SourceLocation as StackpulseSourceLocation,
+    SymModule as StackpulseSymModule, SymbolsRc as StackpulseSymbolsRc, MAX_SAMPLE_USER_STACK,
 };
 
 use crate::{
@@ -48,6 +48,100 @@ fn remove_file_quiet(path: &Path) {
 
 struct SpoolCleanup {
     path: PathBuf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FileIdentity {
+    fn for_path(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if !metadata.file_type().is_file() {
+            return None;
+        }
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(Default)]
+struct PerfMapCleanup {
+    spool: Option<PathBuf>,
+    processes: FxHashSet<i32>,
+    files: FxHashMap<PathBuf, FileIdentity>,
+}
+
+impl PerfMapCleanup {
+    fn new(spool: &Path) -> Self {
+        Self {
+            spool: Some(spool.to_path_buf()),
+            processes: FxHashSet::default(),
+            files: FxHashMap::default(),
+        }
+    }
+
+    fn track_path(&mut self, path: PathBuf) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.files.entry(path) {
+            if let Some(identity) = FileIdentity::for_path(entry.key()) {
+                entry.insert(identity);
+            }
+        }
+    }
+
+    fn track_process(&mut self, process_id: i32) {
+        if self.processes.insert(process_id) {
+            self.track_path(crate::python_perf_map_path(process_id));
+        }
+    }
+
+    fn track_finished_process(&mut self, process_id: i32) {
+        let pid = chronon_process::Pid::from_raw(process_id);
+        if matches!(
+            chronon_process::state::process_liveness(pid),
+            Ok(chronon_process::state::ProcessLiveness::Gone)
+        ) {
+            self.track_process(process_id);
+        }
+    }
+
+    fn track_runtime_records(&mut self, records: &[stackpulse::PythonRuntimeRecord]) {
+        for record in records.iter().filter(|record| record.is_python_runtime) {
+            self.track_finished_process(record.process_id);
+        }
+    }
+
+    fn track_replay_reader(&mut self, reader: &PerfSpoolReplayReader) {
+        self.spool = None;
+        self.track_runtime_records(reader.python_runtime_records());
+    }
+}
+
+impl Drop for PerfMapCleanup {
+    fn drop(&mut self) {
+        if let Some(spool) = self.spool.take() {
+            if let Ok(reader) = PerfSpoolReplayReader::open(spool) {
+                self.track_runtime_records(reader.python_runtime_records());
+            }
+        }
+        for (path, identity) in &self.files {
+            if FileIdentity::for_path(path).as_ref() == Some(identity) {
+                remove_file_quiet(path);
+            }
+        }
+    }
 }
 
 impl SpoolCleanup {
@@ -169,7 +263,7 @@ pub fn run_attach_with_target<G>(
     let summary = recorder.finish()?;
     let elapsed_secs = start.elapsed().as_secs_f64();
     drop(target_guard);
-    let replay = replay_stackpulse_spool(stackpulse_spool.path(), pid, &options)?;
+    let replay = replay_stackpulse_spool(stackpulse_spool.path(), pid, &options, None)?;
 
     Ok(PerfRunOutcome {
         summary,
@@ -248,6 +342,7 @@ pub fn run_spawn_with_target<G>(
     };
 
     let start = Instant::now();
+    let mut perf_map_cleanup = PerfMapCleanup::new(stackpulse_spool.path());
     let recording_result = run_recording_loop(
         pid,
         &mut recorder,
@@ -258,14 +353,18 @@ pub fn run_spawn_with_target<G>(
         options.progress.as_ref(),
     );
     let exit_status = match recording_result {
-        Ok(Some(status)) => Some(PerfExitStatus::from(status)),
-        Ok(None) => {
-            kill_process_tree(pid);
+        Ok(outcome) if !outcome.stopped => outcome.exit_status.map(PerfExitStatus::from),
+        Ok(outcome) => {
+            if outcome.exit_status.is_none() {
+                kill_process_tree(pid);
+            }
             let _ = process.wait();
-            None
+            outcome.exit_status.map(PerfExitStatus::from)
         }
         Err(err) => {
-            kill_process_tree(pid);
+            if matches!(process.try_wait(), Ok(None)) {
+                kill_process_tree(pid);
+            }
             let _ = process.wait();
             let _ = recorder.finish();
             return Err(err);
@@ -274,7 +373,12 @@ pub fn run_spawn_with_target<G>(
     let summary = recorder.finish()?;
     let elapsed_secs = start.elapsed().as_secs_f64();
     drop(target_guard);
-    let replay = replay_stackpulse_spool(stackpulse_spool.path(), pid, &options)?;
+    let replay = replay_stackpulse_spool(
+        stackpulse_spool.path(),
+        pid,
+        &options,
+        Some(&mut perf_map_cleanup),
+    )?;
 
     Ok(PerfRunOutcome {
         summary,
@@ -406,15 +510,27 @@ fn run_recording_loop(
     process: Option<&RunningProcess>,
     wait_for_descendants: bool,
     progress: Option<&PerfProgressCallback>,
-) -> Result<Option<nix::sys::wait::WaitStatus>> {
+) -> Result<RecordingLoopOutcome> {
     let start = Instant::now();
     let mut exit_status = None;
     loop {
+        if let Some(process) = process {
+            if exit_status.is_none() {
+                exit_status = process.try_wait()?;
+            }
+        }
+
         if !running.load(Ordering::SeqCst) {
-            return Ok(None);
+            return Ok(RecordingLoopOutcome {
+                exit_status,
+                stopped: true,
+            });
         }
         if !duration.is_zero() && start.elapsed() >= duration {
-            return Ok(None);
+            return Ok(RecordingLoopOutcome {
+                exit_status,
+                stopped: true,
+            });
         }
 
         recorder.wait()?;
@@ -424,32 +540,29 @@ fn run_recording_loop(
         }
         emit_progress(progress, start, recorder);
 
-        if let Some(process) = process {
-            if exit_status.is_none() {
-                exit_status = process.try_wait()?;
-            }
-            let active_descendants = recorder.has_active_processes_except(pid);
-            if spawned_recording_complete(
-                exit_status.is_some(),
-                wait_for_descendants,
-                active_descendants,
-                recorder.has_pending_events(),
-            ) {
-                return Ok(exit_status);
+        if process.is_some() {
+            if exit_status.is_some()
+                && (!wait_for_descendants
+                    || (!recorder.has_active_processes_except(pid)
+                        && !recorder.has_pending_events()))
+            {
+                return Ok(RecordingLoopOutcome {
+                    exit_status,
+                    stopped: false,
+                });
             }
         } else if !recorder.process_is_active(pid) && !recorder.has_active_processes_except(pid) {
-            return Ok(None);
+            return Ok(RecordingLoopOutcome {
+                exit_status: None,
+                stopped: false,
+            });
         }
     }
 }
 
-fn spawned_recording_complete(
-    root_exited: bool,
-    wait_for_descendants: bool,
-    active_descendants: bool,
-    pending_events: bool,
-) -> bool {
-    root_exited && (!wait_for_descendants || (!active_descendants && !pending_events))
+struct RecordingLoopOutcome {
+    exit_status: Option<nix::sys::wait::WaitStatus>,
+    stopped: bool,
 }
 
 fn emit_progress(
@@ -482,9 +595,13 @@ fn replay_stackpulse_spool(
     stackpulse_spool: &std::path::Path,
     root_pid: i32,
     options: &PerfRunOptions,
+    perf_map_cleanup: Option<&mut PerfMapCleanup>,
 ) -> Result<PerfReplaySummary> {
-    let reader = PerfSpoolReader::open(stackpulse_spool)?;
-    let mut symbolizer = PerfSymbolizerBuilder::for_spool(&reader)
+    let reader = PerfSpoolReplayReader::open(stackpulse_spool)?;
+    if let Some(cleanup) = perf_map_cleanup {
+        cleanup.track_replay_reader(&reader);
+    }
+    let mut symbolizer = PerfSymbolizerBuilder::for_replay(&reader)
         .native_symbolizer_factory(native_symbolizer_factory())
         .build();
     let mut collector = build_collector(
@@ -494,12 +611,11 @@ fn replay_stackpulse_spool(
         reader.sample_interval_us(),
     )?;
     let mut stack_cache = FxHashMap::default();
-    let mut prepared_key = None;
     let mut prepared = PreparedSampleBatch::with_capacity(REPLAY_PREPARED_BATCH_LIMIT.min(8));
     let mut filtered_stack_samples = 0;
     let mut progress = PerfReplayProgress::new(
         options.replay_progress.as_ref(),
-        reader.samples().len() as u64,
+        reader.sample_count() as u64,
     );
     progress.start(0, 0);
 
@@ -511,7 +627,7 @@ fn replay_stackpulse_spool(
         let stack_lookup = match stack_cache.get(&stack_key).copied() {
             Some(cached) => StackLookup::Cached(cached),
             None => {
-                let sample_stack = SampleStack {
+                let sample_stack = ReplaySampleStack {
                     sample,
                     frames: reader.stack_frame_refs(sample.stack_id)?,
                 };
@@ -533,7 +649,7 @@ fn replay_stackpulse_spool(
             continue;
         }
 
-        let timestamp_us = reader.timestamp_us(sample);
+        let timestamp_us = reader.timestamp_us(&sample);
         // UNKNOWN: perf never measures GIL/exception state
         let Some(prepared_sample) = collector.prepare_sample(
             sample.process_id,
@@ -559,19 +675,19 @@ fn replay_stackpulse_spool(
             continue;
         };
 
-        let key = (sample.process_id, sample.thread_id, stack);
-        if prepared_key.is_some_and(|prepared_key| prepared_key != key) {
-            flush_prepared_samples(&mut collector, &mut prepared_key, &mut prepared)?;
+        if let Err(error) = prepared.push(stack, prepared_sample) {
+            if !error.is_mixed_group() {
+                return Err(error.into());
+            }
+            let (stack, sample) = error.into_parts();
+            flush_prepared_samples(&mut collector, &mut prepared)?;
+            prepared.push(stack, sample)?;
         }
-        if prepared_key.is_none() {
-            prepared_key = Some(key);
-        }
-        prepared.push(prepared_sample)?;
         if prepared.len() >= REPLAY_PREPARED_BATCH_LIMIT {
-            flush_prepared_samples(&mut collector, &mut prepared_key, &mut prepared)?;
+            flush_prepared_samples(&mut collector, &mut prepared)?;
         }
     }
-    flush_prepared_samples(&mut collector, &mut prepared_key, &mut prepared)?;
+    flush_prepared_samples(&mut collector, &mut prepared)?;
 
     let sample_count = collector.sample_count();
     progress.complete_processing(sample_count, filtered_stack_samples);
@@ -685,17 +801,13 @@ impl<'a> PerfReplayProgress<'a> {
 
 fn flush_prepared_samples(
     collector: &mut PreparedReplay,
-    prepared_key: &mut Option<(i32, u64, PreparedStackId)>,
     prepared: &mut PreparedSampleBatch,
 ) -> Result<()> {
-    let Some((_, _, stack)) = prepared_key.take() else {
-        return Ok(());
-    };
     if prepared.is_empty() {
         return Ok(());
     }
 
-    collector.collect_stack(stack, prepared)?;
+    collector.collect_batch(prepared)?;
     Ok(())
 }
 
@@ -777,16 +889,16 @@ enum StackLookup {
 }
 
 fn resolve_frame_list(
-    reader: &PerfSpoolReader,
+    reader: &PerfSpoolReplayReader,
     symbolizer: &mut PerfSymbolizer,
-    sample_stack: SampleStack<'_>,
+    sample_stack: ReplaySampleStack<'_>,
 ) -> Result<Option<FrameList>> {
     if !has_usable_stack_frames(reader.stack_frame_refs(sample_stack.sample.stack_id)?) {
         return Ok(None);
     }
 
     let mut frames = Vec::with_capacity(sample_stack.frames.len());
-    symbolizer.for_each_sample_stack_without_stack_cache(sample_stack, |frame| {
+    symbolizer.for_each_replay_sample_stack_without_stack_cache(sample_stack, |frame| {
         frames.push(convert_frame(frame));
     });
 
@@ -1025,6 +1137,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn perf_map_cleanup_removes_owned_file_but_preserves_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let owned = temp.path().join("owned.map");
+        let replaced = temp.path().join("replaced.map");
+        let original = temp.path().join("original.map");
+        std::fs::write(&owned, "owned").unwrap();
+        std::fs::write(&replaced, "first owner").unwrap();
+
+        let mut cleanup = PerfMapCleanup::default();
+        cleanup.track_path(owned.clone());
+        cleanup.track_path(replaced.clone());
+
+        std::fs::rename(&replaced, &original).unwrap();
+        std::fs::write(&replaced, "second owner").unwrap();
+        drop(cleanup);
+
+        assert!(!owned.exists());
+        assert!(replaced.exists());
+        assert!(original.exists());
+    }
+
+    #[test]
     fn abandoned_spool_cleanup_requires_positive_exit_evidence() {
         use chronon_process::state::ProcessLiveness;
 
@@ -1166,14 +1300,6 @@ mod tests {
 
         assert!(!without_children.inherit_child_processes);
         assert!(with_children.inherit_child_processes);
-    }
-
-    #[test]
-    fn spawned_recording_waits_for_inherited_descendants() {
-        assert!(!spawned_recording_complete(true, true, true, false));
-        assert!(!spawned_recording_complete(true, true, false, true));
-        assert!(spawned_recording_complete(true, true, false, false));
-        assert!(spawned_recording_complete(true, false, true, true));
     }
 
     #[test]

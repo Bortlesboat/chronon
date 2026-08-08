@@ -189,7 +189,7 @@ impl FrameData {
 }
 
 struct StackSlot {
-    frames: Vec<FrameData>,
+    frames: Box<[FrameData]>,
     count: u64,
     hash: u64,
 }
@@ -370,15 +370,16 @@ impl StackCounts {
         let stack_index = &self.stack_index;
         let stack_slots = &self.stack_slots;
         if let Some(&slot_index) = stack_index.find(hash, |&slot_index| {
-            stack_slots[slot_index].frames == *frame_buf
+            stack_slots[slot_index].frames.as_ref() == frame_buf
         }) {
             return Some(StackCountHandle(slot_index));
         }
 
-        let frames = std::mem::replace(&mut self.frame_buf, Vec::with_capacity(FRAME_BUF_CAPACITY));
+        let mut frames = Vec::with_capacity(self.frame_buf.len());
+        frames.append(&mut self.frame_buf);
         let slot_index = self.stack_slots.len();
         self.stack_slots.push(StackSlot {
-            frames,
+            frames: frames.into_boxed_slice(),
             count: 0,
             hash,
         });

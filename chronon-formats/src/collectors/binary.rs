@@ -249,7 +249,7 @@ impl BinaryCollector {
         timestamp_us: u64,
         frame_list: &FrameList,
         status: StatusFlags,
-    ) -> BinaryResult<bool> {
+    ) -> BinaryResult<()> {
         self.frame_indices.clear();
         let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
             .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
@@ -259,18 +259,18 @@ impl BinaryCollector {
         self.update_cached_stack(&mut cached_stack, frame_list)?;
 
         if self.frame_indices.is_empty() {
-            return Ok(false);
+            return Ok(());
         }
 
         self.stack_cache.insert(owner, cached_stack);
-        self.writer.write_sample_raw(
+        Self::write_interned_sample(
+            &mut self.writer,
             thread_id,
             process_id,
             timestamp_us,
             status,
             &self.frame_indices,
-        )?;
-        Ok(true)
+        )
     }
 
     fn intern_replay_frame_list(&mut self, frame_list: &FrameList) -> BinaryResult<bool> {
@@ -354,6 +354,17 @@ impl BinaryCollector {
         };
         Ok((position, index))
     }
+
+    fn write_interned_sample(
+        writer: &mut ProfileWriter<BufWriter<File>>,
+        thread_id: chronon_unwind::NativeThreadId,
+        process_id: ProfileProcessId,
+        timestamp_us: u64,
+        status: StatusFlags,
+        frame_indices: &[u32],
+    ) -> BinaryResult<()> {
+        writer.write_sample_raw(thread_id, process_id, timestamp_us, status, frame_indices)
+    }
 }
 
 impl ReplayStrategy for BinaryCollector {
@@ -385,7 +396,8 @@ impl ReplayStrategy for BinaryCollector {
             .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
         let process_id = ProfileProcessId::try_from(process_id)?;
         for sample in samples {
-            self.writer.write_sample_raw(
+            Self::write_interned_sample(
+                &mut self.writer,
                 thread_id,
                 process_id,
                 sample.timestamp_us,

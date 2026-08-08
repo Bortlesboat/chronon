@@ -190,7 +190,10 @@ impl ProfileWriter<BufWriter<File>> {
     ///
     /// Returns an error if the file cannot be created or the header write fails.
     pub fn create<P: AsRef<Path>>(path: P, options: WriteOptions) -> Result<Self> {
-        Self::from_file(File::create(path)?, options)
+        let sample_sink = SampleSink::new()?;
+        let file = File::create(path)?;
+        let writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
+        Self::new_with_sample_sink(writer, options, sample_sink)
     }
 
     /// Create a profile writer over an already-open file.
@@ -202,7 +205,9 @@ impl ProfileWriter<BufWriter<File>> {
     ///
     /// Returns an error if the placeholder header write fails.
     pub(crate) fn from_file(file: File, options: WriteOptions) -> Result<Self> {
-        Self::new(BufWriter::with_capacity(WRITE_BUFFER_SIZE, file), options)
+        let sample_sink = SampleSink::new()?;
+        let writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
+        Self::new_with_sample_sink(writer, options, sample_sink)
     }
 }
 
@@ -216,7 +221,17 @@ impl<W: Write + Seek> ProfileWriter<W> {
     /// # Errors
     ///
     /// Returns an error if writing the placeholder header fails.
-    pub(super) fn new(mut writer: W, options: WriteOptions) -> Result<Self> {
+    #[cfg(test)]
+    pub(super) fn new(writer: W, options: WriteOptions) -> Result<Self> {
+        let sample_sink = SampleSink::new()?;
+        Self::new_with_sample_sink(writer, options, sample_sink)
+    }
+
+    fn new_with_sample_sink(
+        mut writer: W,
+        options: WriteOptions,
+        sample_sink: SampleSink,
+    ) -> Result<Self> {
         Header::write_placeholder(&mut writer)?;
 
         let header = Header::new();
@@ -230,7 +245,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
             frame_intern: FxHashMap::default(),
             frames: Vec::with_capacity(4096),
             sample_encode_buffer: Vec::with_capacity(WRITE_BUFFER_SIZE),
-            sample_sink: SampleSink::new()?,
+            sample_sink,
             table_scratch: Vec::with_capacity(WRITE_BUFFER_SIZE),
             thread_states: FxHashMap::default(),
             sample_count: 0,
@@ -245,6 +260,13 @@ impl<W: Write + Seek> ProfileWriter<W> {
         }
         self.sample_sink.write_chunk(&self.sample_encode_buffer)?;
         self.sample_encode_buffer.clear();
+        Ok(())
+    }
+
+    fn flush_encode_buffer_if_full(&mut self) -> Result<()> {
+        if self.sample_encode_buffer.len() >= WRITE_BUFFER_SIZE {
+            self.flush_encode_buffer_to_sink()?;
+        }
         Ok(())
     }
 
@@ -393,7 +415,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
                         prev_key.1,
                         prev_state,
                     )?;
-                    self.flush_encode_buffer_to_sink()?;
+                    self.flush_encode_buffer_if_full()?;
                 }
             }
         }
@@ -423,7 +445,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
             frame_indices,
             state,
         )?;
-        self.flush_encode_buffer_to_sink()?;
+        self.flush_encode_buffer_if_full()?;
 
         self.sample_count = next_sample_count;
         Ok(())
@@ -808,7 +830,41 @@ mod tests {
                 &[frame_idx],
             )
             .expect("write profile sample");
-        assert_eq!(writer.sample_count, 1);
+        assert_eq!(writer.sample_count(), 1);
+    }
+
+    #[test]
+    fn encoded_samples_stay_buffered_until_the_write_buffer_is_full() {
+        let cursor = Cursor::new(Vec::new());
+        let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
+        let first = writer
+            .intern_frame_with_opcode("test.py", "first", 1, None)
+            .expect("intern first frame");
+        let second = writer
+            .intern_frame_with_opcode("test.py", "second", 2, None)
+            .expect("intern second frame");
+
+        writer
+            .write_sample_raw(tid(1), pid(1), 1, StatusFlags::empty(), &[first])
+            .expect("write first sample");
+        writer
+            .write_sample_raw(tid(1), pid(1), 2, StatusFlags::empty(), &[second])
+            .expect("write second sample");
+
+        assert!(!writer.sample_encode_buffer.is_empty());
+        assert!(writer.sample_encode_buffer.len() < WRITE_BUFFER_SIZE);
+    }
+
+    #[test]
+    fn public_mutation_methods_return_results() {
+        let cursor = Cursor::new(Vec::new());
+        let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
+        let frame: u32 = writer
+            .intern_frame_with_opcode("test.py", "main", 1, None)
+            .expect("intern profile entry");
+        let result: Result<()> =
+            writer.write_sample_raw(tid(1), pid(1), 1, StatusFlags::empty(), &[frame]);
+        assert!(result.is_ok());
     }
 
     #[test]

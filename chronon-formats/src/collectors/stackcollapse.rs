@@ -156,11 +156,9 @@ mod tests {
                 .prepare_sample(1, 2, sample.timestamp_us, sample.status)
                 .unwrap()
                 .unwrap();
-            prepared_samples.push(sample).unwrap();
+            prepared_samples.push(stack, sample).unwrap();
         }
-        prepared
-            .collect_stack(stack, &mut prepared_samples)
-            .unwrap();
+        prepared.collect_batch(&mut prepared_samples).unwrap();
         prepared.finish(prepared_path.to_str().unwrap()).unwrap();
 
         assert_eq!(

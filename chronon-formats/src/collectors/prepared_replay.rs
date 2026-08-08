@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chronon_unwind::{FrameList, ThreadStatus};
 
+use super::utils::ThreadKey;
 use super::{
     BinaryCollector, ChrometraceCollector, Collector, FlamegraphCollector, GeckoCollector,
     ReplaySampleInfo, SpeedscopeCollector, StackCollapseCollector,
@@ -49,23 +50,21 @@ impl PreparedStackId {
 #[doc(hidden)]
 pub struct PreparedSample {
     replay_id: ReplayId,
-    process_id: i32,
-    thread_id: u64,
+    thread: ThreadKey,
     info: ReplaySampleInfo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PreparedThread {
-    replay_id: ReplayId,
-    process_id: i32,
-    thread_id: u64,
+struct PreparedBatchKey {
+    thread: ThreadKey,
+    stack: PreparedStackId,
 }
 
-/// A reusable buffer of accepted samples from one replay thread.
+/// A reusable buffer of accepted samples sharing one replay, thread, and stack.
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct PreparedSampleBatch {
-    thread: Option<PreparedThread>,
+    key: Option<PreparedBatchKey>,
     samples: Vec<ReplaySampleInfo>,
 }
 
@@ -74,34 +73,37 @@ impl PreparedSampleBatch {
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            thread: None,
+            key: None,
             samples: Vec::with_capacity(capacity),
         }
     }
 
-    /// Add an accepted sample to this batch.
+    /// Add an accepted sample and its prepared stack to this batch.
     ///
     /// # Errors
     ///
-    /// Returns an error when the sample belongs to a different replay, process,
-    /// or thread than samples already in the batch. The error retains ownership
-    /// of the sample so it can be moved into the correct batch.
-    pub fn push(&mut self, sample: PreparedSample) -> Result<(), PreparedSampleBatchPushError> {
-        let thread = PreparedThread {
-            replay_id: sample.replay_id,
-            process_id: sample.process_id,
-            thread_id: sample.thread_id,
+    /// Returns an error when the stack and sample belong to different replays,
+    /// or when they do not match the replay, process, thread, and stack already
+    /// assigned to the batch. The error retains the sample and stack.
+    pub fn push(
+        &mut self,
+        stack: PreparedStackId,
+        sample: PreparedSample,
+    ) -> Result<(), PreparedSampleBatchPushError> {
+        if stack.replay_id != sample.replay_id {
+            return Err(PreparedSampleBatchPushError::ForeignStack { stack, sample });
+        }
+        let key = PreparedBatchKey {
+            thread: sample.thread,
+            stack,
         };
-        match self.thread {
-            None => self.thread = Some(thread),
-            Some(current) if current.replay_id != thread.replay_id => {
-                return Err(PreparedSampleBatchPushError::ForeignSample(sample));
+        match self.key {
+            None => self.key = Some(key),
+            Some(current) if current.stack.replay_id != key.stack.replay_id => {
+                return Err(PreparedSampleBatchPushError::ForeignSample { stack, sample });
             }
-            Some(current)
-                if current.process_id != thread.process_id
-                    || current.thread_id != thread.thread_id =>
-            {
-                return Err(PreparedSampleBatchPushError::MixedSampleThreads(sample));
+            Some(current) if current.thread != key.thread || current.stack != key.stack => {
+                return Err(PreparedSampleBatchPushError::MixedSampleGroups { stack, sample });
             }
             Some(_) => {}
         }
@@ -122,7 +124,7 @@ impl PreparedSampleBatch {
     }
 
     fn clear(&mut self) {
-        self.thread = None;
+        self.key = None;
         self.samples.clear();
     }
 }
@@ -132,18 +134,37 @@ impl PreparedSampleBatch {
 #[doc(hidden)]
 #[non_exhaustive]
 pub enum PreparedSampleBatchPushError {
+    #[error("prepared stack and sample belong to different replays")]
+    ForeignStack {
+        stack: PreparedStackId,
+        sample: PreparedSample,
+    },
     #[error("prepared sample belongs to a different replay")]
-    ForeignSample(PreparedSample),
-    #[error("prepared sample belongs to a different process or thread")]
-    MixedSampleThreads(PreparedSample),
+    ForeignSample {
+        stack: PreparedStackId,
+        sample: PreparedSample,
+    },
+    #[error("prepared sample belongs to a different process, thread, or stack")]
+    MixedSampleGroups {
+        stack: PreparedStackId,
+        sample: PreparedSample,
+    },
 }
 
 impl PreparedSampleBatchPushError {
-    /// Recover the accepted sample that did not fit in the batch.
+    /// Return whether the sample can be retried after collecting the current batch.
     #[must_use]
-    pub fn into_sample(self) -> PreparedSample {
+    pub fn is_mixed_group(&self) -> bool {
+        matches!(self, Self::MixedSampleGroups { .. })
+    }
+
+    /// Recover the stack and sample that did not fit in the batch.
+    #[must_use]
+    pub fn into_parts(self) -> (PreparedStackId, PreparedSample) {
         match self {
-            Self::ForeignSample(sample) | Self::MixedSampleThreads(sample) => sample,
+            Self::ForeignStack { stack, sample }
+            | Self::ForeignSample { stack, sample }
+            | Self::MixedSampleGroups { stack, sample } => (stack, sample),
         }
     }
 }
@@ -159,8 +180,6 @@ pub enum PreparedReplayError {
     ForeignStackHandle,
     #[error("invalid prepared stack handle {index}; replay has {len} stacks")]
     InvalidStackHandle { index: u32, len: usize },
-    #[error("prepared sample belongs to a different replay")]
-    ForeignSample,
     #[error("prepared replay strategy failed: {0}")]
     Strategy(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
@@ -227,9 +246,8 @@ trait ErasedPreparedReplay {
         frame_list: &FrameList,
     ) -> Result<Option<PreparedStackId>, PreparedReplayError>;
 
-    fn collect_stack(
+    fn collect_batch(
         &mut self,
-        stack: PreparedStackId,
         samples: &mut PreparedSampleBatch,
     ) -> Result<(), PreparedReplayError>;
 
@@ -251,8 +269,7 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
                 .replay_prepare_sample(process_id, thread_id, timestamp_us, status)?;
         Ok(accepted.then_some(PreparedSample {
             replay_id: self.replay_id,
-            process_id,
-            thread_id,
+            thread: ThreadKey::new(process_id, thread_id),
             info: ReplaySampleInfo {
                 timestamp_us,
                 status,
@@ -276,33 +293,29 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
         Ok(Some(id))
     }
 
-    fn collect_stack(
+    fn collect_batch(
         &mut self,
-        stack_id: PreparedStackId,
         samples: &mut PreparedSampleBatch,
     ) -> Result<(), PreparedReplayError> {
-        if stack_id.replay_id != self.replay_id {
+        let Some(key) = samples.key else {
+            return Ok(());
+        };
+        if key.stack.replay_id != self.replay_id {
             return Err(PreparedReplayError::ForeignStackHandle);
         }
         let stack =
             self.stacks
-                .get(stack_id.index())
+                .get(key.stack.index())
                 .ok_or(PreparedReplayError::InvalidStackHandle {
-                    index: stack_id.index,
+                    index: key.stack.index,
                     len: self.stacks.len(),
                 })?;
-        let Some(thread) = samples.thread else {
-            return Ok(());
-        };
-        if thread.replay_id != self.replay_id {
-            return Err(PreparedReplayError::ForeignSample);
-        }
         self.collector
             .collect_stack(
                 &mut self.state,
-                thread.process_id,
-                thread.thread_id,
-                stack_id,
+                key.thread.process_id() as i32,
+                key.thread.tid(),
+                key.stack,
                 stack,
                 &samples.samples,
             )
@@ -334,7 +347,7 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
 /// Construction freezes collector configuration and keeps all replay-only
 /// caches outside the ordinary collector type. Call [`Self::prepare_sample`]
 /// for every logical sample before passing accepted samples to
-/// [`Self::collect_stack`], preserving their order for each thread.
+/// [`Self::collect_batch`], preserving their order for each thread.
 #[doc(hidden)]
 pub struct PreparedReplay(Box<dyn ErasedPreparedReplay>);
 
@@ -377,23 +390,22 @@ impl PreparedReplay {
         self.0.prepare_stack(frame_list)
     }
 
-    /// Collect samples using a stack previously prepared by this instance.
+    /// Collect one batch of samples and their previously prepared stack.
     ///
     /// The batch ensures that every sample was accepted by this replay and
-    /// belongs to the same process and thread. A successful call empties the
-    /// batch so its allocation can be reused.
+    /// belongs to the same process, thread, and stack. A successful call
+    /// empties the batch so its allocation can be reused.
     ///
     /// # Errors
     ///
     /// Returns an error for a foreign or invalid handle or sample batch, or
     /// when the collector cannot record the samples.
     #[inline]
-    pub fn collect_stack(
+    pub fn collect_batch(
         &mut self,
-        stack: PreparedStackId,
         samples: &mut PreparedSampleBatch,
     ) -> Result<(), PreparedReplayError> {
-        self.0.collect_stack(stack, samples)
+        self.0.collect_batch(samples)
     }
 
     #[must_use]
@@ -496,8 +508,13 @@ mod tests {
         let mut replay = PreparedReplay::from(StackCollapseCollector::new());
         let stack = replay.prepare_stack(&frame_list()).unwrap().unwrap();
         let invalid = PreparedStackId { index: 42, ..stack };
-        let mut samples = PreparedSampleBatch::with_capacity(0);
-        let error = replay.collect_stack(invalid, &mut samples).unwrap_err();
+        let sample = replay
+            .prepare_sample(1, 2, 3, ThreadStatus::ON_CPU)
+            .unwrap()
+            .unwrap();
+        let mut samples = PreparedSampleBatch::with_capacity(1);
+        samples.push(invalid, sample).unwrap();
+        let error = replay.collect_batch(&mut samples).unwrap_err();
 
         assert!(matches!(
             error,
@@ -510,7 +527,6 @@ mod tests {
         let mut first = PreparedReplay::from(StackCollapseCollector::new());
         let mut second = PreparedReplay::from(StackCollapseCollector::new());
         let first_stack = first.prepare_stack(&frame_list()).unwrap().unwrap();
-        let second_stack = second.prepare_stack(&frame_list()).unwrap().unwrap();
         let first_sample = first
             .prepare_sample(1, 2, 3, ThreadStatus::ON_CPU)
             .unwrap()
@@ -520,17 +536,16 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut second_batch = PreparedSampleBatch::with_capacity(1);
-        second_batch.push(second_sample).unwrap();
-
         assert!(matches!(
-            second.collect_stack(first_stack, &mut second_batch),
-            Err(PreparedReplayError::ForeignStackHandle)
+            second_batch.push(first_stack, second_sample),
+            Err(PreparedSampleBatchPushError::ForeignStack { .. })
         ));
+
         let mut first_batch = PreparedSampleBatch::with_capacity(1);
-        first_batch.push(first_sample).unwrap();
+        first_batch.push(first_stack, first_sample).unwrap();
         assert!(matches!(
-            second.collect_stack(second_stack, &mut first_batch),
-            Err(PreparedReplayError::ForeignSample)
+            second.collect_batch(&mut first_batch),
+            Err(PreparedReplayError::ForeignStackHandle)
         ));
     }
 
@@ -545,17 +560,19 @@ mod tests {
             .prepare_sample(1, 4, 5, ThreadStatus::ON_CPU)
             .unwrap()
             .unwrap();
+        let stack = replay.prepare_stack(&frame_list()).unwrap().unwrap();
         let mut batch = PreparedSampleBatch::with_capacity(2);
-        batch.push(first).unwrap();
+        batch.push(stack, first).unwrap();
 
-        let error = batch.push(second).unwrap_err();
+        let error = batch.push(stack, second).unwrap_err();
         assert!(matches!(
             &error,
-            PreparedSampleBatchPushError::MixedSampleThreads(_)
+            PreparedSampleBatchPushError::MixedSampleGroups { .. }
         ));
 
         let mut other_batch = PreparedSampleBatch::with_capacity(1);
-        other_batch.push(error.into_sample()).unwrap();
+        let (stack, sample) = error.into_parts();
+        other_batch.push(stack, sample).unwrap();
     }
 
     #[test]
@@ -568,16 +585,16 @@ mod tests {
             .prepare_sample(1, 2, 3, ThreadStatus::ON_CPU)
             .unwrap()
             .unwrap();
-        batch.push(first).unwrap();
-        replay.collect_stack(stack, &mut batch).unwrap();
+        batch.push(stack, first).unwrap();
+        replay.collect_batch(&mut batch).unwrap();
         assert!(batch.is_empty());
 
         let second = replay
             .prepare_sample(1, 4, 5, ThreadStatus::ON_CPU)
             .unwrap()
             .unwrap();
-        batch.push(second).unwrap();
-        replay.collect_stack(stack, &mut batch).unwrap();
+        batch.push(stack, second).unwrap();
+        replay.collect_batch(&mut batch).unwrap();
 
         assert!(batch.is_empty());
         assert_eq!(replay.sample_count(), 2);

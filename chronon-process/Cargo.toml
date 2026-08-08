@@ -35,4 +35,4 @@ rustix = { version = "1", features = ["fs"] }
 syscalls = { version = "0.8", default-features = false }
 
 [dev-dependencies]
-tempfile = "3.10"
+tempfile.workspace = true

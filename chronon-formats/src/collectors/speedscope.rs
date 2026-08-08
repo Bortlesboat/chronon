@@ -255,6 +255,27 @@ impl SpeedscopeCollector {
         }
     }
 
+    fn record_interned_stack(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        frames: &[u32],
+        timestamps_us: impl IntoIterator<Item = u64>,
+    ) -> io::Result<()> {
+        let profile = Self::get_or_create_profile(
+            &mut self.profiles,
+            &self.spool_dir,
+            &self.process_names,
+            process_id,
+            thread_id,
+        )?;
+        for timestamp_us in timestamps_us {
+            profile.push_sample(timestamp_us, self.sample_interval_us, frames)?;
+            self.sample_count += 1;
+        }
+        Ok(())
+    }
+
     fn write_frames_json(
         frames: &[SpeedscopeFrame],
         full_filenames: bool,
@@ -422,18 +443,12 @@ impl ReplayStrategy for SpeedscopeCollector {
         frames: &Self::Stack,
         samples: &[ReplaySampleInfo],
     ) -> io::Result<()> {
-        let profile = Self::get_or_create_profile(
-            &mut self.profiles,
-            &self.spool_dir,
-            &self.process_names,
+        self.record_interned_stack(
             process_id,
             thread_id,
-        )?;
-        for sample in samples {
-            profile.push_sample(sample.timestamp_us, self.sample_interval_us, frames)?;
-            self.sample_count += 1;
-        }
-        Ok(())
+            frames,
+            samples.iter().map(|sample| sample.timestamp_us),
+        )
     }
 }
 
@@ -455,21 +470,15 @@ impl Collector for SpeedscopeCollector {
             return Ok(());
         }
 
-        let sample_interval_us = self.sample_interval_us;
-        let spool_dir = &self.spool_dir;
-        let sample_buf = &self.sample_buf;
-        let profiles = &mut self.profiles;
-        let profile = Self::get_or_create_profile(
-            profiles,
-            spool_dir,
-            &self.process_names,
+        let sample_buf = std::mem::take(&mut self.sample_buf);
+        let result = self.record_interned_stack(
             process_id,
             thread_id,
-        )?;
-        profile.push_sample(timestamp_us, sample_interval_us, sample_buf)?;
-
-        self.sample_count += 1;
-        Ok(())
+            &sample_buf,
+            std::iter::once(timestamp_us),
+        );
+        self.sample_buf = sample_buf;
+        result
     }
 
     fn collect_run(

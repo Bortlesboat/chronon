@@ -418,6 +418,7 @@ dependencies = [
  "nix 0.29.0",
  "rustc-hash",
  "stackpulse",
+ "tempfile",
  "thiserror 2.0.18",
  "tracing",
 ]
@@ -3081,9 +3082,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stackpulse"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba3e4c334060754e61ae5f38288fc90f374ab292be6882320f6f9c8ebaee41c9"
+checksum = "24bf98420c81977578e3ad160f1346a4aa23448cf79cfbbffa491066b65dd7f7"
 dependencies = [
  "bitflags",
  "framehop 0.16.0 (registry+https://github.com/rust-lang/crates.io-index)",

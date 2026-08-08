@@ -23,6 +23,7 @@ use crate::cli::output::{
     write_status_line, CliDiagnostic,
 };
 use crate::cli::stats_output::{print_section_header, print_stat};
+use crate::cli::PythonVersion;
 
 use super::{format_command, RunConfig};
 
@@ -142,11 +143,9 @@ fn options_from_config(config: &RunConfig) -> Result<PerfRunOptions, CliDiagnost
 }
 
 fn python_version_tuple(version: DetectedPythonVersion) -> Option<(u8, u8, u8)> {
-    Some((
-        u8::try_from(version.major).ok()?,
-        u8::try_from(version.minor).ok()?,
-        u8::try_from(version.patch.unwrap_or(0)).ok()?,
-    ))
+    PythonVersion::try_from((version.major, version.minor, version.patch.unwrap_or(0)))
+        .ok()
+        .map(PythonVersion::as_tuple)
 }
 
 fn warn_kernel_unavailable() {

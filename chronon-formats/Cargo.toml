@@ -49,4 +49,4 @@ pyroscope = [
 
 [dev-dependencies]
 serde_json = "1.0"
-tempfile = "3.10"
+tempfile.workspace = true
