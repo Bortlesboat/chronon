@@ -11,7 +11,8 @@ use chronon_formats::collectors::{
     GeckoOptions, ReplaySampleInfo, SpeedscopeCollector, StackCollapseCollector,
 };
 use chronon_native_engine::{
-    NativeSymbol as ChrononNativeSymbol, SymModule as ChrononSymModule, SymbolizerWrapper,
+    NativeSymbol as ChrononNativeSymbol, SharedSymbolMaps, SharedSymbolMapsRef,
+    SymModule as ChrononSymModule, SymbolizerWrapper,
 };
 use chronon_unwind::{
     FrameInfo, FrameList, HybridFrame, LocationInfo, NativeFrame as ChrononNativeFrame,
@@ -29,10 +30,10 @@ use stackpulse::{
 };
 
 use crate::{
-    stackpulse_spool_path, PerfCommandError, PerfExitStatus, PerfOutputError, PerfOutputFormat,
-    PerfProgressCallback, PerfProgressSnapshot, PerfReplayProgressCallback,
-    PerfReplayProgressSnapshot, PerfReplaySummary, PerfRunOptions, PerfRunOutcome, Result,
-    PYTHON_PERF_SUPPORT_ENV,
+    spool_name_tail, spool_owner_pid, stackpulse_spool_path, PerfCommandError, PerfExitStatus,
+    PerfOutputError, PerfOutputFormat, PerfProgressCallback, PerfProgressSnapshot,
+    PerfReplayProgressCallback, PerfReplayProgressSnapshot, PerfReplaySummary, PerfRunOptions,
+    PerfRunOutcome, Result, PYTHON_PERF_SUPPORT_ENV,
 };
 
 const MICROS_PER_SECOND: u64 = 1_000_000;
@@ -50,12 +51,63 @@ struct SpoolCleanup {
 impl SpoolCleanup {
     fn new(path: PathBuf) -> Self {
         remove_file_quiet(&path);
+        reap_abandoned_spools(&path);
         Self { path }
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Delete spools left behind by runs that died before their `Drop` ran.
+///
+/// The spool name carries the recorder's pid so concurrent runs sharing one
+/// `--output` do not collide, which also means a killed run's spool is no
+/// longer overwritten by the next one. Perf spools can be large, so sweep the
+/// siblings whose owning process is gone.
+fn reap_abandoned_spools(spool_path: &Path) {
+    let (Some(dir), Some(name)) = (spool_path.parent(), spool_path.file_name()) else {
+        return;
+    };
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    // Abandoned siblings share this run's spool name except for the pid, so
+    // recover the prefix by stripping our own tail rather than re-parsing the
+    // naming scheme.
+    let own_tail = spool_name_tail(std::process::id());
+    let Some(prefix) = name.to_str().and_then(|name| name.strip_suffix(&own_tail)) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid) = file_name
+            .to_str()
+            .and_then(|name| name.strip_prefix(prefix))
+            .and_then(spool_owner_pid)
+        else {
+            continue;
+        };
+        if !process_is_alive(pid) {
+            remove_file_quiet(&entry.path());
+        }
+    }
+}
+
+fn process_is_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    matches!(
+        chronon_process::state::process_liveness(chronon_process::Pid::from_raw(pid)),
+        Ok(chronon_process::state::ProcessLiveness::Alive)
+    )
 }
 
 impl Drop for SpoolCleanup {
@@ -409,7 +461,7 @@ fn replay_stackpulse_spool(
 ) -> Result<PerfReplaySummary> {
     let reader = PerfSpoolReader::open(stackpulse_spool)?;
     let mut symbolizer = PerfSymbolizerBuilder::for_spool(&reader)
-        .native_symbolizer_factory(native_symbolizer)
+        .native_symbolizer_factory(native_symbolizer_factory())
         .build();
     let mut collector = build_collector(
         options,
@@ -808,9 +860,13 @@ struct ChrononNativeSymbolizer {
 }
 
 impl ChrononNativeSymbolizer {
-    fn new(pid: i32) -> Self {
+    fn new(pid: i32, shared_symbol_maps: SharedSymbolMapsRef) -> Self {
         Self {
-            inner: SymbolizerWrapper::new(u32::try_from(pid).unwrap_or(0)).ok(),
+            inner: SymbolizerWrapper::with_shared_symbol_maps(
+                u32::try_from(pid).unwrap_or(0),
+                Some(shared_symbol_maps),
+            )
+            .ok(),
             symbols_buf: Vec::with_capacity(1),
         }
     }
@@ -836,8 +892,20 @@ impl NativeSymbolizer for ChrononNativeSymbolizer {
     }
 }
 
-fn native_symbolizer(pid: i32) -> Box<dyn NativeSymbolizer> {
-    Box::new(ChrononNativeSymbolizer::new(pid))
+/// Build the per-process symbolizer factory used for one replay.
+///
+/// Stackpulse asks for a symbolizer per process id and never shares one across
+/// processes, so every process in the tree gets its own. They all read the same
+/// binaries, though, so the factory hands each one the same symbol-map cache:
+/// a 40-worker tree then loads libpython's debug info once instead of 40 times.
+fn native_symbolizer_factory() -> impl FnMut(i32) -> Box<dyn NativeSymbolizer> {
+    let shared_symbol_maps = SharedSymbolMaps::new_ref();
+    move |pid| {
+        Box::new(ChrononNativeSymbolizer::new(
+            pid,
+            Rc::clone(&shared_symbol_maps),
+        ))
+    }
 }
 
 fn convert_sym_module(module: StackpulseSymModule) -> ChrononSymModule {

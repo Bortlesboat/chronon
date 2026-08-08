@@ -186,9 +186,29 @@ pub use linux::{
     run_spawn_with_target, thread_group_id,
 };
 
+/// Sidecar path for the raw perf spool.
+///
+/// The recorder's pid is part of the name so two concurrent runs writing to the
+/// same `--output` do not truncate each other's spool. Without it both runs
+/// fail while decoding a spool the other one clobbered.
 #[must_use]
 fn stackpulse_spool_path(output: &str) -> PathBuf {
-    chronon_formats::collectors::sidecar_path(Path::new(output), "stackpulse")
+    chronon_formats::collectors::sidecar_path(
+        Path::new(output),
+        &spool_name_tail(std::process::id()),
+    )
+}
+
+/// The `<pid>.stackpulse` tail [`stackpulse_spool_path`] appends.
+#[must_use]
+fn spool_name_tail(pid: u32) -> String {
+    format!("{pid}.stackpulse")
+}
+
+/// Inverse of [`spool_name_tail`]: the owning pid of a spool name tail.
+#[must_use]
+fn spool_owner_pid(tail: &str) -> Option<u32> {
+    tail.strip_suffix(".stackpulse")?.parse().ok()
 }
 
 #[cfg(test)]
@@ -197,14 +217,39 @@ mod tests {
 
     #[test]
     fn stackpulse_spool_path_uses_sidecar_suffix() {
+        let pid = std::process::id();
         assert_eq!(
             stackpulse_spool_path("profile.gecko.json").to_string_lossy(),
-            "profile.gecko.json.stackpulse"
+            format!("profile.gecko.json.{pid}.stackpulse")
         );
         assert_eq!(
             stackpulse_spool_path("profile").to_string_lossy(),
-            "profile.stackpulse"
+            format!("profile.{pid}.stackpulse")
         );
+    }
+
+    #[test]
+    fn stackpulse_spool_path_is_unique_per_process() {
+        // Two runs sharing one --output must not share a spool path.
+        assert!(stackpulse_spool_path("profile.svg")
+            .to_string_lossy()
+            .contains(&std::process::id().to_string()));
+    }
+
+    #[test]
+    fn spool_name_tail_round_trips_through_owner_pid() {
+        // The reaper parses what `stackpulse_spool_path` writes; keep them paired.
+        assert_eq!(
+            super::spool_owner_pid(&super::spool_name_tail(4321)),
+            Some(4321)
+        );
+    }
+
+    #[test]
+    fn spool_owner_pid_rejects_foreign_names() {
+        assert_eq!(super::spool_owner_pid("4321.stackpulse.bak"), None);
+        assert_eq!(super::spool_owner_pid("svg.4321.stackpulse"), None);
+        assert_eq!(super::spool_owner_pid("notapid.stackpulse"), None);
     }
 
     #[test]
