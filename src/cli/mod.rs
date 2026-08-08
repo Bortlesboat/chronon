@@ -472,6 +472,7 @@ mod tests {
             &["--no-cache"],
             &["--opcodes"],
             &["--native-max-frames", "16"],
+            &["--syscalls"],
             &["--show-importlib"],
             &["--startup-method", "poll"],
             &["--startup-timeout", "1s"],

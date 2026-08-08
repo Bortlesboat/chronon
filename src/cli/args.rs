@@ -169,6 +169,7 @@ pub(crate) struct RunCaptureArgs {
             "no_cache",
             "opcodes",
             "native_max_frames",
+            "syscalls",
             "show_importlib",
             "startup_method",
             "startup_timeout",
