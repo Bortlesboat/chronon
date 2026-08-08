@@ -664,7 +664,12 @@ fn replay_stackpulse_spool(
                     sample,
                     frames: reader.stack_frame_refs(sample.stack_id)?,
                 };
-                match resolve_frame_list(&reader, &mut symbolizer, sample_stack)? {
+                match resolve_frame_list(
+                    &reader,
+                    &mut symbolizer,
+                    sample_stack,
+                    options.include_kernel,
+                )? {
                     Some(frame_list) => StackLookup::Resolved(frame_list),
                     None => {
                         stack_cache.insert(stack_key, CachedPreparedStack::Rejected);
@@ -938,6 +943,7 @@ fn resolve_frame_list(
     reader: &PerfSpoolReplayReader,
     symbolizer: &mut PerfSymbolizer,
     sample_stack: ReplaySampleStack<'_>,
+    include_kernel: bool,
 ) -> Result<Option<FrameList>> {
     if !has_usable_stack_frames(reader.stack_frame_refs(sample_stack.sample.stack_id)?) {
         return Ok(None);
@@ -945,10 +951,18 @@ fn resolve_frame_list(
 
     let mut frames = Vec::with_capacity(sample_stack.frames.len());
     symbolizer.for_each_replay_sample_stack_without_stack_cache(sample_stack, |frame| {
-        frames.push(convert_frame(frame));
+        if include_replay_frame(frame, include_kernel) {
+            frames.push(convert_frame(frame));
+        }
     });
 
-    Ok((!should_filter_stack_sample(&frames)).then(|| FrameList::from_hybrid(frames)))
+    Ok((!frames.is_empty() && !should_filter_stack_sample(&frames))
+        .then(|| FrameList::from_hybrid(frames)))
+}
+
+fn include_replay_frame(frame: &ResolvedFrame, include_kernel: bool) -> bool {
+    include_kernel
+        || !matches!(frame, ResolvedFrame::Native(frame) if frame.kind == FrameKind::Kernel)
 }
 
 fn has_usable_stack_frames<'a>(frames: impl IntoIterator<Item = &'a FrameRecord>) -> bool {
@@ -1471,7 +1485,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_native_frame_preserves_kernel_symbol_name() {
+    fn kernel_frames_follow_replay_option_and_preserve_symbol_name() {
         let frame = stackpulse::NativeFrame {
             pc: 0xffff_ffff_8000_106d,
             sp: 0,
@@ -1488,6 +1502,15 @@ mod tests {
             origin: stackpulse::SymbolOrigin::KernelSymbols,
             flags: FrameFlags::empty(),
         };
+
+        assert!(!include_replay_frame(
+            &ResolvedFrame::Native(frame.clone()),
+            false
+        ));
+        assert!(include_replay_frame(
+            &ResolvedFrame::Native(frame.clone()),
+            true
+        ));
 
         let converted = convert_native_frame(&frame);
 
