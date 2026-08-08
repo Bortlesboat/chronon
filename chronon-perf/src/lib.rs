@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chronon_formats::collectors::CaptureMetadata;
+
 pub use stackpulse::{
     max_sample_rate, ErrorStatsFormatter, PerfSummary, SampleErrorKind, SampleErrorStats,
     MAX_SAMPLE_USER_STACK,
@@ -83,6 +85,11 @@ impl Error for PerfOutputError {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("perf replay interrupted by user")]
+/// Replay stopped after a second user interrupt.
+pub struct PerfReplayCancelled;
+
 #[must_use]
 pub fn python_perf_map_path(pid: i32) -> PathBuf {
     PathBuf::from(format!("/tmp/perf-{pid}.map"))
@@ -117,6 +124,8 @@ pub struct PerfRunOptions {
     pub show_python_runtime: bool,
     pub hide_importlib: bool,
     pub python_version: (u8, u8, u8),
+    /// Self-describing context persisted by metadata-capable output formats.
+    pub capture_metadata: CaptureMetadata,
     pub include_kernel: bool,
     pub inherit_child_processes: bool,
     /// Native stack capture size in bytes. `None` defaults to

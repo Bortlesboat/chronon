@@ -37,6 +37,57 @@ pub(crate) enum RunTarget {
     Conflicting,
 }
 
+fn build_capture_metadata(
+    pid: i32,
+    config: &RunConfig,
+) -> Result<chronon_formats::collectors::CaptureMetadata, CliDiagnostic> {
+    let environment_labels = resolve_env_labels(pid, &config.opts.labels_from_env)?;
+    let labels = config
+        .opts
+        .labels
+        .iter()
+        .chain(&environment_labels)
+        .cloned()
+        .map(crate::cli::ProfileLabel::into_parts)
+        .collect();
+    Ok(chronon::capture_metadata_for_process(pid, labels).unwrap_or_default())
+}
+
+fn resolve_env_labels(
+    pid: i32,
+    selectors: &[crate::cli::LabelFromEnv],
+) -> Result<Vec<crate::cli::ProfileLabel>, CliDiagnostic> {
+    let variables = selectors
+        .iter()
+        .map(crate::cli::LabelFromEnv::variable)
+        .collect::<Vec<_>>();
+    let values = chronon_process::environment_variables(pid, &variables).map_err(|err| {
+        CliDiagnostic::error("Chronon couldn't read labels from the target environment.")
+            .cause(format!(
+                "Failed to read the environment of process {pid}: {err}"
+            ))
+            .fix("Check target-process permissions or remove --label-from-env and retry.")
+    })?;
+    let mut labels = Vec::with_capacity(selectors.len());
+    for (selector, value) in selectors.iter().zip(values) {
+        match value {
+            Ok(Some(value)) => labels.push(selector.with_value(value)),
+            Ok(None) => {}
+            Err(err) => {
+                return Err(CliDiagnostic::error(
+                    "Chronon couldn't read a label from the target environment.",
+                )
+                .cause(format!(
+                    "Environment variable `{}` in process {pid}: {err}",
+                    selector.variable()
+                ))
+                .fix("Use a UTF-8 environment value or remove this --label-from-env selector."));
+            }
+        }
+    }
+    Ok(labels)
+}
+
 /// Entry point for the `run` subcommand.
 ///
 /// Validates options, installs an interrupt handler, and dispatches to either
@@ -164,8 +215,7 @@ pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
         RunTarget::Attach(pid) => {
             #[cfg(target_os = "linux")]
             if config.opts.capture.perf() {
-                perf::run_attach(*pid, running, config);
-                return ExitCode::SUCCESS;
+                return perf::run_attach(*pid, running, config);
             }
             attach::run_attach(*pid, running, config);
             ExitCode::SUCCESS

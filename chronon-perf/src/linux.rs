@@ -33,8 +33,8 @@ use stackpulse::{
 use crate::{
     spool_name_tail, spool_owner_pid, stackpulse_spool_path, PerfCommandError, PerfExitStatus,
     PerfOutputError, PerfOutputFormat, PerfProgressCallback, PerfProgressSnapshot,
-    PerfReplayProgressCallback, PerfReplayProgressSnapshot, PerfReplaySummary, PerfRunOptions,
-    PerfRunOutcome, Result, PYTHON_PERF_SUPPORT_ENV,
+    PerfReplayCancelled, PerfReplayProgressCallback, PerfReplayProgressSnapshot, PerfReplaySummary,
+    PerfRunOptions, PerfRunOutcome, Result, PYTHON_PERF_SUPPORT_ENV,
 };
 
 const MICROS_PER_SECOND: u64 = 1_000_000;
@@ -44,6 +44,12 @@ const REPLAY_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(80);
 
 fn remove_file_quiet(path: &Path) {
     let _ = std::fs::remove_file(path);
+}
+
+fn remove_file_if_unchanged(path: &Path, identity: FileIdentity) {
+    if FileIdentity::for_path(path) == Some(identity) {
+        remove_file_quiet(path);
+    }
 }
 
 struct SpoolCleanup {
@@ -85,12 +91,14 @@ struct PerfMapCleanup {
 }
 
 impl PerfMapCleanup {
-    fn new(spool: &Path) -> Self {
-        Self {
+    fn new(spool: &Path, root_pid: i32) -> Self {
+        let mut cleanup = Self {
             spool: Some(spool.to_path_buf()),
             processes: FxHashSet::default(),
             files: FxHashMap::default(),
-        }
+        };
+        cleanup.track_process(root_pid);
+        cleanup
     }
 
     fn track_path(&mut self, path: PathBuf) {
@@ -102,30 +110,19 @@ impl PerfMapCleanup {
     }
 
     fn track_process(&mut self, process_id: i32) {
-        if self.processes.insert(process_id) {
-            self.track_path(crate::python_perf_map_path(process_id));
-        }
-    }
-
-    fn track_finished_process(&mut self, process_id: i32) {
-        let pid = chronon_process::Pid::from_raw(process_id);
-        if matches!(
-            chronon_process::state::process_liveness(pid),
-            Ok(chronon_process::state::ProcessLiveness::Gone)
-        ) {
-            self.track_process(process_id);
-        }
-    }
-
-    fn track_runtime_records(&mut self, records: &[stackpulse::PythonRuntimeRecord]) {
-        for record in records.iter().filter(|record| record.is_python_runtime) {
-            self.track_finished_process(record.process_id);
-        }
+        self.processes.insert(process_id);
+        self.track_path(crate::python_perf_map_path(process_id));
     }
 
     fn track_replay_reader(&mut self, reader: &PerfSpoolReplayReader) {
         self.spool = None;
-        self.track_runtime_records(reader.python_runtime_records());
+        // Short-lived descendants do not always leave a Python-runtime record.
+        for module in reader.modules() {
+            self.track_process(module.process_id);
+        }
+        for sample in reader.samples() {
+            self.track_process(sample.process_id);
+        }
     }
 }
 
@@ -133,13 +130,25 @@ impl Drop for PerfMapCleanup {
     fn drop(&mut self) {
         if let Some(spool) = self.spool.take() {
             if let Ok(reader) = PerfSpoolReplayReader::open(spool) {
-                self.track_runtime_records(reader.python_runtime_records());
+                self.track_replay_reader(&reader);
             }
         }
-        for (path, identity) in &self.files {
-            if FileIdentity::for_path(path).as_ref() == Some(identity) {
-                remove_file_quiet(path);
+        for process_id in self.processes.iter().copied().collect::<Vec<_>>() {
+            self.track_path(crate::python_perf_map_path(process_id));
+        }
+        for process_id in &self.processes {
+            let pid = chronon_process::Pid::from_raw(*process_id);
+            if !matches!(
+                chronon_process::state::process_liveness(pid),
+                Ok(chronon_process::state::ProcessLiveness::Gone)
+            ) {
+                continue;
             }
+            let path = crate::python_perf_map_path(*process_id);
+            let Some(identity) = self.files.get(&path) else {
+                continue;
+            };
+            remove_file_if_unchanged(&path, *identity);
         }
     }
 }
@@ -263,7 +272,7 @@ pub fn run_attach_with_target<G>(
     let summary = recorder.finish()?;
     let elapsed_secs = start.elapsed().as_secs_f64();
     drop(target_guard);
-    let replay = replay_stackpulse_spool(stackpulse_spool.path(), pid, &options, None)?;
+    let replay = replay_stackpulse_spool(stackpulse_spool.path(), pid, &running, &options, None)?;
 
     Ok(PerfRunOutcome {
         summary,
@@ -311,10 +320,9 @@ pub fn run_spawn_with_target<G>(
             );
         }
     };
-    let setup = || -> Result<(u32, G, SpoolCleanup, PerfRecorder)> {
+    let setup = || -> Result<(u32, SpoolCleanup, PerfRecorder)> {
         let effective_rate = effective_frequency(options.rate)?;
         let perf_options = recorder_options(effective_rate, &options)?;
-        let target_guard = on_target(pid, &mut options)?;
         let stackpulse_spool = SpoolCleanup::new(stackpulse_spool_path(&options.output));
         let recorder = PerfRecorder::attach(
             pid_u32,
@@ -322,16 +330,15 @@ pub fn run_spawn_with_target<G>(
             AttachMode::AttachWithEnableOnExec,
             perf_options,
         )?;
-        Ok((effective_rate, target_guard, stackpulse_spool, recorder))
+        Ok((effective_rate, stackpulse_spool, recorder))
     };
-    let (effective_rate, target_guard, stackpulse_spool, mut recorder) = match setup() {
+    let (effective_rate, stackpulse_spool, mut recorder) = match setup() {
         Ok(setup) => setup,
         Err(err) => {
             abandon_suspended_process(suspended, pid_u32);
             return Err(err);
         }
     };
-    notify_start(&options, &recorder);
     let process = match suspended.unsuspend_and_run() {
         Ok(process) => process,
         Err(err) => {
@@ -340,9 +347,21 @@ pub fn run_spawn_with_target<G>(
             return Err(command_error(program, err));
         }
     };
+    // Metadata callbacks must observe the executed target, not the suspended
+    // pre-exec fork that the recorder attaches to.
+    let mut perf_map_cleanup = PerfMapCleanup::new(stackpulse_spool.path(), pid);
+    let target_guard = match on_target(pid, &mut options) {
+        Ok(target_guard) => target_guard,
+        Err(err) => {
+            kill_process_tree(pid);
+            let _ = process.wait();
+            let _ = recorder.finish();
+            return Err(err);
+        }
+    };
+    notify_start(&options, &recorder);
 
     let start = Instant::now();
-    let mut perf_map_cleanup = PerfMapCleanup::new(stackpulse_spool.path());
     let recording_result = run_recording_loop(
         pid,
         &mut recorder,
@@ -376,6 +395,7 @@ pub fn run_spawn_with_target<G>(
     let replay = replay_stackpulse_spool(
         stackpulse_spool.path(),
         pid,
+        &running,
         &options,
         Some(&mut perf_map_cleanup),
     )?;
@@ -520,7 +540,7 @@ fn run_recording_loop(
             }
         }
 
-        if !running.load(Ordering::SeqCst) {
+        if take_recording_interrupt(running) {
             return Ok(RecordingLoopOutcome {
                 exit_status,
                 stopped: true,
@@ -560,6 +580,11 @@ fn run_recording_loop(
     }
 }
 
+fn take_recording_interrupt(running: &AtomicBool) -> bool {
+    // Consume and re-arm the first Ctrl-C so a later one can cancel replay.
+    !running.swap(true, Ordering::SeqCst)
+}
+
 struct RecordingLoopOutcome {
     exit_status: Option<nix::sys::wait::WaitStatus>,
     stopped: bool,
@@ -594,9 +619,13 @@ fn kill_process_tree(pid: i32) {
 fn replay_stackpulse_spool(
     stackpulse_spool: &std::path::Path,
     root_pid: i32,
+    running: &AtomicBool,
     options: &PerfRunOptions,
     perf_map_cleanup: Option<&mut PerfMapCleanup>,
 ) -> Result<PerfReplaySummary> {
+    if !running.load(Ordering::SeqCst) {
+        return Err(PerfReplayCancelled.into());
+    }
     let reader = PerfSpoolReplayReader::open(stackpulse_spool)?;
     if let Some(cleanup) = perf_map_cleanup {
         cleanup.track_replay_reader(&reader);
@@ -620,6 +649,10 @@ fn replay_stackpulse_spool(
     progress.start(0, 0);
 
     for sample in reader.samples() {
+        if !running.load(Ordering::SeqCst) {
+            progress.cancel(collector.sample_count(), filtered_stack_samples);
+            return Err(PerfReplayCancelled.into());
+        }
         if progress.inc(1) {
             progress.update(collector.sample_count(), filtered_stack_samples);
         }
@@ -687,6 +720,10 @@ fn replay_stackpulse_spool(
             flush_prepared_samples(&mut collector, &mut prepared)?;
         }
     }
+    if !running.load(Ordering::SeqCst) {
+        progress.cancel(collector.sample_count(), filtered_stack_samples);
+        return Err(PerfReplayCancelled.into());
+    }
     flush_prepared_samples(&mut collector, &mut prepared)?;
 
     let sample_count = collector.sample_count();
@@ -696,6 +733,10 @@ fn replay_stackpulse_spool(
     drop(stack_cache);
     drop(symbolizer);
     drop(reader);
+    if !running.load(Ordering::SeqCst) {
+        progress.cancel(sample_count, filtered_stack_samples);
+        return Err(PerfReplayCancelled.into());
+    }
     collector
         .finish(&options.output)
         .map_err(|err| output_error(&options.output, err))?;
@@ -779,6 +820,10 @@ impl<'a> PerfReplayProgress<'a> {
         self.emit(output_samples, filtered_stack_samples, true);
     }
 
+    fn cancel(&self, output_samples: u64, filtered_stack_samples: u64) {
+        self.emit(output_samples, filtered_stack_samples, true);
+    }
+
     fn complete_processing(&mut self, output_samples: u64, filtered_stack_samples: u64) {
         self.processed_samples = self.total_samples;
         self.emit(output_samples, filtered_stack_samples, false);
@@ -819,7 +864,7 @@ fn build_collector(
 ) -> Result<PreparedReplay> {
     let filter_runtime = !options.show_python_runtime;
     let sample_interval = std::num::NonZeroU64::new(sample_interval_us);
-    let collector = match options.format {
+    let mut collector = match options.format {
         PerfOutputFormat::Flamegraph => PreparedReplay::from(
             FlamegraphCollector::new(root_pid)
                 .with_filter_python_runtime(filter_runtime)
@@ -873,6 +918,7 @@ fn build_collector(
                 .with_full_filenames(options.full_filenames),
         ),
     };
+    collector.set_capture_metadata(&options.capture_metadata);
     Ok(collector)
 }
 
@@ -1078,13 +1124,22 @@ fn native_symbolizer_factory() -> impl FnMut(i32) -> Box<dyn NativeSymbolizer> {
 }
 
 fn convert_sym_module(module: StackpulseSymModule) -> ChrononSymModule {
+    let is_python_runtime = is_python_runtime_module(module.is_python_runtime, &module.path);
     ChrononSymModule::new(
         module.path,
         module.avma_range,
         module.image_base.map(|base| (base.avma, base.svma)),
         module.is_executable,
-        module.is_python_runtime,
+        is_python_runtime,
     )
+}
+
+fn is_python_runtime_module(reported: bool, path: &Path) -> bool {
+    reported
+        || path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(stackpulse::is_python_module)
 }
 
 fn convert_symbols(symbols: chronon_native_engine::SymbolsRc) -> StackpulseSymbolsRc {
@@ -1145,17 +1200,114 @@ mod tests {
         std::fs::write(&owned, "owned").unwrap();
         std::fs::write(&replaced, "first owner").unwrap();
 
-        let mut cleanup = PerfMapCleanup::default();
-        cleanup.track_path(owned.clone());
-        cleanup.track_path(replaced.clone());
+        let owned_identity = FileIdentity::for_path(&owned).unwrap();
+        let replaced_identity = FileIdentity::for_path(&replaced).unwrap();
 
         std::fs::rename(&replaced, &original).unwrap();
         std::fs::write(&replaced, "second owner").unwrap();
-        drop(cleanup);
+        remove_file_if_unchanged(&owned, owned_identity);
+        remove_file_if_unchanged(&replaced, replaced_identity);
 
         assert!(!owned.exists());
         assert!(replaced.exists());
         assert!(original.exists());
+    }
+
+    #[test]
+    fn perf_map_cleanup_defers_removal_until_process_is_gone() {
+        let mut process = std::process::Command::new("true").spawn().unwrap();
+        let process_id = i32::try_from(process.id()).unwrap();
+        process.wait().unwrap();
+        let path = crate::python_perf_map_path(process_id);
+        std::fs::write(&path, "owned").unwrap();
+
+        let mut cleanup = PerfMapCleanup::default();
+        cleanup.track_process(process_id);
+        drop(cleanup);
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn recording_interrupt_is_consumed_without_erasing_a_later_interrupt() {
+        let running = AtomicBool::new(false);
+
+        assert!(take_recording_interrupt(&running));
+        assert!(running.load(Ordering::SeqCst));
+        running.store(false, Ordering::SeqCst);
+        assert!(!running.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn replay_cancellation_precedes_spool_open_and_preserves_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("profile.txt");
+        std::fs::write(&output, "previous profile").unwrap();
+        let mut options = perf_run_options(false);
+        options.output = output.to_string_lossy().into_owned();
+        let running = AtomicBool::new(false);
+
+        let error = replay_stackpulse_spool(
+            &temp.path().join("missing.stackpulse"),
+            1,
+            &running,
+            &options,
+            None,
+        )
+        .unwrap_err();
+
+        assert!(error.is::<PerfReplayCancelled>());
+        assert_eq!(std::fs::read_to_string(output).unwrap(), "previous profile");
+    }
+
+    #[test]
+    fn cancelled_replay_progress_finishes_at_current_position() {
+        let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let callback_snapshots = Arc::clone(&snapshots);
+        let callback: PerfReplayProgressCallback = Arc::new(move |snapshot| {
+            callback_snapshots.lock().unwrap().push(snapshot);
+        });
+        let mut progress = PerfReplayProgress::new(Some(&callback), 100);
+        progress.start(0, 0);
+        assert!(progress.inc(1));
+        progress.cancel(1, 0);
+
+        let snapshots = snapshots.lock().unwrap();
+        let terminal = snapshots.last().unwrap();
+        assert!(terminal.finished);
+        assert_eq!(terminal.processed_samples, 1);
+        assert_eq!(terminal.total_samples, 100);
+    }
+
+    #[test]
+    fn convert_sym_module_recognizes_python_runtime_names() {
+        for name in ["python3.14", "python3.14t", "libpython3.14.so.1.0"] {
+            assert!(is_python_runtime_module(false, Path::new(name)));
+        }
+        assert!(!is_python_runtime_module(false, Path::new("libc.so.6")));
+        assert!(is_python_runtime_module(true, Path::new("custom-runtime")));
+    }
+
+    #[test]
+    fn binary_perf_collector_preserves_capture_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("profile.chronon");
+        let mut options = perf_run_options(false);
+        options.output = output.to_string_lossy().into_owned();
+        options.format = PerfOutputFormat::Binary;
+        options.capture_metadata = chronon_formats::collectors::CaptureMetadata {
+            profiler_version: Some("test-version".to_string()),
+            processes: Vec::new(),
+        };
+
+        build_collector(&options, 1, 1, 1)
+            .unwrap()
+            .finish(&options.output)
+            .unwrap();
+        let reader =
+            chronon_formats::collectors::binary_format::ProfileReader::open(output).unwrap();
+
+        assert_eq!(reader.capture_metadata(), Some(&options.capture_metadata));
     }
 
     #[test]
@@ -1192,6 +1344,7 @@ mod tests {
             show_python_runtime: false,
             hide_importlib: false,
             python_version: (0, 0, 0),
+            capture_metadata: Default::default(),
             include_kernel: false,
             inherit_child_processes,
             native_stack_size: None,

@@ -30,7 +30,7 @@ use super::{format_command, RunConfig};
 const PERF_PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 const HIGH_PERF_LOSS_PERCENT: u64 = 1;
 
-pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig) {
+pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig) -> ExitCode {
     let pid = chronon_perf::thread_group_id(pid);
     ensure_process_exists(pid);
     warn_if_python_perf_map_missing(pid);
@@ -47,10 +47,18 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
     options.python_version = detect_live_python_version(pid)
         .and_then(python_version_tuple)
         .unwrap_or_default();
+    options.capture_metadata = match super::build_capture_metadata(pid, config) {
+        Ok(metadata) => metadata,
+        Err(diagnostic) => fatal_with(diagnostic),
+    };
     let result = chronon_perf::run_attach(pid, running, options);
 
     match result {
-        Ok(outcome) => finish_perf_run(config, outcome),
+        Ok(outcome) => {
+            finish_perf_run(config, outcome);
+            ExitCode::SUCCESS
+        }
+        Err(err) if is_replay_cancelled(err.as_ref()) => replay_cancelled(),
         Err(err) => fatal_with(perf_error_diagnostic(err, config.opts.capture.kernel())),
     }
 }
@@ -78,8 +86,9 @@ pub(super) fn run_spawn(
         .and_then(|program| detect_python_version_from_executable(program))
         .and_then(python_version_tuple)
         .unwrap_or_default();
-    let result = chronon_perf::run_spawn_with_target(command, running, options, |pid, _options| {
+    let result = chronon_perf::run_spawn_with_target(command, running, options, |pid, options| {
         print_attaching(pid);
+        options.capture_metadata = super::build_capture_metadata(pid, config)?;
         Ok(())
     });
 
@@ -89,8 +98,21 @@ pub(super) fn run_spawn(
             finish_perf_run(config, outcome);
             exit_code
         }
+        Err(err) if is_replay_cancelled(err.as_ref()) => replay_cancelled(),
         Err(err) => fatal_with(perf_error_diagnostic(err, config.opts.capture.kernel())),
     }
+}
+
+fn is_replay_cancelled(err: &(dyn std::error::Error + 'static)) -> bool {
+    find_source::<chronon_perf::PerfReplayCancelled>(err).is_some()
+}
+
+fn replay_cancelled() -> ExitCode {
+    write_status_line(format_args!(
+        "{} Perf replay interrupted by user",
+        symbols::BULLET.yellow()
+    ));
+    ExitCode::from(130)
 }
 
 fn exit_code_from_perf_status(exit_status: Option<chronon_perf::PerfExitStatus>) -> ExitCode {
@@ -129,6 +151,7 @@ fn options_from_config(config: &RunConfig) -> Result<PerfRunOptions, CliDiagnost
         show_python_runtime: config.opts.capture.show_python_runtime(),
         hide_importlib: config.opts.capture.hide_importlib(),
         python_version: (0, 0, 0),
+        capture_metadata: Default::default(),
         include_kernel: config.opts.capture.kernel(),
         inherit_child_processes: config.subprocesses,
         native_stack_size: config
@@ -632,6 +655,10 @@ fn perf_error_diagnostic(
     err: Box<dyn std::error::Error + Send + Sync>,
     requested_kernel: bool,
 ) -> CliDiagnostic {
+    let err = match err.downcast::<CliDiagnostic>() {
+        Ok(diagnostic) => return *diagnostic,
+        Err(err) => err,
+    };
     if let Some(command_err) = find_source::<chronon_perf::PerfCommandError>(err.as_ref()) {
         let cause = std::error::Error::source(command_err)
             .map_or_else(|| err.to_string(), ToString::to_string);

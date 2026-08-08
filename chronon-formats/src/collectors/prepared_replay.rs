@@ -6,8 +6,8 @@ use chronon_unwind::{FrameList, ThreadStatus};
 
 use super::utils::ThreadKey;
 use super::{
-    BinaryCollector, ChrometraceCollector, Collector, FlamegraphCollector, GeckoCollector,
-    ReplaySampleInfo, SpeedscopeCollector, StackCollapseCollector,
+    BinaryCollector, CaptureMetadata, ChrometraceCollector, Collector, FlamegraphCollector,
+    GeckoCollector, ReplaySampleInfo, SpeedscopeCollector, StackCollapseCollector,
 };
 
 static NEXT_REPLAY_ID: AtomicU64 = AtomicU64::new(1);
@@ -233,6 +233,8 @@ impl<C: ReplayStrategy> Adapter<C> {
 }
 
 trait ErasedPreparedReplay {
+    fn set_capture_metadata(&mut self, metadata: &CaptureMetadata);
+
     fn prepare_sample(
         &mut self,
         process_id: i32,
@@ -257,6 +259,10 @@ trait ErasedPreparedReplay {
 }
 
 impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
+    fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        self.collector.set_capture_metadata(metadata);
+    }
+
     fn prepare_sample(
         &mut self,
         process_id: i32,
@@ -354,6 +360,11 @@ pub struct PreparedReplay(Box<dyn ErasedPreparedReplay>);
 impl PreparedReplay {
     fn new<C: ReplayStrategy + 'static>(collector: C) -> Self {
         Self(Box::new(Adapter::new(collector)))
+    }
+
+    /// Attach self-describing capture metadata to the wrapped collector.
+    pub fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        self.0.set_capture_metadata(metadata);
     }
 
     /// Process metadata for one logical sample.

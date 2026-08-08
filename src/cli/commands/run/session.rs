@@ -31,7 +31,6 @@ use crate::cli::stats_output::{
     FailedSampleSummary, ImpactMetrics, SamplingCounts, SamplingStatsSummary, UnwinderStatsSummary,
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
-use crate::cli::LabelFromEnv;
 #[cfg(target_os = "linux")]
 use crate::cli::ProfileMode;
 use crate::cli::{OutputFormat, StatsFormat};
@@ -237,7 +236,7 @@ fn run_profiling_loop(
         )
     });
 
-    let capture_metadata = build_capture_metadata(session)?;
+    let capture_metadata = super::build_capture_metadata(session.pid, session.config)?;
     collector.set_capture_metadata(&capture_metadata);
 
     write_process_bundle_metadata_if_needed(session, &collector_output, &capture_metadata)?;
@@ -459,57 +458,6 @@ fn collector_finish_error_diagnostic(
     }
 }
 
-fn build_capture_metadata(
-    session: &ProfilingSession<'_>,
-) -> Result<CaptureMetadata, CliDiagnostic> {
-    let environment_labels = resolve_env_labels(session.pid, &session.config.opts.labels_from_env)?;
-    let labels = session
-        .config
-        .opts
-        .labels
-        .iter()
-        .chain(&environment_labels)
-        .cloned()
-        .map(crate::cli::ProfileLabel::into_parts)
-        .collect();
-    Ok(chronon::capture_metadata_for_process(session.pid, labels).unwrap_or_default())
-}
-
-fn resolve_env_labels(
-    pid: i32,
-    selectors: &[LabelFromEnv],
-) -> Result<Vec<crate::cli::ProfileLabel>, CliDiagnostic> {
-    let variables = selectors
-        .iter()
-        .map(LabelFromEnv::variable)
-        .collect::<Vec<_>>();
-    let values = chronon_process::environment_variables(pid, &variables).map_err(|err| {
-        CliDiagnostic::error("Chronon couldn't read labels from the target environment.")
-            .cause(format!(
-                "Failed to read the environment of process {pid}: {err}"
-            ))
-            .fix("Check target-process permissions or remove --label-from-env and retry.")
-    })?;
-    let mut labels = Vec::with_capacity(selectors.len());
-    for (selector, value) in selectors.iter().zip(values) {
-        match value {
-            Ok(Some(value)) => labels.push(selector.with_value(value)),
-            Ok(None) => {}
-            Err(err) => {
-                return Err(CliDiagnostic::error(
-                    "Chronon couldn't read a label from the target environment.",
-                )
-                .cause(format!(
-                    "Environment variable `{}` in process {pid}: {err}",
-                    selector.variable()
-                ))
-                .fix("Use a UTF-8 environment value or remove this --label-from-env selector."));
-            }
-        }
-    }
-    Ok(labels)
-}
-
 fn write_process_bundle_metadata_if_needed(
     session: &ProfilingSession<'_>,
     collector_output: &str,
@@ -666,7 +614,7 @@ fn print_stats(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_env_labels;
+    use super::super::resolve_env_labels;
 
     #[test]
     fn resolve_env_labels_reports_target_read_errors() {
