@@ -16,7 +16,7 @@ use super::utils::{
     write_escaped_json, Separator, ThreadKey,
 };
 use super::FrameFilters;
-use super::{Collector, OpcodeLabels};
+use super::{Collector, OpcodeLabels, SampleRun};
 const THREAD_SPOOL_MAGIC: &[u8] = b"CHSSTSPL2";
 
 type SpeedscopeFrame = FrameMetadata<()>;
@@ -116,6 +116,22 @@ impl ProfileData {
             stack: frames.to_vec(),
         })?;
         Ok(())
+    }
+
+    fn extend_last_sample(&mut self, timestamp_us: u64) -> io::Result<()> {
+        let Some(previous) = self.last_timestamp_us.replace(timestamp_us) else {
+            return Err(io::Error::other("Speedscope run has no first sample"));
+        };
+        let weight_us = timestamp_us.saturating_sub(previous);
+        self.end_value_us = self.end_value_us.saturating_add(weight_us);
+        if self.spool.coalesce_pending_with(|pending| {
+            pending.weight_us = pending.weight_us.saturating_add(weight_us);
+            true
+        })? {
+            Ok(())
+        } else {
+            Err(io::Error::other("Speedscope run was already flushed"))
+        }
     }
 }
 
@@ -404,6 +420,36 @@ impl Collector for SpeedscopeCollector {
         profile.push_sample(timestamp_us, sample_interval_us, sample_buf)?;
 
         self.sample_count += 1;
+        Ok(())
+    }
+
+    fn collect_run(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        run: SampleRun,
+        frame_list: &FrameList,
+    ) -> io::Result<()> {
+        if run.count == 0 {
+            return Ok(());
+        }
+        let previous_count = self.sample_count;
+        self.collect(
+            process_id,
+            thread_id,
+            run.first_timestamp_us,
+            frame_list,
+            run.status,
+        )?;
+        if run.count == 1 || self.sample_count == previous_count {
+            return Ok(());
+        }
+        let profile = self
+            .profiles
+            .get_mut(&ThreadKey::new(process_id, thread_id))
+            .ok_or_else(|| io::Error::other("Speedscope run has no profile"))?;
+        profile.extend_last_sample(run.last_timestamp_us)?;
+        self.sample_count = self.sample_count.saturating_add(run.count - 1);
         Ok(())
     }
 

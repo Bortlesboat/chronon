@@ -50,7 +50,7 @@ pub(super) struct UploadQueue {
 
 #[derive(Default)]
 struct UploadQueueState {
-    items: VecDeque<WindowSnapshot>,
+    items: VecDeque<(WindowSnapshot, bool)>,
     drain_deadline: Option<Instant>,
     aborted: bool,
     dropped_windows: u64,
@@ -67,17 +67,38 @@ impl UploadQueue {
     }
 
     pub(super) fn enqueue(&self, snapshot: WindowSnapshot) {
+        self.enqueue_inner(snapshot, false);
+    }
+
+    pub(super) fn enqueue_preserving(&self, snapshot: WindowSnapshot) {
+        self.enqueue_inner(snapshot, true);
+    }
+
+    fn enqueue_inner(&self, snapshot: WindowSnapshot, preserve: bool) {
         let mut state = recover_poison(self.state.lock());
         if state.drain_deadline.is_some() || state.aborted {
             return;
         }
-        if state.items.len() >= self.capacity {
-            if let Some(dropped) = state.items.pop_front() {
+        let ordinary_count = state
+            .items
+            .iter()
+            .filter(|(_, protected)| !protected)
+            .count();
+        let full = state.items.len() >= self.capacity.saturating_add(1);
+        if full || (!preserve && ordinary_count >= self.capacity) {
+            let ordinary = state.items.iter().position(|(_, protected)| !protected);
+            let dropped = ordinary
+                .and_then(|index| state.items.remove(index))
+                .or_else(|| preserve.then(|| state.items.pop_front()).flatten());
+            let Some((dropped, _)) = dropped else {
                 state.dropped_windows += 1;
-                state.dropped_samples += dropped.sample_count;
-            }
+                state.dropped_samples += snapshot.sample_count;
+                return;
+            };
+            state.dropped_windows += 1;
+            state.dropped_samples += dropped.sample_count;
         }
-        state.items.push_back(snapshot);
+        state.items.push_back((snapshot, preserve));
         self.ready.notify_one();
     }
 
@@ -94,7 +115,7 @@ impl UploadQueue {
                 discard_pending(&mut state);
                 return None;
             }
-            if let Some(snapshot) = state.items.pop_front() {
+            if let Some((snapshot, _)) = state.items.pop_front() {
                 return Some(snapshot);
             }
             let Some(deadline) = state.drain_deadline else {
@@ -173,7 +194,7 @@ impl UploadQueue {
         state
             .items
             .iter()
-            .flat_map(|snapshot| snapshot.stacks.values().copied())
+            .flat_map(|(snapshot, _)| snapshot.stacks.values().copied())
             .sum()
     }
 }
@@ -190,7 +211,7 @@ fn discard_pending(state: &mut UploadQueueState) {
     state.dropped_samples += state
         .items
         .drain(..)
-        .map(|snapshot| snapshot.sample_count)
+        .map(|(snapshot, _)| snapshot.sample_count)
         .sum::<u64>();
 }
 
@@ -443,6 +464,17 @@ mod tests {
         assert_eq!(snapshot.start, Micros(2));
         assert!(queue.pop().is_none());
         assert_eq!(queue.dropped(), (1, 1));
+    }
+
+    #[test]
+    fn keeps_multiple_corrections_within_the_bounded_queue() {
+        let queue = UploadQueue::new(2);
+        queue.enqueue_preserving(snapshot(1));
+        queue.enqueue_preserving(snapshot(2));
+
+        assert_eq!(queue.pop().unwrap().start, Micros(1));
+        assert_eq!(queue.pop().unwrap().start, Micros(2));
+        assert_eq!(queue.dropped(), (0, 0));
     }
 
     #[test]

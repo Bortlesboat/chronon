@@ -5,7 +5,7 @@ use std::io;
 use chronon_unwind::FrameList;
 use chronon_unwind::ThreadStatus;
 
-use super::{Collector, OpcodeLabels};
+use super::{Collector, OpcodeLabels, SampleRun};
 
 /// A collector that fans every sample out to several child collectors.
 pub struct MultiplexCollector {
@@ -44,6 +44,23 @@ impl Collector for MultiplexCollector {
             Self::record_first_error(
                 &mut first_error,
                 collector.collect(process_id, thread_id, timestamp_us, frame_list, status),
+            );
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    fn collect_run(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        run: SampleRun,
+        frame_list: &FrameList,
+    ) -> io::Result<()> {
+        let mut first_error = None;
+        for collector in &mut self.collectors {
+            Self::record_first_error(
+                &mut first_error,
+                collector.collect_run(process_id, thread_id, run, frame_list),
             );
         }
         first_error.map_or(Ok(()), Err)

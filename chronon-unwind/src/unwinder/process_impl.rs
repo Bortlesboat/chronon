@@ -44,9 +44,33 @@ struct OsThread {
 
 /// State captured while a thread is stopped for unwinding.
 struct StoppedThreadState {
-    stopped: Option<chronon_suspend::ThreadStopped>,
+    stop: SamplingThreadStop,
     native_state: Option<CapturedNativeState>,
     stopped_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+enum SamplingThreadStop {
+    Unavailable,
+    Pending(u64),
+    Stopped(chronon_suspend::ThreadStopped),
+}
+
+impl SamplingThreadStop {
+    fn stopped(self) -> Option<chronon_suspend::ThreadStopped> {
+        match self {
+            Self::Stopped(stopped) => Some(stopped),
+            Self::Unavailable | Self::Pending(_) => None,
+        }
+    }
+
+    fn state(self) -> crate::ThreadStopState {
+        match self {
+            Self::Unavailable => crate::ThreadStopState::None,
+            Self::Pending(stop_id) => crate::ThreadStopState::Pending(stop_id),
+            Self::Stopped(stopped) => crate::ThreadStopState::Completed(stopped.stop_id()),
+        }
+    }
 }
 
 /// Result of attempting to merge native and Python stacks.
@@ -139,6 +163,7 @@ struct InterpreterRead {
 struct OwnedThreadSample {
     interpreter_id: Option<i64>,
     thread_info: ThreadInfo,
+    stop_state: crate::ThreadStopState,
 }
 
 enum ThreadSampleEvent {
@@ -154,6 +179,7 @@ impl OwnedThreadSample {
             status: self.thread_info.status,
             frames: &self.thread_info.stack,
             incomplete_reason: self.thread_info.incomplete_reason.as_ref(),
+            stop_state: self.stop_state,
         }
     }
 }
@@ -162,7 +188,7 @@ fn emit_nonempty_thread_sample<F>(sample: &OwnedThreadSample, callback: &mut F) 
 where
     F: FnMut(ThreadSample<'_>) -> Result<()>,
 {
-    if sample.thread_info.stack.is_empty() {
+    if sample.thread_info.stack.is_empty() && sample.stop_state == crate::ThreadStopState::None {
         return Ok(());
     }
     callback(sample.borrowed())
@@ -318,6 +344,26 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         controller.detach_and_take_root_process_exit()
     }
 
+    /// Nonblockingly resume stops already requested by this unwinder.
+    #[cfg(target_os = "linux")]
+    pub fn release_outstanding_stops(&mut self) -> Result<()> {
+        self.core.process_controller.as_mut().map_or(
+            Ok(()),
+            chronon_suspend::ProcessController::release_outstanding_stops,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release_outstanding_stops_after_error(&mut self) {
+        if let Err(error) = self.release_outstanding_stops() {
+            tracing::warn!(
+                target: "chronon::ptrace::thread",
+                %error,
+                "failed to release a completed sampling stop after an unwind error"
+            );
+        }
+    }
+
     /// Collect stack traces from all Python threads.
     ///
     /// # Errors
@@ -383,7 +429,11 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             self.core.interpreter_addr.as_usize()
         );
 
-        self.maybe_refresh_native_modules()?;
+        if let Err(error) = self.maybe_refresh_native_modules() {
+            #[cfg(target_os = "linux")]
+            self.release_outstanding_stops_after_error();
+            return Err(error);
+        }
         self.core
             .caches
             .begin_sample(self.native_enabled() && self.core.include_native_threads);
@@ -422,10 +472,11 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             }
 
             if self.native_enabled() && self.core.include_native_threads {
-                self.sample_native_only_threads(&mut |thread_info| {
+                self.sample_native_only_threads(&mut |thread_info, stop_state| {
                     sink(ThreadSampleEvent::Thread(OwnedThreadSample {
                         interpreter_id: None,
                         thread_info,
+                        stop_state,
                     }))
                 })?;
             }
@@ -438,6 +489,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             self.core.caches.finish_sample();
         } else {
             self.core.caches.cancel_sample();
+            #[cfg(target_os = "linux")]
+            self.release_outstanding_stops_after_error();
         }
         result
     }
@@ -481,6 +534,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     thread_info,
                     traversed_thread_id,
                     next_tstate,
+                    stop_state,
                 } = self.unwind_thread_complete(
                     thread_sample_context(state, tstate_addr),
                     thread_snapshot,
@@ -495,6 +549,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     sink(ThreadSampleEvent::Thread(OwnedThreadSample {
                         interpreter_id: Some(state.interpreter_id),
                         thread_info,
+                        stop_state,
                     }))?;
                 }
 
@@ -703,13 +758,24 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             return time_phase!(
                 self.core.collect_stats,
                 self.core.stats.phase_timing.python_unwind,
-                threads::unwind_stack_for_thread(self, ctx, None, thread_snapshot, collect_locals)
+                threads::unwind_stack_for_thread(
+                    self,
+                    ctx,
+                    None,
+                    thread_snapshot,
+                    collect_locals,
+                    false,
+                )
             );
         }
 
         let cpu_state = self.precompute_cpu_state(ctx.tstate_addr);
         let state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
-        if self.core.profiling_config.blocking && !self.is_core_file() && state.stopped.is_none() {
+        let stop_state = state.stop.state();
+        if self.core.profiling_config.blocking
+            && !self.is_core_file()
+            && matches!(state.stop, SamplingThreadStop::Unavailable)
+        {
             return Err(Error::BlockingThreadNotStopped {
                 tstate: ctx.tstate_addr.as_usize(),
             });
@@ -720,12 +786,20 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let unwind_result = time_phase!(
             self.core.collect_stats,
             self.core.stats.phase_timing.python_unwind,
-            threads::unwind_stack_for_thread(self, ctx, cpu_state, None, collect_locals)
+            threads::unwind_stack_for_thread(
+                self,
+                ctx,
+                cpu_state,
+                None,
+                collect_locals,
+                matches!(stop_state, crate::ThreadStopState::Pending(_)),
+            )
         );
         #[cfg(target_os = "macos")]
         self.unwind_native_while_stopped(&mut state);
         let native_state = self.finish_thread_unwind(state)?;
         let mut unwind_result = unwind_result?;
+        unwind_result.stop_state = stop_state;
 
         if let (Some(native_state), Some(thread_info)) =
             (native_state, &mut unwind_result.thread_info)
@@ -756,25 +830,30 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
     /// Stop a thread using `ProcessController` (Linux) or `ThreadStopper` (macOS).
     ///
-    /// Returns a stop token if the thread was successfully stopped.
+    /// Returns a stop token or the ID of a Linux stop still pending.
     /// For core files, threads are already frozen so this returns `None`.
     /// Caller must call `resume_thread` when done.
-    fn stop_thread(&mut self, tid: NativeThreadId) -> Option<chronon_suspend::ThreadStopped> {
+    fn stop_thread(&mut self, tid: NativeThreadId) -> SamplingThreadStop {
         #[cfg(target_os = "linux")]
         {
             // Core file threads are already frozen — no suspension needed.
             if self.is_core_file() {
-                return None;
+                return SamplingThreadStop::Unavailable;
             }
 
             if let Some(controller) = self.core.process_controller.as_mut() {
                 let result = time_phase!(
                     self.core.collect_stats,
                     self.core.stats.phase_timing.suspend_control,
-                    controller.stop_thread(tid)
+                    controller.stop_thread_deferred(tid)
                 );
                 match result {
-                    Ok(token) => return Some(token),
+                    Ok(chronon_suspend::DeferredThreadStop::Stopped(token)) => {
+                        return SamplingThreadStop::Stopped(token);
+                    }
+                    Ok(chronon_suspend::DeferredThreadStop::Pending(stop_id)) => {
+                        return SamplingThreadStop::Pending(stop_id);
+                    }
                     Err(Error::ThreadNotFound { .. }) => {
                         // Thread exited between enumeration and stop —
                         // normal race condition, not actionable by the user.
@@ -783,7 +862,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                             tid = %tid,
                             "thread exited before native unwinding"
                         );
-                        return None;
+                        return SamplingThreadStop::Unavailable;
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -791,7 +870,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                             tid = %tid,
                             "failed to stop thread for native unwinding: {e}"
                         );
-                        return None;
+                        return SamplingThreadStop::Unavailable;
                     }
                 }
             }
@@ -803,7 +882,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 );
             }
 
-            None
+            SamplingThreadStop::Unavailable
         }
 
         #[cfg(target_os = "macos")]
@@ -827,7 +906,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         "native/blocking profiling requires process controller but it was not initialized"
                     );
                 }
-                return None;
+                return SamplingThreadStop::Unavailable;
             };
 
             let thread_act = if let Some(port) = cached_port {
@@ -841,10 +920,13 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                             tid = %tid,
                             "failed to enumerate threads for native unwinding: {e}"
                         );
-                        return None;
+                        return SamplingThreadStop::Unavailable;
                     }
                 };
-                crate::native::find_thread_act(&thread_acts, tid)?
+                let Some(thread_act) = crate::native::find_thread_act(&thread_acts, tid) else {
+                    return SamplingThreadStop::Unavailable;
+                };
+                thread_act
             };
 
             let result = time_phase!(
@@ -853,14 +935,14 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 controller.stop_thread(thread_act)
             );
             match result {
-                Ok(token) => Some(token),
+                Ok(token) => SamplingThreadStop::Stopped(token),
                 Err(e) => {
                     tracing::warn!(
                         target: "chronon::mach::thread",
                         tid = %tid,
                         "failed to stop thread for native unwinding: {e}"
                     );
-                    None
+                    SamplingThreadStop::Unavailable
                 }
             }
         }
@@ -868,7 +950,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = tid;
-            None
+            SamplingThreadStop::Unavailable
         }
     }
 
@@ -935,24 +1017,24 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     ) -> Result<StoppedThreadState> {
         let Some(tid) = self.get_thread_id_for_tstate(tstate_addr)? else {
             return Ok(StoppedThreadState {
-                stopped: None,
+                stop: SamplingThreadStop::Unavailable,
                 native_state: None,
                 stopped_at: None,
             });
         };
-        let stopped = self.stop_thread(tid);
+        let stop = self.stop_thread(tid);
         let stopped_at = self.core.collect_stats.then(Instant::now);
         let native_state = if self.native_enabled() {
             time_phase!(
                 self.core.collect_stats,
                 self.core.stats.phase_timing.native_capture,
-                self.capture_native_state(tid, stopped)
+                self.capture_native_state(tid, stop.stopped())
             )
         } else {
             None
         };
         Ok(StoppedThreadState {
-            stopped,
+            stop,
             native_state,
             stopped_at,
         })
@@ -989,12 +1071,12 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         state: StoppedThreadState,
     ) -> Result<Option<CapturedNativeState>> {
         let StoppedThreadState {
-            stopped,
+            stop,
             native_state,
             stopped_at,
         } = state;
 
-        if let Some(stopped) = stopped {
+        if let SamplingThreadStop::Stopped(stopped) = stop {
             let resumed = self.resume_thread(stopped);
             if let Some(stopped_at) = stopped_at {
                 self.core.stats.target_stop_time += stopped_at.elapsed();
@@ -1233,23 +1315,30 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     }
 
     /// Unwind a native-only thread (no Python frames).
-    fn unwind_native_only_thread(&mut self, tid: NativeThreadId) -> Result<Option<FrameList>> {
-        let stopped = self.stop_thread(tid);
+    fn unwind_native_only_thread(
+        &mut self,
+        tid: NativeThreadId,
+    ) -> Result<(Option<FrameList>, crate::ThreadStopState)> {
+        let stop = self.stop_thread(tid);
+        let stop_state = stop.state();
+        if matches!(stop, SamplingThreadStop::Pending(_)) {
+            return Ok((None, stop_state));
+        }
         let stopped_at = self.core.collect_stats.then(Instant::now);
         let native_state = time_phase!(
             self.core.collect_stats,
             self.core.stats.phase_timing.native_capture,
-            self.capture_native_state(tid, stopped)
+            self.capture_native_state(tid, stop.stopped())
         );
         #[cfg(target_os = "macos")]
         let mut state = StoppedThreadState {
-            stopped,
+            stop,
             native_state,
             stopped_at,
         };
         #[cfg(not(target_os = "macos"))]
         let state = StoppedThreadState {
-            stopped,
+            stop,
             native_state,
             stopped_at,
         };
@@ -1266,7 +1355,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             Some(ProcessedNativeUnwind::Stack(_))
             | Some(ProcessedNativeUnwind::FatalTruncation)
             | Some(ProcessedNativeUnwind::ReadError)
-            | None => return Ok(None),
+            | None => return Ok((None, stop_state)),
         };
 
         let hybrid_frames: Vec<crate::native::HybridFrame> = native_stack
@@ -1274,7 +1363,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             .into_iter()
             .map(crate::native::HybridFrame::Native)
             .collect();
-        Ok(Some(FrameList::from_hybrid(hybrid_frames)))
+        Ok((Some(FrameList::from_hybrid(hybrid_frames)), stop_state))
     }
 
     /// Sample pure native threads (not registered with Python's interpreter).
@@ -1283,7 +1372,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// don't have a Python thread state.
     fn sample_native_only_threads<F>(&mut self, callback: &mut F) -> Result<()>
     where
-        F: FnMut(ThreadInfo) -> Result<()>,
+        F: FnMut(ThreadInfo, crate::ThreadStopState) -> Result<()>,
     {
         let os_threads = self.enumerate_os_threads()?;
         let result = (|| {
@@ -1350,17 +1439,32 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     continue;
                 }
 
-                if let Some(frame_list) = self.unwind_native_only_thread(tid)? {
+                let (frame_list, stop_state) = self.unwind_native_only_thread(tid)?;
+                if let Some(frame_list) = frame_list {
                     if !frame_list.is_empty() {
                         self.core.caches.observe_thread(tid);
-                        callback(ThreadInfo {
+                        callback(
+                            ThreadInfo {
+                                thread_id: tid,
+                                status,
+                                stack: frame_list,
+                                incomplete_reason: None,
+                                python_frame_locals: None,
+                            },
+                            stop_state,
+                        )?;
+                    }
+                } else if matches!(stop_state, crate::ThreadStopState::Pending(_)) {
+                    callback(
+                        ThreadInfo {
                             thread_id: tid,
                             status,
-                            stack: frame_list,
+                            stack: FrameList::default(),
                             incomplete_reason: None,
                             python_frame_locals: None,
-                        })?;
-                    }
+                        },
+                        stop_state,
+                    )?;
                 }
             }
 
@@ -1475,6 +1579,7 @@ mod tests {
     ) -> OwnedThreadSample {
         OwnedThreadSample {
             interpreter_id,
+            stop_state: crate::ThreadStopState::None,
             thread_info: ThreadInfo {
                 thread_id: thread_id(),
                 status: threads::ThreadStatus::HAS_GIL,

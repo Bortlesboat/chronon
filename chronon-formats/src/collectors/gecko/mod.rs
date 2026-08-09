@@ -59,7 +59,7 @@ use super::utils::{
     unknown_pc_name, write_atomic, write_capture_metadata_json, write_escaped_json, Separator,
     ThreadKey,
 };
-use super::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo};
+use super::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo, SampleRun};
 
 use state::{PendingMarker as InternalPendingMarker, ThreadState, FINAL_MARKER_NAMES};
 use strings::StringTable as InternalStringTable;
@@ -179,6 +179,27 @@ impl GeckoThread {
             can_merge,
         })?;
         Ok(true)
+    }
+
+    fn extend_last_sample(&mut self, timestamp_us: u64, count: u64) -> io::Result<()> {
+        let Some(previous) = self.last_timestamp_us.replace(timestamp_us) else {
+            return Err(io::Error::other("Gecko run has no first sample"));
+        };
+        let delta_us = timestamp_us.saturating_sub(previous);
+        let spool = self
+            .spool
+            .as_mut()
+            .ok_or_else(|| io::Error::other("thread spool was not initialized"))?;
+        if spool.coalesce_pending_with(|pending| {
+            pending.delta_us = pending.delta_us.saturating_add(delta_us);
+            pending.weight = pending.weight.saturating_add(count);
+            true
+        })? {
+            self.has_non_default_weight = true;
+            Ok(())
+        } else {
+            Err(io::Error::other("Gecko run was already flushed"))
+        }
     }
 }
 
@@ -1236,6 +1257,50 @@ impl Collector for GeckoCollector {
                 status,
             ),
         }
+    }
+
+    fn collect_run(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        run: SampleRun,
+        frame_list: &FrameList,
+    ) -> io::Result<()> {
+        if run.count == 0 {
+            return Ok(());
+        }
+        let previous_count = self.sample_count;
+        self.collect(
+            process_id,
+            thread_id,
+            run.first_timestamp_us,
+            frame_list,
+            run.status,
+        )?;
+        let last_timestamp_us = run
+            .last_timestamp_us
+            .saturating_sub(self.start_timestamp_us);
+        if run.last_timestamp_us != run.first_timestamp_us {
+            self.observe_thread_status(
+                process_id,
+                thread_id,
+                run.status,
+                last_timestamp_us as f64 / 1000.0,
+            )?;
+        }
+        if run.count == 1 || self.sample_count == previous_count {
+            return Ok(());
+        }
+        let thread = self
+            .threads
+            .get_mut(&ThreadKey::new(process_id, thread_id))
+            .ok_or_else(|| io::Error::other("Gecko run has no thread"))?;
+        thread.extend_last_sample(last_timestamp_us, run.count - 1)?;
+        self.last_sample_time_ms = self
+            .last_sample_time_ms
+            .max(last_timestamp_us as f64 / 1000.0);
+        self.sample_count = self.sample_count.saturating_add(run.count - 1);
+        Ok(())
     }
 
     fn snapshot(&mut self, output: &str) -> io::Result<()> {

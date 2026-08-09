@@ -32,7 +32,7 @@ mod macos;
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{reap_process, ProcessController, ReapProcessOutcome};
+pub use linux::{reap_process, DeferredThreadStop, ProcessController, ReapProcessOutcome};
 
 #[cfg(target_os = "macos")]
 pub use macos::ProcessController;
@@ -74,6 +74,16 @@ pub struct StoppedThread<'controller> {
 }
 
 impl crate::ProcessController {
+    /// Wrap an existing stop token in the same auto-resume guard used by
+    /// [`Self::stop_thread_scoped`].
+    pub fn guard_stopped_thread(&mut self, token: ThreadStopped) -> StoppedThread<'_> {
+        StoppedThread {
+            controller: self,
+            token: Some(token),
+            resume_signal: None,
+        }
+    }
+
     /// Stop a thread and return a guard that resumes it on drop.
     ///
     /// # Errors
@@ -83,11 +93,7 @@ impl crate::ProcessController {
         tid: ThreadId,
     ) -> chronon_process::Result<StoppedThread<'_>> {
         let token = self.stop_thread(tid)?;
-        Ok(StoppedThread {
-            controller: self,
-            token: Some(token),
-            resume_signal: None,
-        })
+        Ok(self.guard_stopped_thread(token))
     }
 }
 
@@ -147,6 +153,12 @@ impl ThreadStopped {
     #[must_use]
     pub fn tid(self) -> ThreadId {
         self.tid
+    }
+
+    /// Identifier for this specific stop request.
+    #[must_use]
+    pub fn stop_id(self) -> u64 {
+        self.generation
     }
 
     fn generation(self) -> u64 {

@@ -355,4 +355,16 @@ pub struct ThreadSample<'a> {
     pub status: ThreadStatus,
     pub frames: &'a FrameList,
     pub incomplete_reason: Option<&'a IncompleteFrameWalkReason>,
+    /// Linux sampling-stop state used by the CLI's delayed-sample path.
+    #[doc(hidden)]
+    pub stop_state: ThreadStopState,
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ThreadStopState {
+    #[default]
+    None,
+    Pending(u64),
+    Completed(u64),
 }

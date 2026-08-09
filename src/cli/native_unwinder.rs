@@ -15,7 +15,7 @@ use chronon_process::capture::CapturedState;
 use chronon_process::capture::{CapturedThreadIdentity, ThreadCapture};
 use chronon_process::state::CpuState;
 use chronon_process::Pid;
-use chronon_unwind::{FrameList, ThreadStatus};
+use chronon_unwind::{FrameList, ThreadStatus, ThreadStopState};
 
 #[cfg(target_os = "linux")]
 use chronon::LibDiscoveryMethod;
@@ -247,41 +247,83 @@ impl NativeOnlyUnwinder {
         ))
     }
 
+    pub(super) fn release_outstanding_stops(&mut self) -> Result<()> {
+        self.controller.release_outstanding_stops()
+    }
+
+    fn release_outstanding_stops_after_error(&mut self) {
+        if let Err(error) = self.release_outstanding_stops() {
+            tracing::warn!(
+                target: "chronon::ptrace::thread",
+                %error,
+                "failed to release a completed sampling stop after an unwind error"
+            );
+        }
+    }
+
     /// Sample all threads and invoke the callback for each thread's stack.
     pub(super) fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
     where
-        F: FnMut(NativeThreadId, &FrameList, ThreadStatus) -> Result<()>,
+        F: FnMut(NativeThreadId, &FrameList, ThreadStatus, ThreadStopState) -> Result<()>,
     {
         // Drain any pending events first
         if self.drain_events() {
             return Err(chronon::Error::ProcessNotFound { pid: self.pid });
         }
-        self.maybe_refresh_modules()?;
+        if let Err(error) = self.maybe_refresh_modules() {
+            self.release_outstanding_stops_after_error();
+            return Err(error);
+        }
 
         if self.collect_stats {
             self.stats.total_samples += 1;
         }
 
-        let thread_ids = self.enumerate_threads()?;
+        let thread_ids = match self.enumerate_threads() {
+            Ok(thread_ids) => thread_ids,
+            Err(error) => {
+                self.release_outstanding_stops_after_error();
+                return Err(error);
+            }
+        };
 
         // Phase 1: Capture each thread
-        let mut captures: Vec<(NativeThreadId, CapturedState, ThreadStatus)> =
+        let mut captures: Vec<(NativeThreadId, CapturedState, ThreadStatus, u64)> =
             Vec::with_capacity(thread_ids.len());
 
         for tid in thread_ids {
             let cpu_status = self.get_thread_cpu_status(tid);
-            if !matches!(self.mode, ProfilingMode::All) && cpu_status.should_skip(self.mode) {
+            if !self.controller.has_outstanding_stop(tid)
+                && !matches!(self.mode, ProfilingMode::All)
+                && cpu_status.should_skip(self.mode)
+            {
                 continue;
             }
 
             // Stop thread using ProcessController (PTRACE_INTERRUPT)
-            let Ok(stopped) = time_phase!(
+            let stop = time_phase!(
                 self.collect_stats,
                 self.stats.phase_timing.suspend_control,
-                self.controller.stop_thread_scoped(tid)
-            ) else {
-                continue;
+                self.controller.stop_thread_deferred(tid)
+            );
+            let stopped = match stop {
+                Ok(chronon_suspend::DeferredThreadStop::Stopped(stopped)) => stopped,
+                Ok(chronon_suspend::DeferredThreadStop::Pending(stop_id)) => {
+                    if let Err(error) = callback(
+                        tid,
+                        &FrameList::default(),
+                        cpu_status,
+                        ThreadStopState::Pending(stop_id),
+                    ) {
+                        self.release_outstanding_stops_after_error();
+                        return Err(error);
+                    }
+                    continue;
+                }
+                Err(_) => continue,
             };
+            let stop_id = stopped.stop_id();
+            let stopped = self.controller.guard_stopped_thread(stopped);
             let stopped_at = self.collect_stats.then(Instant::now);
 
             // Capture while stopped
@@ -300,7 +342,7 @@ impl NativeOnlyUnwinder {
 
             match (captured, resume_result) {
                 (Ok(captured), Ok(())) => {
-                    captures.push((tid, captured, cpu_status));
+                    captures.push((tid, captured, cpu_status, stop_id));
                 }
                 (_, Err(e)) => {
                     tracing::warn!(
@@ -322,7 +364,7 @@ impl NativeOnlyUnwinder {
         }
 
         // Phase 2: Unwind + symbolize (all threads running)
-        for (tid, mut captured, status) in captures {
+        for (tid, mut captured, status, stop_id) in captures {
             // Linux CapturedState owns the complete stack snapshot. Resume is
             // complete before this slower raw frame walk begins.
             let raw_result = time_phase!(
@@ -356,7 +398,15 @@ impl NativeOnlyUnwinder {
             let frame_list = native_frames_to_frame_list(native_stack.frames);
 
             if !frame_list.is_empty() {
-                callback(tid, &frame_list, status)?;
+                if let Err(error) = callback(
+                    tid,
+                    &frame_list,
+                    status,
+                    ThreadStopState::Completed(stop_id),
+                ) {
+                    self.release_outstanding_stops_after_error();
+                    return Err(error);
+                }
             }
         }
 
@@ -398,7 +448,7 @@ impl CoreNativeOnlyUnwinder {
     /// Sample all threads in the core file and invoke the callback for each native stack.
     pub(super) fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
     where
-        F: FnMut(NativeThreadId, &FrameList, ThreadStatus) -> Result<()>,
+        F: FnMut(NativeThreadId, &FrameList, ThreadStatus, ThreadStopState) -> Result<()>,
     {
         if self.collect_stats {
             self.stats.total_samples += 1;
@@ -450,7 +500,12 @@ impl CoreNativeOnlyUnwinder {
             let frame_list = native_frames_to_frame_list(native_stack.frames);
 
             if !frame_list.is_empty() {
-                callback(tid, &frame_list, ThreadStatus::UNKNOWN)?;
+                callback(
+                    tid,
+                    &frame_list,
+                    ThreadStatus::UNKNOWN,
+                    ThreadStopState::None,
+                )?;
             }
         }
 
@@ -560,7 +615,7 @@ impl NativeOnlyUnwinder {
     /// Sample all threads and invoke the callback for each thread's stack.
     pub(super) fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
     where
-        F: FnMut(NativeThreadId, &FrameList, ThreadStatus) -> Result<()>,
+        F: FnMut(NativeThreadId, &FrameList, ThreadStatus, ThreadStopState) -> Result<()>,
     {
         // Drain any pending events first
         if self.drain_events() {
@@ -667,7 +722,7 @@ impl NativeOnlyUnwinder {
             let frame_list = native_frames_to_frame_list(native_stack.frames);
 
             if !frame_list.is_empty() {
-                callback(tid, &frame_list, cpu_status)?;
+                callback(tid, &frame_list, cpu_status, ThreadStopState::None)?;
             }
         }
 

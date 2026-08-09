@@ -108,4 +108,4 @@ pub use suspension::drain_and_confirm_exit;
 pub use suspension::{ProcessController, StoppedThread, ThreadId, ThreadStopped};
 
 #[cfg(target_os = "linux")]
-pub use suspension::{reap_process, ReapProcessOutcome};
+pub use suspension::{reap_process, DeferredThreadStop, ReapProcessOutcome};

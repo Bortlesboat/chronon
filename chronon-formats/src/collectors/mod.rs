@@ -98,6 +98,22 @@ macro_rules! stack_count_collector {
             Ok(())
         }
 
+        fn collect_run(
+            &mut self,
+            _process_id: i32,
+            _thread_id: u64,
+            run: $crate::collectors::SampleRun,
+            frame_list: &chronon_unwind::FrameList,
+        ) -> std::io::Result<()> {
+            self.stack_counts.record_frame_list_count(
+                frame_list,
+                self.filters,
+                self.opcode_labels.as_deref(),
+                run.count,
+            );
+            Ok(())
+        }
+
         fn finish(mut self: Box<Self>, output: &str) -> std::io::Result<()> {
             self.snapshot(output)
         }
@@ -146,6 +162,26 @@ pub struct ReplaySampleInfo {
     pub status: ThreadStatus,
 }
 
+/// A contiguous run of logical samples that share one stack and status.
+#[derive(Clone, Copy)]
+pub struct SampleRun {
+    pub first_timestamp_us: u64,
+    pub last_timestamp_us: u64,
+    pub count: u64,
+    pub status: ThreadStatus,
+}
+
+impl SampleRun {
+    fn timestamp_at(self, index: u64) -> u64 {
+        let span = self
+            .last_timestamp_us
+            .saturating_sub(self.first_timestamp_us);
+        let steps = self.count.saturating_sub(1).max(1);
+        let offset = (u128::from(span) * u128::from(index) / u128::from(steps)) as u64;
+        self.first_timestamp_us.saturating_add(offset)
+    }
+}
+
 /// Trait for collecting profiling samples and producing output files.
 ///
 /// Each collector implements `collect()` directly. Collectors that support
@@ -176,6 +212,26 @@ pub trait Collector {
         frame_list: &FrameList,
         status: ThreadStatus,
     ) -> std::io::Result<()>;
+
+    /// Process a contiguous run of samples that share one stack and status.
+    fn collect_run(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        run: SampleRun,
+        frame_list: &FrameList,
+    ) -> std::io::Result<()> {
+        for index in 0..run.count {
+            self.collect(
+                process_id,
+                thread_id,
+                run.timestamp_at(index),
+                frame_list,
+                run.status,
+            )?;
+        }
+        Ok(())
+    }
 
     /// Write a point-in-time snapshot of the profile collected so far.
     ///

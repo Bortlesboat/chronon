@@ -360,6 +360,7 @@ pub(crate) struct ThreadUnwindResult {
     pub(crate) traversed_thread_id: Option<NativeThreadId>,
     /// Address of the next thread state in the linked list.
     pub(crate) next_tstate: ThreadStateAddr,
+    pub(crate) stop_state: crate::ThreadStopState,
 }
 
 /// Detect thread status (GIL, CPU, exceptions) from thread state.
@@ -676,6 +677,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
     cpu_state_override: Option<CpuState>,
     thread_snapshot: Option<ThreadStateSnapshot>,
     collect_locals: bool,
+    skip_frame_walk: bool,
 ) -> Result<ThreadUnwindResult> {
     let current_tstate = ctx.tstate_addr;
 
@@ -709,6 +711,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
             thread_info: None,
             traversed_thread_id: None,
             next_tstate,
+            stop_state: crate::ThreadStopState::None,
         });
     };
     let interp_matches = ts.interp()? == ctx.interp_addr;
@@ -744,6 +747,22 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
             thread_info: None,
             traversed_thread_id: Some(tid),
             next_tstate,
+            stop_state: crate::ThreadStopState::None,
+        });
+    }
+
+    if skip_frame_walk {
+        return Ok(ThreadUnwindResult {
+            thread_info: Some(ThreadInfo {
+                thread_id: tid,
+                status,
+                stack: crate::types::FrameList::default(),
+                incomplete_reason: None,
+                python_frame_locals: None,
+            }),
+            traversed_thread_id: Some(tid),
+            next_tstate,
+            stop_state: crate::ThreadStopState::None,
         });
     }
 
@@ -816,6 +835,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
         thread_info: Some(thread_info),
         traversed_thread_id: Some(tid),
         next_tstate,
+        stop_state: crate::ThreadStopState::None,
     })
 }
 

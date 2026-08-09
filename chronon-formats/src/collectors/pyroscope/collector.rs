@@ -11,7 +11,7 @@ use chronon_unwind::FrameList;
 use chronon_unwind::ThreadStatus;
 
 use crate::collectors::utils::ThreadKey;
-use crate::collectors::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo};
+use crate::collectors::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo, SampleRun};
 
 use super::config::PyroscopeConfig;
 use super::encode::{compact_window, FrameInterner};
@@ -32,6 +32,7 @@ pub struct PyroscopeCollector {
     // the pre-boundary weight of same-timestamp threads processed after the first
     // thread advanced past the boundary.
     windows: BTreeMap<Micros, WindowAccumulator>,
+    late_correction: Option<(WindowAccumulator, Micros)>,
     max_seen: Micros,
     flushed_through: Micros,
     bridge_gaps: bool,
@@ -68,6 +69,7 @@ impl PyroscopeCollector {
             interner: FrameInterner::new(filters, full_filenames),
             stack_buf: Vec::with_capacity(64),
             windows: BTreeMap::new(),
+            late_correction: None,
             max_seen: Micros::ZERO,
             flushed_through: Micros::ZERO,
             bridge_gaps,
@@ -113,6 +115,7 @@ impl PyroscopeCollector {
         timestamp: Micros,
         stack: &[FrameId],
     ) {
+        self.flush_late_correction();
         if self.flushed_through != Micros::ZERO && timestamp <= self.flushed_through {
             return;
         }
@@ -172,6 +175,39 @@ impl PyroscopeCollector {
         self.flush_ready_windows();
     }
 
+    fn record_late_correction(&mut self, run: SampleRun, stack: &[FrameId]) {
+        if run.count == 0 {
+            return;
+        }
+        let start = Micros(run.first_timestamp_us).saturating_sub(self.sample_interval);
+        let end = Micros(run.last_timestamp_us).max(start.saturating_add(Micros(1)));
+        let weight = self.sample_interval.scale(run.count).as_nanos();
+        let (window, correction_end) = self
+            .late_correction
+            .get_or_insert_with(|| (WindowAccumulator::new(start), end));
+        window.start = window.start.min(start);
+        window.add(stack, weight);
+        window.sample_count = window.sample_count.saturating_add(run.count);
+        *correction_end = (*correction_end).max(end);
+        self.sample_count = self.sample_count.saturating_add(run.count);
+    }
+
+    fn flush_late_correction(&mut self) {
+        let Some((window, end)) = self.late_correction.take() else {
+            return;
+        };
+        let duration = end.saturating_sub(window.start).max(Micros(1));
+        let (frames, stacks) = compact_window(&self.interner.frames, window.stacks);
+        self.queue.enqueue_preserving(WindowSnapshot {
+            start: window.start,
+            duration,
+            sample_interval: self.sample_interval.as_nanos(),
+            frames,
+            stacks,
+            sample_count: window.sample_count,
+        });
+    }
+
     /// Flushes windows old enough that no still-arriving sample could bridge back into
     /// them. Inter-sample bridging reaches back at most [`MAX_SAMPLE_GAP_INTERVALS`]
     /// sample intervals, so that is the grace period past a window's end.
@@ -227,6 +263,7 @@ impl PyroscopeCollector {
 
     fn finish_uploads(mut self) -> io::Result<()> {
         self.flush_all_windows();
+        self.flush_late_correction();
         self.queue.close(FINAL_DRAIN_TIMEOUT);
         let Some(uploader) = self.uploader.take() else {
             return Ok(());
@@ -313,6 +350,25 @@ impl Collector for PyroscopeCollector {
         self.sample_count
     }
 
+    fn collect_run(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        run: SampleRun,
+        frame_list: &FrameList,
+    ) -> io::Result<()> {
+        self.with_interned_stack(frame_list, |collector, stack| {
+            collector.record_late_correction(run, stack);
+            let timestamp = Micros(run.last_timestamp_us);
+            collector
+                .thread_last_timestamp
+                .entry(ThreadKey::new(process_id, thread_id))
+                .and_modify(|last| *last = (*last).max(timestamp))
+                .or_insert(timestamp);
+        });
+        Ok(())
+    }
+
     fn replay_collect_prepared(
         &mut self,
         process_id: i32,
@@ -364,6 +420,7 @@ mod tests {
             interner,
             stack_buf: Vec::with_capacity(64),
             windows: BTreeMap::new(),
+            late_correction: None,
             max_seen: Micros::ZERO,
             flushed_through: Micros::ZERO,
             bridge_gaps: kind.bridges_gaps(),
@@ -429,5 +486,54 @@ mod tests {
             collector.thread_last_timestamp[&ThreadKey::new(1, 2)],
             Micros(500_000)
         );
+    }
+
+    #[test]
+    fn deferred_replay_emits_late_correction_windows() {
+        let mut collector = test_collector(PyroscopeProfileKind::Wall, 10_000, 100_000);
+        let frames = FrameList::owned(vec![chronon_unwind::FrameInfo::synthetic("blocked")]);
+        collector
+            .collect_run(
+                1,
+                2,
+                SampleRun {
+                    first_timestamp_us: 10_000,
+                    last_timestamp_us: 30_000,
+                    count: 3,
+                    status: ThreadStatus::empty(),
+                },
+                &frames,
+            )
+            .unwrap();
+        collector.flush_late_correction();
+
+        assert_eq!(recorded_weight_ns(&collector), 3 * 10_000 * 1_000);
+    }
+
+    #[test]
+    fn sample_after_deferred_run_does_not_bridge_over_the_correction() {
+        let mut collector = test_collector(PyroscopeProfileKind::Wall, 10_000, 100_000);
+        let frames = FrameList::owned(vec![chronon_unwind::FrameInfo::synthetic("blocked")]);
+        collector
+            .collect(1, 2, 10_000, &frames, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect_run(
+                1,
+                2,
+                SampleRun {
+                    first_timestamp_us: 20_000,
+                    last_timestamp_us: 40_000,
+                    count: 3,
+                    status: ThreadStatus::empty(),
+                },
+                &frames,
+            )
+            .unwrap();
+        collector
+            .collect(1, 2, 50_000, &frames, ThreadStatus::empty())
+            .unwrap();
+
+        assert_eq!(recorded_weight_ns(&collector), 5 * 10_000 * 1_000);
     }
 }

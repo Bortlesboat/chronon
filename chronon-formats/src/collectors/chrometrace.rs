@@ -19,7 +19,7 @@ use super::utils::{
     write_capture_metadata_json, write_escaped_json, Separator, TemporaryFileGuard, ThreadKey,
 };
 use super::FrameFilters;
-use super::{is_blocked_syscall_frame, Collector, OpcodeLabels};
+use super::{is_blocked_syscall_frame, Collector, OpcodeLabels, SampleRun};
 
 const OUTPUT_BUF_CAPACITY: usize = 256 * 1024;
 const THREAD_IDS_SCRATCH_CAPACITY: usize = 64;
@@ -548,6 +548,44 @@ impl Collector for ChrometraceCollector {
         state.last_sample_ts_us = timestamp_us;
 
         self.sample_count = self.sample_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn collect_run(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        run: SampleRun,
+        frame_list: &FrameList,
+    ) -> io::Result<()> {
+        if run.count == 0 {
+            return Ok(());
+        }
+        let previous_count = self.sample_count;
+        self.collect(
+            process_id,
+            thread_id,
+            run.first_timestamp_us,
+            frame_list,
+            run.status,
+        )?;
+        if run.count == 1 || self.sample_count == previous_count {
+            return Ok(());
+        }
+        let state = self
+            .threads
+            .get_mut(&ThreadKey::new(process_id, thread_id))
+            .ok_or_else(|| io::Error::other("Chrome Trace run has no thread"))?;
+        if !state.current_stack.is_empty() && run.last_timestamp_us > run.first_timestamp_us {
+            self.trace.write_flow_pair(
+                process_id,
+                thread_id,
+                run.first_timestamp_us,
+                run.last_timestamp_us,
+            )?;
+        }
+        state.last_sample_ts_us = run.last_timestamp_us;
+        self.sample_count = self.sample_count.saturating_add(run.count - 1);
         Ok(())
     }
 

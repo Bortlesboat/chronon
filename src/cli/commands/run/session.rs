@@ -32,7 +32,7 @@ use crate::cli::stats_output::{
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::cli::LabelFromEnv;
-use crate::cli::{OutputFormat, StatsFormat};
+use crate::cli::{OutputFormat, ProfileMode, StatsFormat};
 use crate::control::{self, ControlCommand};
 
 use super::config::{calculate_sample_interval, SampleRate};
@@ -302,6 +302,11 @@ fn run_profiling_loop(
             show_stats: session.config.stats_format.is_some(),
             #[cfg(target_os = "linux")]
             syscalls: session.config.opts.capture.syscalls(),
+            #[cfg(target_os = "linux")]
+            defer_weighted_samples: matches!(
+                session.config.opts.capture.mode(),
+                ProfileMode::Wall | ProfileMode::All
+            ),
             control: control_channel.as_mut(),
             snapshot: snapshot_sink,
             child_control_dir: child_control_dir.as_deref(),

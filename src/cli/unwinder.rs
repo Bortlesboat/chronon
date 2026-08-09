@@ -65,6 +65,11 @@ impl InitializedAnyUnwinder {
         dispatch!(self, |u| u.detach_and_take_root_process_exit())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn release_outstanding_stops(&mut self) -> Result<()> {
+        dispatch!(self, |u| u.release_outstanding_stops())
+    }
+
     /// Code-object cache statistics, when Python unwinding is active.
     pub(super) fn code_object_cache_stats(&self) -> Option<&chronon::CodeObjectCacheStats> {
         match self {
@@ -225,13 +230,14 @@ macro_rules! impl_native_only_init_unwinder {
             where
                 F: FnMut(ThreadSample<'_>) -> Result<()>,
             {
-                self.sample_all_threads(|thread_id, frames, status| {
+                self.sample_all_threads(|thread_id, frames, status, stop_state| {
                     callback(ThreadSample {
                         interpreter_id: None,
                         thread_id,
                         status,
                         frames,
                         incomplete_reason: None,
+                        stop_state,
                     })
                 })
             }

@@ -19,7 +19,7 @@ use super::capture::CaptureMetadata;
 use super::stacks::{FrameFilters, ImportlibFrameCache};
 use super::utils::{unknown_pc_name, TemporaryFileGuard};
 
-use super::{Collector, SampleInterval};
+use super::{Collector, SampleInterval, SampleRun};
 
 /// Binary collector that writes stack samples to the binary format.
 ///
@@ -162,6 +162,41 @@ impl Collector for BinaryCollector {
             frame_list,
             status.into(),
         )?;
+        Ok(())
+    }
+
+    fn collect_run(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        run: SampleRun,
+        frame_list: &FrameList,
+    ) -> std::io::Result<()> {
+        if run.count == 0 {
+            return Ok(());
+        }
+        self.write_frame_list(
+            process_id,
+            thread_id,
+            run.first_timestamp_us,
+            frame_list,
+            run.status.into(),
+        )?;
+        if self.frame_indices.is_empty() {
+            return Ok(());
+        }
+        let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
+            .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
+        let process_id = ProfileProcessId::try_from(process_id)?;
+        for index in 1..run.count {
+            self.writer.write_sample_raw(
+                thread_id,
+                process_id,
+                run.timestamp_at(index),
+                run.status.into(),
+                &self.frame_indices,
+            )?;
+        }
         Ok(())
     }
 

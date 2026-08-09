@@ -166,6 +166,13 @@ enum ThreadScan {
     Refresh,
 }
 
+/// Result of a sampling stop that may still be queued in the kernel.
+#[derive(Debug)]
+pub enum DeferredThreadStop {
+    Stopped(ThreadStopped),
+    Pending(u64),
+}
+
 enum ResumeAfterEsrch {
     Resumed,
     Gone,
@@ -491,13 +498,93 @@ impl ProcessController {
             }
             Some(ThreadState::PendingStop { generation }) => generation,
             Some(ThreadState::Running { .. }) => self.request_stop_if_running(tid)?,
-            None => {
-                return Err(Error::ThreadNotFound { tid: native_tid });
-            }
+            None => return Err(Error::ThreadNotFound { tid: native_tid }),
         };
 
         self.wait_for_owned_stop(tid, generation, STOP_WAIT_TIMEOUT)
     }
+
+    /// Stop a thread for sampling without repeatedly waiting on an already
+    /// queued `PTRACE_INTERRUPT`.
+    pub fn stop_thread_deferred(
+        &mut self,
+        native_tid: NativeThreadId,
+    ) -> Result<DeferredThreadStop> {
+        let tid = i32::try_from(native_tid.as_u64()).map_err(|_| Error::InvalidNativeThreadId {
+            tid: i128::from(native_tid.as_u64()),
+        })?;
+        let (generation, timeout) = match self.threads.get(&tid).copied() {
+            Some(ThreadState::Stopped { reason, generation }) => {
+                trace!(target: "chronon::ptrace::thread", tid, ?reason, "thread already stopped");
+                return Ok(DeferredThreadStop::Stopped(ThreadStopped::new(
+                    native_tid,
+                    generation,
+                    self.controller_id,
+                )));
+            }
+            Some(ThreadState::PendingStop { generation }) => (generation, Duration::ZERO),
+            Some(ThreadState::Running { .. }) => {
+                (self.request_stop_if_running(tid)?, STOP_WAIT_TIMEOUT)
+            }
+            None => return Err(Error::ThreadNotFound { tid: native_tid }),
+        };
+
+        match self.wait_for_owned_stop(tid, generation, timeout) {
+            Ok(stopped) => Ok(DeferredThreadStop::Stopped(stopped)),
+            Err(Error::OperationTimedOut { .. }) => {
+                if !timeout.is_zero() {
+                    self.log_pending_task_state(tid);
+                }
+                Ok(DeferredThreadStop::Pending(generation))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Whether this controller already owns a pending or completed stop for `native_tid`.
+    #[must_use]
+    pub fn has_outstanding_stop(&self, native_tid: NativeThreadId) -> bool {
+        i32::try_from(native_tid.as_u64()).ok().is_some_and(|tid| {
+            matches!(
+                self.threads.get(&tid),
+                Some(ThreadState::PendingStop { .. } | ThreadState::Stopped { .. })
+            )
+        })
+    }
+
+    /// Nonblockingly resume stops that were already requested by this controller.
+    ///
+    /// This never sends a new `PTRACE_INTERRUPT`.
+    pub fn release_outstanding_stops(&mut self) -> Result<()> {
+        let tids: Vec<_> = self
+            .threads
+            .iter()
+            .filter_map(|(&tid, state)| {
+                matches!(
+                    state,
+                    ThreadState::PendingStop { .. } | ThreadState::Stopped { .. }
+                )
+                .then_some(tid)
+            })
+            .collect();
+        let mut first_error = None;
+        for tid in tids {
+            let native_tid = NativeThreadId::try_from(tid)?;
+            match self.stop_thread_deferred(native_tid) {
+                Ok(DeferredThreadStop::Stopped(stopped)) => {
+                    if let Err(error) = self.continue_thread(stopped, None) {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                Ok(DeferredThreadStop::Pending(_)) | Err(Error::ThreadNotFound { .. }) => {}
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
     /// Resume a thread previously stopped by this controller.
     ///
     /// Pass `None` to re-deliver the signal that caused a
@@ -987,6 +1074,12 @@ impl ProcessController {
             {
                 Ok(WaitStatus::StillAlive) => {
                     if Instant::now() >= deadline {
+                        if timeout.is_zero() {
+                            return Err(Error::OperationTimedOut {
+                                operation: "wait for PTRACE_INTERRUPT",
+                                target: format!("thread {target}"),
+                            });
+                        }
                         if chronon_process::state::process_liveness(nix::unistd::Pid::from_raw(
                             self.pid,
                         ))? == chronon_process::state::ProcessLiveness::Gone
@@ -1037,6 +1130,21 @@ impl ProcessController {
                 }
                 WaitStatusOutcome::InvalidThreadId(error) => return Err(error),
             }
+        }
+    }
+
+    fn log_pending_task_state(&self, tid: i32) {
+        let path = format!("/proc/{}/task/{tid}/stat", self.pid);
+        let state = std::fs::read(path).ok().and_then(|stat| {
+            let command_end = stat.iter().rposition(|byte| *byte == b')')?;
+            stat.get(command_end + 2).copied()
+        });
+        if state == Some(b'D') {
+            debug!(
+                target: "chronon::ptrace::thread",
+                tid,
+                "thread remains in D state after the sampling stop timeout"
+            );
         }
     }
 
@@ -1285,6 +1393,60 @@ mod tests {
         controller
             .continue_thread(token, None)
             .expect("recovered late stop should still be resumable");
+    }
+
+    #[test]
+    fn deferred_stop_reuses_the_queued_interrupt() {
+        let _serial = test_serial_guard();
+        if !can_ptrace() {
+            return;
+        }
+
+        let fixture = ChildGuard::spawn_sleep();
+        let pid = fixture.pid();
+        let mut controller = ProcessController::new(pid);
+        controller.seize_all_threads().expect("seize child");
+        controller
+            .set_pending_stop_delay_for_test(pid, STOP_WAIT_TIMEOUT + Duration::from_millis(25));
+
+        assert!(matches!(
+            controller.stop_thread_deferred(native_tid(pid)),
+            Ok(DeferredThreadStop::Pending(1))
+        ));
+        assert!(matches!(
+            controller.stop_thread_deferred(native_tid(pid)),
+            Ok(DeferredThreadStop::Pending(1))
+        ));
+        assert_eq!(controller.next_stop_generation, 2);
+
+        controller.test_stop_delay.remove(&pid);
+        let DeferredThreadStop::Stopped(stopped) = controller
+            .stop_thread_deferred(native_tid(pid))
+            .expect("late stop should become ready")
+        else {
+            panic!("late stop was still pending");
+        };
+        assert_eq!(stopped.stop_id(), 1);
+        controller
+            .continue_thread(stopped, None)
+            .expect("resume child");
+    }
+
+    #[test]
+    fn release_outstanding_stops_resumes_a_late_stop() {
+        let _serial = test_serial_guard();
+        let Some((_fixture, mut controller, pid)) = setup_slow_stop_fixture() else {
+            return;
+        };
+        controller.test_stop_delay.remove(&pid);
+        controller
+            .release_outstanding_stops()
+            .expect("release late stop");
+
+        assert!(matches!(
+            controller.threads.get(&pid),
+            Some(ThreadState::Running { generation: 1 })
+        ));
     }
 
     #[test]
