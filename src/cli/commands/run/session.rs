@@ -32,7 +32,9 @@ use crate::cli::stats_output::{
 };
 use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::cli::LabelFromEnv;
-use crate::cli::{OutputFormat, ProfileMode, StatsFormat};
+#[cfg(target_os = "linux")]
+use crate::cli::ProfileMode;
+use crate::cli::{OutputFormat, StatsFormat};
 use crate::control::{self, ControlCommand};
 
 use super::config::{calculate_sample_interval, SampleRate};
