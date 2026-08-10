@@ -52,6 +52,7 @@ struct StoppedThreadState {
 #[derive(Clone, Copy)]
 enum SamplingThreadStop {
     Unavailable,
+    #[cfg(target_os = "linux")]
     Pending(u64),
     Stopped(chronon_suspend::ThreadStopped),
 }
@@ -60,13 +61,16 @@ impl SamplingThreadStop {
     fn stopped(self) -> Option<chronon_suspend::ThreadStopped> {
         match self {
             Self::Stopped(stopped) => Some(stopped),
-            Self::Unavailable | Self::Pending(_) => None,
+            Self::Unavailable => None,
+            #[cfg(target_os = "linux")]
+            Self::Pending(_) => None,
         }
     }
 
     fn state(self) -> crate::ThreadStopState {
         match self {
             Self::Unavailable => crate::ThreadStopState::None,
+            #[cfg(target_os = "linux")]
             Self::Pending(stop_id) => crate::ThreadStopState::Pending(stop_id),
             Self::Stopped(stopped) => crate::ThreadStopState::Completed(stopped.stop_id()),
         }
@@ -429,11 +433,13 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             self.core.interpreter_addr.as_usize()
         );
 
+        #[cfg(target_os = "linux")]
         if let Err(error) = self.maybe_refresh_native_modules() {
-            #[cfg(target_os = "linux")]
             self.release_outstanding_stops_after_error();
             return Err(error);
         }
+        #[cfg(not(target_os = "linux"))]
+        self.maybe_refresh_native_modules()?;
         self.core
             .caches
             .begin_sample(self.native_enabled() && self.core.include_native_threads);
@@ -1321,6 +1327,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     ) -> Result<(Option<FrameList>, crate::ThreadStopState)> {
         let stop = self.stop_thread(tid);
         let stop_state = stop.state();
+        #[cfg(target_os = "linux")]
         if matches!(stop, SamplingThreadStop::Pending(_)) {
             return Ok((None, stop_state));
         }
