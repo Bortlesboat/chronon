@@ -233,36 +233,11 @@ macro_rules! impl_native_only_init_unwinder {
                 Ok(Vec::new())
             }
 
-            fn for_each_thread_sample<F>(&mut self, mut callback: F) -> Result<()>
+            fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
             where
                 F: FnMut(ThreadSample<'_>) -> Result<()>,
             {
-                #[cfg(target_os = "linux")]
-                return self.sample_all_threads(
-                    |thread_id, frames, status, stop_state, syscall, syscall_description| {
-                        callback(ThreadSample {
-                            interpreter_id: None,
-                            thread_id,
-                            status,
-                            frames,
-                            incomplete_reason: None,
-                            stop_state,
-                            syscall,
-                            syscall_description,
-                        })
-                    },
-                );
-                #[cfg(target_os = "macos")]
-                self.sample_all_threads(|thread_id, frames, status, stop_state| {
-                    callback(ThreadSample {
-                        interpreter_id: None,
-                        thread_id,
-                        status,
-                        frames,
-                        incomplete_reason: None,
-                        stop_state,
-                    })
-                })
+                self.sample_all_threads(callback)
             }
 
             fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats> {

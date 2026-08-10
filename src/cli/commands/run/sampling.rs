@@ -64,8 +64,6 @@ pub(super) struct SampleLoopContext<'a> {
     pub(super) running: &'a AtomicBool,
     pub(super) show_stats: bool,
     #[cfg(target_os = "linux")]
-    pub(super) syscalls: bool,
-    #[cfg(target_os = "linux")]
     pub(super) defer_weighted_samples: bool,
     pub(super) control: Option<&'a mut ControlChannel>,
     pub(super) snapshot: SnapshotSink<'a>,
@@ -490,22 +488,16 @@ fn collect_sample_iteration(
     unwinder: &mut InitializedAnyUnwinder,
     collector: &mut dyn Collector,
     current_timestamp_us: u64,
-    #[cfg(target_os = "linux")] syscall_inspector: Option<&crate::cli::syscall::Inspector>,
     #[cfg(target_os = "linux")] deferred: &mut DeferredSamples,
 ) -> (Result<(), chronon_process::Error>, u32) {
+    #[cfg(not(target_os = "linux"))]
     let process_id = unwinder.pid();
     let mut thread_count: u32 = 0;
     let result = unwinder.for_each_thread_sample(|sample| {
         thread_count += 1;
 
         #[cfg(target_os = "linux")]
-        deferred.collect(
-            collector,
-            process_id,
-            current_timestamp_us,
-            sample,
-            syscall_inspector,
-        )?;
+        deferred.collect(collector, current_timestamp_us, sample)?;
         #[cfg(not(target_os = "linux"))]
         collector.collect(
             process_id,
@@ -602,18 +594,16 @@ pub(super) fn sample_loop(
         ctx.attach,
     );
     #[cfg(target_os = "linux")]
-    let syscall_inspector = if ctx.syscalls {
-        crate::cli::syscall::Inspector::for_sampling(unwinder.pid())
-    } else {
-        None
-    };
-    #[cfg(target_os = "linux")]
     let sample_interval_us = ctx
         .timing
         .sample_interval
         .and_then(|interval| u64::try_from(interval.as_micros()).ok());
     #[cfg(target_os = "linux")]
-    let mut deferred = DeferredSamples::new(sample_interval_us, ctx.defer_weighted_samples);
+    let mut deferred = DeferredSamples::new(
+        unwinder.pid(),
+        sample_interval_us,
+        ctx.defer_weighted_samples,
+    );
     // Deadlines are absolute, not "sleep after work" delays. Sampling work
     // eats into the next sleep, which keeps the achieved cadence close to the
     // requested rate whenever the profiler can keep up. First deadline =
@@ -651,11 +641,7 @@ pub(super) fn sample_loop(
                 if let Some(cmd) = command {
                     #[cfg(target_os = "linux")]
                     deferred
-                        .flush(
-                            collector,
-                            unwinder.pid(),
-                            Some(current_profile_timestamp(ctx.timing)?),
-                        )
+                        .flush(collector, Some(current_profile_timestamp(ctx.timing)?))
                         .map_err(|error| {
                             CliDiagnostic::error("Chronon could not flush delayed thread samples.")
                                 .cause(error.to_string())
@@ -734,8 +720,6 @@ pub(super) fn sample_loop(
                 collector,
                 current_timestamp_us,
                 #[cfg(target_os = "linux")]
-                syscall_inspector.as_ref(),
-                #[cfg(target_os = "linux")]
                 &mut deferred,
             );
             total_work_time_secs += work_start.elapsed().as_secs_f64();
@@ -780,11 +764,7 @@ pub(super) fn sample_loop(
 
     #[cfg(target_os = "linux")]
     let flush_result = deferred
-        .flush(
-            collector,
-            unwinder.pid(),
-            current_profile_timestamp(ctx.timing).ok(),
-        )
+        .flush(collector, current_profile_timestamp(ctx.timing).ok())
         .map_err(|error| {
             CliDiagnostic::error("Chronon could not flush delayed thread samples.")
                 .cause(error.to_string())

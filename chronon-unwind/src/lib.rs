@@ -361,8 +361,6 @@ pub struct ThreadSample<'a> {
     #[doc(hidden)]
     pub stop_state: ThreadStopState,
     #[cfg(target_os = "linux")]
-    pub syscall: Option<chronon_process::syscall::SyscallCapture>,
-    #[cfg(target_os = "linux")]
     pub syscall_description: Option<&'a str>,
 }
 

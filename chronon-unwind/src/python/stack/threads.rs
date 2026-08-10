@@ -351,9 +351,7 @@ pub struct ThreadInfo {
     /// Python-frame locals in stack order (one entry per non-synthetic Python frame).
     pub python_frame_locals: Option<Vec<crate::python::FrameLocals>>,
     #[cfg(target_os = "linux")]
-    pub syscall: Option<chronon_process::syscall::SyscallCapture>,
-    #[cfg(target_os = "linux")]
-    pub syscall_description: Option<Box<str>>,
+    pub syscall: Option<chronon_process::syscall::SampledSyscall>,
 }
 
 /// Result of unwinding a thread's stack.
@@ -765,8 +763,6 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
                 python_frame_locals: None,
                 #[cfg(target_os = "linux")]
                 syscall: None,
-                #[cfg(target_os = "linux")]
-                syscall_description: None,
             }),
             traversed_thread_id: Some(tid),
             next_tstate,
@@ -839,8 +835,6 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
         python_frame_locals,
         #[cfg(target_os = "linux")]
         syscall: None,
-        #[cfg(target_os = "linux")]
-        syscall_description: None,
     };
 
     Ok(ThreadUnwindResult {

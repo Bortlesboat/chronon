@@ -15,7 +15,7 @@ use chronon_process::capture::CapturedState;
 use chronon_process::capture::{CapturedThreadIdentity, ThreadCapture};
 use chronon_process::state::CpuState;
 use chronon_process::Pid;
-use chronon_unwind::{FrameList, ThreadStatus, ThreadStopState};
+use chronon_unwind::{FrameList, ThreadSample, ThreadStatus, ThreadStopState};
 
 #[cfg(target_os = "linux")]
 use chronon::{LibDiscoveryMethod, NativeUnwindConfig};
@@ -40,6 +40,25 @@ use chronon_suspend::ProcessController;
 fn native_frames_to_frame_list(frames: Vec<chronon::NativeFrame>) -> FrameList {
     let hybrid_frames: Vec<HybridFrame> = frames.into_iter().map(HybridFrame::Native).collect();
     FrameList::from_hybrid(hybrid_frames)
+}
+
+fn native_thread_sample<'a>(
+    thread_id: NativeThreadId,
+    frames: &'a FrameList,
+    status: ThreadStatus,
+    stop_state: ThreadStopState,
+    #[cfg(target_os = "linux")] syscall: Option<&'a chronon_process::syscall::SampledSyscall>,
+) -> ThreadSample<'a> {
+    ThreadSample {
+        interpreter_id: None,
+        thread_id,
+        status,
+        frames,
+        incomplete_reason: None,
+        stop_state,
+        #[cfg(target_os = "linux")]
+        syscall_description: syscall.and_then(|syscall| syscall.description.as_deref()),
+    }
 }
 
 #[inline]
@@ -72,19 +91,6 @@ fn cpu_state_to_thread_status(state: CpuState) -> ThreadStatus {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn describe_syscall(
-    inspector: Option<&chronon_process::syscall::Inspector>,
-    tid: NativeThreadId,
-    capture: chronon_process::syscall::SyscallCapture,
-) -> Option<Box<str>> {
-    inspector?
-        .inspect_with_capture(tid, Some(capture))
-        .ok()?
-        .description
-        .map(String::into_boxed_str)
-}
-
 fn process_exit_watcher(pid: i32) -> Option<chronon_process::state::ProcessExitWatcher> {
     match chronon_process::state::ProcessExitWatcher::try_new(Pid::from_raw(pid)) {
         Ok(watcher) => Some(watcher),
@@ -109,8 +115,7 @@ pub(super) struct NativeOnlyUnwinder {
     exit_watcher: Option<chronon_process::state::ProcessExitWatcher>,
     collect_stats: bool,
     process: chronon_process::LinuxProcess,
-    syscall_observer: Option<chronon_process::syscall::SyscallObserver>,
-    syscall_inspector: Option<chronon_process::syscall::Inspector>,
+    syscall_sampler: Option<chronon_process::syscall::SyscallSampler>,
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     r_debug_reader:
@@ -123,8 +128,7 @@ struct CapturedNativeSample {
     state: CapturedState,
     status: ThreadStatus,
     stop_id: u64,
-    syscall: Option<chronon_process::syscall::SyscallCapture>,
-    syscall_description: Option<Box<str>>,
+    syscall: Option<chronon_process::syscall::SampledSyscall>,
 }
 
 /// Native-only unwinder for Linux core files, without Python runtime discovery.
@@ -264,12 +268,9 @@ impl NativeOnlyUnwinder {
         let native_unwinder = NativeUnwinder::with_process(process.clone(), native.into())?;
         let capture = LinuxLiveCapture::with_process(process.clone(), native.stack_size.get())
             .with_syscall_capture(capture_syscalls);
-        let syscall_observer = capture_syscalls
+        let syscall_sampler = capture_syscalls
             .then_some(Pid::from_raw(pid))
-            .and_then(chronon_process::syscall::SyscallObserver::new);
-        let syscall_inspector = capture_syscalls
-            .then(|| chronon_process::syscall::Inspector::new(pid))
-            .and_then(|result| result.ok());
+            .and_then(chronon_process::syscall::SyscallSampler::new);
 
         Ok(Self {
             pid,
@@ -281,8 +282,7 @@ impl NativeOnlyUnwinder {
             exit_watcher: process_exit_watcher(pid),
             collect_stats,
             process,
-            syscall_observer,
-            syscall_inspector,
+            syscall_sampler,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             r_debug_reader: None,
         })
@@ -354,14 +354,7 @@ impl NativeOnlyUnwinder {
     /// Sample all threads and invoke the callback for each thread's stack.
     pub(super) fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
     where
-        F: FnMut(
-            NativeThreadId,
-            &FrameList,
-            ThreadStatus,
-            ThreadStopState,
-            Option<chronon_process::syscall::SyscallCapture>,
-            Option<&str>,
-        ) -> Result<()>,
+        F: FnMut(ThreadSample<'_>) -> Result<()>,
     {
         // Drain any pending events first
         if self.drain_events() {
@@ -388,11 +381,11 @@ impl NativeOnlyUnwinder {
         let mut captures = Vec::with_capacity(thread_ids.len());
 
         for tid in thread_ids {
-            let pre_stop = self
-                .syscall_observer
+            let mut syscall = self
+                .syscall_sampler
                 .as_ref()
-                .map(|observer| observer.observe(tid));
-            let cpu_status = pre_stop.map_or_else(
+                .map(|sampler| sampler.observe(tid));
+            let cpu_status = syscall.as_ref().map_or_else(
                 || self.get_thread_cpu_status(tid),
                 |observation| cpu_state_to_thread_status(observation.cpu_state()),
             );
@@ -402,19 +395,15 @@ impl NativeOnlyUnwinder {
             {
                 continue;
             }
-            let fallback_syscall = pre_stop
-                .zip(self.syscall_observer.as_ref())
-                .map(|(pre_stop, observer)| observer.without_ptrace(pre_stop));
-            let mut fallback_description = fallback_syscall.and_then(|capture| {
-                describe_syscall(self.syscall_inspector.as_ref(), tid, capture)
-            });
-
             // Stop thread using ProcessController (PTRACE_INTERRUPT)
             let stop = time_phase!(
                 self.collect_stats,
                 self.stats.phase_timing.suspend_control,
                 {
-                    if pre_stop.is_some_and(|observation| observation.is_kernel_blocked()) {
+                    if syscall
+                        .as_ref()
+                        .is_some_and(|observation| observation.is_kernel_blocked())
+                    {
                         self.controller.queue_thread_stop(tid)
                     } else {
                         self.controller.stop_thread_deferred(tid)
@@ -424,28 +413,24 @@ impl NativeOnlyUnwinder {
             let stopped = match stop {
                 Ok(chronon_suspend::DeferredThreadStop::Stopped(stopped)) => stopped,
                 Ok(chronon_suspend::DeferredThreadStop::Pending(stop_id)) => {
-                    if let Err(error) = callback(
+                    let fallback = syscall.take().and_then(|observation| {
+                        self.syscall_sampler
+                            .as_ref()
+                            .map(|sampler| sampler.finish(observation, None, false))
+                    });
+                    if let Err(error) = callback(native_thread_sample(
                         tid,
                         &FrameList::default(),
                         cpu_status,
                         ThreadStopState::Pending(stop_id),
-                        fallback_syscall,
-                        fallback_description.as_deref(),
-                    ) {
+                        fallback.as_ref(),
+                    )) {
                         self.release_outstanding_stops_after_error();
                         return Err(error);
                     }
                     continue;
                 }
-                Err(error) => {
-                    tracing::debug!(
-                        target: "chronon::ptrace::thread",
-                        tid = %tid,
-                        %error,
-                        "failed to stop native-only thread for sampling"
-                    );
-                    continue;
-                }
+                Err(_) => continue,
             };
             let stop_id = stopped.stop_id();
             let stopped = self.controller.guard_stopped_thread(stopped);
@@ -459,21 +444,14 @@ impl NativeOnlyUnwinder {
                 self.capture
                     .capture_inner(CapturedThreadIdentity::Native(tid))
             );
-            let syscall = captured.as_ref().ok().and_then(|captured| {
-                pre_stop
-                    .zip(self.syscall_observer.as_ref())
-                    .map(|(pre_stop, observer)| {
-                        observer.reconcile(pre_stop, captured.syscall, interrupt_stop)
-                    })
-            });
-            let syscall_description = syscall.and_then(|capture| {
-                if capture.snapshot().is_some()
-                    && capture.snapshot() == fallback_syscall.and_then(|value| value.snapshot())
-                {
-                    fallback_description.take()
-                } else {
-                    describe_syscall(self.syscall_inspector.as_ref(), tid, capture)
-                }
+            let sampled_syscall = syscall.take().and_then(|observation| {
+                self.syscall_sampler.as_ref().map(|sampler| {
+                    sampler.finish(
+                        observation,
+                        captured.as_ref().ok().map(|captured| captured.syscall),
+                        interrupt_stop,
+                    )
+                })
             });
             let resume_result = time_phase!(
                 self.collect_stats,
@@ -489,8 +467,7 @@ impl NativeOnlyUnwinder {
                         state: captured,
                         status: cpu_status,
                         stop_id,
-                        syscall,
-                        syscall_description,
+                        syscall: sampled_syscall,
                     });
                 }
                 (_, Err(e)) => {
@@ -508,14 +485,13 @@ impl NativeOnlyUnwinder {
                         error = %error,
                         "failed to capture native thread state"
                     );
-                    if let Err(callback_error) = callback(
+                    if let Err(callback_error) = callback(native_thread_sample(
                         tid,
                         &FrameList::default(),
                         cpu_status,
                         ThreadStopState::Completed(stop_id),
-                        fallback_syscall,
-                        fallback_description.as_deref(),
-                    ) {
+                        sampled_syscall.as_ref(),
+                    )) {
                         self.release_outstanding_stops_after_error();
                         return Err(callback_error);
                     }
@@ -530,7 +506,6 @@ impl NativeOnlyUnwinder {
             status,
             stop_id,
             syscall,
-            syscall_description,
         } in captures
         {
             // Linux CapturedState owns the complete stack snapshot. Resume is
@@ -560,14 +535,13 @@ impl NativeOnlyUnwinder {
                     FrameList::default()
                 }
             };
-            if let Err(error) = callback(
+            if let Err(error) = callback(native_thread_sample(
                 tid,
                 &frame_list,
                 status,
                 ThreadStopState::Completed(stop_id),
-                syscall,
-                syscall_description.as_deref(),
-            ) {
+                syscall.as_ref(),
+            )) {
                 self.release_outstanding_stops_after_error();
                 return Err(error);
             }
@@ -612,14 +586,7 @@ impl CoreNativeOnlyUnwinder {
     /// Sample all threads in the core file and invoke the callback for each native stack.
     pub(super) fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
     where
-        F: FnMut(
-            NativeThreadId,
-            &FrameList,
-            ThreadStatus,
-            ThreadStopState,
-            Option<chronon_process::syscall::SyscallCapture>,
-            Option<&str>,
-        ) -> Result<()>,
+        F: FnMut(ThreadSample<'_>) -> Result<()>,
     {
         if self.collect_stats {
             self.stats.total_samples += 1;
@@ -671,14 +638,13 @@ impl CoreNativeOnlyUnwinder {
             let frame_list = native_frames_to_frame_list(native_stack.frames);
 
             if !frame_list.is_empty() {
-                callback(
+                callback(native_thread_sample(
                     tid,
                     &frame_list,
                     ThreadStatus::UNKNOWN,
                     ThreadStopState::None,
                     None,
-                    None,
-                )?;
+                ))?;
             }
         }
 
@@ -785,7 +751,7 @@ impl NativeOnlyUnwinder {
     /// Sample all threads and invoke the callback for each thread's stack.
     pub(super) fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
     where
-        F: FnMut(NativeThreadId, &FrameList, ThreadStatus, ThreadStopState) -> Result<()>,
+        F: FnMut(ThreadSample<'_>) -> Result<()>,
     {
         // Drain any pending events first
         if self.drain_events() {
@@ -892,7 +858,12 @@ impl NativeOnlyUnwinder {
             let frame_list = native_frames_to_frame_list(native_stack.frames);
 
             if !frame_list.is_empty() {
-                callback(tid, &frame_list, cpu_status, ThreadStopState::None)?;
+                callback(native_thread_sample(
+                    tid,
+                    &frame_list,
+                    cpu_status,
+                    ThreadStopState::None,
+                ))?;
             }
         }
 

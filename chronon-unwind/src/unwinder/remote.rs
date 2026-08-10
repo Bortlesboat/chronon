@@ -97,10 +97,7 @@ pub(crate) struct UnwinderCore<P: ProcessMemory, C: ThreadCapture> {
     pub(crate) process_exit_watcher: Option<chronon_process::state::ProcessExitWatcher>,
 
     #[cfg(target_os = "linux")]
-    pub(crate) syscall_observer: Option<chronon_process::syscall::SyscallObserver>,
-
-    #[cfg(target_os = "linux")]
-    pub(crate) syscall_inspector: Option<chronon_process::syscall::Inspector>,
+    pub(crate) syscall_sampler: Option<chronon_process::syscall::SyscallSampler>,
 
     /// `r_debug` reader for library change detection (Linux only)
     #[cfg(all(
@@ -150,17 +147,11 @@ impl<P: ProcessMemory, C: ThreadCapture> UnwinderCore<P, C> {
         let mut caches = PythonCaches::new(runtime);
         caches.configure_frame_cache(config.python.frame_cache);
         #[cfg(target_os = "linux")]
-        let syscall_observer = config
+        let syscall_sampler = config
             .profiling
             .capture_syscalls
             .then_some(handle.pid())
-            .and_then(chronon_process::syscall::SyscallObserver::new);
-        #[cfg(target_os = "linux")]
-        let syscall_inspector = config
-            .profiling
-            .capture_syscalls
-            .then_some(handle.pid())
-            .and_then(|pid| chronon_process::syscall::Inspector::new(pid.into()).ok());
+            .and_then(chronon_process::syscall::SyscallSampler::new);
         Ok(Self {
             handle,
             runtime_start_address,
@@ -194,9 +185,7 @@ impl<P: ProcessMemory, C: ThreadCapture> UnwinderCore<P, C> {
             process_controller: None,
             process_exit_watcher: None,
             #[cfg(target_os = "linux")]
-            syscall_observer,
-            #[cfg(target_os = "linux")]
-            syscall_inspector,
+            syscall_sampler,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")

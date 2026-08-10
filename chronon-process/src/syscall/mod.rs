@@ -12,20 +12,155 @@ use procfs::process::Process;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::Errno;
 
-use crate::NativeThreadId;
+use crate::{NativeThreadId, Pid};
 
 use arguments::format_syscall;
 pub use error::{InspectorInitError, ReadErrorClass, ReadOperation, SyscallReadError};
 pub use resolver::ArgumentResolutionError;
 use resolver::MemoryReader;
 use resolver::ThreadResolver;
-pub use snapshot::{
-    PreStopObservation, SnapshotError, SyscallCapture, SyscallObserver, SyscallSnapshot,
-};
+use snapshot::{PreStopObservation, SyscallObserver};
+pub use snapshot::{SnapshotError, SyscallCapture, SyscallSnapshot};
 
 pub struct Inspection {
     pub description: Option<String>,
     pub argument_error: Option<ArgumentResolutionError>,
+}
+
+/// Syscall metadata ready to attach to one stack sample.
+#[derive(Debug)]
+pub struct SampledSyscall {
+    pub capture: SyscallCapture,
+    pub description: Option<Box<str>>,
+}
+
+/// State retained between the pre-stop observation and the completed stop.
+pub struct SyscallObservation {
+    pre_stop: PreStopObservation,
+    fallback: SampledSyscall,
+}
+
+impl SyscallObservation {
+    #[must_use]
+    pub fn thread_id(&self) -> NativeThreadId {
+        self.pre_stop.thread_id
+    }
+
+    #[must_use]
+    pub fn cpu_state(&self) -> crate::state::CpuState {
+        self.pre_stop.cpu_state()
+    }
+
+    #[must_use]
+    pub fn is_kernel_blocked(&self) -> bool {
+        self.pre_stop.is_kernel_blocked()
+    }
+}
+
+/// Coordinates procfs observations, stopped registers, and argument decoding.
+pub struct SyscallSampler {
+    observer: SyscallObserver,
+    inspector: Option<Inspector>,
+}
+
+impl SyscallSampler {
+    #[must_use]
+    pub fn new(pid: Pid) -> Option<Self> {
+        let observer = SyscallObserver::new(pid).or_else(|| {
+            tracing::warn!(
+                target: "chronon::syscall",
+                pid = pid.as_raw(),
+                "syscall capture is unavailable because the target word size could not be validated"
+            );
+            None
+        })?;
+        let inspector = match Inspector::new(pid.as_raw()) {
+            Ok(inspector) => Some(inspector),
+            Err(error) if error.is_target_gone() => None,
+            Err(error) => {
+                tracing::warn!(
+                    target: "chronon::syscall",
+                    pid = pid.as_raw(),
+                    %error,
+                    "syscall argument details are unavailable"
+                );
+                None
+            }
+        };
+        Some(Self {
+            observer,
+            inspector,
+        })
+    }
+
+    #[must_use]
+    pub fn observe(&self, thread_id: NativeThreadId) -> SyscallObservation {
+        let pre_stop = self.observer.observe(thread_id);
+        let capture = pre_stop.without_ptrace();
+        SyscallObservation {
+            pre_stop,
+            fallback: SampledSyscall {
+                capture,
+                description: self.describe(thread_id, capture),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn finish(
+        &self,
+        observation: SyscallObservation,
+        stopped: Option<SyscallCapture>,
+        is_interrupt_stop: bool,
+    ) -> SampledSyscall {
+        let thread_id = observation.thread_id();
+        let capture = match stopped {
+            Some(stopped) => observation.pre_stop.reconcile(stopped, is_interrupt_stop),
+            None => observation.fallback.capture,
+        };
+        if capture.snapshot().is_some()
+            && capture.snapshot() == observation.fallback.capture.snapshot()
+        {
+            SampledSyscall {
+                capture,
+                ..observation.fallback
+            }
+        } else {
+            SampledSyscall {
+                capture,
+                description: self.describe(thread_id, capture),
+            }
+        }
+    }
+
+    fn describe(&self, thread_id: NativeThreadId, capture: SyscallCapture) -> Option<Box<str>> {
+        match self
+            .inspector
+            .as_ref()?
+            .inspect_with_capture(thread_id, Some(capture))
+        {
+            Ok(inspection) => {
+                if let Some(error) = inspection.argument_error {
+                    tracing::warn!(
+                        target: "chronon::syscall::arguments",
+                        tid = %thread_id,
+                        %error,
+                        "syscall argument details are unavailable"
+                    );
+                }
+                inspection.description.map(String::into_boxed_str)
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "chronon::syscall::arguments",
+                    tid = %thread_id,
+                    %error,
+                    "failed to resolve syscall arguments while thread state was stable"
+                );
+                None
+            }
+        }
+    }
 }
 
 pub struct Inspector {

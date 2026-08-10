@@ -43,53 +43,31 @@ pub enum SyscallCapture {
     Restarted(SyscallSnapshot),
 }
 
-/// Syscall and scheduler state observed immediately before a possible ptrace stop.
 #[derive(Clone, Copy, Debug)]
-pub struct PreStopObservation {
+pub(super) struct PreStopObservation {
     syscall: SyscallCapture,
     pub(super) thread_id: NativeThreadId,
     linux_state: Option<u8>,
 }
 
-/// Process-scoped syscall observer.
-pub struct SyscallObserver {
+pub(super) struct SyscallObserver {
     pid: Pid,
 }
 
 impl SyscallObserver {
-    /// Create an observer for a live process.
     #[must_use]
-    pub fn new(pid: Pid) -> Option<Self> {
+    pub(super) fn new(pid: Pid) -> Option<Self> {
         (crate::state::process_word_size(pid) == Some(std::mem::size_of::<usize>()))
             .then_some(Self { pid })
     }
 
-    /// Observe one thread before a possible ptrace stop.
     #[must_use]
-    pub fn observe(&self, thread_id: NativeThreadId) -> PreStopObservation {
+    pub(super) fn observe(&self, thread_id: NativeThreadId) -> PreStopObservation {
         PreStopObservation::capture(self.pid, thread_id)
-    }
-
-    /// Use a pre-stop observation when the thread was not stopped.
-    #[must_use]
-    pub fn without_ptrace(&self, observation: PreStopObservation) -> SyscallCapture {
-        observation.without_ptrace()
-    }
-
-    /// Reconcile a pre-stop observation with registers from a stopped thread.
-    #[must_use]
-    pub fn reconcile(
-        &self,
-        observation: PreStopObservation,
-        stopped: SyscallCapture,
-        is_interrupt_stop: bool,
-    ) -> SyscallCapture {
-        observation.reconcile(stopped, is_interrupt_stop)
     }
 }
 
 impl PreStopObservation {
-    /// Observe a thread before attempting to stop it.
     #[must_use]
     fn capture(pid: Pid, thread_id: NativeThreadId) -> Self {
         let syscall = read_procfs(pid, thread_id).unwrap_or_default();
@@ -101,21 +79,18 @@ impl PreStopObservation {
         }
     }
 
-    /// Scheduler state observed after the procfs syscall read.
     #[must_use]
-    pub fn cpu_state(self) -> crate::state::CpuState {
+    pub(super) fn cpu_state(self) -> crate::state::CpuState {
         crate::state::cpu_state_from_linux_state(self.linux_state)
     }
 
-    /// Whether the snapshot was taken while the thread was blocked in kernel space.
     #[must_use]
-    pub fn is_kernel_blocked(self) -> bool {
+    pub(super) fn is_kernel_blocked(self) -> bool {
         matches!(self.linux_state, Some(b'D' | b'P'))
     }
 
-    /// Use the procfs snapshot without stopping the thread.
     #[must_use]
-    pub fn without_ptrace(self) -> SyscallCapture {
+    pub(super) fn without_ptrace(self) -> SyscallCapture {
         match self.cpu_state() {
             crate::state::CpuState::Running => SyscallCapture::Running,
             crate::state::CpuState::Idle => self.syscall,
@@ -123,9 +98,12 @@ impl PreStopObservation {
         }
     }
 
-    /// Reconcile procfs with registers from a profiler-owned interrupt stop.
     #[must_use]
-    pub fn reconcile(self, stopped: SyscallCapture, is_interrupt_stop: bool) -> SyscallCapture {
+    pub(super) fn reconcile(
+        self,
+        stopped: SyscallCapture,
+        is_interrupt_stop: bool,
+    ) -> SyscallCapture {
         if self.is_kernel_blocked() || !is_interrupt_stop {
             return self.without_ptrace();
         }
@@ -393,17 +371,18 @@ fn stopped_syscall_arch(tid: Pid) -> crate::Result<u32> {
     Ok(unsafe { info.assume_init() }.arch)
 }
 
-fn read_procfs(pid: Pid, thread_id: NativeThreadId) -> crate::Result<SyscallCapture> {
+fn read_procfs(pid: Pid, thread_id: NativeThreadId) -> Option<SyscallCapture> {
     let file = std::fs::File::open(format!(
         "/proc/{}/task/{}/syscall",
         pid.as_raw(),
         thread_id.as_u64()
-    ))?;
+    ))
+    .ok()?;
     #[cfg(target_arch = "aarch64")]
     let snapshot = SyscallCapture::from_read_raw(file);
     #[cfg(not(target_arch = "aarch64"))]
     let snapshot = SyscallCapture::from_read(file);
-    snapshot.map_err(|error| crate::Error::InvalidData(error.to_string()))
+    snapshot.ok()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -431,12 +410,6 @@ impl SyscallCapture {
             }
             Self::Unavailable | Self::Running | Self::OutsideSyscall => None,
         }
-    }
-
-    /// Whether this capture produces a syscall leaf in profile output.
-    #[must_use]
-    pub fn is_describable(self) -> bool {
-        matches!(self, Self::Blocked(_) | Self::Completed(_))
     }
 
     pub(super) fn from_read(mut reader: impl Read) -> Result<Self, SnapshotError> {

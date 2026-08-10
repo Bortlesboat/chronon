@@ -18,7 +18,7 @@ use self::linux as platform;
 use self::macos as platform;
 
 /// Coarse thread execution state as reported by the OS scheduler.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum CpuState {
     /// Thread is on a run queue or actively executing on a core.
     Running,
@@ -27,7 +27,6 @@ pub enum CpuState {
     /// State could not be determined, for example an unreadable `/proc` entry.
     /// A core file lands here too, since its per-thread notes carry no scheduler
     /// state and its pid does not resolve under `/proc`.
-    #[default]
     Unknown,
 }
 

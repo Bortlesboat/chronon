@@ -133,7 +133,6 @@ impl std::fmt::Display for PythonVersion {
 pub(crate) struct CaptureOptions {
     native_only: bool,
     explicit_native_tuning: ExplicitNativeTuning,
-    syscalls: bool,
     perf: bool,
     kernel: bool,
     unwinder: chronon::UnwinderConfig,
@@ -154,7 +153,6 @@ impl Default for CaptureOptions {
         Self {
             native_only: false,
             explicit_native_tuning: ExplicitNativeTuning::default(),
-            syscalls: false,
             perf: false,
             kernel: true,
             unwinder,
@@ -295,12 +293,12 @@ impl CaptureOptions {
 
     #[must_use]
     pub(crate) fn syscalls(self) -> bool {
-        self.syscalls
+        self.unwinder.profiling.capture_syscalls
     }
 
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn enable_syscalls(&mut self) {
-        self.syscalls = true;
+        self.unwinder.profiling.capture_syscalls = true;
     }
 
     #[must_use]
@@ -356,7 +354,6 @@ impl CaptureOptions {
         Self {
             native_only: args.python.native_only,
             explicit_native_tuning,
-            syscalls: args.syscalls,
             perf,
             kernel,
             unwinder: chronon::UnwinderConfig {

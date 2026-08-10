@@ -302,7 +302,6 @@ fn run_profiling_loop(
             running: &session.running,
             show_stats: session.config.stats_format.is_some(),
             #[cfg(target_os = "linux")]
-            syscalls: session.config.opts.capture.syscalls(),
             #[cfg(target_os = "linux")]
             defer_weighted_samples: matches!(
                 session.config.opts.capture.mode(),

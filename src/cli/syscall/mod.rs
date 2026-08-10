@@ -85,11 +85,6 @@ impl Inspector {
         Self::new_or_warn(pid, 1)
     }
 
-    pub(crate) fn for_sampling(pid: i32) -> Option<Self> {
-        // Continuous sampling rides out transient denials before warning.
-        Self::new_or_warn(pid, ACCESS_FAILURE_LIMIT)
-    }
-
     fn new_or_warn(pid: i32, access_report_threshold: u8) -> Option<Self> {
         match ProcessInspector::new(pid) {
             Ok(inner) => Some(Self {
@@ -110,23 +105,14 @@ impl Inspector {
         thread_id: NativeThreadId,
         status: chronon::ThreadStatus,
     ) -> Option<String> {
-        self.describe_with_capture_or_warn(thread_id, status, None)
-    }
-
-    pub(crate) fn describe_with_capture_or_warn(
-        &self,
-        thread_id: NativeThreadId,
-        status: chronon::ThreadStatus,
-        captured: Option<chronon_process::syscall::SyscallCapture>,
-    ) -> Option<String> {
-        if captured.is_none() && status.contains(chronon::ThreadStatus::ON_CPU) {
+        if status.contains(chronon::ThreadStatus::ON_CPU) {
             return None;
         }
         if self.state.get().disabled {
             return None;
         }
 
-        match self.inner.inspect_with_capture(thread_id, captured) {
+        match self.inner.inspect(thread_id) {
             Ok(inspection) => {
                 self.state.set(self.state.get().after_success());
                 if let Some(error) = inspection.argument_error {
