@@ -47,19 +47,40 @@ impl DeferredSamples {
         }
 
         if let Some(mut pending) = self.by_thread.remove(&sample.thread_id) {
-            extend(&mut pending, timestamp_us, self.interval_us, false);
-            let recovered_frames = pending
-                .syscall_frame
-                .as_ref()
-                .map(|frame| sample.frames.with_leaf_frame(frame.clone()));
-            let frames = if sample.stop_state == ThreadStopState::Completed(pending.stop_id) {
+            let completed = sample.stop_state == ThreadStopState::Completed(pending.stop_id);
+            extend(&mut pending, timestamp_us, self.interval_us, completed);
+            if completed && pending.syscall_frame.is_none() {
+                pending.syscall_frame = syscall_frame(&sample, inspector);
+            }
+            let recovered_frames = if sample.frames.is_empty() {
+                None
+            } else {
+                pending
+                    .syscall_frame
+                    .as_ref()
+                    .map(|frame| sample.frames.with_leaf_frame(frame.clone()))
+            };
+            let frames = if completed {
                 recovered_frames.as_ref().unwrap_or(sample.frames)
             } else {
                 &pending.fallback_frames
             };
-            collector.collect_run(process_id, sample.thread_id.as_u64(), pending.run, frames)?;
+            if !frames.is_empty() {
+                collector.collect_run(
+                    process_id,
+                    sample.thread_id.as_u64(),
+                    pending.run,
+                    frames,
+                )?;
+            }
+            if completed {
+                return Ok(());
+            }
         }
 
+        if sample.frames.is_empty() {
+            return Ok(());
+        }
         let extended_frames =
             syscall_frame(&sample, inspector).map(|frame| sample.frames.with_leaf_frame(frame));
         collector.collect(
@@ -81,6 +102,9 @@ impl DeferredSamples {
         for (thread_id, mut sample) in self.by_thread.drain() {
             if let Some(timestamp_us) = through_timestamp_us {
                 extend(&mut sample, timestamp_us, self.interval_us, false);
+            }
+            if sample.fallback_frames.is_empty() {
+                continue;
             }
             let result = collector.collect_run(
                 process_id,
@@ -119,27 +143,35 @@ impl DeferredSamples {
                 } else {
                     let previous =
                         entry.insert(deferred_sample(&sample, stop_id, timestamp_us, inspector));
-                    collector.collect_run(
-                        process_id,
-                        sample.thread_id.as_u64(),
-                        previous.run,
-                        &previous.fallback_frames,
-                    )?;
+                    if !previous.fallback_frames.is_empty() {
+                        collector.collect_run(
+                            process_id,
+                            sample.thread_id.as_u64(),
+                            previous.run,
+                            &previous.fallback_frames,
+                        )?;
+                    }
                     (entry.into_mut(), true)
                 }
             }
         };
         if !is_new {
             extend(pending, timestamp_us, self.interval_us, true);
+            if pending.syscall_frame.is_none() {
+                pending.syscall_frame = syscall_frame(&sample, inspector);
+            }
         }
         Ok(())
     }
 }
 
 fn syscall_frame(sample: &ThreadSample<'_>, inspector: Option<&Inspector>) -> Option<FrameInfo> {
-    inspector
-        .and_then(|inspector| inspector.describe_blocked_or_warn(sample.thread_id, sample.status))
-        .map(|description| blocked_syscall_frame(&description))
+    let description = match (sample.syscall_description, sample.syscall) {
+        (Some(description), _) => description.to_owned(),
+        (None, None) => inspector?.describe_blocked_or_warn(sample.thread_id, sample.status)?,
+        (None, Some(_)) => return None,
+    };
+    Some(blocked_syscall_frame(&description))
 }
 
 fn deferred_sample(
@@ -149,18 +181,14 @@ fn deferred_sample(
     inspector: Option<&Inspector>,
 ) -> DeferredSample {
     let syscall_frame = syscall_frame(sample, inspector);
-    let fallback_frames = syscall_frame.as_ref().map_or_else(
-        || {
-            if sample.frames.is_empty() {
-                FrameList::owned(vec![FrameInfo::synthetic(
-                    "<native stack unavailable: thread stop pending>",
-                )])
-            } else {
-                sample.frames.clone()
-            }
-        },
-        |frame| sample.frames.with_leaf_frame(frame.clone()),
-    );
+    let fallback_frames = if sample.frames.is_empty() {
+        FrameList::default()
+    } else {
+        syscall_frame.as_ref().map_or_else(
+            || sample.frames.clone(),
+            |frame| sample.frames.with_leaf_frame(frame.clone()),
+        )
+    };
     DeferredSample {
         stop_id,
         run: SampleRun {
