@@ -36,6 +36,7 @@ categories = ["development-tools::profiling"]
 bytemuck = { version = "1.14", features = ["derive"] }
 goblin = "0.9"
 libc = "0.2"
+linux-raw-sys = { version = "0.12", default-features = false }
 memchr = "2.7"
 memmap2 = "0.9"
 # nix and tracing feature sets differ per crate, so only the version is shared.

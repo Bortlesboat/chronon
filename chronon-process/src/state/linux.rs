@@ -14,7 +14,7 @@ use lru::LruCache;
 
 use crate::{ErrorContext, LinuxProcess, NativeThreadId, ProcessMemory, RemoteAddress};
 
-use super::{CpuState, ProcessExitState, ProcessImageIdentity, ProcessLiveness};
+use super::{ProcessExitState, ProcessImageIdentity, ProcessLiveness};
 
 // Cap on open `/proc/<pid>/task/<tid>/stat` file handles per sampling thread.
 // Eviction drops the `File`, closing its fd, which keeps chronon under the
@@ -200,7 +200,7 @@ pub(super) fn process_image_identity(
 ///
 /// The single-character thread state comes from `proc_pid_stat(5)`:
 /// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>
-pub(super) fn thread_cpu_state(pid: i32, tid: NativeThreadId) -> CpuState {
+pub(super) fn thread_state(pid: i32, tid: NativeThreadId) -> Option<u8> {
     let key = (pid, tid.as_u64());
     THREAD_STAT_FILES.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -209,49 +209,35 @@ pub(super) fn thread_cpu_state(pid: i32, tid: NativeThreadId) -> CpuState {
             File::open(&stat_path)
         }) {
             Ok(file) => file,
-            Err(_) => return CpuState::Unknown,
+            Err(_) => return None,
         };
 
         if file.seek(SeekFrom::Start(0)).is_err() {
             cache.pop(&key);
-            return CpuState::Unknown;
+            return None;
         }
 
         let mut buffer = [0u8; 2048];
-        let Ok(bytes_read) = file.read(&mut buffer[..2047]) else {
+        let Ok(bytes_read) = file.read(&mut buffer) else {
             cache.pop(&key);
-            return CpuState::Unknown;
+            return None;
         };
         if bytes_read == 0 {
             cache.pop(&key);
-            return CpuState::Unknown;
+            return None;
         }
 
-        parse_thread_cpu_state(&buffer[..bytes_read])
+        parse_thread_state(&buffer[..bytes_read])
     })
 }
 
-fn parse_thread_cpu_state(bytes: &[u8]) -> CpuState {
+fn parse_thread_state(bytes: &[u8]) -> Option<u8> {
     // Use rposition to find the *last* `)` because the comm field can
     // contain arbitrary characters including parens (e.g. `foo)bar`).
-    let Some(p) = memchr::memrchr(b')', bytes) else {
-        return CpuState::Unknown;
-    };
+    let p = memchr::memrchr(b')', bytes)?;
 
-    let mut idx = p + 2;
-    if idx < bytes.len() && bytes[idx] == b' ' {
-        idx += 1;
-    }
-
-    let Some(&state) = bytes.get(idx) else {
-        return CpuState::Unknown;
-    };
-
-    match state {
-        b'R' => CpuState::Running,
-        b'S' | b'D' | b'T' | b't' | b'Z' | b'I' | b'X' => CpuState::Idle,
-        _ => CpuState::Unknown,
-    }
+    let mut fields = bytes.get(p + 1..)?.split(|byte| byte.is_ascii_whitespace());
+    fields.find(|field| !field.is_empty())?.first().copied()
 }
 
 fn process_image_marker(
@@ -299,7 +285,7 @@ fn current_process_auxv_entry(pid: i32, target_type: u64) -> Option<u64> {
     find_auxv_entry(&auxv, word_size, target_type)
 }
 
-fn current_process_auxv_word_size(pid: i32) -> Option<usize> {
+pub(super) fn current_process_auxv_word_size(pid: i32) -> Option<usize> {
     let mut ident = [0_u8; 5];
     let mut exe = std::fs::File::open(format!("/proc/{pid}/exe")).ok()?;
     exe.read_exact(&mut ident).ok()?;
@@ -425,22 +411,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_thread_cpu_state_detects_linux_states() {
-        assert_eq!(
-            parse_thread_cpu_state(b"123 (a) R 1 2 3"),
-            CpuState::Running
-        );
-        assert_eq!(parse_thread_cpu_state(b"123 (a) S 1 2 3"), CpuState::Idle);
-        assert_eq!(parse_thread_cpu_state(b"123 (a) X 1 2 3"), CpuState::Idle);
-        assert_eq!(
-            parse_thread_cpu_state(b"123 (a) ? 1 2 3"),
-            CpuState::Unknown
-        );
+    fn parse_thread_state_extracts_linux_state() {
+        let stat =
+            |state| format!("123 (a) {state} 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 4242");
+        for state in ['R', 'S', 'D', 'P', '?'] {
+            assert_eq!(
+                parse_thread_state(stat(state).as_bytes()),
+                Some(state as u8)
+            );
+        }
         // comm can contain parens, so we use rposition for the closing ')'.
         assert_eq!(
-            parse_thread_cpu_state(b"123 (foo)bar) R 1 2 3"),
-            CpuState::Running
+            parse_thread_state(
+                b"123 (foo)bar) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 4242"
+            ),
+            Some(b'R')
         );
+        assert!(parse_thread_state(b"invalid").is_none());
     }
 
     #[test]

@@ -51,6 +51,9 @@ pub trait ThreadCapture: Send {
 pub struct CapturedState {
     /// Captured CPU registers (IP, SP, BP/FP, etc.)
     pub regs: CapturedRegs,
+    /// Syscall registers captured at the same stop as the stack.
+    #[cfg(target_os = "linux")]
+    pub syscall: crate::syscall::SyscallCapture,
     /// How to read stack memory during unwinding
     pub stack: StackAccess,
 }

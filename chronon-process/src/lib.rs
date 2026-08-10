@@ -102,6 +102,7 @@
 //!         };
 //!         Ok(CapturedState {
 //!             regs: CapturedRegs::X86_64(regs),
+//!             syscall: chronon_process::syscall::SyscallCapture::Unavailable,
 //!             stack: StackAccess::Reader(Box::new(move |address| {
 //!                 let offset = usize::try_from(address.checked_sub(stack_base)?).ok()?;
 //!                 let bytes: [u8; 8] = stack.get(offset..offset.checked_add(8)?)?.try_into().ok()?;

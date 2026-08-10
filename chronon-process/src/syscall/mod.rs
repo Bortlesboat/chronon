@@ -19,8 +19,9 @@ pub use error::{InspectorInitError, ReadErrorClass, ReadOperation, SyscallReadEr
 pub use resolver::ArgumentResolutionError;
 use resolver::MemoryReader;
 use resolver::ThreadResolver;
-use snapshot::Snapshot;
-pub use snapshot::SnapshotError;
+pub use snapshot::{
+    PreStopObservation, SnapshotError, SyscallCapture, SyscallObserver, SyscallSnapshot,
+};
 
 pub struct Inspection {
     pub description: Option<String>,
@@ -52,6 +53,27 @@ impl Inspector {
     ///
     /// Returns a typed read error when the task or snapshot cannot be read.
     pub fn inspect(&self, thread_id: NativeThreadId) -> Result<Inspection, SyscallReadError> {
+        self.inspect_with_capture(thread_id, None)
+    }
+
+    /// Read a thread's procfs snapshot, preferring registers captured with its stack.
+    pub fn inspect_with_capture(
+        &self,
+        thread_id: NativeThreadId,
+        captured: Option<SyscallCapture>,
+    ) -> Result<Inspection, SyscallReadError> {
+        if let Some(
+            SyscallCapture::Running
+            | SyscallCapture::Unavailable
+            | SyscallCapture::OutsideSyscall
+            | SyscallCapture::Restarted(_),
+        ) = captured
+        {
+            return Ok(Inspection {
+                description: None,
+                argument_error: None,
+            });
+        }
         let pid = self.process.pid();
         let tid = i32::try_from(thread_id.as_u64()).map_err(|source| {
             SyscallReadError::InvalidThreadId {
@@ -61,6 +83,9 @@ impl Inspector {
             }
         })?;
         let mut task = self.open_task(pid, thread_id, tid)?;
+        if let Some(capture) = captured {
+            return Ok(self.describe_snapshot(&task, capture));
+        }
         let syscall = match open_syscall(&task) {
             Ok(syscall) => syscall,
             // procfs owns this 0400 file by root while the target is non-dumpable
@@ -82,7 +107,7 @@ impl Inspector {
                 });
             }
         };
-        let snapshot = Snapshot::from_read(File::from(syscall)).map_err(|source| {
+        let snapshot = SyscallCapture::from_read(File::from(syscall)).map_err(|source| {
             SyscallReadError::ParseSnapshot {
                 pid,
                 thread_id,
@@ -90,23 +115,28 @@ impl Inspector {
             }
         })?;
 
+        Ok(self.describe_snapshot(&task, snapshot))
+    }
+
+    fn describe_snapshot(&self, task: &File, snapshot: SyscallCapture) -> Inspection {
         let argument_error = RefCell::new(None);
         let description = match snapshot {
-            Snapshot::Running => None,
-            Snapshot::OutsideSyscall => Some("blocked outside a syscall".to_string()),
-            Snapshot::Blocked {
-                syscall_number,
-                argument_registers,
-            } => Some(format_syscall(
-                syscall_number,
-                argument_registers,
-                &ThreadResolver::new(self, &task, &argument_error),
-            )),
+            SyscallCapture::Running
+            | SyscallCapture::Unavailable
+            | SyscallCapture::OutsideSyscall
+            | SyscallCapture::Restarted(_) => None,
+            SyscallCapture::Blocked(syscall) | SyscallCapture::Completed(syscall) => {
+                Some(format_syscall(
+                    syscall.number,
+                    syscall.argument_registers,
+                    &ThreadResolver::new(self, task, &argument_error),
+                ))
+            }
         };
-        Ok(Inspection {
+        Inspection {
             description,
             argument_error: argument_error.into_inner(),
-        })
+        }
     }
 
     fn open_task(

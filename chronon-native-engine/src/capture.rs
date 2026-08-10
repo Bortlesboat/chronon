@@ -8,6 +8,9 @@ use std::num::NonZeroUsize;
 pub(crate) struct CapturedThreadState {
     /// Captured CPU registers (IP, SP, BP/FP, etc.)
     pub(crate) regs: CapturedRegs,
+    /// Syscall registers captured with the CPU registers.
+    #[cfg(target_os = "linux")]
+    syscall: chronon_process::syscall::SyscallCapture,
     /// Stack memory bytes starting from SP
     pub(crate) stack_data: Vec<u8>,
     /// Number of valid bytes in `stack_data`.
@@ -47,6 +50,7 @@ mod linux_live {
     /// Live Linux process capture via ptrace.
     pub struct LinuxLiveCapture {
         stack_size: usize,
+        capture_syscalls: bool,
         stack_buffer: RefCell<Vec<u8>>,
         #[cfg(target_arch = "aarch64")]
         code_pointer_mask: OnceCell<u64>,
@@ -63,11 +67,19 @@ mod linux_live {
         pub fn with_process(process: LinuxProcess, stack_size: NonZeroUsize) -> Self {
             Self {
                 stack_size: stack_size.get(),
+                capture_syscalls: false,
                 stack_buffer: RefCell::new(Vec::new()),
                 #[cfg(target_arch = "aarch64")]
                 code_pointer_mask: OnceCell::new(),
                 process,
             }
+        }
+
+        /// Enable syscall metadata capture alongside the stopped thread state.
+        #[must_use]
+        pub fn with_syscall_capture(mut self, enabled: bool) -> Self {
+            self.capture_syscalls = enabled;
+            self
         }
 
         fn take_stack_buffer(&self) -> Vec<u8> {
@@ -96,6 +108,12 @@ mod linux_live {
                     code: error as i32,
                 }
             })?;
+            let syscall = if self.capture_syscalls {
+                chronon_process::syscall::SyscallSnapshot::from_ptrace_regs(raw_tid, &raw_regs)
+                    .unwrap_or_default()
+            } else {
+                chronon_process::syscall::SyscallCapture::Unavailable
+            };
             let regs = CapturedRegs::from_ptrace_regs(&raw_regs);
             #[cfg(target_arch = "aarch64")]
             let regs = match regs {
@@ -112,6 +130,7 @@ mod linux_live {
 
             Ok(CapturedThreadState {
                 regs,
+                syscall,
                 stack_data,
                 stack_len,
                 stack_base: sp,
@@ -186,6 +205,7 @@ mod linux_live {
 
             Ok(CapturedState {
                 regs: captured.regs,
+                syscall: captured.syscall,
                 stack: StackAccess::BoundedBuffer {
                     data: captured.stack_data,
                     base: captured.stack_base,
@@ -470,6 +490,7 @@ mod core_file {
 
             Ok(CapturedState {
                 regs,
+                syscall: chronon_process::syscall::SyscallCapture::Unavailable,
                 stack: StackAccess::Reader(reader),
             })
         }

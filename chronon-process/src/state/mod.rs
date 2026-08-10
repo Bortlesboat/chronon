@@ -18,7 +18,7 @@ use self::linux as platform;
 use self::macos as platform;
 
 /// Coarse thread execution state as reported by the OS scheduler.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum CpuState {
     /// Thread is on a run queue or actively executing on a core.
     Running,
@@ -27,6 +27,7 @@ pub enum CpuState {
     /// State could not be determined, for example an unreadable `/proc` entry.
     /// A core file lands here too, since its per-thread notes carry no scheduler
     /// state and its pid does not resolve under `/proc`.
+    #[default]
     Unknown,
 }
 
@@ -193,7 +194,26 @@ pub fn process_image_changed(
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn thread_cpu_state(pid: Pid, tid: NativeThreadId) -> CpuState {
-    platform::thread_cpu_state(pid.as_raw(), tid)
+    cpu_state_from_linux_state(linux_thread_state(pid, tid))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_thread_state(pid: Pid, tid: NativeThreadId) -> Option<u8> {
+    platform::thread_state(pid.as_raw(), tid)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn cpu_state_from_linux_state(state: Option<u8>) -> CpuState {
+    match state {
+        Some(b'R') => CpuState::Running,
+        Some(b'S' | b'D' | b'P' | b'T' | b't' | b'Z' | b'I' | b'X') => CpuState::Idle,
+        _ => CpuState::Unknown,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_word_size(pid: Pid) -> Option<usize> {
+    platform::current_process_auxv_word_size(pid.as_raw())
 }
 
 /// Query the OS scheduler state of a single thread using its libproc handle.
