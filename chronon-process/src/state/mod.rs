@@ -292,4 +292,15 @@ mod tests {
             &id("/usr/bin/python3", Some(1))
         ));
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn maps_linux_thread_states_to_cpu_states() {
+        assert_eq!(cpu_state_from_linux_state(Some(b'R')), CpuState::Running);
+        for state in *b"SDPTtZIX" {
+            assert_eq!(cpu_state_from_linux_state(Some(state)), CpuState::Idle);
+        }
+        assert_eq!(cpu_state_from_linux_state(Some(b'?')), CpuState::Unknown);
+        assert_eq!(cpu_state_from_linux_state(None), CpuState::Unknown);
+    }
 }

@@ -1292,6 +1292,16 @@ mod tests {
     #[test]
     fn continue_rejects_wrong_controller_thread_and_generation() {
         let tid = 101;
+        for (reason, expected) in [
+            (StopReason::Interrupted, true),
+            (StopReason::GroupStop, false),
+            (StopReason::Signal(Signal::SIGSTOP), false),
+        ] {
+            assert_eq!(
+                ThreadStopped::new_with_reason(native_tid(tid), 1, 1, reason).is_interrupt_stop(),
+                expected
+            );
+        }
         let mut controller = ProcessController::new(tid);
         controller.threads.insert(
             tid,
@@ -1463,6 +1473,35 @@ mod tests {
         else {
             panic!("late stop was still pending");
         };
+        assert_eq!(stopped.stop_id(), 1);
+        controller
+            .continue_thread(stopped, None)
+            .expect("resume child");
+    }
+
+    #[test]
+    fn queued_stop_returns_without_waiting_for_the_stop() {
+        let _serial = test_serial_guard();
+        if !can_ptrace() {
+            return;
+        }
+
+        let fixture = ChildGuard::spawn_sleep();
+        let pid = fixture.pid();
+        let mut controller = ProcessController::new(pid);
+        controller.seize_all_threads().expect("seize child");
+        controller.set_pending_stop_delay_for_test(pid, Duration::from_micros(500));
+
+        assert!(matches!(
+            controller.queue_thread_stop(native_tid(pid)),
+            Ok(DeferredThreadStop::Pending(1))
+        ));
+        assert_eq!(controller.next_stop_generation, 2);
+
+        controller.test_stop_delay.remove(&pid);
+        let stopped = controller
+            .stop_thread(native_tid(pid))
+            .expect("queued stop should become ready");
         assert_eq!(stopped.stop_id(), 1);
         controller
             .continue_thread(stopped, None)

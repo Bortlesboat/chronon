@@ -1803,6 +1803,37 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn empty_stack_callback_depends_on_stop_state() {
+        for (stop_state, expected) in [
+            (crate::ThreadStopState::None, false),
+            (crate::ThreadStopState::Pending(7), true),
+        ] {
+            let mut sample = owned_sample(None, None);
+            sample.thread_info.stack = FrameList::default();
+            sample.stop_state = stop_state;
+            sample.thread_info.syscall = Some(chronon_process::syscall::SampledSyscall {
+                capture: chronon_process::syscall::SyscallCapture::Blocked(
+                    chronon_process::syscall::SyscallSnapshot {
+                        number: libc::SYS_read,
+                        argument_registers: [0; 6],
+                        #[cfg(target_arch = "aarch64")]
+                        instruction_pointer: 0,
+                    },
+                ),
+                description: None,
+            });
+            let mut called = false;
+            emit_nonempty_thread_sample(&sample, &mut |_| {
+                called = true;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(called, expected);
+        }
+    }
+
+    #[test]
     fn test_sample_error_for_framehop_mapping() {
         assert_eq!(
             sample_error_for_framehop(NativeFramehopErrorKind::CouldNotReadStack),

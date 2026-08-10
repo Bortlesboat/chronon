@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 unsafe extern "C" {
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    fn poll(fds: *mut c_void, count: usize, timeout: c_int) -> c_int;
 }
 
 type HybridCallback = extern "C" fn(*mut c_void);
@@ -65,10 +66,11 @@ pub extern "C" fn rust_leaf(ready_fd: c_int) -> ! {
 pub extern "C" fn rust_native_leaf(ready_fd: c_int) -> ! {
     send_ready_signal(ready_fd, READY_NATIVE_ONLY);
 
-    let mut state: u64 = 0;
     loop {
-        state ^= 0xD00D_FEED_D15C_A11A; // line_marker:rust_native_leaf_loop_start
-        black_box(state); // line_marker:rust_native_leaf_loop_end
+        unsafe {
+            poll(std::ptr::null_mut(), 0, -1); // line_marker:rust_native_leaf_loop_start
+        }
+        black_box(()); // line_marker:rust_native_leaf_loop_end
     }
 }
 

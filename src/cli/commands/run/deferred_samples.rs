@@ -130,8 +130,51 @@ fn extend(sample: &mut DeferredSample, timestamp_us: u64, interval_us: Option<u6
 
 #[cfg(test)]
 mod tests {
-    use super::{extend, DeferredSample};
-    use chronon_formats::collectors::SampleRun;
+    use super::{extend, DeferredSample, DeferredSamples};
+    use chronon_formats::collectors::{Collector, SampleRun};
+    use chronon_unwind::{FrameList, ThreadSample, ThreadStatus, ThreadStopState};
+    use std::io;
+
+    #[derive(Default)]
+    struct CountingCollector(u64);
+
+    impl Collector for CountingCollector {
+        fn collect(
+            &mut self,
+            _process_id: i32,
+            _thread_id: u64,
+            _timestamp_us: u64,
+            _frame_list: &FrameList,
+            _status: ThreadStatus,
+        ) -> io::Result<()> {
+            self.0 += 1;
+            Ok(())
+        }
+
+        fn snapshot(&mut self, _output: &str) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn finish(self: Box<Self>, _output: &str) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn sample_count(&self) -> u64 {
+            self.0
+        }
+    }
+
+    fn sample<'a>(frames: &'a FrameList, stop_state: ThreadStopState) -> ThreadSample<'a> {
+        ThreadSample {
+            interpreter_id: None,
+            thread_id: chronon::NativeThreadId::try_from(1).expect("valid thread id"),
+            status: ThreadStatus::empty(),
+            frames,
+            incomplete_reason: None,
+            stop_state,
+            syscall_description: Some("read(fd=0)"),
+        }
+    }
 
     #[test]
     fn gap_counts_the_current_sampling_tick() {
@@ -150,5 +193,29 @@ mod tests {
 
         assert_eq!(sample.run.count, 101);
         assert_eq!(sample.run.last_timestamp_us, 251_001);
+    }
+
+    #[test]
+    fn completed_sample_without_stack_is_not_emitted() {
+        let frames = FrameList::default();
+        let mut deferred = DeferredSamples::new(1, Some(1_000), true);
+        let mut collector = CountingCollector::default();
+
+        deferred
+            .collect(
+                &mut collector,
+                1_000,
+                sample(&frames, ThreadStopState::Pending(7)),
+            )
+            .expect("defer sample");
+        deferred
+            .collect(
+                &mut collector,
+                2_000,
+                sample(&frames, ThreadStopState::Completed(7)),
+            )
+            .expect("complete sample");
+
+        assert_eq!(collector.0, 0);
     }
 }

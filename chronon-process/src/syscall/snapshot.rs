@@ -498,8 +498,56 @@ fn parse_hex(value: &str, field: &'static str) -> Result<u64, SnapshotError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Snapshot, SnapshotError};
+    use super::{PreStopObservation, SnapshotError, SyscallCapture, SyscallSnapshot};
     use std::error::Error;
+
+    #[cfg(target_arch = "aarch64")]
+    use super::aarch64_restarted_syscall;
+
+    #[cfg(target_arch = "x86_64")]
+    fn blocked(number: i64, argument_registers: [u64; 6]) -> SyscallCapture {
+        blocked_at(number, argument_registers, 0)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn completed(number: i64, argument_registers: [u64; 6]) -> SyscallCapture {
+        SyscallCapture::Completed(SyscallSnapshot {
+            number,
+            argument_registers,
+            #[cfg(target_arch = "aarch64")]
+            instruction_pointer: 0,
+        })
+    }
+
+    fn blocked_at(
+        number: i64,
+        argument_registers: [u64; 6],
+        _instruction_pointer: u64,
+    ) -> SyscallCapture {
+        SyscallCapture::Blocked(SyscallSnapshot {
+            number,
+            argument_registers,
+            #[cfg(target_arch = "aarch64")]
+            instruction_pointer: _instruction_pointer,
+        })
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn restarted_at(argument_registers: [u64; 6], instruction_pointer: u64) -> SyscallCapture {
+        SyscallCapture::Restarted(SyscallSnapshot {
+            number: -1,
+            argument_registers,
+            instruction_pointer,
+        })
+    }
+
+    fn observation(syscall: SyscallCapture, linux_state: Option<u8>) -> PreStopObservation {
+        PreStopObservation {
+            syscall,
+            thread_id: crate::NativeThreadId::try_from(1).unwrap(),
+            linux_state,
+        }
+    }
 
     #[test]
     fn parses_running_snapshot() {
@@ -507,10 +555,10 @@ mod tests {
         let contents = "running\n";
 
         // WHEN
-        let snapshot = Snapshot::from_read(contents.as_bytes());
+        let snapshot = SyscallCapture::from_read(contents.as_bytes());
 
         // THEN
-        assert_eq!(snapshot.unwrap(), Snapshot::Running);
+        assert_eq!(snapshot.unwrap(), SyscallCapture::Running);
     }
 
     #[test]
@@ -519,15 +567,22 @@ mod tests {
         let contents = "0 0x3 0x7f00 0x20 0x0 0x10 0x1000 0x7fff 0x7f01\n";
 
         // WHEN
-        let snapshot = Snapshot::from_read(contents.as_bytes());
+        let snapshot = SyscallCapture::from_read(contents.as_bytes());
 
         // THEN
         assert_eq!(
             snapshot.unwrap(),
-            Snapshot::Blocked {
-                syscall_number: 0,
-                argument_registers: [3, 0x7f00, 0x20, 0, 0x10, 0x1000],
-            }
+            blocked_at(0, [3, 0x7f00, 0x20, 0, 0x10, 0x1000], 0x7f01)
+        );
+    }
+
+    #[test]
+    fn hides_kernel_restart_syscall_snapshot() {
+        let contents = format!("{} 0 0 0 0 0 0 0 0\n", libc::SYS_restart_syscall);
+
+        assert_eq!(
+            SyscallCapture::from_read(contents.as_bytes()).unwrap(),
+            SyscallCapture::Unavailable
         );
     }
 
@@ -537,10 +592,21 @@ mod tests {
         let contents = "-1 0x7fff 0x7f01\n";
 
         // WHEN
-        let snapshot = Snapshot::from_read(contents.as_bytes());
+        let snapshot = SyscallCapture::from_read(contents.as_bytes());
 
         // THEN
-        assert_eq!(snapshot.unwrap(), Snapshot::OutsideSyscall);
+        assert_eq!(snapshot.unwrap(), SyscallCapture::OutsideSyscall);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn rejects_x32_procfs_snapshot() {
+        let contents = "1073741824 0x3 0x7f00 0x20 0x0 0x10 0x1000 0x7fff 0x7f01\n";
+
+        assert_eq!(
+            SyscallCapture::from_read(contents.as_bytes()).unwrap(),
+            SyscallCapture::Unavailable
+        );
     }
 
     #[test]
@@ -549,7 +615,7 @@ mod tests {
         let contents = "0 0x3 0x7f00\n";
 
         // WHEN
-        let error = Snapshot::from_read(contents.as_bytes()).unwrap_err();
+        let error = SyscallCapture::from_read(contents.as_bytes()).unwrap_err();
 
         // THEN
         assert!(matches!(
@@ -564,7 +630,7 @@ mod tests {
         let contents = "invalid 0x7fff 0x7f01\n";
 
         // WHEN
-        let error = Snapshot::from_read(contents.as_bytes()).unwrap_err();
+        let error = SyscallCapture::from_read(contents.as_bytes()).unwrap_err();
 
         // THEN
         assert!(matches!(
@@ -575,5 +641,212 @@ mod tests {
             }
         ));
         assert!(error.source().is_some());
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn maps_x86_64_syscall_registers() {
+        // SAFETY: every field in this kernel register structure accepts zero.
+        let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+        regs.orig_rax = libc::SYS_read as u64;
+        regs.rdi = 1;
+        regs.rsi = 2;
+        regs.rdx = 3;
+        regs.r10 = 4;
+        regs.r8 = 5;
+        regs.r9 = 6;
+        regs.rax = (-512_i64) as u64;
+        let capture = |regs: &libc::user_regs_struct| {
+            SyscallSnapshot::from_ptrace_regs_for_arch(
+                regs,
+                linux_raw_sys::ptrace::AUDIT_ARCH_X86_64,
+            )
+        };
+
+        assert_eq!(capture(&regs), blocked(libc::SYS_read, [1, 2, 3, 4, 5, 6]));
+
+        regs.rax = 0;
+        assert_eq!(
+            capture(&regs),
+            completed(libc::SYS_read, [1, 2, 3, 4, 5, 6])
+        );
+        regs.rax = (-512_i64) as u64;
+
+        regs.orig_rax = u64::MAX;
+        assert_eq!(capture(&regs), SyscallCapture::OutsideSyscall);
+        regs.orig_rax = 0xfeed_beef_0000_0000 | libc::SYS_read as u64;
+        assert!(matches!(
+            capture(&regs),
+            SyscallCapture::Blocked(snapshot) if snapshot.number == libc::SYS_read
+        ));
+        assert_eq!(
+            SyscallSnapshot::from_ptrace_regs_for_arch(&regs, 0),
+            SyscallCapture::Unavailable
+        );
+        regs.orig_rax = (super::X32_SYSCALL_BIT | libc::SYS_read) as u64;
+        assert_eq!(capture(&regs), SyscallCapture::Unavailable);
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn maps_aarch64_syscall_registers() {
+        let mut registers = [0; 31];
+        registers[..6].copy_from_slice(&[(-512_i64) as u64, 2, 3, 4, 5, 6]);
+
+        assert_eq!(
+            SyscallSnapshot::from_aarch64_registers(libc::SYS_read, &registers, 7),
+            blocked_at(libc::SYS_read, [(-512_i64) as u64, 2, 3, 4, 5, 6], 7)
+        );
+
+        assert_eq!(
+            SyscallSnapshot::from_aarch64_registers(-1, &registers, 7),
+            restarted_at([(-512_i64) as u64, 2, 3, 4, 5, 6], 7)
+        );
+        assert_eq!(
+            SyscallSnapshot::from_aarch64_registers(-2, &registers, 7),
+            SyscallCapture::Unavailable
+        );
+        registers[0] = 0;
+        assert_eq!(
+            SyscallSnapshot::from_aarch64_registers(libc::SYS_read, &registers, 7),
+            SyscallCapture::OutsideSyscall
+        );
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn reconciles_aarch64_profiler_induced_restart() {
+        let before = blocked_at(libc::SYS_read, [1, 2, 3, 4, 5, 6], 0x1004);
+        let stopped = restarted_at([1, 2, 3, 4, 5, 6], 0x1000);
+        assert_eq!(aarch64_restarted_syscall(before, stopped), Some(before));
+        let stopped = blocked_at(libc::SYS_read, [(-512_i64) as u64, 2, 3, 4, 5, 6], 0x1000);
+        assert_eq!(aarch64_restarted_syscall(before, stopped), Some(before));
+
+        for mismatch in [
+            blocked_at(libc::SYS_write, [1, 2, 3, 4, 5, 6], 0x1000),
+            restarted_at([1, 2, 3, 4, 5, 6], 0x1004),
+            restarted_at([1, 2, 3, 4, 5, 6], u64::MAX),
+            restarted_at([9, 2, 3, 4, 5, 6], 0x1000),
+        ] {
+            assert_eq!(aarch64_restarted_syscall(before, mismatch), None);
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn rejects_aarch64_restart_syscall_without_an_original() {
+        let restart = blocked_at(libc::SYS_restart_syscall, [7, 8, 9, 10, 11, 12], 0x1004);
+        let stopped = restarted_at([7, 8, 9, 10, 11, 12], 0x1000);
+
+        assert_eq!(aarch64_restarted_syscall(restart, stopped), None);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn reconciles_only_authoritative_interrupt_stops() {
+        let read = blocked(libc::SYS_read, [1; 6]);
+        let write = blocked(libc::SYS_write, [2; 6]);
+        let completed_write = completed(libc::SYS_write, [2; 6]);
+        let restart = blocked(libc::SYS_restart_syscall, [0; 6]);
+        let cases = [
+            (read, Some(b'S'), write, true, write),
+            (read, Some(b'S'), completed_write, true, completed_write),
+            (read, Some(b'S'), write, false, read),
+            (read, Some(b'S'), completed_write, false, read),
+            (read, Some(b'D'), write, true, read),
+            (read, Some(b'R'), write, true, write),
+            (read, Some(b'R'), completed_write, true, completed_write),
+            (read, Some(b'R'), write, false, SyscallCapture::Running),
+            (read, Some(b'R'), restart, true, read),
+            (read, Some(b'R'), read, true, read),
+            (SyscallCapture::Running, Some(b'S'), write, true, write),
+            (
+                SyscallCapture::Running,
+                Some(b'S'),
+                completed_write,
+                true,
+                completed_write,
+            ),
+            (read, None, write, true, SyscallCapture::Unavailable),
+            (read, None, write, false, SyscallCapture::Unavailable),
+            (
+                read,
+                Some(b'S'),
+                SyscallCapture::OutsideSyscall,
+                true,
+                SyscallCapture::OutsideSyscall,
+            ),
+            (read, Some(b'S'), SyscallCapture::Unavailable, true, read),
+            (read, Some(b'S'), restart, true, read),
+            (
+                SyscallCapture::OutsideSyscall,
+                Some(b'S'),
+                restart,
+                true,
+                SyscallCapture::OutsideSyscall,
+            ),
+            (
+                SyscallCapture::Unavailable,
+                Some(b'S'),
+                restart,
+                true,
+                SyscallCapture::Unavailable,
+            ),
+        ];
+        for (before, linux_state, stopped, owned, expected) in cases {
+            assert_eq!(
+                observation(before, linux_state).reconcile(stopped, owned),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn reconciles_aarch64_only_when_registers_match_the_procfs_restart() {
+        let before = blocked_at(libc::SYS_read, [1, 2, 3, 4, 5, 6], 0x1004);
+        let restarted = restarted_at([1, 2, 3, 4, 5, 6], 0x1000);
+        let mismatch = blocked_at(libc::SYS_write, [1, 2, 3, 4, 5, 6], 0x1000);
+
+        assert_eq!(
+            observation(before, Some(b'S')).reconcile(restarted, true),
+            before
+        );
+        assert_eq!(
+            observation(before, Some(b'R')).reconcile(restarted, true),
+            before
+        );
+        assert_eq!(
+            observation(before, Some(b'S')).reconcile(mismatch, true),
+            SyscallCapture::Unavailable
+        );
+        assert_eq!(
+            observation(before, Some(b'R')).reconcile(mismatch, true),
+            SyscallCapture::Running
+        );
+        assert_eq!(
+            observation(before, Some(b'S')).reconcile(restarted, false),
+            before
+        );
+        assert_eq!(
+            observation(before, Some(b'S')).reconcile(SyscallCapture::Unavailable, true),
+            before
+        );
+    }
+
+    #[test]
+    fn recognizes_uninterruptible_or_parked_snapshots() {
+        for (state, expected) in [
+            (Some(b'D'), true),
+            (Some(b'P'), true),
+            (Some(b'R'), false),
+            (Some(b'S'), false),
+            (None, false),
+        ] {
+            assert_eq!(
+                observation(SyscallCapture::Unavailable, state).is_kernel_blocked(),
+                expected
+            );
+        }
     }
 }

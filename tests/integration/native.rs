@@ -266,14 +266,14 @@ fn find_rust_module_thread(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn find_native_thread_with_frame(
-    traces: &[InterpreterResult],
+fn find_native_thread_with_frame<'a>(
+    traces: &'a [InterpreterResult],
     function: &str,
-) -> Option<FrameList> {
+) -> Option<&'a ThreadInfo> {
     traces
         .iter()
         .flat_map(|interp| &interp.threads)
-        .find_map(|thread| {
+        .find(|thread| {
             let has_anchor = thread
                 .stack
                 .iter_all()
@@ -282,11 +282,7 @@ fn find_native_thread_with_frame(
                 .stack
                 .iter_all()
                 .any(|frame| matches!(frame, FrameRef::Python(_)));
-            if has_anchor && !has_python {
-                Some(thread.stack.clone())
-            } else {
-                None
-            }
+            has_anchor && !has_python
         })
 }
 
@@ -965,7 +961,10 @@ fn test_native_unwinding_python_rust_mixed_threads() {
     let mut stream = accept_with_timeout(&listener).expect("accept");
     wait_for_signals(&mut stream, &[b"hybrid_ready", b"native_ready"]).expect("ready signals");
 
-    let config = hybrid_all_threads_config();
+    let mut config = hybrid_all_threads_config();
+    if cfg!(target_os = "linux") {
+        config.profiling.capture_syscalls = true;
+    }
     let unwinder = retry_with_backoff(MAX_TRIES, || {
         chronon::HybridUnwinder::attach_with_config(fixture.pid(), config)
             .map_err(|e| format!("Failed to create HybridUnwinder: {e}"))
@@ -983,9 +982,38 @@ fn test_native_unwinding_python_rust_mixed_threads() {
             let hybrid_frames = find_rust_hybrid_frames(&traces, EXPECTED_RUST_MIXED_THREAD_STACK)?;
             let main_thread_frames =
                 find_rust_module_thread(&traces, fixture.script_path(), module_line)?;
-            let native_only_thread_frames =
-                find_native_thread_with_frame(&traces, "rust_native_leaf")?;
-            Some((hybrid_frames, main_thread_frames, native_only_thread_frames))
+            let native_only_thread = find_native_thread_with_frame(&traces, "rust_native_leaf")?;
+            #[cfg(target_os = "linux")]
+            {
+                let active_syscall = traces
+                    .iter()
+                    .flat_map(|trace| &trace.threads)
+                    .find(|thread| {
+                        thread
+                            .stack
+                            .iter_all()
+                            .any(|frame| frame.func_name() == "rust_leaf")
+                    })
+                    .and_then(|thread| thread.syscall.as_ref())
+                    .map(|syscall| syscall.capture);
+                if active_syscall != Some(chronon_process::syscall::SyscallCapture::Running) {
+                    return None;
+                }
+                if !matches!(
+                    native_only_thread
+                        .syscall
+                        .as_ref()
+                        .map(|syscall| syscall.capture),
+                    Some(chronon_process::syscall::SyscallCapture::Blocked(_))
+                ) {
+                    return None;
+                }
+            }
+            Some((
+                hybrid_frames,
+                main_thread_frames,
+                native_only_thread.stack.clone(),
+            ))
         })
         .expect("Failed to get expected mixed Python/Rust thread shapes");
 
@@ -1197,12 +1225,12 @@ fn test_core_file_native_unwinding_python_rust_mixed_threads() {
         .expect("mixed-thread fixture should have module line");
     let main_thread_frames = find_rust_module_thread(&traces, fixture.script_path(), module_line)
         .expect("Expected main Python thread in mixed-thread core sample");
-    let native_only_thread_frames = find_native_thread_with_frame(&traces, "rust_native_leaf")
+    let native_only_thread = find_native_thread_with_frame(&traces, "rust_native_leaf")
         .expect("Expected native-only Rust worker thread in mixed-thread core sample");
 
     assert_rust_mixed_thread_hybrid_frames(&fixture, &hybrid_frames);
     assert_rust_mixed_main_thread(&fixture, &main_thread_frames);
-    assert_rust_mixed_native_only_thread(&fixture, &native_only_thread_frames);
+    assert_rust_mixed_native_only_thread(&fixture, &native_only_thread.stack);
 }
 
 /// Discover which on-disk file backs the Python runtime by spawning `python`

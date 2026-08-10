@@ -29,6 +29,7 @@ mod tests {
             profiling: ProfilingConfig {
                 mode: ProfilingMode::Wall,
                 blocking: false,
+                capture_syscalls: false,
                 skip_non_matching_threads: false,
             },
             native: NativeUnwindConfig {
