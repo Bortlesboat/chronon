@@ -534,6 +534,14 @@ mod tests {
     }
 
     #[test]
+    fn strategy_errors_preserve_their_source() {
+        let error = PreparedReplayError::strategy(io::Error::other("strategy failed"));
+
+        assert!(matches!(error, PreparedReplayError::Strategy(_)));
+        assert!(std::error::Error::source(&error).is_some());
+    }
+
+    #[test]
     fn handles_and_samples_are_bound_to_their_replay() {
         let mut first = PreparedReplay::from(StackCollapseCollector::new());
         let mut second = PreparedReplay::from(StackCollapseCollector::new());
@@ -547,13 +555,30 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut second_batch = PreparedSampleBatch::with_capacity(1);
+        let error = second_batch.push(first_stack, second_sample).unwrap_err();
         assert!(matches!(
-            second_batch.push(first_stack, second_sample),
-            Err(PreparedSampleBatchPushError::ForeignStack { .. })
+            &error,
+            PreparedSampleBatchPushError::ForeignStack { .. }
         ));
+        assert!(!error.is_mixed_group());
+        let (returned_stack, _) = error.into_parts();
+        assert_eq!(returned_stack, first_stack);
 
         let mut first_batch = PreparedSampleBatch::with_capacity(1);
         first_batch.push(first_stack, first_sample).unwrap();
+        let second_stack = second.prepare_stack(&frame_list()).unwrap().unwrap();
+        let second_sample = second
+            .prepare_sample(1, 2, 4, ThreadStatus::ON_CPU)
+            .unwrap()
+            .unwrap();
+        let error = first_batch.push(second_stack, second_sample).unwrap_err();
+        assert!(matches!(
+            &error,
+            PreparedSampleBatchPushError::ForeignSample { .. }
+        ));
+        assert!(!error.is_mixed_group());
+        let (returned_stack, _) = error.into_parts();
+        assert_eq!(returned_stack, second_stack);
         assert!(matches!(
             second.collect_batch(&mut first_batch),
             Err(PreparedReplayError::ForeignStackHandle)
@@ -580,6 +605,7 @@ mod tests {
             &error,
             PreparedSampleBatchPushError::MixedSampleGroups { .. }
         ));
+        assert!(error.is_mixed_group());
 
         let mut other_batch = PreparedSampleBatch::with_capacity(1);
         let (stack, sample) = error.into_parts();
@@ -597,8 +623,10 @@ mod tests {
             .unwrap()
             .unwrap();
         batch.push(stack, first).unwrap();
+        assert_eq!(batch.len(), 1);
         replay.collect_batch(&mut batch).unwrap();
         assert!(batch.is_empty());
+        replay.collect_batch(&mut batch).unwrap();
 
         let second = replay
             .prepare_sample(1, 4, 5, ThreadStatus::ON_CPU)
@@ -618,6 +646,10 @@ mod tests {
         let mut replay = PreparedReplay::from(StackCollapseCollector::new());
 
         replay.prepare_stack(&frame_list()).unwrap();
+        assert!(replay
+            .prepare_stack(&FrameList::owned(Vec::new()))
+            .unwrap()
+            .is_none());
         replay.finish(output.to_str().unwrap()).unwrap();
 
         assert!(!output.exists());
