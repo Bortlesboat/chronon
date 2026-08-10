@@ -640,12 +640,9 @@ pub(super) fn sample_loop(
                 })?;
                 if let Some(cmd) = command {
                     #[cfg(target_os = "linux")]
-                    deferred
-                        .flush(collector, Some(current_profile_timestamp(ctx.timing)?))
-                        .map_err(|error| {
-                            CliDiagnostic::error("Chronon could not flush delayed thread samples.")
-                                .cause(error.to_string())
-                        })?;
+                    if cmd == ControlCommand::Disable && collection_enabled {
+                        deferred.clear();
+                    }
                     if handle_control_command(
                         ctl,
                         cmd,
@@ -762,16 +759,7 @@ pub(super) fn sample_loop(
         Ok(())
     })();
 
-    #[cfg(target_os = "linux")]
-    let flush_result = deferred
-        .flush(collector, current_profile_timestamp(ctx.timing).ok())
-        .map_err(|error| {
-            CliDiagnostic::error("Chronon could not flush delayed thread samples.")
-                .cause(error.to_string())
-        });
     loop_result?;
-    #[cfg(target_os = "linux")]
-    flush_result?;
     Ok(SampleLoopResult {
         error_count,
         total_attempts,

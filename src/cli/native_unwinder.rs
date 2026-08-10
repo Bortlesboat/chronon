@@ -433,9 +433,9 @@ impl NativeOnlyUnwinder {
                 Err(_) => continue,
             };
             let stop_id = stopped.stop_id();
+            let interrupt_stop = stopped.is_interrupt_stop();
             let stopped = self.controller.guard_stopped_thread(stopped);
             let stopped_at = self.collect_stats.then(Instant::now);
-            let interrupt_stop = stopped.is_interrupt_stop();
 
             // Capture while stopped
             let captured = time_phase!(

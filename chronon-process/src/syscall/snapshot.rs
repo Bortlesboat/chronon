@@ -401,9 +401,8 @@ pub enum SnapshotError {
 }
 
 impl SyscallCapture {
-    /// Return the captured syscall registers, if this state identifies a syscall.
     #[must_use]
-    pub fn snapshot(self) -> Option<SyscallSnapshot> {
+    pub(super) fn snapshot(self) -> Option<SyscallSnapshot> {
         match self {
             Self::Blocked(snapshot) | Self::Completed(snapshot) | Self::Restarted(snapshot) => {
                 Some(snapshot)

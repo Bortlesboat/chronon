@@ -99,12 +99,6 @@ impl crate::ProcessController {
 }
 
 impl StoppedThread<'_> {
-    /// Whether this guard owns a completed `PTRACE_INTERRUPT` stop.
-    #[must_use]
-    pub fn is_interrupt_stop(&self) -> bool {
-        self.token.is_some_and(ThreadStopped::is_interrupt_stop)
-    }
-
     /// Resume the thread.
     ///
     /// # Errors

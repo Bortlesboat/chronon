@@ -191,8 +191,7 @@ impl Inspector {
         self.inspect_with_capture(thread_id, None)
     }
 
-    /// Read a thread's procfs snapshot, preferring registers captured with its stack.
-    pub fn inspect_with_capture(
+    fn inspect_with_capture(
         &self,
         thread_id: NativeThreadId,
         captured: Option<SyscallCapture>,
