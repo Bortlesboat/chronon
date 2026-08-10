@@ -363,6 +363,7 @@ impl CaptureOptions {
                 profiling: chronon::ProfilingConfig {
                     mode: profiling_mode,
                     blocking: args.base.blocking,
+                    capture_syscalls: args.syscalls,
                     skip_non_matching_threads: skip_non_matching_threads(profiling_mode),
                 },
                 native,

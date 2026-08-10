@@ -68,6 +68,8 @@ pub struct ProfilingConfig {
     /// - macOS: Uses `task_suspend()` for atomic all-thread suspension
     /// - Linux: Uses batched ptrace SEIZE+INTERRUPT for all threads
     pub blocking: bool,
+    /// Capture syscall registers while a Linux thread is stopped.
+    pub capture_syscalls: bool,
     /// Skip threads that don't match the profiling mode criteria.
     pub skip_non_matching_threads: bool,
 }

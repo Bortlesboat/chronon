@@ -237,6 +237,22 @@ macro_rules! impl_native_only_init_unwinder {
             where
                 F: FnMut(ThreadSample<'_>) -> Result<()>,
             {
+                #[cfg(target_os = "linux")]
+                return self.sample_all_threads(
+                    |thread_id, frames, status, stop_state, syscall, syscall_description| {
+                        callback(ThreadSample {
+                            interpreter_id: None,
+                            thread_id,
+                            status,
+                            frames,
+                            incomplete_reason: None,
+                            stop_state,
+                            syscall,
+                            syscall_description,
+                        })
+                    },
+                );
+                #[cfg(target_os = "macos")]
                 self.sample_all_threads(|thread_id, frames, status, stop_state| {
                     callback(ThreadSample {
                         interpreter_id: None,

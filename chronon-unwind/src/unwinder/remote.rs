@@ -96,6 +96,12 @@ pub(crate) struct UnwinderCore<P: ProcessMemory, C: ThreadCapture> {
     /// Best-effort authoritative process-exit watcher for live targets.
     pub(crate) process_exit_watcher: Option<chronon_process::state::ProcessExitWatcher>,
 
+    #[cfg(target_os = "linux")]
+    pub(crate) syscall_observer: Option<chronon_process::syscall::SyscallObserver>,
+
+    #[cfg(target_os = "linux")]
+    pub(crate) syscall_inspector: Option<chronon_process::syscall::Inspector>,
+
     /// `r_debug` reader for library change detection (Linux only)
     #[cfg(all(
         target_os = "linux",
@@ -143,6 +149,18 @@ impl<P: ProcessMemory, C: ThreadCapture> UnwinderCore<P, C> {
     ) -> Result<Self> {
         let mut caches = PythonCaches::new(runtime);
         caches.configure_frame_cache(config.python.frame_cache);
+        #[cfg(target_os = "linux")]
+        let syscall_observer = config
+            .profiling
+            .capture_syscalls
+            .then_some(handle.pid())
+            .and_then(chronon_process::syscall::SyscallObserver::new);
+        #[cfg(target_os = "linux")]
+        let syscall_inspector = config
+            .profiling
+            .capture_syscalls
+            .then_some(handle.pid())
+            .and_then(|pid| chronon_process::syscall::Inspector::new(pid.into()).ok());
         Ok(Self {
             handle,
             runtime_start_address,
@@ -175,6 +193,10 @@ impl<P: ProcessMemory, C: ThreadCapture> UnwinderCore<P, C> {
             mac_threads_scratch: Vec::new(),
             process_controller: None,
             process_exit_watcher: None,
+            #[cfg(target_os = "linux")]
+            syscall_observer,
+            #[cfg(target_os = "linux")]
+            syscall_inspector,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -628,7 +650,8 @@ impl HybridUnwinder {
         let capture = crate::native::LinuxLiveCapture::with_process(
             process.clone(),
             config.native.stack_size.get(),
-        );
+        )
+        .with_syscall_capture(config.profiling.capture_syscalls);
 
         #[cfg(target_os = "macos")]
         let capture = crate::native::MacOSLiveCapture::new(

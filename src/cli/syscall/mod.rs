@@ -110,14 +110,23 @@ impl Inspector {
         thread_id: NativeThreadId,
         status: chronon::ThreadStatus,
     ) -> Option<String> {
-        if status.contains(chronon::ThreadStatus::ON_CPU) {
+        self.describe_with_capture_or_warn(thread_id, status, None)
+    }
+
+    pub(crate) fn describe_with_capture_or_warn(
+        &self,
+        thread_id: NativeThreadId,
+        status: chronon::ThreadStatus,
+        captured: Option<chronon_process::syscall::SyscallCapture>,
+    ) -> Option<String> {
+        if captured.is_none() && status.contains(chronon::ThreadStatus::ON_CPU) {
             return None;
         }
         if self.state.get().disabled {
             return None;
         }
 
-        match self.inner.inspect(thread_id) {
+        match self.inner.inspect_with_capture(thread_id, captured) {
             Ok(inspection) => {
                 self.state.set(self.state.get().after_success());
                 if let Some(error) = inspection.argument_error {
