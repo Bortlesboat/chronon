@@ -3,7 +3,9 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon::HybridFrame;
 use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
-use chronon_formats::collectors::{BinaryCollector, Collector};
+use chronon_formats::collectors::{
+    BinaryCollector, Collector, PreparedReplay, PreparedSampleBatch, SampleRun,
+};
 use chronon_unwind::ThreadStatus;
 use chronon_unwind::{FrameInfo, FrameList, LocationInfo};
 
@@ -68,6 +70,53 @@ mod binary_collector {
             true,
         )
         .expect("Failed to create collector")
+    }
+
+    #[test]
+    fn prepared_replay_writes_binary_samples() {
+        let (_temp, output_path) = temp_output_path();
+        let collector = new_binary_collector(&output_path);
+        let mut replay = PreparedReplay::from(collector);
+        let stack = replay
+            .prepare_stack(&make_frame_list(&[make_frame("prepared", "test.py", 42)]))
+            .unwrap()
+            .unwrap();
+        let mut batch = PreparedSampleBatch::with_capacity(2);
+        for timestamp_us in [1_000_000, 1_001_000] {
+            let sample = replay
+                .prepare_sample(1, 2, timestamp_us, ThreadStatus::ON_CPU)
+                .unwrap()
+                .unwrap();
+            batch.push(stack, sample).unwrap();
+        }
+
+        replay.collect_batch(&mut batch).unwrap();
+        replay.finish(&output_path).unwrap();
+
+        assert_eq!(ProfileReader::open(&output_path).unwrap().sample_count(), 2);
+    }
+
+    #[test]
+    fn binary_collector_writes_sample_runs() {
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_binary_collector(&output_path);
+        collector
+            .collect_run(
+                1,
+                2,
+                SampleRun {
+                    first_timestamp_us: 1_000_000,
+                    last_timestamp_us: 1_002_000,
+                    count: 3,
+                    status: ThreadStatus::ON_CPU,
+                },
+                &make_frame_list(&[make_frame("weighted", "test.py", 42)]),
+            )
+            .unwrap();
+
+        Box::new(collector).finish(&output_path).unwrap();
+
+        assert_eq!(ProfileReader::open(&output_path).unwrap().sample_count(), 3);
     }
 
     #[test]
