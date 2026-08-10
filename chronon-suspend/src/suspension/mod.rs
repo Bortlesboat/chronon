@@ -60,6 +60,7 @@ pub struct ThreadStopped {
     tid: ThreadId,
     generation: u64,
     controller_id: u64,
+    interrupt_stop: bool,
 }
 
 /// A stopped thread that is resumed automatically when the guard is dropped.
@@ -98,6 +99,12 @@ impl crate::ProcessController {
 }
 
 impl StoppedThread<'_> {
+    /// Whether this guard owns a completed `PTRACE_INTERRUPT` stop.
+    #[must_use]
+    pub fn is_interrupt_stop(&self) -> bool {
+        self.token.is_some_and(ThreadStopped::is_interrupt_stop)
+    }
+
     /// Resume the thread.
     ///
     /// # Errors
@@ -136,11 +143,28 @@ impl Drop for StoppedThread<'_> {
 }
 
 impl ThreadStopped {
+    #[cfg(any(test, target_os = "macos"))]
     fn new(tid: ThreadId, generation: u64, controller_id: u64) -> Self {
         Self {
             tid,
             generation,
             controller_id,
+            interrupt_stop: true,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_with_reason(
+        tid: ThreadId,
+        generation: u64,
+        controller_id: u64,
+        reason: StopReason,
+    ) -> Self {
+        Self {
+            tid,
+            generation,
+            controller_id,
+            interrupt_stop: matches!(reason, StopReason::Interrupted),
         }
     }
 
@@ -159,6 +183,12 @@ impl ThreadStopped {
     #[must_use]
     pub fn stop_id(self) -> u64 {
         self.generation
+    }
+
+    /// Whether this token proves a completed profiler-owned interrupt stop.
+    #[must_use]
+    pub fn is_interrupt_stop(self) -> bool {
+        self.interrupt_stop
     }
 
     fn generation(self) -> u64 {

@@ -41,6 +41,10 @@ const PTRACE_LISTEN: libc::c_uint = 0x4208;
 /// rather than issuing a second interrupt.
 const STOP_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Initial wait used by sampling before handing an in-flight stop back as
+/// pending. The same stop generation remains queued and later calls poll it.
+const DEFERRED_STOP_WAIT_TIMEOUT: Duration = Duration::from_millis(1);
+
 const THREAD_DISCOVERY_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Upper bound for waiting a running thread to stop before detach.
@@ -303,10 +307,11 @@ impl ProcessController {
     ) -> Result<ThreadStopped> {
         self.threads
             .insert(tid, ThreadState::Stopped { reason, generation });
-        Ok(ThreadStopped::new(
+        Ok(ThreadStopped::new_with_reason(
             NativeThreadId::try_from(tid)?,
             generation,
             self.controller_id,
+            reason,
         ))
     }
 
@@ -506,10 +511,11 @@ impl ProcessController {
         let generation = match self.threads.get(&tid).copied() {
             Some(ThreadState::Stopped { reason, generation }) => {
                 trace!(target: "chronon::ptrace::thread", tid, ?reason, "thread already stopped");
-                return Ok(ThreadStopped::new(
+                return Ok(ThreadStopped::new_with_reason(
                     native_tid,
                     generation,
                     self.controller_id,
+                    reason,
                 ));
             }
             Some(ThreadState::PendingStop { generation }) => generation,
@@ -526,21 +532,35 @@ impl ProcessController {
         &mut self,
         native_tid: NativeThreadId,
     ) -> Result<DeferredThreadStop> {
+        self.stop_thread_deferred_with_timeout(native_tid, DEFERRED_STOP_WAIT_TIMEOUT)
+    }
+
+    /// Queue a sampling stop without waiting for a running thread to report it.
+    pub fn queue_thread_stop(&mut self, native_tid: NativeThreadId) -> Result<DeferredThreadStop> {
+        self.stop_thread_deferred_with_timeout(native_tid, Duration::ZERO)
+    }
+
+    fn stop_thread_deferred_with_timeout(
+        &mut self,
+        native_tid: NativeThreadId,
+        initial_timeout: Duration,
+    ) -> Result<DeferredThreadStop> {
         let tid = i32::try_from(native_tid.as_u64()).map_err(|_| Error::InvalidNativeThreadId {
             tid: i128::from(native_tid.as_u64()),
         })?;
         let (generation, timeout) = match self.threads.get(&tid).copied() {
             Some(ThreadState::Stopped { reason, generation }) => {
                 trace!(target: "chronon::ptrace::thread", tid, ?reason, "thread already stopped");
-                return Ok(DeferredThreadStop::Stopped(ThreadStopped::new(
+                return Ok(DeferredThreadStop::Stopped(ThreadStopped::new_with_reason(
                     native_tid,
                     generation,
                     self.controller_id,
+                    reason,
                 )));
             }
             Some(ThreadState::PendingStop { generation }) => (generation, Duration::ZERO),
             Some(ThreadState::Running { .. }) => {
-                (self.request_stop_if_running(tid)?, STOP_WAIT_TIMEOUT)
+                (self.request_stop_if_running(tid)?, initial_timeout)
             }
             None => return Err(Error::ThreadNotFound { tid: native_tid }),
         };
@@ -600,7 +620,6 @@ impl ProcessController {
         }
         first_error.map_or(Ok(()), Err)
     }
-
     /// Resume a thread previously stopped by this controller.
     ///
     /// Pass `None` to re-deliver the signal that caused a
@@ -1186,10 +1205,6 @@ impl ProcessController {
         if is_group_stop(tid, sig) {
             trace!(target: "chronon::ptrace::event", tid, ?sig, "group-stop detected");
             return StopReason::GroupStop;
-        }
-
-        if sig == Signal::SIGSTOP {
-            return StopReason::Interrupted;
         }
 
         StopReason::Signal(sig)
