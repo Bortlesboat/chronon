@@ -16,6 +16,8 @@ use crate::cli::{OutputFormat, ProfileMode};
 
 mod attach;
 mod config;
+#[cfg(target_os = "linux")]
+mod deferred_samples;
 mod lifecycle;
 #[cfg(target_os = "linux")]
 mod perf;

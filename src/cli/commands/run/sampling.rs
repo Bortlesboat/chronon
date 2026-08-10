@@ -9,18 +9,9 @@ use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "linux")]
-use std::collections::HashMap;
-
 use colored::Colorize;
 
-#[cfg(target_os = "linux")]
-use chronon_formats::collectors::blocked_syscall_frame;
 use chronon_formats::collectors::Collector;
-#[cfg(target_os = "linux")]
-use chronon_formats::collectors::SampleRun;
-#[cfg(target_os = "linux")]
-use chronon_unwind::ThreadStopState;
 
 use crate::cli::commands::replay::{try_merge_bundle_dir, MergeReplayOptions};
 use crate::cli::duration::NANOS_PER_SECOND;
@@ -32,6 +23,8 @@ use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 use crate::cli::OutputFormat;
 use crate::control::{self, ControlChannel, ControlCommand};
 
+#[cfg(target_os = "linux")]
+use super::deferred_samples::DeferredSamples;
 use super::lifecycle::ProcessWatch;
 
 /// Timing parameters for the sampling loop.
@@ -493,122 +486,12 @@ fn fan_out_snapshot(child_control_dir: Option<&std::path::Path>, reply_path: Str
     }
 }
 
-#[cfg(target_os = "linux")]
-struct DeferredSample {
-    stop_id: u64,
-    run: SampleRun,
-    fallback_frames: chronon_unwind::FrameList,
-    syscall_frame: Option<chronon_unwind::FrameInfo>,
-}
-
-#[cfg(target_os = "linux")]
-fn syscall_frame(
-    sample: &chronon_unwind::ThreadSample<'_>,
-    inspector: Option<&crate::cli::syscall::Inspector>,
-) -> Option<chronon_unwind::FrameInfo> {
-    inspector
-        .and_then(|inspector| inspector.describe_blocked_or_warn(sample.thread_id, sample.status))
-        .map(|description| blocked_syscall_frame(&description))
-}
-
-#[cfg(target_os = "linux")]
-fn deferred_sample(
-    sample: &chronon_unwind::ThreadSample<'_>,
-    stop_id: u64,
-    timestamp_us: u64,
-    syscall_inspector: Option<&crate::cli::syscall::Inspector>,
-) -> DeferredSample {
-    let syscall_frame = syscall_frame(sample, syscall_inspector);
-    let fallback_frames = syscall_frame.as_ref().map_or_else(
-        || {
-            if sample.frames.is_empty() {
-                chronon_unwind::FrameList::owned(vec![chronon_unwind::FrameInfo::synthetic(
-                    "<native stack unavailable: thread stop pending>",
-                )])
-            } else {
-                sample.frames.clone()
-            }
-        },
-        |frame| sample.frames.with_leaf_frame(frame.clone()),
-    );
-    DeferredSample {
-        stop_id,
-        run: SampleRun {
-            first_timestamp_us: timestamp_us,
-            last_timestamp_us: timestamp_us,
-            count: 1,
-            status: sample.status,
-        },
-        fallback_frames,
-        syscall_frame,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn extend_deferred(
-    sample: &mut DeferredSample,
-    timestamp_us: u64,
-    interval_us: Option<u64>,
-    include_current: bool,
-) {
-    let Some(interval_us) = interval_us.filter(|interval| *interval > 0) else {
-        if include_current {
-            sample.run.count = sample.run.count.saturating_add(1);
-            sample.run.last_timestamp_us = timestamp_us;
-        }
-        return;
-    };
-    let intervals = timestamp_us.saturating_sub(sample.run.last_timestamp_us) / interval_us;
-    let missing = intervals.saturating_sub(1);
-    sample.run.count = sample
-        .run
-        .count
-        .saturating_add(missing)
-        .saturating_add(u64::from(include_current));
-    sample.run.last_timestamp_us = if include_current {
-        timestamp_us
-    } else {
-        sample
-            .run
-            .last_timestamp_us
-            .saturating_add(missing.saturating_mul(interval_us))
-    };
-}
-
-#[cfg(target_os = "linux")]
-fn flush_deferred(
-    collector: &mut dyn Collector,
-    process_id: i32,
-    deferred: &mut HashMap<chronon::NativeThreadId, DeferredSample>,
-    through_timestamp_us: Option<u64>,
-    sample_interval_us: Option<u64>,
-) -> std::io::Result<()> {
-    let mut first_error = None;
-    for (thread_id, mut sample) in deferred.drain() {
-        if let Some(timestamp_us) = through_timestamp_us {
-            extend_deferred(&mut sample, timestamp_us, sample_interval_us, false);
-        }
-        let result = collector.collect_run(
-            process_id,
-            thread_id.as_u64(),
-            sample.run,
-            &sample.fallback_frames,
-        );
-        if first_error.is_none() {
-            first_error = result.err();
-        }
-    }
-    first_error.map_or(Ok(()), Err)
-}
-
 fn collect_sample_iteration(
     unwinder: &mut InitializedAnyUnwinder,
     collector: &mut dyn Collector,
     current_timestamp_us: u64,
-    #[cfg(target_os = "linux")] sample_interval_us: Option<u64>,
-    #[cfg(target_os = "linux")] defer_weighted_samples: bool,
     #[cfg(target_os = "linux")] syscall_inspector: Option<&crate::cli::syscall::Inspector>,
-    #[cfg(target_os = "linux")] deferred: &mut HashMap<chronon::NativeThreadId, DeferredSample>,
+    #[cfg(target_os = "linux")] deferred: &mut DeferredSamples,
 ) -> (Result<(), chronon_process::Error>, u32) {
     let process_id = unwinder.pid();
     let mut thread_count: u32 = 0;
@@ -616,79 +499,19 @@ fn collect_sample_iteration(
         thread_count += 1;
 
         #[cfg(target_os = "linux")]
-        if let ThreadStopState::Pending(stop_id) = sample.stop_state {
-            if !defer_weighted_samples {
-                return Ok(());
-            }
-            let (pending, is_new) = match deferred.entry(sample.thread_id) {
-                std::collections::hash_map::Entry::Vacant(entry) => (
-                    entry.insert(deferred_sample(
-                        &sample,
-                        stop_id,
-                        current_timestamp_us,
-                        syscall_inspector,
-                    )),
-                    true,
-                ),
-                std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    if entry.get().stop_id != stop_id {
-                        let previous = entry.insert(deferred_sample(
-                            &sample,
-                            stop_id,
-                            current_timestamp_us,
-                            syscall_inspector,
-                        ));
-                        collector.collect_run(
-                            process_id,
-                            sample.thread_id.as_u64(),
-                            previous.run,
-                            &previous.fallback_frames,
-                        )?;
-                        (entry.into_mut(), true)
-                    } else {
-                        (entry.into_mut(), false)
-                    }
-                }
-            };
-            if !is_new {
-                extend_deferred(pending, current_timestamp_us, sample_interval_us, true);
-            }
-            return Ok(());
-        }
-
-        #[cfg(target_os = "linux")]
-        if let Some(mut pending) = deferred.remove(&sample.thread_id) {
-            extend_deferred(
-                &mut pending,
-                current_timestamp_us,
-                sample_interval_us,
-                false,
-            );
-            let recovered_frames = pending
-                .syscall_frame
-                .as_ref()
-                .map(|frame| sample.frames.with_leaf_frame(frame.clone()));
-            let frames = if sample.stop_state == ThreadStopState::Completed(pending.stop_id) {
-                recovered_frames.as_ref().unwrap_or(sample.frames)
-            } else {
-                &pending.fallback_frames
-            };
-            collector.collect_run(process_id, sample.thread_id.as_u64(), pending.run, frames)?;
-        }
-
-        #[cfg(target_os = "linux")]
-        let extended_frames = syscall_frame(&sample, syscall_inspector)
-            .map(|frame| sample.frames.with_leaf_frame(frame));
-        #[cfg(target_os = "linux")]
-        let frame_list = extended_frames.as_ref().unwrap_or(sample.frames);
+        deferred.collect(
+            collector,
+            process_id,
+            current_timestamp_us,
+            sample,
+            syscall_inspector,
+        )?;
         #[cfg(not(target_os = "linux"))]
-        let frame_list = sample.frames;
-
         collector.collect(
             process_id,
             sample.thread_id.as_u64(),
             current_timestamp_us,
-            frame_list,
+            sample.frames,
             sample.status,
         )?;
         Ok(())
@@ -785,12 +608,12 @@ pub(super) fn sample_loop(
         None
     };
     #[cfg(target_os = "linux")]
-    let mut deferred = HashMap::new();
-    #[cfg(target_os = "linux")]
     let sample_interval_us = ctx
         .timing
         .sample_interval
         .and_then(|interval| u64::try_from(interval.as_micros()).ok());
+    #[cfg(target_os = "linux")]
+    let mut deferred = DeferredSamples::new(sample_interval_us, ctx.defer_weighted_samples);
     // Deadlines are absolute, not "sleep after work" delays. Sampling work
     // eats into the next sleep, which keeps the achieved cadence close to the
     // requested rate whenever the profiler can keep up. First deadline =
@@ -827,17 +650,16 @@ pub(super) fn sample_loop(
                 })?;
                 if let Some(cmd) = command {
                     #[cfg(target_os = "linux")]
-                    flush_deferred(
-                        collector,
-                        unwinder.pid(),
-                        &mut deferred,
-                        Some(current_profile_timestamp(ctx.timing)?),
-                        sample_interval_us,
-                    )
-                    .map_err(|error| {
-                        CliDiagnostic::error("Chronon could not flush delayed thread samples.")
-                            .cause(error.to_string())
-                    })?;
+                    deferred
+                        .flush(
+                            collector,
+                            unwinder.pid(),
+                            Some(current_profile_timestamp(ctx.timing)?),
+                        )
+                        .map_err(|error| {
+                            CliDiagnostic::error("Chronon could not flush delayed thread samples.")
+                                .cause(error.to_string())
+                        })?;
                     if handle_control_command(
                         ctl,
                         cmd,
@@ -912,10 +734,6 @@ pub(super) fn sample_loop(
                 collector,
                 current_timestamp_us,
                 #[cfg(target_os = "linux")]
-                sample_interval_us,
-                #[cfg(target_os = "linux")]
-                ctx.defer_weighted_samples,
-                #[cfg(target_os = "linux")]
                 syscall_inspector.as_ref(),
                 #[cfg(target_os = "linux")]
                 &mut deferred,
@@ -961,17 +779,16 @@ pub(super) fn sample_loop(
     })();
 
     #[cfg(target_os = "linux")]
-    let flush_result = flush_deferred(
-        collector,
-        unwinder.pid(),
-        &mut deferred,
-        current_profile_timestamp(ctx.timing).ok(),
-        sample_interval_us,
-    )
-    .map_err(|error| {
-        CliDiagnostic::error("Chronon could not flush delayed thread samples.")
-            .cause(error.to_string())
-    });
+    let flush_result = deferred
+        .flush(
+            collector,
+            unwinder.pid(),
+            current_profile_timestamp(ctx.timing).ok(),
+        )
+        .map_err(|error| {
+            CliDiagnostic::error("Chronon could not flush delayed thread samples.")
+                .cause(error.to_string())
+        });
     loop_result?;
     #[cfg(target_os = "linux")]
     flush_result?;
@@ -1083,10 +900,6 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{advance_sample_deadline, SampleRateDisplay};
-    #[cfg(target_os = "linux")]
-    use super::{extend_deferred, DeferredSample};
-    #[cfg(target_os = "linux")]
-    use chronon_formats::collectors::SampleRun;
 
     #[test]
     fn advance_sample_deadline_moves_to_next_interval_after_small_overshoot() {
@@ -1129,26 +942,5 @@ mod tests {
         assert_eq!(SampleRateDisplay(10_001.8).to_string(), "10.002 kHz");
         assert_eq!(SampleRateDisplay(999_999.5).to_string(), "1.000 MHz");
         assert_eq!(SampleRateDisplay(1_234_567.8).to_string(), "1.235 MHz");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn deferred_gap_reserves_the_current_sampling_tick() {
-        let mut sample = DeferredSample {
-            stop_id: 1,
-            run: SampleRun {
-                first_timestamp_us: 1_000,
-                last_timestamp_us: 1_000,
-                count: 1,
-                status: chronon_unwind::ThreadStatus::empty(),
-            },
-            fallback_frames: chronon_unwind::FrameList::default(),
-            syscall_frame: None,
-        };
-
-        extend_deferred(&mut sample, 251_001, Some(2_500), false);
-
-        assert_eq!(sample.run.count, 100);
-        assert_eq!(sample.run.last_timestamp_us, 248_500);
     }
 }
