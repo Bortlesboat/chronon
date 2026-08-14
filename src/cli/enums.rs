@@ -156,7 +156,7 @@ pub(crate) enum OutputFormat {
     Gecko,
     /// Speedscope JSON format (<https://www.speedscope.app/>)
     Speedscope,
-    /// Chrome Trace Event JSON format (<https://ui.perfetto.dev/>)
+    /// Perfetto protobuf trace (<https://ui.perfetto.dev/>)
     Chrometrace,
     /// Collapsed/folded stack format (for FlameGraph tools)
     Stackcollapse,
@@ -207,7 +207,7 @@ impl OutputFormat {
             Self::Chrometrace => FormatMeta {
                 default_filename: "profile.chrometrace.json",
                 cli_name: "chrometrace",
-                label: "Chrome Trace Event JSON (Perfetto)",
+                label: "Perfetto protobuf trace",
                 viewer_url: Some("https://ui.perfetto.dev/"),
                 supports_merge: true,
             },
@@ -284,7 +284,7 @@ pub(crate) enum ReplayOutputFormat {
     Gecko,
     /// Speedscope JSON format (<https://www.speedscope.app/>)
     Speedscope,
-    /// Chrome Trace Event JSON format (<https://ui.perfetto.dev/>)
+    /// Perfetto protobuf trace (<https://ui.perfetto.dev/>)
     Chrometrace,
     /// Collapsed/folded stack format (for FlameGraph tools)
     Stackcollapse,

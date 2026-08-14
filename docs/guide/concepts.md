@@ -240,13 +240,12 @@ Best for production environments and archiving profiles for later
 analysis. Replay later with `chronon replay` to convert into any of the
 viewable formats.
 
-### Chrome Trace Event
+### Perfetto trace
 
-JSON output for [Perfetto](https://ui.perfetto.dev/) and other Chrome Trace
-Event viewers. Renders samples as a
-timeline of slices that you can scrub through. Useful when you already
-have other Chrome-trace data (browser, kernel, app traces) and want to
-view Chronon samples alongside them.
+Streaming protobuf output for [Perfetto](https://ui.perfetto.dev/). Renders
+samples as a timeline of slices that you can scrub through. Useful when you
+want to inspect timing relationships between threads or combine Chronon
+samples with other data in Perfetto.
 
 ### Stackcollapse
 
@@ -273,7 +272,7 @@ primary artifact. Repeat `--format` to pair it with one local output, such as
 | GIL contention in multi-threaded code | `gecko` |
 | Callers and callees of a specific function | `speedscope` |
 | Production capture, minimal overhead | `binary` |
-| Mixing Chronon traces with other Chrome traces | `chrometrace` |
+| Inspecting timelines or combining with other Perfetto data | `chrometrace` |
 | Custom scripts or FlameGraph toolchain pipelines | `stackcollapse` |
 | Continuous or centralized profiling | `pyroscope` |
 

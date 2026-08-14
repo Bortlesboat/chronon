@@ -189,8 +189,8 @@ chronon replay --merge rank0.chronon rank1.chronon -f binary -o merged.chronon
 Metadata round-trips through `chronon replay` and `chronon replay --merge`, and
 `chronon replay` prints it in the profile header. The binary format persists it
 in full; other formats surface it where their schema allows (a flamegraph
-subtitle, Gecko `meta`, Speedscope/Chrome Trace metadata objects). The Python
-API exposes it via `Profile.host`, `.user`, `.command_line`, `.labels`,
+subtitle, Gecko `meta`, Speedscope metadata, and Perfetto annotations). The
+Python API exposes it via `Profile.host`, `.user`, `.command_line`, `.labels`,
 `.processes`, and `.profiler_version`.
 
 ### Subprocess options

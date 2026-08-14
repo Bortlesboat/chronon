@@ -9,43 +9,117 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+## 0.11.0 - 2026-08-14
+
 ### Added
 
-- GitHub releases provide fully static musl binaries for x86-64 and Arm64 Linux.
-
 - **Linux perf recording with `chronon run --perf`.** Sampling is delegated to
-  the kernel's perf events: one trace carries Python, native, and kernel frames,
-  and samples count CPU time only. Add `--subprocesses` to include child
-  processes in the same trace. Spawned Python commands get
-  `PYTHONPERFSUPPORT=1` automatically; in `--pid` attach mode, Python frames
-  resolve only if the target was already started with `-X perf` or
-  `PYTHONPERFSUPPORT=1`. Otherwise Chronon warns and still records the perf
-  stacks it can. Kernel frames can be skipped with `--kernel false`. All local
-  output formats work, including binary spools that `chronon replay` can
-  reprocess with kernel frames intact.
+  the kernel, producing a single CPU-time profile containing Python, native,
+  and kernel frames. This is useful for CPU-bound workloads, native extensions,
+  and time spent inside the kernel without Chronon's normal ptrace sampling
+  loop. Use `chronon run --perf -- python3 app.py` to launch a command or
+  `chronon run --perf --pid PID` to attach. Add `--subprocesses` to capture an
+  entire process tree in the same profile, or `--kernel false` when kernel
+  stacks are unavailable or unwanted.
+
+  Spawned Python commands get `PYTHONPERFSUPPORT=1` automatically. Attached
+  processes must already have been started with `-X perf` or
+  `PYTHONPERFSUPPORT=1` for Python names to resolve; otherwise Chronon warns and
+  still keeps the native and kernel stacks. Perf mode measures CPU time, so
+  sleeping and blocked threads do not appear. Every local output format is
+  supported, including binary captures that can be rendered later with
+  `chronon replay`. Perf captures preserve target exit status and metadata
+  through replay, remain cancellable during recording and replay, and report
+  rate clamping and lost or filtered samples. Subprocesses running the same
+  binaries share loaded debug information, keeping memory use practical for
+  large process trees.
+
+- **Linux process-memory reads can use `/proc/<pid>/mem`.** Set
+  `CHRONON_MEMORY_READER=proc-mem` to avoid `process_vm_readv` when profiling
+  fork-heavy applications under huge-page pressure, where `process_vm_readv`
+  can force an unsafe page split in the target. The setting applies to runs,
+  dumps, benchmarks, startup probes, subprocesses, and native-only capture.
+  `process-vm-readv` remains the faster default, and Chronon automatically
+  falls back to `proc-mem` on kernels where it is unavailable. `chronon
+  benchmark` reports the reader actually in use.
+
+- **`chronon dump --subprocesses` shows process lineage.** Descendants are
+  emitted depth-first with siblings ordered by PID, keeping each process tree
+  together instead of presenting a flat PID list. Each dump header shows where
+  that process sits among its siblings and parents, making worker pools,
+  launchers, and nested process trees easier to follow. Non-Python intermediary
+  processes remain visible in the lineage even when their own stacks are
+  skipped, and long paths are shortened while retaining the root and nearest
+  relationships.
+
+- GitHub releases provide fully static musl binaries for x86-64 and Arm64
+  Linux, alongside the existing glibc builds. These binaries do not depend on
+  the host's glibc version and are suitable for older distributions and minimal
+  Linux environments where the regular release archive cannot run.
 
 ### Changed
 
-- **Frames with no known line number no longer render as line `-1`.** Perf-map
-  and synthetic frames carry no source line, and `-1` was previously emitted
-  verbatim. Collapsed and flamegraph output now write `func (file.py)` instead
-  of `func (file.py:-1)`, which changes the stack identity string. Gecko emits
-  `null` for `lineNumber`/`func_line`, Speedscope omits `line`, and Pyroscope
-  emits pprof's `0`-means-unknown. Real line numbers are unaffected.
-- **`chronon::Frame::line()` returns `None` instead of `Some(-1)`** when a frame
-  has no line, matching the existing `end_line()`, `column()`, and
-  `end_column()` accessors.
+- **`chrometrace` output is now a streaming Perfetto protobuf trace rather than
+  a JSON Chrome Trace Event array.** The CLI format name and profiling workflow
+  are unchanged, but consumers that parse the file directly must accept the
+  protobuf encoding. The result can be opened directly in Perfetto and is
+  written incrementally instead of constructing one large JSON document in
+  memory. Repeated stack prefixes remain open across samples, names and
+  annotations are interned, and bounded caches keep long recordings from
+  growing without limit.
+
+### Performance
+
+- **Maximum-rate binary profiling avoids rebuilding repeated stacks.** The
+  collector reuses bounded per-thread frame-table state and Python unwinding
+  borrows cached code metadata instead of cloning it for every frame. This
+  reduces profiler CPU usage at ordinary rates and raises the ceiling for
+  high-frequency captures. The mixed Python benchmark improved from 196,945 to
+  243,524 sample records per second (23.7%), with individual workloads improving
+  by 7.8–29.1%.
+
+- **Native and hybrid profiling prepares symbol and unwind metadata before
+  sampling starts.** Early samples no longer pause to parse object files or
+  discover debug data, so short captures are less likely to overrepresent
+  initialization work in the profiler. Interactive runs show a warmup status,
+  and missing metadata is remembered instead of being searched for on every
+  sample. The same preparation applies to native-only, macOS, and core-file
+  workflows.
 
 ### Fixed
 
-- **Concurrent `chronon run --perf` runs sharing one `--output` no longer
-  destroy each other.** The raw perf spool is a sidecar file next to the output;
-  its name now carries the recorder's pid, so two runs no longer truncate one
-  another's spool and fail while decoding it. Spools abandoned by killed runs
-  are swept on the next run.
-- **`chronon run --perf --subprocesses` no longer scales memory with the process
-  count.** Processes running the same binaries now share one loaded copy of
-  each image's debug information.
+- **Unknown source locations no longer appear as line `-1`.** Flamegraphs and
+  collapsed stacks omit the nonexistent line, Gecko records `null`, Speedscope
+  omits the field, and Pyroscope uses its standard unknown-line value. This
+  removes misleading locations and prevents otherwise identical frames from
+  being split by a synthetic `-1` suffix.
+
+- **Linux sampling no longer stalls when `PTRACE_INTERRUPT` cannot immediately
+  stop a thread in an uninterruptible syscall.** This commonly occurs during
+  slow NFS, FUSE, or autofs operations. Chronon now tracks the queued stop and
+  continues sampling other threads instead of repeatedly waiting for the
+  blocked thread. When the stop eventually completes, the delayed interval is
+  emitted as a compact weighted sample rather than being dropped.
+
+- **`--syscalls` samples remain correctly attributed across delayed Linux
+  stops.** Syscall state, file descriptors, and pathname arguments are captured
+  while they still describe the blocked operation, then reconciled with the
+  eventual real stack. Profiles no longer lose the syscall label or attach it
+  to the wrong accumulated sample after a long kernel wait.
+
+- **Hybrid profiles retain valid Python stacks after truncated native
+  unwinds.** Workloads using Numba and native extensions can have incomplete
+  unwind information before Chronon reaches a Python eval frame. Chronon now
+  keeps the native prefix, inserts a `<truncated tail>` marker, and appends the
+  still-valid Python frames instead of discarding the sample. Additional
+  memory-backed unwind rules are supported, and `--show-stats` identifies
+  frame-limit truncations separately.
+
+- **Linux process-memory reads survive thread-group leader exit.** Both
+  `process_vm_readv` and `proc-mem` retry through a surviving worker thread, so
+  Chronon can continue profiling applications whose original main thread exits.
+  Exec transitions also discard stale memory handles and rebuild symbol and
+  process-image state for the replacement program.
 
 ## 0.10.0 - 2026-08-04
 

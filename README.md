@@ -30,7 +30,7 @@ C/C++/Rust stacks are supported on Linux and macOS.
   recording.
 - Take live snapshots and pause, resume, or stop long sessions through a FIFO
   or Unix socket control channel.
-- Write flamegraphs, Firefox Profiler, Speedscope, Perfetto/Chrome Trace,
+- Write flamegraphs, Firefox Profiler, Speedscope, Perfetto traces,
   collapsed stacks, or Chronon's replayable binary format.
 - Stream the same samples to Grafana Pyroscope while writing one local format.
 - Record capture metadata and custom labels that survive replay and merging.
@@ -183,7 +183,7 @@ documents every flag, default, interaction, and environment variable.
 | Interactive flamegraph | `flamegraph` | Self-contained `.svg` file |
 | Firefox Profiler | `gecko` | JSON for [Firefox Profiler](https://profiler.firefox.com/) |
 | Speedscope | `speedscope` | JSON for [Speedscope](https://www.speedscope.app/) |
-| Chrome Trace Event | `chrometrace` | JSON for [Perfetto](https://ui.perfetto.dev/) and other trace viewers |
+| Perfetto trace | `chrometrace` | Streaming protobuf for [Perfetto](https://ui.perfetto.dev/) |
 | Collapsed stacks | `stackcollapse` | Folded text for the FlameGraph toolchain |
 | Chronon binary | `binary` | Optionally compressed, replayable `.bin` recording |
 | Grafana Pyroscope | `pyroscope` | Remote pprof stream; may be combined with one local format |
@@ -254,8 +254,8 @@ with a recent GitHub CLI that supports release verification can additionally
 verify the release and asset attestations:
 
 ```bash
-gh release verify v0.10.0 --repo hudson-trading/chronon
-gh release verify-asset v0.10.0 chronon-aarch64-apple-darwin.tar.gz \
+gh release verify v0.11.0 --repo hudson-trading/chronon
+gh release verify-asset v0.11.0 chronon-aarch64-apple-darwin.tar.gz \
   --repo hudson-trading/chronon
 ```
 
