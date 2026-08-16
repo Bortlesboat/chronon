@@ -70,6 +70,33 @@ fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn lookup_without_preparation_keeps_memory_backed_recovery() -> crate::Result<()> {
+    let path = PathBuf::from("/chronon-test/deleted-native-image.so");
+    assert!(!path.exists());
+    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    symbolizer.set_modules(vec![SymModule {
+        path: path.clone(),
+        avma_range: 0x1000..0x2000,
+        image_base: Some(ModuleImageBase::new(0x1000, 0)),
+        is_executable: true,
+        is_python_runtime: false,
+    }]);
+    assert!(!symbolizer.symbol_map_attempted(&path));
+
+    let mut results = Vec::new();
+    symbolizer.symbolize_batch_into(&[0x1234], &mut results);
+
+    let state = symbolizer
+        .image_states
+        .get(&path)
+        .expect("address lookup should attempt memory-backed recovery");
+    assert!(state.symbol_map.is_attempted());
+    assert!(state.mem_dynsym.is_attempted());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn test_mem_sym_table_lookup_covers_ranges() {
     use crate::linux::elf_loader::MemFuncSym;
     let mk = |svma_start, size, name: &str| MemFuncSym {
@@ -106,6 +133,52 @@ fn test_sym_module_with_range(path: &str, avma_range: Range<u64>) -> SymModule {
         is_executable: true,
         is_python_runtime: false,
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn lookup_without_preparation_loads_only_addressed_image_and_reuses_map() -> crate::Result<()> {
+    use wholesym::SymbolManagerConfig;
+
+    let used = std::env::current_exe().expect("test binary path");
+    let unused = PathBuf::from("/bin/sh");
+    assert!(unused.exists(), "test requires /bin/sh");
+
+    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    // Keep this regression test independent of DEBUGINFOD_URLS and macOS
+    // Spotlight state. The test executable contains its own symbol data.
+    symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+    symbolizer.set_modules(vec![
+        test_sym_module_with_range(
+            used.to_str().expect("UTF-8 test binary path"),
+            0x1000..0x2000,
+        ),
+        test_sym_module_with_range("/bin/sh", 0x3000..0x4000),
+    ]);
+    assert!(!symbolizer.symbol_map_attempted(&used));
+    assert!(!symbolizer.symbol_map_attempted(&unused));
+
+    let mut first_results = Vec::new();
+    symbolizer.symbolize_batch_into(&[0x1234, 0x1234], &mut first_results);
+    assert_eq!(first_results.len(), 2);
+    assert!(symbolizer.symbol_map_attempted(&used));
+    assert!(Rc::ptr_eq(&first_results[0], &first_results[1]));
+    let first_map = symbolizer.image_states[&used]
+        .symbol_map
+        .get()
+        .expect("wholesym should load the current test executable")
+        .clone();
+
+    let mut retry_results = Vec::new();
+    symbolizer.symbolize_batch_into(&[0x1235], &mut retry_results);
+    assert_eq!(retry_results.len(), 1);
+    let retry_map = symbolizer.image_states[&used]
+        .symbol_map
+        .get()
+        .expect("loaded map should remain cached");
+    assert!(Rc::ptr_eq(&first_map, retry_map));
+    assert!(!symbolizer.symbol_map_attempted(&unused));
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

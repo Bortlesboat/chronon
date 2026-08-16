@@ -718,6 +718,12 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         Ok(())
     }
 
+    pub(super) fn defer_native_symbolization(&mut self) {
+        if let Some(native_unwinder) = self.native_unwinder.as_mut() {
+            native_unwinder.defer_symbol_loading();
+        }
+    }
+
     pub(super) fn prepare_native_unwinder(&mut self) -> Result<()> {
         let Some(native_unwinder) = self.native_unwinder.as_mut() else {
             return Ok(());

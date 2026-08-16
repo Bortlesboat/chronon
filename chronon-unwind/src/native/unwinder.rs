@@ -51,6 +51,7 @@ pub struct NativeUnwinder {
     #[cfg(target_os = "linux")]
     lazy_metadata_paths: HashSet<PathBuf>,
 
+    eager_symbol_loading: bool,
     core: NativeUnwinderCore,
 }
 
@@ -104,6 +105,7 @@ impl NativeUnwinder {
             core_module_loader: None,
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
+            eager_symbol_loading: true,
             core: NativeUnwinderCore::with_process(process, config).map_err(map_native_error)?,
         })
     }
@@ -139,6 +141,7 @@ impl NativeUnwinder {
     ) -> Result<Self> {
         Ok(Self {
             module_manager,
+            eager_symbol_loading: true,
             core: NativeUnwinderCore::new(pid, config).map_err(map_native_error)?,
         })
     }
@@ -163,6 +166,7 @@ impl NativeUnwinder {
             core_module_loader: Some(core_loader),
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
+            eager_symbol_loading: true,
             core,
         })
     }
@@ -170,6 +174,10 @@ impl NativeUnwinder {
     #[must_use]
     pub fn stats(&self) -> &NativeUnwinderStats {
         self.core.stats()
+    }
+
+    pub fn defer_symbol_loading(&mut self) {
+        self.eager_symbol_loading = false;
     }
 
     fn prepare_current_modules(&mut self) {
@@ -184,7 +192,11 @@ impl NativeUnwinder {
         #[cfg(target_os = "macos")]
         self.sync_macos_module_snapshot();
 
-        self.core.prepare_symbolization();
+        // Avoiding eager symbol loading is very important for dump performance:
+        // dumps usually touch only a few mapped images.
+        if self.eager_symbol_loading {
+            self.core.prepare_symbolization();
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -252,7 +264,7 @@ impl NativeUnwinder {
     }
 
     #[cfg(target_os = "linux")]
-    /// Prepare symbol data for an unwinder created by [`Self::for_core_file`].
+    /// Prepare native metadata for an unwinder created by [`Self::for_core_file`].
     ///
     /// # Errors
     /// Returns an error if native metadata preparation fails.
@@ -374,7 +386,9 @@ impl NativeUnwinder {
         for path in paths {
             self.sync_symbol_modules_for_path(path);
         }
-        self.core.prefetch_linux_debug_redirects(paths);
+        if self.eager_symbol_loading {
+            self.core.prefetch_linux_debug_redirects(paths);
+        }
     }
 
     /// Refresh module mappings and rebuild internal unwind/symbol maps if changed.

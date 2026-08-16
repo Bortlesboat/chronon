@@ -938,7 +938,9 @@ fn test_native_unwinding_python_rust_interleaving() {
             .map_err(|e| format!("Failed to create HybridUnwinder: {e}"))
     })
     .unwrap();
-    let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).unwrap();
+    let mut unwinder = unwinder
+        .init_for_dump(chronon::ThreadSelection::AllThreads)
+        .unwrap();
 
     // WHEN
     let matched_frames = poll_with_backoff(MAX_TRIES, || {
@@ -1155,7 +1157,9 @@ fn test_core_file_native_unwinding_python_rust_interleaving() {
         hybrid_all_threads_config(),
     )
     .unwrap();
-    let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).unwrap();
+    let mut unwinder = unwinder
+        .init_for_dump(chronon::ThreadSelection::AllThreads)
+        .unwrap();
 
     // WHEN
     let traces = unwinder.get_stack_trace().unwrap();

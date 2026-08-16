@@ -209,6 +209,11 @@ impl NativeOnlyUnwinder {
         Ok(())
     }
 
+    pub fn init_for_dump(&mut self) -> Result<()> {
+        self.native_unwinder.defer_symbol_loading();
+        self.init()
+    }
+
     fn target_exited(&mut self) -> bool {
         match chronon_process::state::confirm_exit_immediate(
             &mut self.exit_watcher,

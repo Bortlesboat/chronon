@@ -266,6 +266,18 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
         }
     }
 
+    /// Initialize for a dump without loading native symbol maps up front.
+    ///
+    /// # Errors
+    /// Returns an error if validating debug offsets or reading initial state fails.
+    pub fn init_for_dump(
+        mut self,
+        selection: ThreadSelection,
+    ) -> Result<RemoteUnwinder<Process, C, Initialized>> {
+        self.defer_native_symbolization();
+        self.init(selection)
+    }
+
     /// Initialize the unwinder with the given thread selection.
     ///
     /// Consumes self and returns an initialized unwinder that can perform
