@@ -6,8 +6,8 @@ mod renderer;
 use crate::objects::remote::{RemoteCodeObject, RemoteInterpreterFrame};
 use crate::offsets::{PyDebugOffsets, PY_TAG_BITS};
 use crate::preview::Bounded;
-use crate::{CodeObjectAddr, FrameAddr};
-use chronon_process::{ProcessMemory, RemoteAddress, Result};
+use crate::{CodeObjectAddr, FrameAddr, Result};
+use chronon_process::{ProcessMemory, RemoteAddress};
 
 use renderer::{render_mapping_bindings, RenderPolicy, Renderer};
 pub use renderer::{LocalBinding, LocalRenderMode};
@@ -163,9 +163,8 @@ fn read_locals_layout<P: ProcessMemory>(
         )?
         .iter()
         .any(|kind| kind & CO_FAST_LOCAL != 0);
-    let argcount = usize::try_from(code.argcount()?).map_err(|_| {
-        chronon_process::Error::InvalidData("negative code argument count".to_string())
-    })?;
+    let argcount = usize::try_from(code.argcount()?)
+        .map_err(|_| crate::Error::InvalidData("negative code argument count".to_string()))?;
     Ok(LocalsLayout {
         argcount,
         names,
@@ -241,9 +240,7 @@ fn read_localsplus_names<P: ProcessMemory>(
     let size =
         crate::buffer::get_member_isize(&tuple_buf, debug_offsets.tuple_object.ob_size.as_usize())?;
     let count = usize::try_from(size)
-        .map_err(|_| {
-            chronon_process::Error::InvalidData("negative locals name tuple size".to_string())
-        })?
+        .map_err(|_| crate::Error::InvalidData("negative locals name tuple size".to_string()))?
         .min(MAX_LOCALS);
     let ptr_size = std::mem::size_of::<usize>();
     let items_addr = crate::types::checked_remote_add(

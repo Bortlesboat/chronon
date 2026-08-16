@@ -8,24 +8,24 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, process};
 
-use chronon::ThreadSelection;
-use chronon_process::startup::ExecutableKind;
 use chronon_process::state::{process_liveness, ProcessLiveness};
 use chronon_process::Pid;
+use chronon_python_engine::startup::ExecutableKind;
 use colored::Colorize;
 
+use crate::cli::child_command::subprocess_mode_tag;
 use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::write_status_line;
 use crate::cli::output::{
     detected_unsupported_python_runtime, ensure_process_exists, fatal_with,
     internal_subprocess_profiler_active, symbols, target_pid_diagnostic,
 };
-use crate::cli::unwinder::AnyUnwinder;
-use crate::cli::unwinder::InitializedAnyUnwinder;
-use crate::subprocess_tracker::{
-    log_subprocess_warning, subprocess_mode_tag, SUBPROCESS_EXIT_ATTACH_FAILED,
-    SUBPROCESS_EXIT_TARGET_GONE,
+use crate::cli::unwinder::{
+    initialize, write_native_initialization_status, InitializedAnyUnwinder,
 };
+use crate::profiler::run::attach::{attach_native, NativeAttachError};
+use crate::profiler::subprocess::{SUBPROCESS_EXIT_ATTACH_FAILED, SUBPROCESS_EXIT_TARGET_GONE};
+use crate::subprocess_tracker::log_subprocess_warning;
 
 use super::config::ensure_native_only_mode_valid;
 use super::lifecycle::ensure_exception_detection_supported;
@@ -257,7 +257,7 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
     }
 
     let executable = startup::attached_pid_executable(pid);
-    let startup_context = startup::StartupProbeContext::new(
+    let startup_context = startup::context_from_capture(
         &executable,
         ExecutableKind::Unknown,
         config.opts.capture,
@@ -281,7 +281,7 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
         }
     };
 
-    let mut unwinder = match unwinder.init(config.opts.capture.thread_selection()) {
+    let mut unwinder = match initialize(unwinder, config.opts.capture.thread_selection()) {
         Ok(unwinder) => unwinder,
         Err(err) => {
             if internal_subprocess {
@@ -358,9 +358,9 @@ fn attach_native_unwinder(
         ));
     }
 
-    let unwinder = match AnyUnwinder::create_native_only(pid, config) {
+    let unwinder = match attach_native(pid, config, write_native_initialization_status) {
         Ok(unwinder) => unwinder,
-        Err(err) => {
+        Err(NativeAttachError::Create(err)) => {
             if internal_subprocess {
                 exit_internal_subprocess(
                     pid,
@@ -374,11 +374,7 @@ fn attach_native_unwinder(
                 &err,
             ));
         }
-    };
-
-    let unwinder = match unwinder.init(ThreadSelection::AllThreads) {
-        Ok(unwinder) => unwinder,
-        Err(err) => {
+        Err(NativeAttachError::Initialize(err)) => {
             if internal_subprocess {
                 exit_internal_subprocess(
                     pid,

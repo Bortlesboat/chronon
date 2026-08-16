@@ -6,7 +6,8 @@
 use std::fmt;
 use std::marker::PhantomData;
 
-use chronon_process::{Error, RemoteAddress, Result, StructOffset};
+use crate::{Error, Result};
+use chronon_process::{RemoteAddress, StructOffset};
 
 pub(crate) fn checked_remote_add(address: RemoteAddress, bytes: usize) -> Result<RemoteAddress> {
     address

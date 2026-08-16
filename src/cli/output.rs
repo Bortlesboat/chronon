@@ -1,10 +1,14 @@
 //! Output helpers for CLI commands.
 
-use chronon::error_messages::{permission_guidance, summarize_permission_detail};
+use crate::cli::error_messages::{permission_guidance, summarize_permission_detail};
+#[cfg(test)]
+pub(crate) use crate::profiler::run::startup::unsupported_python_runtime_message;
+pub(crate) use crate::profiler::run::startup::{
+    detected_unsupported_python_runtime, UnsupportedPythonRuntimeMessage,
+};
 use chronon::{Error as ChrononError, NativeThreadId, ThreadStatus};
 use chronon_process::state::{process_liveness, ProcessLiveness};
 use chronon_process::Pid;
-use chronon_python_engine::runtime::{detect_live_python_version, DetectedPythonVersion};
 use colored::Colorize;
 use miette::{Diagnostic, GraphicalReportHandler, GraphicalTheme, Severity};
 use std::error::Error;
@@ -436,7 +440,7 @@ pub(crate) fn source_error_diagnostic(
     if permission_denied {
         return permission_error_diagnostic(
             CliDiagnostic::error(summary),
-            &ChrononError::permission_denied(cause),
+            &chronon_process::Error::permission_denied(cause),
         );
     }
 
@@ -496,10 +500,91 @@ struct PermissionChainInfo {
     contexts: Vec<String>,
 }
 
-fn walk_permission_chain(err: &ChrononError) -> PermissionChainInfo {
+fn os_error_code(err: &(dyn Error + 'static)) -> Option<i32> {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if let Some(error) = error.downcast_ref::<ChrononError>() {
+            if let Some(code) = error.os_error_code() {
+                return Some(code);
+            }
+        }
+        if let Some(error) = error.downcast_ref::<chronon_process::Error>() {
+            if let Some(code) = error.os_error_code() {
+                return Some(code);
+            }
+        }
+        current = next_error_in_domain_chain(error);
+    }
+    None
+}
+
+fn is_permission_denied(err: &(dyn Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if error
+            .downcast_ref::<ChrononError>()
+            .is_some_and(ChrononError::is_permission_denied)
+            || error
+                .downcast_ref::<chronon_process::Error>()
+                .is_some_and(chronon_process::Error::is_permission_denied)
+            || error
+                .downcast_ref::<chronon_python_engine::Error>()
+                .is_some_and(chronon_python_engine::Error::is_permission_denied)
+        {
+            return true;
+        }
+        current = next_error_in_domain_chain(error);
+    }
+    false
+}
+
+fn is_not_python(err: &(dyn Error + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(error) = current {
+        if error
+            .downcast_ref::<ChrononError>()
+            .is_some_and(ChrononError::is_not_python)
+            || error
+                .downcast_ref::<chronon_python_engine::Error>()
+                .is_some_and(chronon_python_engine::Error::is_not_python)
+        {
+            return true;
+        }
+        current = next_error_in_domain_chain(error);
+    }
+    false
+}
+
+fn next_error_in_domain_chain<'a>(
+    error: &'a (dyn Error + 'static),
+) -> Option<&'a (dyn Error + 'static)> {
+    if let Some(error) = error.downcast_ref::<ChrononError>() {
+        return match error {
+            ChrononError::Process(source) => Some(source),
+            ChrononError::Suspend(source) => Some(source),
+            ChrononError::Python(source) => Some(source),
+            _ => error.source(),
+        };
+    }
+    if let Some(error) = error.downcast_ref::<chronon_suspend::Error>() {
+        return match error {
+            chronon_suspend::Error::Process(source) => Some(source),
+            _ => error.source(),
+        };
+    }
+    if let Some(error) = error.downcast_ref::<chronon_python_engine::Error>() {
+        return match error {
+            chronon_python_engine::Error::Process(source) => Some(source),
+            _ => error.source(),
+        };
+    }
+    error.source()
+}
+
+fn walk_permission_chain(err: &(dyn Error + 'static)) -> PermissionChainInfo {
     // Pre-compute the OS error detail if available; the chain walk below
     // still collects contexts regardless.
-    let os_detail = err.os_error_code().map(|code| {
+    let os_detail = os_error_code(err).map(|code| {
         let os_error = std::io::Error::from_raw_os_error(code);
         format!("The kernel rejected Chronon's attempt to read the target process ({os_error}).")
     });
@@ -510,28 +595,43 @@ fn walk_permission_chain(err: &ChrononError) -> PermissionChainInfo {
     let mut current: Option<&(dyn Error + 'static)> = Some(err);
 
     while let Some(source) = current {
-        if let Some(chronon_err) = source.downcast_ref::<ChrononError>() {
-            match chronon_err {
-                ChrononError::WithContext { context, .. } => {
-                    let trimmed = context.trim().trim_end_matches('.');
-                    if !trimmed.is_empty() {
-                        contexts.push(trimmed.to_string());
-                    }
-                }
-                ChrononError::PermissionDenied { detail, .. }
-                    if os_detail.is_none() && permission_detail.is_none() =>
-                {
-                    let detail = summarize_permission_detail(detail);
-                    if !detail.is_empty() {
-                        permission_detail = Some(format!(
-                            "The operating system denied Chronon's request to inspect the target process ({detail})."
-                        ));
-                    }
-                }
-                _ => {}
+        if let Some(ChrononError::WithContext { context, .. }) =
+            source.downcast_ref::<ChrononError>()
+        {
+            let trimmed = context.trim().trim_end_matches('.');
+            if !trimmed.is_empty() {
+                contexts.push(trimmed.to_string());
             }
         }
-        current = source.source();
+        if let Some(chronon_process::Error::WithContext { context, .. }) =
+            source.downcast_ref::<chronon_process::Error>()
+        {
+            let trimmed = context.trim().trim_end_matches('.');
+            if !trimmed.is_empty() {
+                contexts.push(trimmed.to_string());
+            }
+        }
+        if let Some(chronon_python_engine::Error::WithContext { context, .. }) =
+            source.downcast_ref::<chronon_python_engine::Error>()
+        {
+            let trimmed = context.trim().trim_end_matches('.');
+            if !trimmed.is_empty() {
+                contexts.push(trimmed.to_string());
+            }
+        }
+        if let Some(chronon_process::Error::PermissionDenied { detail, .. }) =
+            source.downcast_ref::<chronon_process::Error>()
+        {
+            if os_detail.is_none() && permission_detail.is_none() {
+                let detail = summarize_permission_detail(detail);
+                if !detail.is_empty() {
+                    permission_detail = Some(format!(
+                        "The operating system denied Chronon's request to inspect the target process ({detail})."
+                    ));
+                }
+            }
+        }
+        current = next_error_in_domain_chain(source);
     }
 
     let detail = os_detail.or(permission_detail).unwrap_or_else(|| {
@@ -580,7 +680,7 @@ fn yama_ptrace_scope_note() -> Option<String> {
 
 pub(crate) fn permission_error_diagnostic(
     message: CliDiagnostic,
-    err: &ChrononError,
+    err: &(dyn Error + 'static),
 ) -> CliDiagnostic {
     let mut diagnostic = add_permission_guidance(message);
 
@@ -595,7 +695,7 @@ pub(crate) fn permission_error_diagnostic(
     diagnostic = diagnostic.cause(chain_info.detail);
 
     #[cfg(target_os = "linux")]
-    if matches!(err.os_error_code(), Some(libc::EPERM | libc::EACCES)) {
+    if matches!(os_error_code(err), Some(libc::EPERM | libc::EACCES)) {
         if let Some(note) = yama_ptrace_scope_note() {
             diagnostic = diagnostic.note(note);
         }
@@ -606,9 +706,9 @@ pub(crate) fn permission_error_diagnostic(
 
 pub(crate) fn target_error_diagnostic(
     summary: impl Into<String>,
-    err: &ChrononError,
+    err: &(dyn Error + 'static),
 ) -> CliDiagnostic {
-    if err.is_permission_denied() {
+    if is_permission_denied(err) {
         permission_error_diagnostic(CliDiagnostic::error(summary), err)
     } else {
         CliDiagnostic::error(summary).cause(error_chain_summary(err))
@@ -734,52 +834,9 @@ pub(crate) fn snapshot_write_error_diagnostic(path: &str, err: &io::Error) -> Cl
 
 /// Build a summary line for a non-Python process, including the program name when known.
 pub(crate) fn non_python_summary(pid: i32) -> String {
-    match chronon::process_name(pid) {
+    match crate::cli::error_messages::process_name(pid) {
         Some(program) => format!("Process {pid} is running `{program}`, not Python."),
         None => format!("Process {pid} is not running Python."),
-    }
-}
-
-/// Structured wording for a detected-but-unsupported Python runtime.
-pub(crate) struct UnsupportedPythonRuntimeMessage {
-    pub(crate) summary: String,
-    pub(crate) cause: String,
-    pub(crate) fix: &'static str,
-}
-
-/// Build user-facing copy for a detected Python runtime Chronon cannot profile.
-#[must_use]
-pub(crate) fn unsupported_python_runtime_message(
-    version: &DetectedPythonVersion,
-) -> UnsupportedPythonRuntimeMessage {
-    if version.is_upstream_312() {
-        return UnsupportedPythonRuntimeMessage {
-            summary: format!("Chronon can't profile Python stacks from upstream CPython {version}."),
-            cause: format!(
-                "Detected upstream CPython {version}. Upstream CPython 3.12 does not publish the debug-offset table Chronon uses to walk Python frames. Chronon supports upstream CPython 3.13+ and Chronon's patched 3.12 runtime."
-            ),
-            fix: "Retry with Python 3.13+ or a Chronon-patched 3.12 build. If you only need native frames, use `--native-only`.",
-        };
-    }
-
-    if version.is_supported_upstream_runtime() {
-        return UnsupportedPythonRuntimeMessage {
-            summary: format!(
-                "Chronon found CPython {version}, but this build does not expose a supported runtime layout."
-            ),
-            cause: format!(
-                "Detected CPython {version}, but this process does not expose the upstream runtime layout Chronon expects. This usually means the interpreter is a custom build or its debug-offset data differs from upstream CPython."
-            ),
-            fix: "Retry with an upstream CPython build that exposes debug offsets, or use `--native-only` if you only need native frames.",
-        };
-    }
-
-    UnsupportedPythonRuntimeMessage {
-        summary: format!("Chronon can't profile Python stacks from CPython {version}."),
-        cause: format!(
-            "Detected CPython {version}. Chronon supports upstream CPython 3.13+ and Chronon's patched 3.12 runtime for Python stack collection. CPython 3.11 and older do not publish the debug-offset data this unwinder relies on."
-        ),
-        fix: "Retry with Python 3.13+ or use `--native-only` if you only need native frames.",
     }
 }
 
@@ -791,31 +848,17 @@ impl From<UnsupportedPythonRuntimeMessage> for CliDiagnostic {
     }
 }
 
-pub(crate) fn version_is_definitively_unsupported(version: &DetectedPythonVersion) -> bool {
-    !version.is_supported_upstream_runtime() && !version.is_upstream_312()
-}
-
-pub(crate) fn detected_unsupported_python_runtime(
-    pid: i32,
-) -> Option<UnsupportedPythonRuntimeMessage> {
-    let version = detect_live_python_version(pid)?;
-    if !version_is_definitively_unsupported(&version) {
-        return None;
-    }
-    Some(unsupported_python_runtime_message(&version))
-}
-
 pub(crate) fn target_pid_diagnostic(
     summary: impl Into<String>,
-    err: &ChrononError,
+    err: &(dyn Error + 'static),
     pid: i32,
 ) -> CliDiagnostic {
-    if err.is_not_python() {
+    if is_not_python(err) {
         if let Some(message) = detected_unsupported_python_runtime(pid) {
             return message.into();
         }
 
-        if let Some(program) = chronon::process_name(pid) {
+        if let Some(program) = crate::cli::error_messages::process_name(pid) {
             return CliDiagnostic::error(format!("Process {pid} is running `{program}`, not Python."))
                 .cause("Chronon's default mode can only collect Python frames once a Python interpreter is running.")
                 .fix("Retry with `--native` to capture native stacks, or use `--native-only` to skip Python stack collection entirely.");
@@ -939,167 +982,5 @@ impl Write for BufferedStdout<'_> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::CliDiagnostic;
-    use chronon::Error as ChrononError;
-
-    #[test]
-    fn output_probe_does_not_create_missing_final_path() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let output = temp.path().join("profile.svg");
-
-        super::probe_output_path_writable(output.to_str().unwrap()).unwrap();
-
-        assert!(!output.exists());
-    }
-
-    #[test]
-    fn output_probe_rejects_non_regular_path() {
-        let temp = tempfile::TempDir::new().unwrap();
-        let output = temp.path().join("output-dir");
-        std::fs::create_dir(&output).unwrap();
-
-        let err = super::probe_output_path_writable(output.to_str().unwrap()).unwrap_err();
-
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn output_probe_rejects_fifo_path() {
-        use nix::sys::stat::Mode;
-        use nix::unistd::mkfifo;
-
-        let temp = tempfile::TempDir::new().unwrap();
-        let output = temp.path().join("profile.fifo");
-        mkfifo(&output, Mode::from_bits_truncate(0o600)).unwrap();
-
-        let err = super::probe_output_path_writable(output.to_str().unwrap()).unwrap_err();
-
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    }
-
-    #[test]
-    fn skips_empty_sections() {
-        let rendered = CliDiagnostic::warning("Switching to native-only profiling.")
-            .detail("  ")
-            .cause("")
-            .note("\n")
-            .render();
-
-        assert!(rendered.contains("Switching to native-only profiling."));
-    }
-
-    #[test]
-    fn permission_diagnostic_adds_guidance() {
-        let err = ChrononError::permission_denied("ptrace seize failed: Operation not permitted");
-        let rendered =
-            super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err)
-                .render();
-
-        assert!(rendered.contains("Chronon couldn't attach to process 1234."));
-        assert!(rendered.contains(
-            "The operating system denied Chronon's request to inspect the target process"
-        ));
-        assert!(rendered.contains("ptrace seize failed: Operation not permitted"));
-        assert!(!rendered.contains("Underlying error:"));
-    }
-
-    #[test]
-    fn non_permission_diagnostic_has_no_guidance() {
-        let err = ChrononError::ProcessNotFound { pid: 1234 };
-        let rendered =
-            super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err)
-                .render();
-
-        assert!(rendered.contains("Chronon couldn't attach to process 1234."));
-        assert!(rendered.contains("process 1234 not found"));
-        assert!(!rendered.contains("sudo"));
-    }
-
-    #[test]
-    fn permission_error_diagnostic_uses_underlying_os_reason() {
-        let err =
-            ChrononError::memory_read(0x1234, 16, std::io::Error::from_raw_os_error(libc::EPERM));
-        let rendered =
-            super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err)
-                .render();
-
-        assert!(rendered.contains("Chronon couldn't attach to process 1234."));
-        assert!(
-            rendered.contains("The kernel rejected Chronon's attempt to read the target process")
-        );
-        assert!(rendered.contains("os error 1"));
-        assert!(!rendered.contains("Underlying error: failed to read 16 bytes at address 0x1234."));
-    }
-
-    #[test]
-    fn formats_old_python_runtime_message() {
-        use chronon_python_engine::runtime::DetectedPythonVersion;
-        let message = super::unsupported_python_runtime_message(&DetectedPythonVersion {
-            major: 3,
-            minor: 11,
-            patch: Some(9),
-            release_flags: None,
-            build_suffix: None,
-        });
-
-        assert!(message.summary.contains("CPython 3.11.9"));
-        assert!(message.cause.contains("CPython 3.11.9"));
-        assert!(message.cause.contains("3.13+"));
-    }
-
-    #[test]
-    fn permission_error_diagnostic_shows_context_chain_without_memory_read_wrapper() {
-        let err =
-            ChrononError::memory_read(0x1234, 16, std::io::Error::from_raw_os_error(libc::EPERM))
-                .with_context(
-                    "while reading the Python debug-offset header from PyRuntime at 0x1234",
-                )
-                .with_context("while discovering Python runtime layout information");
-        let rendered =
-            super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err)
-                .render();
-
-        assert!(rendered
-            .contains("Operation stage: while discovering Python runtime layout information."));
-        assert!(rendered
-            .contains("Immediate failure point: while reading the Python debug-offset header"));
-        assert!(rendered.contains("PyRuntime"));
-        assert!(rendered.contains("0x1234"));
-        assert!(!rendered.contains("failed to read 16 bytes at address 0x1234"));
-    }
-
-    #[test]
-    fn output_write_diagnostic_mentions_writable_path_for_permission_denied() {
-        let err = std::io::Error::from_raw_os_error(libc::EACCES);
-        let rendered = super::output_write_error_diagnostic("profile.svg", &err).render();
-
-        assert!(rendered.contains("couldn't write `profile.svg`"));
-        assert!(rendered.contains("denied access while creating or updating `profile.svg`"));
-        assert!(rendered.contains("writable directory"));
-    }
-
-    #[test]
-    fn output_write_diagnostic_mentions_missing_parent_directory() {
-        let err = std::io::Error::from_raw_os_error(libc::ENOENT);
-        let rendered = super::output_write_error_diagnostic("tmp/out/profile.svg", &err).render();
-
-        assert!(rendered.contains("couldn't write `tmp/out/profile.svg`"));
-        assert!(rendered.contains("parent directory"));
-        assert!(rendered.contains("Create the destination directory first"));
-    }
-
-    #[test]
-    fn pyroscope_upload_diagnostic_explains_status_classes() {
-        let err = std::io::Error::other(
-            "Pyroscope upload failed with HTTP 401 Unauthorized: invalid token",
-        );
-        let rendered = super::pyroscope_upload_error_diagnostic(&err).render();
-
-        assert!(rendered.contains("couldn't upload any profile windows"));
-        assert!(rendered.contains("401 Unauthorized"));
-        assert!(rendered.contains("authentication or tenant mismatch"));
-        assert!(rendered.contains("--pyroscope-base-url"));
-    }
-}
+#[path = "output_tests.rs"]
+mod tests;

@@ -2,7 +2,7 @@
 
 use crate::process::{read_each, ProcessMemory, RemoteRead};
 use crate::types::address::RemoteAddress;
-use crate::types::error::{Error, MemoryOperation, Result};
+use crate::{Error, MemoryOperation, Result};
 use nix::sys::uio::{process_vm_readv, process_vm_writev, RemoteIoVec};
 use smallvec::SmallVec;
 use std::fs::{File, OpenOptions};

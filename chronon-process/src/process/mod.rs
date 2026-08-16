@@ -13,7 +13,7 @@ pub mod corefile;
 pub mod macos;
 
 use crate::types::address::RemoteAddress;
-use crate::types::error::{Error, Result};
+use crate::{Error, Result};
 use bytemuck::Pod;
 use nix::unistd::Pid;
 use std::collections::HashMap;

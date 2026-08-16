@@ -2,7 +2,7 @@
 
 // `chars_count` is display-width machinery, so it lives with the CLI's value
 // renderer alongside the rest of the truncation-marker grammar.
-pub(super) use chronon::value_render::chars_count;
+pub(super) use crate::cli::value_render::chars_count;
 
 pub(super) const MIN_VALUE_WIDTH: usize = 24;
 pub(super) const MAX_INLINE_ARGUMENT_WIDTH: usize = 120;

@@ -15,11 +15,72 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::output_fs::create_unique_sidecar;
 #[cfg(test)]
-use super::utils::sidecar_path;
-use super::utils::{create_unique_sidecar, read_and_validate_magic};
+use super::output_fs::sidecar_path;
 
 pub(super) const IO_BUF_CAPACITY: usize = 256 * 1024;
+
+#[inline]
+pub(super) fn read_u64_opt(
+    reader: &mut impl Read,
+    truncated_msg: &'static str,
+) -> io::Result<Option<u64>> {
+    let mut bytes = [0u8; 8];
+    let mut read = 0usize;
+    while read < bytes.len() {
+        let n = reader.read(&mut bytes[read..])?;
+        if n == 0 {
+            if read == 0 {
+                return Ok(None);
+            }
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, truncated_msg));
+        }
+        read += n;
+    }
+    Ok(Some(u64::from_le_bytes(bytes)))
+}
+
+#[inline]
+pub(super) fn read_u64(reader: &mut impl Read) -> io::Result<u64> {
+    let mut bytes = [0u8; 8];
+    reader.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
+#[inline]
+pub(super) fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
+    let mut bytes = [0u8; 4];
+    reader.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+#[inline]
+pub(super) fn read_i32(reader: &mut impl Read) -> io::Result<i32> {
+    let mut bytes = [0u8; 4];
+    reader.read_exact(&mut bytes)?;
+    Ok(i32::from_le_bytes(bytes))
+}
+
+#[inline]
+fn read_and_validate_magic(
+    reader: &mut impl Read,
+    expected: &[u8],
+    invalid_msg: &'static str,
+) -> io::Result<()> {
+    let mut buf = [0u8; 16];
+    assert!(
+        expected.len() <= buf.len(),
+        "spool magic exceeds stack buffer"
+    );
+    let magic = &mut buf[..expected.len()];
+    reader.read_exact(magic)?;
+    if magic == expected {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidData, invalid_msg))
+    }
+}
 
 pub(super) struct SpoolDir(PathBuf);
 

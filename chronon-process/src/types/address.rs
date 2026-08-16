@@ -159,24 +159,24 @@ impl fmt::Display for NativeThreadId {
 }
 
 impl TryFrom<u64> for NativeThreadId {
-    type Error = super::error::Error;
+    type Error = crate::Error;
 
     #[inline]
     fn try_from(id: u64) -> Result<Self, Self::Error> {
         NonZeroU64::new(id)
             .map(Self)
-            .ok_or(super::error::Error::InvalidNativeThreadId {
+            .ok_or(crate::Error::InvalidNativeThreadId {
                 tid: i128::from(id),
             })
     }
 }
 
 impl TryFrom<i32> for NativeThreadId {
-    type Error = super::error::Error;
+    type Error = crate::Error;
 
     #[inline]
     fn try_from(id: i32) -> Result<Self, Self::Error> {
-        let id = u64::try_from(id).map_err(|_| super::error::Error::InvalidNativeThreadId {
+        let id = u64::try_from(id).map_err(|_| crate::Error::InvalidNativeThreadId {
             tid: i128::from(id),
         })?;
         Self::try_from(id)
@@ -184,7 +184,7 @@ impl TryFrom<i32> for NativeThreadId {
 }
 
 impl TryFrom<u32> for NativeThreadId {
-    type Error = super::error::Error;
+    type Error = crate::Error;
 
     #[inline]
     fn try_from(id: u32) -> Result<Self, Self::Error> {

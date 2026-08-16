@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 bitflags = "2.4"
 bytes = { version = "1", optional = true }
+chronon-process = { path = "../chronon-process" }
 chronon-unwind = { path = "../chronon-unwind" }
 fastrand = { version = "2", optional = true }
 flate2 = { version = "1", optional = true }

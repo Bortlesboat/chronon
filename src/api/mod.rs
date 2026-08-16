@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn test_map_attach_error_preserves_permission_denied() {
-        let err = chronon_unwind::Error::permission_denied("ptrace denied");
+        let err = chronon_process::Error::permission_denied("ptrace denied").into();
         match map_attach_error(err) {
             Error::PermissionDenied { source } => {
                 assert!(source.to_string().contains("ptrace denied"));
@@ -330,7 +330,7 @@ mod tests {
 
     #[test]
     fn test_map_sample_error_preserves_permission_denied() {
-        let err = chronon_unwind::Error::permission_denied("ptrace denied");
+        let err = chronon_process::Error::permission_denied("ptrace denied").into();
         match map_sample_error(err) {
             Error::PermissionDenied { source } => {
                 assert!(source.to_string().contains("ptrace denied"));
@@ -354,7 +354,7 @@ mod tests {
     #[test]
     fn test_map_sample_error_preserves_merge_alignment_cause() {
         let err = chronon_unwind::Error::native_python_merge_alignment_failed(
-            chronon_process::MergeAlignmentCause::TooFewPythonFrames {
+            chronon_unwind::MergeAlignmentCause::TooFewPythonFrames {
                 python_groups: 1,
                 eval_frames: 2,
             },
@@ -367,7 +367,7 @@ mod tests {
                 assert!(matches!(
                     source,
                     chronon_unwind::Error::NativePythonMergeAlignmentFailed {
-                        source: chronon_process::MergeAlignmentCause::TooFewPythonFrames {
+                        source: chronon_unwind::MergeAlignmentCause::TooFewPythonFrames {
                             python_groups: 1,
                             eval_frames: 2,
                         }
@@ -389,9 +389,10 @@ mod tests {
         let rendered = format!(
             "{}",
             Error::PermissionDenied {
-                source: chronon_unwind::Error::permission_denied(
+                source: chronon_process::Error::permission_denied(
                     "ptrace seize failed: Operation not permitted",
-                ),
+                )
+                .into(),
             }
         );
         assert!(rendered.contains("permission denied"));

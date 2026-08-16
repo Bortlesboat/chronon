@@ -44,7 +44,7 @@ fn dict_keys_and_values_addrs<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-) -> chronon_process::Result<(RemoteAddress, RemoteAddress)> {
+) -> crate::Result<(RemoteAddress, RemoteAddress)> {
     let ma_keys_off = offsets.dict_object.ma_keys.as_usize();
     let ma_values_off = offsets.dict_object.ma_values.as_usize();
     let min_size = ma_values_off + PTR_BYTES;
@@ -59,7 +59,7 @@ pub(super) fn read_dict_nentries_hint<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-) -> chronon_process::Result<usize> {
+) -> crate::Result<usize> {
     let (keys_addr, _) = dict_keys_and_values_addrs(handle, offsets, addr)?;
     read_dict_keys_nentries_hint(handle, offsets, keys_addr)
 }
@@ -68,7 +68,7 @@ pub(super) fn read_dict_keys_nentries_hint<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     keys_addr: RemoteAddress,
-) -> chronon_process::Result<usize> {
+) -> crate::Result<usize> {
     if keys_addr.is_null() {
         return Ok(0);
     }
@@ -93,7 +93,7 @@ impl DictCursor {
         handle: &P,
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
-    ) -> chronon_process::Result<Self> {
+    ) -> crate::Result<Self> {
         let (keys_addr, values_addr) = dict_keys_and_values_addrs(handle, offsets, addr)?;
         Self::from_keys_and_values(handle, offsets, keys_addr, values_addr)
     }
@@ -103,7 +103,7 @@ impl DictCursor {
         offsets: &PyDebugOffsets,
         keys_addr: RemoteAddress,
         values_addr: RemoteAddress,
-    ) -> chronon_process::Result<Self> {
+    ) -> crate::Result<Self> {
         let keys_layout = dict_keys_layout(offsets);
         let header = read_dict_keys_header(handle, offsets, keys_addr)?;
         let entries_base = crate::types::checked_remote_add(
@@ -142,14 +142,12 @@ fn read_dict_keys_header<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     keys_addr: RemoteAddress,
-) -> chronon_process::Result<DictKeysHeader> {
+) -> crate::Result<DictKeysHeader> {
     let keys_layout = dict_keys_layout(offsets);
     let keys_buf = handle.read_memory(keys_addr, dict_keys_header_read_len(keys_layout))?;
 
     let log2_index_bytes = u8::try_from(get_member_i8(&keys_buf, keys_layout.dk_log2_index_bytes)?)
-        .map_err(|_| {
-            chronon_process::Error::InvalidData("negative dict index size exponent".to_string())
-        })?;
+        .map_err(|_| crate::Error::InvalidData("negative dict index size exponent".to_string()))?;
     let indices_bytes = if log2_index_bytes >= usize::BITS as u8 {
         0usize
     } else {
@@ -157,9 +155,8 @@ fn read_dict_keys_header<P: ProcessMemory>(
     };
 
     Ok(DictKeysHeader {
-        dk_kind: u8::try_from(get_member_i8(&keys_buf, keys_layout.dk_kind)?).map_err(|_| {
-            chronon_process::Error::InvalidData("negative dict key kind".to_string())
-        })?,
+        dk_kind: u8::try_from(get_member_i8(&keys_buf, keys_layout.dk_kind)?)
+            .map_err(|_| crate::Error::InvalidData("negative dict key kind".to_string()))?,
         nentries: nonnegative_size(
             get_member_isize(&keys_buf, keys_layout.dk_nentries)?,
             "dict entry count",
@@ -175,7 +172,7 @@ fn dict_keys_header_read_len(layout: DictKeysLayout) -> usize {
 }
 
 impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
-    fn next(&mut self, handle: &P) -> chronon_process::Result<Option<CursorItem>> {
+    fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
         if self.keys_addr.is_null() {
             return Ok(None);
         }

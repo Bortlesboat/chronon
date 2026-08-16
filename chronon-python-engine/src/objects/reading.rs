@@ -10,10 +10,10 @@ use crate::offsets::{
     PYLONG_SIGN_MASK, PYLONG_SIGN_NEGATIVE,
 };
 use crate::preview::{Bounded, Omitted};
-use chronon_process::{
-    Error, ErrorContext, ProcessMemory, PyLongOverflowCause, RemoteAddress, RemoteObjectErrorCause,
-    RemoteObjectKind, Result,
+use crate::{
+    Error, ErrorContext, PyLongOverflowCause, RemoteObjectErrorCause, RemoteObjectKind, Result,
 };
+use chronon_process::{ProcessMemory, RemoteAddress};
 
 /// Read a pointer from remote process memory.
 ///

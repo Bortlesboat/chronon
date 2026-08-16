@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use chronon_unwind::{FrameInfo, FrameRef};
 use chronon_unwind::{NativeFrame, NativeSymbol};
 
-use crate::collectors::utils::{
+use crate::collectors::frame_key::{
     intern_frame as intern_frame_key, unknown_pc_name, FrameKeyRef, FrameKeyTable, StringHashCache,
 };
 use crate::collectors::FrameFilters;

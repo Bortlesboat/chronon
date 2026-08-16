@@ -47,7 +47,7 @@ pub(super) fn display_name<P: ProcessMemory>(
     addr: RemoteAddress,
     current_type_name: &str,
     max_len: usize,
-) -> chronon_process::Result<String> {
+) -> crate::Result<String> {
     if current_type_name != "type"
         && TypeInfo::read(handle, offsets, addr)?
             .is_none_or(|type_info| type_info.flags & PY_TPFLAGS_TYPE_SUBCLASS == 0)
@@ -69,7 +69,7 @@ pub(super) fn read_attr_count_hint<P: ProcessMemory>(
     addr: RemoteAddress,
     slot_attrs_cache: &RefCell<HashMap<RemoteAddress, SlotAttrRead>>,
     limits: ObjectAttrLimits,
-) -> chronon_process::Result<Option<usize>> {
+) -> crate::Result<Option<usize>> {
     let source = locate_attribute_source(handle, offsets, addr)?;
     let dict_count = match source {
         Some(AttributeSource::Dict(dict_addr)) => {
@@ -164,7 +164,7 @@ impl ObjectAttrCursor {
         slot_attrs_cache: &RefCell<HashMap<RemoteAddress, SlotAttrRead>>,
         render_mode: LocalRenderMode,
         limits: ObjectAttrLimits,
-    ) -> chronon_process::Result<Option<Self>> {
+    ) -> crate::Result<Option<Self>> {
         let source = locate_attribute_source(handle, offsets, addr)?;
         let slot_read = cached_slot_attrs(handle, offsets, addr, slot_attrs_cache, limits)?;
 
@@ -209,7 +209,7 @@ fn cached_slot_attrs<P: ProcessMemory>(
     addr: RemoteAddress,
     slot_attrs_cache: &RefCell<HashMap<RemoteAddress, SlotAttrRead>>,
     limits: ObjectAttrLimits,
-) -> chronon_process::Result<SlotAttrRead> {
+) -> crate::Result<SlotAttrRead> {
     if let Some(attrs) = slot_attrs_cache.borrow().get(&addr).cloned() {
         return Ok(attrs);
     }
@@ -227,7 +227,7 @@ fn cached_slot_attrs<P: ProcessMemory>(
 }
 
 impl<P: ProcessMemory> ChildCursor<P> for ObjectAttrCursor {
-    fn next(&mut self, handle: &P) -> chronon_process::Result<Option<CursorItem>> {
+    fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
         while let Some(slot) = self.slots.get(self.slot_idx) {
             let name = slot.name.clone();
             let value_addr = slot.value_addr;
@@ -319,7 +319,7 @@ fn locate_attribute_source<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
-) -> chronon_process::Result<Option<AttributeSource>> {
+) -> crate::Result<Option<AttributeSource>> {
     let Some(type_info) = TypeInfo::read(handle, offsets, obj_addr)? else {
         return Ok(None);
     };
@@ -367,7 +367,7 @@ fn read_managed_dict_slot<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
-) -> chronon_process::Result<ManagedDictSlot> {
+) -> crate::Result<ManagedDictSlot> {
     // Free-threaded builds store one pointer before the object; GIL builds
     // store the managed-dict slot three pointer widths before it.
     let pointer_widths = if offsets.free_threaded != 0 { 1 } else { 3 };
@@ -403,7 +403,7 @@ fn inline_values_attribute_source<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
     type_info: TypeInfo,
-) -> chronon_process::Result<Option<AttributeSource>> {
+) -> crate::Result<Option<AttributeSource>> {
     let Some(values_addr) = type_info.inline_values_addr(obj_addr) else {
         return Ok(None);
     };
@@ -418,7 +418,7 @@ fn split_attribute_source_from_values<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     type_info: TypeInfo,
     values_addr: RemoteAddress,
-) -> chronon_process::Result<Option<AttributeSource>> {
+) -> crate::Result<Option<AttributeSource>> {
     if type_info.flags & PY_TPFLAGS_HEAPTYPE == 0 {
         return Ok(None);
     }
@@ -434,13 +434,13 @@ fn inline_values_valid<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     values_addr: RemoteAddress,
-) -> chronon_process::Result<bool> {
+) -> crate::Result<bool> {
     let Some((_, valid_offset)) = dict_values_size_valid_offsets(offsets) else {
         return Ok(false);
     };
     let buf = handle.read_memory(values_addr, valid_offset + DICT_VALUES_U8_FIELD_WIDTH)?;
     let valid = buf.get(valid_offset).copied().ok_or_else(|| {
-        chronon_process::Error::InvalidData("dict values validity byte is missing".to_string())
+        crate::Error::InvalidData("dict values validity byte is missing".to_string())
     })?;
     Ok(valid != 0)
 }
@@ -450,7 +450,7 @@ fn read_split_values_used_hint<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     keys_addr: RemoteAddress,
     values_addr: RemoteAddress,
-) -> chronon_process::Result<usize> {
+) -> crate::Result<usize> {
     let Some((size_offset, _)) = dict_values_size_valid_offsets(offsets) else {
         return read_dict_keys_nentries_hint(handle, offsets, keys_addr);
     };
@@ -458,9 +458,7 @@ fn read_split_values_used_hint<P: ProcessMemory>(
     buf.get(size_offset)
         .copied()
         .map(usize::from)
-        .ok_or_else(|| {
-            chronon_process::Error::InvalidData("dict values size byte is missing".to_string())
-        })
+        .ok_or_else(|| crate::Error::InvalidData("dict values size byte is missing".to_string()))
 }
 
 pub(super) fn is_dunder_name(name: &str) -> bool {

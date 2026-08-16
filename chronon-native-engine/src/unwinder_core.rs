@@ -14,6 +14,18 @@ use std::sync::Arc;
 
 const FRAMEHOP_CACHE_SHARDS: usize = 8;
 
+fn classify_framehop_error(error: framehop::Error) -> crate::NativeFramehopErrorKind {
+    match error {
+        framehop::Error::CouldNotReadStack(_) => crate::NativeFramehopErrorKind::CouldNotReadStack,
+        framehop::Error::FramepointerUnwindingMovedBackwards => {
+            crate::NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards
+        }
+        framehop::Error::DidNotAdvance => crate::NativeFramehopErrorKind::DidNotAdvance,
+        framehop::Error::IntegerOverflow => crate::NativeFramehopErrorKind::IntegerOverflow,
+        framehop::Error::ReturnAddressIsNull => crate::NativeFramehopErrorKind::ReturnAddressIsNull,
+    }
+}
+
 /// Framehop modules attached on-demand for an address, paired with the
 /// owning library path so they can be tracked per-path.
 type InjectedModules = (PathBuf, Box<[framehop::Module<FramehopSectionData>]>);
@@ -417,9 +429,8 @@ impl NativeUnwinderCore {
                 Ok(None) => break,
                 Err(error) => {
                     tracing::debug!(name: "Framehop unwind error", "framehop error after {} frames: {:?}", frames.len(), error);
-                    stop_reason = NativeUnwindStopReason::FramehopError(
-                        crate::types::classify_framehop_error(error),
-                    );
+                    stop_reason =
+                        NativeUnwindStopReason::FramehopError(classify_framehop_error(error));
                     break;
                 }
             }

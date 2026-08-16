@@ -1,7 +1,8 @@
 use super::model::{NodeKind, NodeSummary, PlannedEdge, PlannedGraph, PlannedNode};
 use super::quota::{TraversalQuota, TraversalQuotaState};
 use super::traits::{CursorItem, GraphAdapter};
-use chronon_process::{ProcessMemory, RemoteAddress, Result};
+use crate::Result;
+use chronon_process::{ProcessMemory, RemoteAddress};
 use std::collections::HashSet;
 
 struct Frontier {
@@ -110,7 +111,7 @@ impl GraphPlanner {
             .nodes
             .get(&parent_id)
             .ok_or_else(|| {
-                chronon_process::Error::InvalidData(format!(
+                crate::Error::InvalidData(format!(
                     "planner frontier references missing node NodeId({})",
                     parent_id.as_usize()
                 ))
@@ -359,7 +360,7 @@ mod tests {
     struct EmptyCursor(bool);
 
     impl<P: ProcessMemory> ChildCursor<P> for EmptyCursor {
-        fn next(&mut self, _handle: &P) -> chronon_process::Result<Option<CursorItem>> {
+        fn next(&mut self, _handle: &P) -> crate::Result<Option<CursorItem>> {
             Ok(None)
         }
 
@@ -371,11 +372,7 @@ mod tests {
     struct StubAdapter(bool);
 
     impl<P: ProcessMemory> GraphAdapter<P> for StubAdapter {
-        fn summarize(
-            &self,
-            _handle: &P,
-            addr: RemoteAddress,
-        ) -> chronon_process::Result<NodeSummary> {
+        fn summarize(&self, _handle: &P, addr: RemoteAddress) -> crate::Result<NodeSummary> {
             Ok(if addr.as_usize() == ROOT_ADDR {
                 NodeSummary {
                     kind: NodeKind::Generic,
@@ -398,7 +395,7 @@ mod tests {
             _handle: &P,
             addr: RemoteAddress,
             _summary: &NodeSummary,
-        ) -> chronon_process::Result<Option<Box<dyn ChildCursor<P>>>> {
+        ) -> crate::Result<Option<Box<dyn ChildCursor<P>>>> {
             Ok((addr.as_usize() == ROOT_ADDR)
                 .then(|| Box::new(EmptyCursor(self.0)) as Box<dyn ChildCursor<P>>))
         }
@@ -408,7 +405,7 @@ mod tests {
             _handle: &P,
             _addr: RemoteAddress,
             _summary: &NodeSummary,
-        ) -> chronon_process::Result<ScalarPreview> {
+        ) -> crate::Result<ScalarPreview> {
             Ok(ScalarPreview::Atom {
                 text: String::new(),
                 kind: crate::preview::AtomKind::Number,

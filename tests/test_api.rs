@@ -266,7 +266,7 @@ mod error_api {
         // GIVEN
         let not_python_err = SamplerError::NotPython;
         let permission_err = SamplerError::PermissionDenied {
-            source: chronon::Error::permission_denied("test permission"),
+            source: chronon_process::Error::permission_denied("test permission").into(),
         };
         let attach_err = SamplerError::Attach {
             source: chronon::Error::InvalidData("test attach".to_string()),

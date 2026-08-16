@@ -23,6 +23,7 @@ chronon-suspend = { path = "../chronon-suspend" }
 # Core dependencies
 libc.workspace = true
 tracing.workspace = true
+tracing-error = "0.2"
 bitflags = "2.4"
 rustc-hash.workspace = true
 

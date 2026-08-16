@@ -248,7 +248,7 @@ pub(super) fn render_plain(
     preview: &chronon_python_engine::preview::Preview,
     budget: usize,
 ) -> String {
-    let styled = chronon::value_render::render_preview(preview, budget).styled;
+    let styled = crate::value_render::render_preview(preview, budget).styled;
     chronon_test_support::strip_ansi(&styled)
 }
 

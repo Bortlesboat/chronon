@@ -1,149 +1,28 @@
-//! CLI policy and diagnostics for Linux blocked-syscall inspection.
+//! CLI diagnostics for Linux blocked-syscall inspection.
 
 mod error;
-
-use std::cell::Cell;
-
-use chronon_process::syscall::{Inspector as ProcessInspector, ReadErrorClass};
-use chronon_process::NativeThreadId;
 
 use crate::cli::output::warn_with;
 
 use error::{argument_error_diagnostic, init_error_diagnostic, read_error_diagnostic};
 
-const ACCESS_FAILURE_LIMIT: u8 = 3;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ReadErrorAction {
-    Ignore,
-    Report,
-    AccessDenied,
-    Disable,
-}
-
-pub(crate) struct Inspector {
-    inner: ProcessInspector,
-    state: Cell<InspectionState>,
-    access_report_threshold: u8,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct InspectionState {
-    last_error: Option<ReadErrorAction>,
-    consecutive_errors: u8,
-    unexpected_warning_emitted: bool,
-    access_warning_emitted: bool,
-    disabled: bool,
-}
-
-impl InspectionState {
-    fn after_success(mut self) -> Self {
-        self.last_error = None;
-        self.consecutive_errors = 0;
-        self
-    }
-
-    fn after_error(mut self, action: ReadErrorAction, access_report_threshold: u8) -> (Self, bool) {
-        if self.disabled || action == ReadErrorAction::Ignore {
-            return (self, false);
+pub(crate) fn warn_dump_issue(issue: crate::profiler::dump::SyscallIssue) {
+    match issue {
+        crate::profiler::dump::SyscallIssue::Initialize(error) => {
+            warn_with(init_error_diagnostic(error));
         }
-
-        self.consecutive_errors = if self.last_error == Some(action) {
-            self.consecutive_errors.saturating_add(1)
-        } else {
-            1
-        };
-        self.last_error = Some(action);
-
-        let report = match action {
-            ReadErrorAction::Ignore => false,
-            ReadErrorAction::Report => {
-                self.disabled = self.consecutive_errors >= 2;
-                let report = !self.unexpected_warning_emitted;
-                self.unexpected_warning_emitted = true;
-                report
-            }
-            ReadErrorAction::AccessDenied => {
-                self.disabled = self.consecutive_errors >= ACCESS_FAILURE_LIMIT;
-                let report = self.consecutive_errors >= access_report_threshold
-                    && !self.access_warning_emitted;
-                self.access_warning_emitted |= report;
-                report
-            }
-            ReadErrorAction::Disable => {
-                self.disabled = true;
-                true
-            }
-        };
-        (self, report)
-    }
-}
-
-impl Inspector {
-    pub(crate) fn for_snapshot(pid: i32) -> Option<Self> {
-        // A one-shot dump gets no second chance, so report the first denial.
-        Self::new_or_warn(pid, 1)
-    }
-
-    fn new_or_warn(pid: i32, access_report_threshold: u8) -> Option<Self> {
-        match ProcessInspector::new(pid) {
-            Ok(inner) => Some(Self {
-                inner,
-                state: Cell::new(InspectionState::default()),
-                access_report_threshold,
-            }),
-            Err(error) if error.is_target_gone() => None,
-            Err(error) => {
-                warn_with(init_error_diagnostic(error));
-                None
-            }
+        crate::profiler::dump::SyscallIssue::Read(error) => {
+            warn_with(read_error_diagnostic(error));
         }
-    }
-
-    pub(crate) fn describe_blocked_or_warn(
-        &self,
-        thread_id: NativeThreadId,
-        status: chronon::ThreadStatus,
-    ) -> Option<String> {
-        if status.contains(chronon::ThreadStatus::ON_CPU) {
-            return None;
-        }
-        if self.state.get().disabled {
-            return None;
-        }
-
-        match self.inner.inspect(thread_id) {
-            Ok(inspection) => {
-                self.state.set(self.state.get().after_success());
-                if let Some(error) = inspection.argument_error {
-                    warn_with(argument_error_diagnostic(error));
-                }
-                inspection.description
-            }
-            Err(error) => {
-                let action = match error.class() {
-                    ReadErrorClass::Transient => ReadErrorAction::Ignore,
-                    ReadErrorClass::PermissionDenied => ReadErrorAction::AccessDenied,
-                    ReadErrorClass::Internal | ReadErrorClass::InvalidThreadId => {
-                        ReadErrorAction::Disable
-                    }
-                    ReadErrorClass::Unexpected => ReadErrorAction::Report,
-                };
-                let state = self.state.get();
-                let (next_state, report) = state.after_error(action, self.access_report_threshold);
-                self.state.set(next_state);
-                if report {
-                    warn_with(read_error_diagnostic(error));
-                }
-                None
-            }
+        crate::profiler::dump::SyscallIssue::Arguments(error) => {
+            warn_with(argument_error_diagnostic(error));
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{InspectionState, ReadErrorAction, ACCESS_FAILURE_LIMIT};
+    use crate::profiler::dump::{InspectionState, ReadErrorAction, ACCESS_FAILURE_LIMIT};
 
     #[test]
     fn reports_once_and_disables_after_a_hard_snapshot_failure() {

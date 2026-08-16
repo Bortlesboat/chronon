@@ -8,6 +8,7 @@ use super::args::{BaseProfileArgs, NativeTuningArgs, PythonAwareArgs, RunCapture
 use super::enums::{OutputFormat, ProfileMode};
 #[cfg(target_os = "linux")]
 use super::output::{fatal_with, CliDiagnostic};
+use crate::profiler::{CaptureEngine, StackMode};
 
 #[cfg(target_os = "linux")]
 pub(crate) const MEMORY_READER_ENV: &str = "CHRONON_MEMORY_READER";
@@ -71,70 +72,12 @@ pub(crate) struct SyscallModeError {
     mode: ProfileMode,
 }
 
-/// Python version with named fields for clarity.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct PythonVersion {
-    pub(super) major: u8,
-    pub(super) minor: u8,
-    pub(super) micro: u8,
-}
-
-impl PythonVersion {
-    pub(super) fn as_tuple(self) -> (u8, u8, u8) {
-        (self.major, self.minor, self.micro)
-    }
-}
-
-impl From<(u8, u8, u8)> for PythonVersion {
-    fn from((major, minor, micro): (u8, u8, u8)) -> Self {
-        Self {
-            major,
-            minor,
-            micro,
-        }
-    }
-}
-
-impl TryFrom<(u32, u32, u32)> for PythonVersion {
-    type Error = chronon::Error;
-
-    fn try_from((major, minor, micro): (u32, u32, u32)) -> Result<Self, Self::Error> {
-        Ok(Self {
-            major: u8::try_from(major).map_err(|_| {
-                chronon::Error::PythonVersionComponentOutOfRange {
-                    component: "major",
-                    value: major,
-                }
-            })?,
-            minor: u8::try_from(minor).map_err(|_| {
-                chronon::Error::PythonVersionComponentOutOfRange {
-                    component: "minor",
-                    value: minor,
-                }
-            })?,
-            micro: u8::try_from(micro).map_err(|_| {
-                chronon::Error::PythonVersionComponentOutOfRange {
-                    component: "micro",
-                    value: micro,
-                }
-            })?,
-        })
-    }
-}
-
-impl std::fmt::Display for PythonVersion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.micro)
-    }
-}
-
 /// Shared capture options reused across CLI commands and subprocess replay.
 #[derive(Clone, Copy)]
 pub(crate) struct CaptureOptions {
-    native_only: bool,
+    engine: CaptureEngine,
+    stack_mode: StackMode,
     explicit_native_tuning: ExplicitNativeTuning,
-    perf: bool,
-    kernel: bool,
     unwinder: chronon::UnwinderConfig,
 }
 
@@ -151,10 +94,9 @@ impl Default for CaptureOptions {
         unwinder.python.frame_cache = Some(chronon::FrameCacheConfig::default());
         unwinder.python.track_imports = true;
         Self {
-            native_only: false,
+            engine: CaptureEngine::Direct,
+            stack_mode: StackMode::Python,
             explicit_native_tuning: ExplicitNativeTuning::default(),
-            perf: false,
-            kernel: true,
             unwinder,
         }
     }
@@ -168,36 +110,45 @@ impl CaptureOptions {
 
     #[must_use]
     pub(crate) fn native(self) -> bool {
-        self.unwinder.native.enabled && !self.native_only
+        self.stack_mode == StackMode::Hybrid
     }
 
     #[must_use]
     pub(crate) fn native_only(self) -> bool {
-        self.native_only
+        self.stack_mode == StackMode::NativeOnly
+    }
+
+    #[must_use]
+    pub(crate) fn stack_mode(self) -> StackMode {
+        self.stack_mode
     }
 
     #[must_use]
     pub(crate) fn perf(self) -> bool {
-        self.perf
+        matches!(self.engine, CaptureEngine::Perf { .. })
     }
 
     #[must_use]
     #[cfg(target_os = "linux")]
     pub(crate) fn kernel(self) -> bool {
-        self.kernel
+        match self.engine {
+            CaptureEngine::Perf { include_kernel } => include_kernel,
+            CaptureEngine::Direct => true,
+        }
     }
 
     #[cfg(test)]
     pub(super) fn enable_native(&mut self) {
-        self.native_only = false;
+        self.stack_mode = StackMode::Hybrid;
         self.unwinder.native.enabled = true;
         self.unwinder.native.hide_python_runtime = true;
     }
 
     #[cfg(test)]
     pub(super) fn enable_perf(&mut self, kernel: bool) {
-        self.perf = true;
-        self.kernel = kernel;
+        self.engine = CaptureEngine::Perf {
+            include_kernel: kernel,
+        };
         self.unwinder.native.hide_python_runtime = true;
     }
 
@@ -225,7 +176,7 @@ impl CaptureOptions {
     }
 
     pub(crate) fn enable_native_only(&mut self) {
-        self.native_only = true;
+        self.stack_mode = StackMode::NativeOnly;
         self.unwinder.native.enabled = true;
         self.unwinder.native.hide_python_runtime = false;
     }
@@ -257,7 +208,7 @@ impl CaptureOptions {
 
     #[must_use]
     pub(super) fn show_python_runtime(self) -> bool {
-        (self.native() || self.perf) && !self.unwinder.native.hide_python_runtime
+        (self.native() || self.perf()) && !self.unwinder.native.hide_python_runtime
     }
 
     #[must_use]
@@ -330,13 +281,27 @@ impl CaptureOptions {
     pub(super) fn for_run(mode: ProfileMode, args: RunCaptureArgs) -> Self {
         let profiling_mode = mode.to_profiling_mode();
         #[cfg(target_os = "linux")]
-        let (perf, kernel) = (args.perf, args.kernel.unwrap_or(true));
+        let engine = if args.perf {
+            CaptureEngine::Perf {
+                include_kernel: args.kernel.unwrap_or(true),
+            }
+        } else {
+            CaptureEngine::Direct
+        };
         #[cfg(not(target_os = "linux"))]
-        let (perf, kernel) = (false, true);
+        let engine = CaptureEngine::Direct;
         let native_enabled = args.base.native || args.python.native_only;
+        let stack_mode = if args.python.native_only {
+            StackMode::NativeOnly
+        } else if native_enabled {
+            StackMode::Hybrid
+        } else {
+            StackMode::Python
+        };
         let mut native = chronon::NativeUnwindConfig {
             enabled: native_enabled,
-            hide_python_runtime: (args.base.native || perf) && !args.python.show_python_runtime,
+            hide_python_runtime: (args.base.native || matches!(engine, CaptureEngine::Perf { .. }))
+                && !args.python.show_python_runtime,
             include_native_threads: args.native_all_threads,
             ..Default::default()
         };
@@ -352,10 +317,9 @@ impl CaptureOptions {
         }
 
         Self {
-            native_only: args.python.native_only,
+            engine,
+            stack_mode,
             explicit_native_tuning,
-            perf,
-            kernel,
             unwinder: chronon::UnwinderConfig {
                 profiling: chronon::ProfilingConfig {
                     mode: profiling_mode,
@@ -414,7 +378,14 @@ impl CaptureOptions {
         cache_frames: bool,
         collect_stats: bool,
     ) -> Self {
-        let mut capture = Self::default();
+        let mut capture = Self {
+            stack_mode: if base.native {
+                StackMode::Hybrid
+            } else {
+                StackMode::Python
+            },
+            ..Self::default()
+        };
         capture.unwinder.native.enabled = base.native;
         capture.unwinder.native.hide_python_runtime = base.native;
         capture.unwinder.profiling.blocking = base.blocking;
@@ -465,9 +436,9 @@ impl CaptureOptions {
     }
 
     pub(crate) fn append_run_flags(self, cmd: &mut std::process::Command) {
-        if self.perf {
+        if let CaptureEngine::Perf { include_kernel } = self.engine {
             cmd.arg("--perf");
-            if !self.kernel {
+            if !include_kernel {
                 cmd.arg("--kernel").arg("false");
             }
         } else {

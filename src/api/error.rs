@@ -7,7 +7,9 @@ pub enum Error {
     #[error("failed to attach to target process: {source}")]
     Attach { source: chronon_unwind::Error },
     /// Target process is not a Python process.
-    #[error("{}", crate::error_messages::not_python_message())]
+    #[error(
+        "The target process is not a Python interpreter. Chronon's default mode reads Python stack frames, so it only works once a Python runtime is present. Enable native profiling to profile non-Python code instead."
+    )]
     NotPython,
     /// Sampling failed.
     #[error("failed to collect sample: {source}")]

@@ -45,7 +45,7 @@ impl From<i32> for LinkerState {
 
 fn invalid_elf(error: goblin::error::Error) -> Error {
     Error::BinaryParse {
-        format: chronon_process::BinaryFormat::Elf,
+        format: chronon_process::ObjectFormat::Elf,
         path: None,
         source: error,
     }

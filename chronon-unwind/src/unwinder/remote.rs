@@ -7,8 +7,9 @@ use crate::cache::{
 };
 use crate::stats::SampleErrorKind;
 use crate::ProcessMemory;
+use crate::{Error, ErrorContext, Result};
 use chronon_process::capture::ThreadCapture;
-use chronon_process::{Error, ErrorContext, Process, RemoteAddress, Result};
+use chronon_process::{Process, RemoteAddress};
 use chronon_python_engine::objects::remote::RemoteThreadStateReadSpec;
 use chronon_python_engine::offsets::{CookieVariant, PyDebugOffsets};
 use chronon_python_engine::PythonRuntime;
@@ -425,7 +426,7 @@ fn discover_debug_offsets<P: crate::ProcessMemory>(
 
     let (offsets, cookie_variant) =
         probe_debug_offsets(process, runtime_start_address).map_err(|e| match e {
-            DebugOffsetsError::Read(err) => err,
+            DebugOffsetsError::Read(err) => err.into(),
             DebugOffsetsError::UnsupportedVersion { major, minor } => {
                 Error::UnsupportedPythonVersion { major, minor }
             }
@@ -496,7 +497,7 @@ fn no_interpreter_state_error<P: crate::ProcessMemory>(
                         prefix.finalizing,
                     ))
                 }
-                Err(prefix_err) => prefix_err.with_context(format!(
+                Err(prefix_err) => Error::from(prefix_err).with_context(format!(
                     "No interpreter state found{context_suffix} at \
                      _PyRuntime=0x{addr:x} (cookie matched at +{}, patched-3.12 \
                      layout); could not read the runtime prefix to report init flags",
@@ -789,7 +790,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
     /// # Errors
     /// Returns an error if thread seizing fails (e.g. self-profiling with native mode).
     #[cfg(target_os = "linux")]
-    pub(super) fn init_process_controller(&mut self, pid: i32) -> chronon_process::Result<()> {
+    pub(super) fn init_process_controller(&mut self, pid: i32) -> Result<()> {
         use chronon_suspend::ProcessController;
 
         tracing::debug!(
@@ -821,7 +822,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         &mut self,
         pid: i32,
         task: mach2::port::mach_port_t,
-    ) -> chronon_process::Result<()> {
+    ) -> Result<()> {
         tracing::debug!(
             target: "chronon::unwinder::attach",
             pid,

@@ -10,7 +10,9 @@ use std::rc::Rc;
 use chronon_unwind::NativeFrame;
 use chronon_unwind::{FrameInfo, FrameRef};
 
-use super::utils::{intern_frame, unknown_pc_name, FrameKeyRef, FrameKeyTable, StringHashCache};
+use super::frame_key::{
+    intern_frame, unknown_pc_name, FrameKeyRef, FrameKeyTable, StringHashCache,
+};
 
 #[derive(Clone, Copy)]
 pub(super) struct PythonFramePolicy {

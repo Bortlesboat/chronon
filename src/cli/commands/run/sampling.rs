@@ -6,57 +6,31 @@
 
 use std::fmt;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use colored::Colorize;
 
 use chronon_formats::collectors::Collector;
 
-use crate::cli::commands::replay::{try_merge_bundle_dir, MergeReplayOptions};
-use crate::cli::duration::NANOS_PER_SECOND;
+use crate::cli::commands::replay::{bundle_replay_diagnostic, CliMergeProgress};
+use crate::cli::control_transport::{self as control, ControlChannel, ControlCommand};
 use crate::cli::output::{
     internal_subprocess_profiler_active, mark_progress_line_active, progress_ui_enabled,
     snapshot_write_error_diagnostic, symbols, warn_with, write_status_line, CliDiagnostic,
 };
-use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
-use crate::cli::OutputFormat;
-use crate::control::{self, ControlChannel, ControlCommand};
+use crate::cli::unwinder::InitializedAnyUnwinder;
 
-#[cfg(target_os = "linux")]
-use super::deferred_samples::DeferredSamples;
-use super::lifecycle::ProcessWatch;
-
-/// Timing parameters for the sampling loop.
-pub(super) struct SampleTiming {
-    pub(super) start_time: Instant,
-    pub(super) start_timestamp_us: u64,
-    pub(super) end_duration: Option<Duration>,
-    /// Interval between sampling passes. Each pass captures every eligible
-    /// thread, so this is the per-thread cadence, not an aggregate-process
-    /// record budget divided by thread count.
-    pub(super) sample_interval: Option<Duration>,
-}
-
-/// Counts from the sampling loop.
-pub(super) struct SampleLoopResult {
-    pub(super) error_count: u64,
-    pub(super) total_attempts: u64,
-    pub(super) successful_attempts: u64,
-    pub(super) total_work_time_secs: f64,
-    pub(super) stop_via_control: bool,
-}
-
-impl SampleLoopResult {
-    /// Percentage of sampling iterations that returned an error.
-    pub(super) fn error_percentage(&self) -> f64 {
-        if self.total_attempts > 0 {
-            self.error_count as f64 / self.total_attempts as f64 * 100.0
-        } else {
-            0.0
-        }
-    }
-}
+use crate::profiler::run::control::SessionCommand;
+use crate::profiler::run::lifecycle::ProcessWatchError;
+#[cfg(test)]
+use crate::profiler::run::sampling::advance_sample_deadline;
+use crate::profiler::run::sampling::{
+    self as profiler_sampling, SamplingError, SamplingEvent, SamplingFrontend, SamplingProgress,
+    SnapshotError, SnapshotFailure,
+};
+pub(super) use crate::profiler::run::sampling::{SampleLoopResult, SampleTiming};
+use crate::profiler::run::snapshot::{write_direct_snapshot, write_spool_atomic, MergeSnapshotter};
 
 /// Borrowed references the sampling loop needs from its caller.
 pub(super) struct SampleLoopContext<'a> {
@@ -81,55 +55,6 @@ pub(super) enum SnapshotSink<'a> {
         root: Option<&'a MergeSnapshotter>,
     },
 }
-
-/// Config needed by the merge root to assemble a live snapshot generation.
-pub(super) struct MergeSnapshotter {
-    snap_dir: std::path::PathBuf,
-    output: String,
-    format: OutputFormat,
-    opcodes: bool,
-    options: MergeReplayOptions,
-}
-
-impl MergeSnapshotter {
-    pub(super) fn new(
-        snap_dir: std::path::PathBuf,
-        output: String,
-        format: OutputFormat,
-        opcodes: bool,
-        options: MergeReplayOptions,
-    ) -> Self {
-        Self {
-            snap_dir,
-            output,
-            format,
-            opcodes,
-            options,
-        }
-    }
-
-    /// Drop stale spools before the current generation starts.
-    fn begin(&self) {
-        let _ = std::fs::remove_dir_all(&self.snap_dir);
-        let _ = std::fs::create_dir_all(&self.snap_dir);
-    }
-
-    /// Merge the current generation into a sequenced output file.
-    fn merge(&self, seq: u32) -> Result<String, CliDiagnostic> {
-        let output = control::snapshot_filename(&self.output, seq);
-        try_merge_bundle_dir(
-            &self.snap_dir,
-            self.format,
-            &output,
-            self.opcodes,
-            &self.options,
-        )?;
-        Ok(output)
-    }
-}
-
-/// Progress update interval - update every 100ms for smooth display
-const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 
 const STATUS_DOT: &str = "●";
 const ANSI_RESET: &str = "\x1b[0m";
@@ -257,126 +182,27 @@ fn write_timing_segment<W: Write>(
     Ok(())
 }
 
-fn handle_control_command(
-    ctl: &mut ControlChannel,
-    cmd: ControlCommand,
-    collector: &mut dyn Collector,
-    snapshot: &SnapshotSink,
-    child_control_dir: Option<&std::path::Path>,
-    collection_enabled: &mut bool,
-    snapshot_seq: &mut u32,
-) -> bool {
-    match cmd {
-        ControlCommand::Snapshot => {
-            if !collector.supports_snapshot() {
-                warn_with(
-                    CliDiagnostic::warning(
-                        "Chronon can't create local snapshots for Pyroscope streaming output.",
-                    )
-                    .detail("Completed profile windows are already uploaded continuously.")
-                    .fix("Query the running profile in Pyroscope or Grafana instead."),
-                );
-                ctl.respond_err(
-                    cmd,
-                    "local snapshots are unavailable for Pyroscope streaming",
-                );
-                return false;
-            }
-            match snapshot {
-                SnapshotSink::Direct { output_base } => {
-                    let Some(next_snapshot_seq) = snapshot_seq.checked_add(1) else {
-                        warn_with(CliDiagnostic::warning(
-                            "Chronon exhausted the live snapshot sequence.",
-                        ));
-                        ctl.respond_err(cmd, "snapshot sequence exhausted");
-                        return false;
-                    };
-                    *snapshot_seq = next_snapshot_seq;
-                    let snap_path = control::snapshot_filename(output_base, *snapshot_seq);
-                    write_status_line(format_args!(
-                        "{} Snapshot #{} → {}",
-                        symbols::BULLET.cyan(),
-                        snapshot_seq,
-                        snap_path
-                    ));
-                    if let Err(err) = collector.snapshot(&snap_path) {
-                        warn_with(snapshot_write_error_diagnostic(&snap_path, &err));
-                        *snapshot_seq -= 1;
-                        ctl.respond_err(cmd, &err.to_string());
-                    } else if !std::path::Path::new(&snap_path).exists() {
-                        warn_with(
-                            CliDiagnostic::warning(
-                                "Chronon skipped the snapshot because no samples have been collected yet.",
-                            )
-                            .fix("Wait for the profiler to gather data, then request another snapshot."),
-                        );
-                        *snapshot_seq -= 1;
-                        ctl.respond_err(cmd, "no samples collected yet");
-                    } else {
-                        let reply_path = std::fs::canonicalize(&snap_path)
-                            .map(|path| path.to_string_lossy().into_owned())
-                            .unwrap_or(snap_path);
-                        let detail = fan_out_snapshot(child_control_dir, reply_path);
-                        ctl.respond_ok(cmd, Some(&detail));
-                    }
-                }
-                SnapshotSink::Merge { spool, root } => {
-                    snapshot_merge(
-                        ctl,
-                        cmd,
-                        collector,
-                        spool,
-                        *root,
-                        child_control_dir,
-                        snapshot_seq,
-                    );
-                }
-            }
-            false
-        }
-        ControlCommand::Enable => {
-            if !*collection_enabled {
-                *collection_enabled = true;
-                write_status_line(format_args!(
-                    "{} Collection resumed",
-                    symbols::BULLET.green()
-                ));
-            }
-            ctl.respond_ok(cmd, None);
-            false
-        }
-        ControlCommand::Disable => {
-            if *collection_enabled {
-                *collection_enabled = false;
-                write_status_line(format_args!(
-                    "{} Collection paused",
-                    symbols::BULLET.yellow()
-                ));
-            }
-            ctl.respond_ok(cmd, None);
-            false
-        }
-        ControlCommand::Stop => {
-            tracing::debug!(target: "chronon::control", "sample_loop exit: stop via control channel");
-            write_status_line(format_args!(
-                "{} Stopped via control channel",
-                symbols::BULLET.cyan()
-            ));
-            true
-        }
-    }
+/// Refresh this process's live spool, fan out, then let the root merge.
+struct SnapshotMergeContext<'a> {
+    collector: &'a mut dyn Collector,
+    spool: &'a std::path::Path,
+    root: Option<&'a MergeSnapshotter>,
+    child_control_dir: Option<&'a std::path::Path>,
+    session_control: &'a mut crate::profiler::run::control::SessionControl,
 }
 
-/// Refresh this process's live spool, fan out, then let the root merge.
 fn snapshot_merge(
     ctl: &mut ControlChannel,
     cmd: ControlCommand,
-    collector: &mut dyn Collector,
-    spool: &std::path::Path,
-    root: Option<&MergeSnapshotter>,
-    child_control_dir: Option<&std::path::Path>,
-    snapshot_seq: &mut u32,
-) {
+    context: SnapshotMergeContext<'_>,
+) -> Result<(), SnapshotFailure> {
+    let SnapshotMergeContext {
+        collector,
+        spool,
+        root,
+        child_control_dir,
+        session_control,
+    } = context;
     // The root clears stale spools before any process writes this generation.
     if let Some(snapshotter) = root {
         snapshotter.begin();
@@ -384,7 +210,7 @@ fn snapshot_merge(
     if let Some(parent) = spool.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {
             ctl.respond_err(cmd, &err.to_string());
-            return;
+            return Err(SnapshotFailure::Preserve(SnapshotError::Write(err)));
         }
     }
     if let Err(err) = write_spool_atomic(collector, spool) {
@@ -393,7 +219,7 @@ fn snapshot_merge(
             &err,
         ));
         ctl.respond_err(cmd, &err.to_string());
-        return;
+        return Err(SnapshotFailure::Preserve(SnapshotError::Write(err)));
     }
 
     // Children refresh their own spools recursively.
@@ -406,36 +232,68 @@ fn snapshot_merge(
     let Some(snapshotter) = root else {
         if failed > 0 {
             ctl.respond_err(cmd, &format_incomplete_snapshot_message(failed));
+            return Err(SnapshotFailure::Preserve(
+                SnapshotError::SubprocessesUnreachable(failed),
+            ));
         } else {
             ctl.respond_ok(cmd, Some(&spool.to_string_lossy()));
         }
-        return;
+        return Ok(());
     };
 
-    *snapshot_seq += 1;
-    match snapshotter.merge(*snapshot_seq) {
-        Ok(merged) => {
-            write_status_line(format_args!(
-                "{} Merged snapshot #{} → {}",
-                symbols::BULLET.cyan(),
-                snapshot_seq,
-                merged
-            ));
-            let mut detail = merged;
-            if acked > 0 {
-                detail = format!("{detail} +{acked} subprocess");
+    let snapshot_sequence = session_control.reserve_snapshot_unchecked();
+    let mut progress = CliMergeProgress(None);
+    let prepared = snapshotter.prepare(
+        snapshot_sequence,
+        &mut |warning| warn_with(CliDiagnostic::warning(warning)),
+        &mut progress,
+    );
+    match prepared {
+        Ok(prepared) => {
+            progress.finish();
+            match prepared.finish() {
+                Ok(merged) => {
+                    write_status_line(format_args!(
+                        "{} Merged snapshot #{} → {}",
+                        symbols::BULLET.cyan(),
+                        snapshot_sequence,
+                        merged
+                    ));
+                    let mut detail = merged;
+                    if acked > 0 {
+                        detail = format!("{detail} +{acked} subprocess");
+                    }
+                    if failed > 0 {
+                        detail =
+                            format!("{detail} ({})", format_incomplete_snapshot_message(failed));
+                    }
+                    ctl.respond_ok(cmd, Some(&detail));
+                    Ok(())
+                }
+                Err(error) => {
+                    let diag = CliDiagnostic::error("Chronon couldn't write the merged snapshot.")
+                        .cause(error.to_string())
+                        .fix("Check the output path and available disk space, then retry.");
+                    let reply = diag.to_string();
+                    warn_with(diag);
+                    ctl.respond_err(cmd, &reply);
+                    Err(SnapshotFailure::RollBack {
+                        sequence: snapshot_sequence,
+                        error: SnapshotError::Merge(reply),
+                    })
+                }
             }
-            if failed > 0 {
-                detail = format!("{detail} ({})", format_incomplete_snapshot_message(failed));
-            }
-            ctl.respond_ok(cmd, Some(&detail));
         }
-        Err(diag) => {
-            *snapshot_seq -= 1;
+        Err(error) => {
+            let diag = bundle_replay_diagnostic(&error);
             // Keep the control-wire reply to one line.
             let reply = diag.to_string();
             warn_with(diag);
             ctl.respond_err(cmd, &reply);
+            Err(SnapshotFailure::RollBack {
+                sequence: snapshot_sequence,
+                error: SnapshotError::Merge(reply),
+            })
         }
     }
 }
@@ -457,19 +315,6 @@ fn report_broadcast_summary(bcast: &control::SnapshotBroadcast) {
     ));
 }
 
-/// Atomically replace a live spool so a merge never reads a partial file.
-fn write_spool_atomic(
-    collector: &mut dyn Collector,
-    spool: &std::path::Path,
-) -> std::io::Result<()> {
-    let tmp = spool.with_extension("part");
-    collector.snapshot(&tmp.to_string_lossy())?;
-    if tmp.exists() {
-        std::fs::rename(&tmp, spool)?;
-    }
-    Ok(())
-}
-
 /// Fan out `snapshot` to subprocesses and add acknowledged children to the reply.
 fn fan_out_snapshot(child_control_dir: Option<&std::path::Path>, reply_path: String) -> String {
     let Some(dir) = child_control_dir else {
@@ -484,301 +329,283 @@ fn fan_out_snapshot(child_control_dir: Option<&std::path::Path>, reply_path: Str
     }
 }
 
-fn collect_sample_iteration(
-    unwinder: &mut InitializedAnyUnwinder,
-    collector: &mut dyn Collector,
-    current_timestamp_us: u64,
-    #[cfg(target_os = "linux")] deferred: &mut DeferredSamples,
-) -> (Result<(), chronon_process::Error>, u32) {
-    #[cfg(not(target_os = "linux"))]
-    let process_id = unwinder.pid();
-    let mut thread_count: u32 = 0;
-    let result = unwinder.for_each_thread_sample(|sample| {
-        thread_count += 1;
-
-        #[cfg(target_os = "linux")]
-        deferred.collect(collector, current_timestamp_us, sample)?;
-        #[cfg(not(target_os = "linux"))]
-        collector.collect(
-            process_id,
-            sample.thread_id.as_u64(),
-            current_timestamp_us,
-            sample.frames,
-            sample.status,
-        )?;
-        Ok(())
-    });
-
-    (result, thread_count)
+struct CliSamplingFrontend<'a> {
+    control: Option<&'a mut ControlChannel>,
+    snapshot: SnapshotSink<'a>,
+    child_control_dir: Option<&'a std::path::Path>,
+    pending_command: Option<ControlCommand>,
+    interactive: bool,
+    show_stats: bool,
 }
 
-fn current_profile_timestamp(timing: &SampleTiming) -> Result<u64, CliDiagnostic> {
-    let elapsed_us = u64::try_from(timing.start_time.elapsed().as_micros()).map_err(|_| {
-        CliDiagnostic::error("The profiling elapsed time exceeded the supported range.")
-    })?;
-    timing
-        .start_timestamp_us
-        .checked_add(elapsed_us)
-        .ok_or_else(|| {
-            CliDiagnostic::error("The profiling timestamp exceeded the supported range.")
-        })
-}
-
-#[inline]
-fn wait_until_deadline(deadline: Instant) {
-    let sleep_for = deadline.saturating_duration_since(Instant::now());
-    if !sleep_for.is_zero() {
-        std::thread::sleep(sleep_for);
-    }
-}
-
-#[inline]
-fn advance_sample_deadline(deadline: Instant, now: Instant, interval: Duration) -> Instant {
-    if interval.is_zero() {
-        return now;
+impl SamplingFrontend for CliSamplingFrontend<'_> {
+    fn initialize(&mut self) {
+        self.interactive = std::io::stderr().is_terminal() && progress_ui_enabled();
     }
 
-    // Use O(1) arithmetic instead of a loop to avoid stalling the sampling
-    // thread when the interval is very small and the overshoot is large
-    // (e.g. 1 MHz rate with a 100ms scheduling delay = 100k iterations).
-    let elapsed_nanos = now.saturating_duration_since(deadline).as_nanos();
-    let interval_nanos = interval.as_nanos();
-    let skip_count = elapsed_nanos / interval_nanos;
-    let Some(skip_nanos) = skip_count
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(interval_nanos))
-    else {
-        return now;
-    };
-    let seconds = skip_nanos / u128::from(NANOS_PER_SECOND);
-    let nanos = skip_nanos % u128::from(NANOS_PER_SECOND);
-    let Some(skipped) = u64::try_from(seconds)
-        .ok()
-        .zip(u32::try_from(nanos).ok())
-        .map(|(seconds, nanos)| Duration::new(seconds, nanos))
-    else {
-        return now;
-    };
-    match deadline.checked_add(skipped) {
-        Some(next) => next,
-        None => now,
+    fn wants_progress(&self) -> bool {
+        self.interactive
     }
-}
 
-/// Run the tight sampling loop until the duration elapses, the user
-/// interrupts, the process exits, or a control-channel stop is received.
-///
-/// # Errors
-///
-/// Returns an error message if an exec transition is detected mid-profiling
-/// or if a fatal waitpid/control error occurs.
-pub(super) fn sample_loop(
-    unwinder: &mut InitializedAnyUnwinder,
-    collector: &mut dyn Collector,
-    mut ctx: SampleLoopContext<'_>,
-) -> Result<SampleLoopResult, CliDiagnostic> {
-    let mut error_count: u64 = 0;
-    let mut total_attempts: u64 = 0;
-    let mut successful_attempts: u64 = 0;
-    let mut total_work_time_secs: f64 = 0.0;
-    let mut last_progress_update = Instant::now();
-    let mut progress_tick: usize = 0;
-    let mut last_thread_count: u32 = 0;
-    let mut snapshot_seq: u32 = 0;
-    let mut collection_enabled = true;
-    let mut stop_via_control = false;
-    let interactive = std::io::stderr().is_terminal() && progress_ui_enabled();
-    let mut process_watch = ProcessWatch::with_options(
-        unwinder.pid(),
-        unwinder.allows_exec_transitions(),
-        ctx.attach,
-    );
-    #[cfg(target_os = "linux")]
-    let sample_interval_us = ctx
-        .timing
-        .sample_interval
-        .and_then(|interval| u64::try_from(interval.as_micros()).ok());
-    #[cfg(target_os = "linux")]
-    let mut deferred = DeferredSamples::new(
-        unwinder.pid(),
-        sample_interval_us,
-        ctx.defer_weighted_samples,
-    );
-    // Deadlines are absolute, not "sleep after work" delays. Sampling work
-    // eats into the next sleep, which keeps the achieved cadence close to the
-    // requested rate whenever the profiler can keep up. First deadline =
-    // start_time (not start_time + interval) so the first sample fires
-    // immediately; sub-interval workloads would otherwise finish before any
-    // sample is taken.
-    let mut next_sample_deadline = ctx.timing.sample_interval.map(|_| ctx.timing.start_time);
+    fn poll_command(&mut self) -> std::io::Result<Option<SessionCommand>> {
+        let Some(control) = self.control.as_deref_mut() else {
+            return Ok(None);
+        };
+        let Some(command) = control.try_recv()? else {
+            return Ok(None);
+        };
+        self.pending_command = Some(command);
+        Ok(Some(match command {
+            ControlCommand::Snapshot => SessionCommand::Snapshot,
+            ControlCommand::Enable => SessionCommand::Resume,
+            ControlCommand::Disable => SessionCommand::Pause,
+            ControlCommand::Stop => SessionCommand::Stop,
+        }))
+    }
 
-    let loop_result = (|| -> Result<(), CliDiagnostic> {
-        loop {
-            if let Some(max_dur) = ctx.timing.end_duration {
-                if ctx.timing.start_time.elapsed() >= max_dur {
-                    tracing::debug!(target: "chronon::session", "sample_loop exit: duration limit reached");
-                    break;
-                }
+    fn snapshot(
+        &mut self,
+        session_control: &mut crate::profiler::run::control::SessionControl,
+        collector: &mut dyn Collector,
+    ) -> Result<(), SnapshotFailure> {
+        let command = self
+            .pending_command
+            .expect("snapshot follows a received control command");
+        match &self.snapshot {
+            SnapshotSink::Direct { output_base } => {
+                let Some(sequence) = session_control.reserve_snapshot_checked() else {
+                    return Err(SnapshotFailure::SequenceExhausted);
+                };
+                self.pending_command = None;
+                let control = self
+                    .control
+                    .as_deref_mut()
+                    .expect("snapshot requires a control channel");
+                let mut output = control::snapshot_filename(output_base, sequence);
+                write_status_line(format_args!(
+                    "{} Snapshot #{} → {}",
+                    symbols::BULLET.cyan(),
+                    sequence,
+                    output
+                ));
+                let reply_path = match write_direct_snapshot(collector, &mut output) {
+                    Ok(Some(reply_path)) => reply_path,
+                    Err(error) => {
+                        warn_with(snapshot_write_error_diagnostic(&output, &error));
+                        control.respond_err(command, &error.to_string());
+                        return Err(SnapshotFailure::RollBack {
+                            sequence,
+                            error: SnapshotError::Write(error),
+                        });
+                    }
+                    Ok(None) => {
+                        warn_with(
+                            CliDiagnostic::warning(
+                                "Chronon skipped the snapshot because no samples have been collected yet.",
+                            )
+                            .fix("Wait for the profiler to gather data, then request another snapshot."),
+                        );
+                        control.respond_err(command, "no samples collected yet");
+                        return Err(SnapshotFailure::RollBack {
+                            sequence,
+                            error: SnapshotError::NoSamples,
+                        });
+                    }
+                };
+                let detail = fan_out_snapshot(self.child_control_dir, reply_path);
+                control.respond_ok(command, Some(&detail));
+                Ok(())
             }
+            SnapshotSink::Merge { spool, root } => {
+                self.pending_command = None;
+                let control = self
+                    .control
+                    .as_deref_mut()
+                    .expect("snapshot requires a control channel");
+                snapshot_merge(
+                    control,
+                    command,
+                    SnapshotMergeContext {
+                        collector,
+                        spool,
+                        root: *root,
+                        child_control_dir: self.child_control_dir,
+                        session_control,
+                    },
+                )
+            }
+        }
+    }
 
-            if !ctx.running.load(Ordering::SeqCst) {
-                tracing::debug!(target: "chronon::session", "sample_loop exit: interrupted");
+    fn event(&mut self, event: SamplingEvent) {
+        match event {
+            SamplingEvent::Interrupted => {
                 if !internal_subprocess_profiler_active() {
                     write_status_line(format_args!(
                         "{} Interrupted by user",
                         symbols::BULLET.yellow()
                     ));
                 }
-                break;
             }
-
-            if let Some(ref mut ctl) = ctx.control {
-                let command = ctl.try_recv().map_err(|error| {
-                    CliDiagnostic::error("Chronon lost the profiling control channel.")
-                        .cause(error.to_string())
-                        .fix("Check the control-channel endpoint and reconnect before retrying.")
-                })?;
-                if let Some(cmd) = command {
-                    #[cfg(target_os = "linux")]
-                    if cmd == ControlCommand::Disable && collection_enabled {
-                        deferred.clear();
-                    }
-                    if handle_control_command(
-                        ctl,
-                        cmd,
-                        collector,
-                        &ctx.snapshot,
-                        ctx.child_control_dir,
-                        &mut collection_enabled,
-                        &mut snapshot_seq,
-                    ) {
-                        stop_via_control = true;
-                        break;
-                    }
+            SamplingEvent::Paused => {
+                write_status_line(format_args!(
+                    "{} Collection paused",
+                    symbols::BULLET.yellow()
+                ));
+                if let (Some(control), Some(command)) =
+                    (self.control.as_deref_mut(), self.pending_command.take())
+                {
+                    control.respond_ok(command, None);
                 }
             }
-
-            let mut check_authoritative_exit = |tag: &str| -> bool {
-                if process_watch.poll_authoritative_exit() {
-                    tracing::debug!(
-                        target: "chronon::session",
-                        "sample_loop exit [{tag}]: authoritative watcher confirmed process gone (pid={})",
-                        unwinder.pid()
-                    );
-                    true
-                } else {
-                    false
-                }
-            };
-
-            if check_authoritative_exit("pre-sleep") {
-                break;
-            }
-
-            if let (Some(interval), Some(deadline)) =
-                (ctx.timing.sample_interval, next_sample_deadline)
-            {
-                wait_until_deadline(deadline);
-                next_sample_deadline =
-                    Some(advance_sample_deadline(deadline, Instant::now(), interval));
-
-                if check_authoritative_exit("post-sleep") {
-                    break;
+            SamplingEvent::PauseUnchanged => {
+                if let (Some(control), Some(command)) =
+                    (self.control.as_deref_mut(), self.pending_command.take())
+                {
+                    control.respond_ok(command, None);
                 }
             }
-
-            if process_watch.check_exec_transition()? {
-                unwinder.handle_exec_transition().map_err(|error| {
-                    CliDiagnostic::error(
-                        "Chronon couldn't reset native state after the target exec'd.",
+            SamplingEvent::Resumed => {
+                write_status_line(format_args!(
+                    "{} Collection resumed",
+                    symbols::BULLET.green()
+                ));
+                if let (Some(control), Some(command)) =
+                    (self.control.as_deref_mut(), self.pending_command.take())
+                {
+                    control.respond_ok(command, None);
+                }
+            }
+            SamplingEvent::ResumeUnchanged => {
+                if let (Some(control), Some(command)) =
+                    (self.control.as_deref_mut(), self.pending_command.take())
+                {
+                    control.respond_ok(command, None);
+                }
+            }
+            SamplingEvent::Stopped => {
+                self.pending_command = None;
+                write_status_line(format_args!(
+                    "{} Stopped via control channel",
+                    symbols::BULLET.cyan()
+                ));
+            }
+            SamplingEvent::SnapshotUnsupported => {
+                warn_with(
+                    CliDiagnostic::warning(
+                        "Chronon can't create local snapshots for Pyroscope streaming output.",
                     )
-                    .cause(error.to_string())
-                    .fix("Restart the profiling session for the replacement process image.")
-                })?;
-            }
-
-            if !collection_enabled {
-                #[cfg(target_os = "linux")]
-                unwinder.release_outstanding_stops().map_err(|error| {
-                    CliDiagnostic::error("Chronon could not release a delayed thread stop.")
-                        .cause(error.to_string())
-                })?;
-                if process_watch.should_stop_while_paused() {
-                    break;
-                }
-                continue;
-            }
-
-            let current_timestamp_us = current_profile_timestamp(ctx.timing)?;
-
-            let work_start = Instant::now();
-            let (result, thread_count) = collect_sample_iteration(
-                unwinder,
-                collector,
-                current_timestamp_us,
-                #[cfg(target_os = "linux")]
-                &mut deferred,
-            );
-            total_work_time_secs += work_start.elapsed().as_secs_f64();
-            total_attempts += 1;
-            if result.is_ok() {
-                successful_attempts += 1;
-            }
-            if thread_count > 0 {
-                last_thread_count = thread_count;
-            }
-
-            if process_watch.should_stop_after_sample_attempt(
-                &result,
-                thread_count,
-                &mut error_count,
-            ) {
-                break;
-            }
-
-            if interactive && last_progress_update.elapsed() >= PROGRESS_UPDATE_INTERVAL {
-                last_progress_update = Instant::now();
-                maybe_print_progress(
-                    unwinder,
-                    ctx.timing,
-                    collector.sample_count(),
-                    &SampleLoopResult {
-                        error_count,
-                        total_attempts,
-                        successful_attempts,
-                        total_work_time_secs,
-                        stop_via_control: false,
-                    },
-                    last_thread_count,
-                    ctx.show_stats,
-                    progress_tick,
+                    .detail("Completed profile windows are already uploaded continuously.")
+                    .fix("Query the running profile in Pyroscope or Grafana instead."),
                 );
-                progress_tick = progress_tick.wrapping_add(1);
+                if let (Some(control), Some(command)) =
+                    (self.control.as_deref_mut(), self.pending_command.take())
+                {
+                    control.respond_err(
+                        command,
+                        "local snapshots are unavailable for Pyroscope streaming",
+                    );
+                }
+            }
+            SamplingEvent::SnapshotSequenceExhausted => {
+                if matches!(self.snapshot, SnapshotSink::Direct { .. }) {
+                    warn_with(CliDiagnostic::warning(
+                        "Chronon exhausted the live snapshot sequence.",
+                    ));
+                }
+                if let (Some(control), Some(command)) =
+                    (self.control.as_deref_mut(), self.pending_command.take())
+                {
+                    control.respond_err(command, "snapshot sequence exhausted");
+                }
             }
         }
-        Ok(())
-    })();
+    }
 
-    loop_result?;
-    Ok(SampleLoopResult {
-        error_count,
-        total_attempts,
-        successful_attempts,
-        total_work_time_secs,
-        stop_via_control,
-    })
+    fn progress(&mut self, progress: SamplingProgress, timing: &SampleTiming) {
+        maybe_print_progress(timing, progress, self.show_stats);
+    }
 }
 
-fn maybe_print_progress(
-    unwinder: &InitializedAnyUnwinder,
-    timing: &SampleTiming,
-    sample_count: u64,
-    loop_stats: &SampleLoopResult,
-    thread_count: u32,
-    show_stats: bool,
-    progress_tick: usize,
-) {
-    let elapsed = timing.start_time.elapsed().as_secs_f64();
+pub(super) fn sample_loop(
+    unwinder: &mut InitializedAnyUnwinder,
+    collector: &mut dyn Collector,
+    ctx: SampleLoopContext<'_>,
+) -> Result<SampleLoopResult, CliDiagnostic> {
+    let SampleLoopContext {
+        timing,
+        running,
+        show_stats,
+        #[cfg(target_os = "linux")]
+        defer_weighted_samples,
+        control,
+        snapshot,
+        child_control_dir,
+        attach,
+    } = ctx;
+    let mut frontend = CliSamplingFrontend {
+        control,
+        snapshot,
+        child_control_dir,
+        pending_command: None,
+        interactive: false,
+        show_stats,
+    };
+    profiler_sampling::sample_loop(
+        unwinder,
+        collector,
+        profiler_sampling::SampleLoopContext {
+            timing,
+            running,
+            show_stats,
+            #[cfg(target_os = "linux")]
+            defer_weighted_samples,
+            attach,
+            frontend: &mut frontend,
+        },
+    )
+    .map_err(sampling_error_diagnostic)
+}
+
+fn sampling_error_diagnostic(error: SamplingError) -> CliDiagnostic {
+    match error {
+        SamplingError::Control(cause) => {
+            CliDiagnostic::error("Chronon lost the profiling control channel.")
+                .cause(cause.to_string())
+                .fix("Check the control-channel endpoint and reconnect before retrying.")
+        }
+        SamplingError::ElapsedTimeOverflow => {
+            CliDiagnostic::error("The profiling elapsed time exceeded the supported range.")
+        }
+        SamplingError::TimestampOverflow => {
+            CliDiagnostic::error("The profiling timestamp exceeded the supported range.")
+        }
+        SamplingError::ProcessWatch(ProcessWatchError::ExecTransition {
+            pid,
+            previous,
+            current,
+        }) => CliDiagnostic::error(format!(
+            "Target process {pid} changed process image during profiling."
+        ))
+        .cause(format!(
+            "The process executed a new image: '{previous}' -> '{current}'."
+        ))
+        .fix("Start a new profiling session for the replacement process image."),
+        SamplingError::ExecReset(cause) => {
+            CliDiagnostic::error("Chronon couldn't reset native state after the target exec'd.")
+                .cause(cause.to_string())
+                .fix("Restart the profiling session for the replacement process image.")
+        }
+        #[cfg(target_os = "linux")]
+        SamplingError::ReleaseStop(cause) => {
+            CliDiagnostic::error("Chronon could not release a delayed thread stop.")
+                .cause(cause.to_string())
+        }
+    }
+}
+
+fn maybe_print_progress(timing: &SampleTiming, progress: SamplingProgress, show_stats: bool) {
+    let elapsed = progress.elapsed_secs;
     let colorize = colored::control::SHOULD_COLORIZE.should_colorize();
     let mut stderr = std::io::stderr().lock();
 
@@ -786,7 +613,7 @@ fn maybe_print_progress(
     let _ = write_progress_fragment(
         &mut stderr,
         colorize,
-        animated_status_dot_style(progress_tick),
+        animated_status_dot_style(progress.tick),
         STATUS_DOT,
     );
     let _ = write!(stderr, " ");
@@ -796,31 +623,23 @@ fn maybe_print_progress(
         colorize,
         "records",
         ProgressStyle::Cyan,
-        sample_count,
+        progress.sample_count,
     );
 
     if show_stats {
-        let collected_rate = loop_stats.total_attempts as f64 / elapsed.max(0.001);
-        let error_pct = loop_stats.error_percentage();
-        let merge_errors = unwinder
-            .get_stats()
-            .ok()
-            .map(|stats| {
-                stats
-                    .error_stats
-                    .get(chronon_unwind::SampleErrorKind::MergeTooManyPythonFrames)
-                    + stats
-                        .error_stats
-                        .get(chronon_unwind::SampleErrorKind::MergeTooFewPythonFrames)
-            })
-            .unwrap_or(0);
+        let collected_rate = progress.attempts as f64 / elapsed.max(0.001);
+        let error_pct = if progress.attempts == 0 {
+            0.0
+        } else {
+            progress.errors as f64 / progress.attempts as f64 * 100.0
+        };
 
         let _ = write_labeled_segment(
             &mut stderr,
             colorize,
             "passes",
             ProgressStyle::Cyan,
-            loop_stats.total_attempts,
+            progress.attempts,
         );
         let _ = write!(stderr, " @ ");
         let _ = write_progress_fragment(
@@ -830,13 +649,13 @@ fn maybe_print_progress(
             SampleRateDisplay(collected_rate),
         );
 
-        if thread_count > 0 {
+        if progress.thread_count > 0 {
             let _ = write_labeled_segment(
                 &mut stderr,
                 colorize,
                 "threads",
                 ProgressStyle::Cyan,
-                thread_count,
+                progress.thread_count,
             );
         }
 
@@ -845,17 +664,17 @@ fn maybe_print_progress(
             colorize,
             "failed attempts",
             ProgressStyle::Yellow,
-            loop_stats.error_count,
+            progress.errors,
         );
         let _ = write!(stderr, " ({error_pct:.1}%)");
 
-        if merge_errors > 0 {
+        if progress.merge_errors > 0 {
             let _ = write_labeled_segment(
                 &mut stderr,
                 colorize,
                 "failed merges",
                 ProgressStyle::Yellow,
-                merge_errors,
+                progress.merge_errors,
             );
         }
     }

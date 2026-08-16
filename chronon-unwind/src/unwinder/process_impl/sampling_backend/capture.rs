@@ -1,0 +1,342 @@
+//! Thread stopping, native-state capture, and syscall observation.
+
+use std::time::Instant;
+
+use chronon_process::capture::{CapturedThreadIdentity, ThreadCapture};
+use chronon_process::state::CpuState;
+use chronon_process::{NativeThreadId, Process};
+use chronon_python_engine::ThreadStateAddr;
+
+use crate::python::stack::threads;
+use crate::stats::SampleErrorKind;
+use crate::time_phase;
+use crate::{Error, ProfilingMode, Result};
+
+use super::super::{
+    CapturedNativeState, Initialized, RemoteUnwinder, SamplingThreadStop, StoppedThreadState,
+};
+
+impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
+    /// Get native thread ID from thread state address if the Python thread state
+    /// is fully initialized and carries a usable native tid.
+    pub(super) fn get_thread_id_for_tstate(
+        &self,
+        tstate_addr: ThreadStateAddr,
+    ) -> Result<Option<NativeThreadId>> {
+        let ts = chronon_python_engine::RemoteThreadState::read(
+            &self.core.handle,
+            tstate_addr,
+            &self.core.debug_offsets,
+        )?;
+        Ok(ts.native_thread_id()?)
+    }
+
+    /// Stop a thread using `ProcessController` (Linux) or `ThreadStopper` (macOS).
+    ///
+    /// Returns a stop token or the ID of a Linux stop still pending.
+    /// For core files, threads are already frozen so this returns `None`.
+    /// Caller must call `resume_thread` when done.
+    fn stop_thread(
+        &mut self,
+        tid: NativeThreadId,
+        #[cfg(target_os = "linux")] defer_immediately: bool,
+    ) -> SamplingThreadStop {
+        #[cfg(target_os = "linux")]
+        {
+            // Core file threads are already frozen; no suspension needed.
+            if self.is_core_file() {
+                return SamplingThreadStop::Unavailable;
+            }
+
+            if let Some(controller) = self.core.process_controller.as_mut() {
+                let result = time_phase!(
+                    self.core.collect_stats,
+                    self.core.stats.phase_timing.suspend_control,
+                    {
+                        if defer_immediately {
+                            controller.queue_thread_stop(tid)
+                        } else {
+                            controller.stop_thread_deferred(tid)
+                        }
+                    }
+                );
+                match result {
+                    Ok(chronon_suspend::DeferredThreadStop::Stopped(token)) => {
+                        return SamplingThreadStop::Stopped(token);
+                    }
+                    Ok(chronon_suspend::DeferredThreadStop::Pending(stop_id)) => {
+                        return SamplingThreadStop::Pending(stop_id);
+                    }
+                    Err(chronon_suspend::Error::ThreadNotFound { .. }) => {
+                        // Thread exited between enumeration and stop;
+                        // normal race condition, not actionable by the user.
+                        tracing::trace!(
+                            target: "chronon::ptrace::thread",
+                            tid = %tid,
+                            "thread exited before native unwinding"
+                        );
+                        return SamplingThreadStop::Unavailable;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "chronon::ptrace::thread",
+                            tid = %tid,
+                            "failed to stop thread for native unwinding: {e}"
+                        );
+                        return SamplingThreadStop::Unavailable;
+                    }
+                }
+            }
+
+            if self.native_enabled() || self.core.profiling_config.blocking {
+                tracing::warn!(
+                    target: "chronon::unwinder::native",
+                    "native/blocking profiling requires process controller but it was not initialized"
+                );
+            }
+
+            SamplingThreadStop::Unavailable
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let collect_stats = self.core.collect_stats;
+            let cached_port = self
+                .core
+                .mac_threads
+                .iter()
+                .find(|thread| thread.id == tid)
+                .map(|thread| thread.port)
+                .filter(|&port| {
+                    crate::native::get_thread_identifier(port)
+                        .is_ok_and(|info| info.thread_id == tid)
+                });
+
+            let Some(controller) = self.process_controller_mut() else {
+                if self.native_enabled() || self.core.profiling_config.blocking {
+                    tracing::warn!(
+                        target: "chronon::unwinder::native",
+                        "native/blocking profiling requires process controller but it was not initialized"
+                    );
+                }
+                return SamplingThreadStop::Unavailable;
+            };
+
+            let thread_act = if let Some(port) = cached_port {
+                port
+            } else {
+                let thread_acts = match controller.enumerate_threads() {
+                    Ok(thread_acts) => thread_acts,
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "chronon::mach::thread",
+                            tid = %tid,
+                            "failed to enumerate threads for native unwinding: {e}"
+                        );
+                        return SamplingThreadStop::Unavailable;
+                    }
+                };
+                let Some(thread_act) = crate::native::find_thread_act(&thread_acts, tid) else {
+                    return SamplingThreadStop::Unavailable;
+                };
+                thread_act
+            };
+
+            let result = time_phase!(
+                collect_stats,
+                self.core.stats.phase_timing.suspend_control,
+                controller.stop_thread(thread_act)
+            );
+            match result {
+                Ok(token) => SamplingThreadStop::Stopped(token),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "chronon::mach::thread",
+                        tid = %tid,
+                        "failed to stop thread for native unwinding: {e}"
+                    );
+                    SamplingThreadStop::Unavailable
+                }
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = tid;
+            SamplingThreadStop::Unavailable
+        }
+    }
+
+    /// Resume a stopped thread.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn resume_thread(&mut self, stopped: chronon_suspend::ThreadStopped) -> Result<()> {
+        let collect_stats = self.core.collect_stats;
+        let controller = self
+            .process_controller_mut()
+            .ok_or(Error::NativeUnwinderUnavailable)?;
+        Ok(time_phase!(
+            collect_stats,
+            self.core.stats.phase_timing.suspend_control,
+            controller.continue_thread(stopped, None)
+        )?)
+    }
+
+    /// Capture native state for a thread (assumes thread is already suspended).
+    fn capture_native_state(
+        &self,
+        tid: NativeThreadId,
+        stopped: Option<chronon_suspend::ThreadStopped>,
+    ) -> Option<CapturedNativeState> {
+        let capture = &self.core.native_capture;
+        #[cfg(target_os = "linux")]
+        let result = if self.is_core_file() {
+            capture
+                .capture_inner(CapturedThreadIdentity::Native(tid))
+                .map(CapturedNativeState::Core)
+        } else {
+            let stopped = stopped?;
+            capture
+                .capture_inner(CapturedThreadIdentity::Native(stopped.tid()))
+                .map(CapturedNativeState::Live)
+        };
+
+        #[cfg(target_os = "macos")]
+        let result = {
+            let stopped = stopped?;
+            capture
+                .capture_inner(CapturedThreadIdentity::MachThread {
+                    port: stopped.tid(),
+                    thread_id: tid,
+                })
+                .map(CapturedNativeState::Live)
+        };
+
+        match result {
+            Ok(state) => Some(state),
+            Err(_) => {
+                self.core
+                    .record_sample_error(SampleErrorKind::NativeRegisterCapture);
+                None
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn observe_syscall(
+        &self,
+        tid: NativeThreadId,
+    ) -> Option<chronon_process::syscall::SyscallObservation> {
+        if self.is_core_file() {
+            return None;
+        }
+        self.core
+            .syscall_sampler
+            .as_ref()
+            .map(|sampler| sampler.observe(tid))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn capture_syscall(
+        &self,
+        state: &mut StoppedThreadState,
+    ) -> Option<chronon_process::syscall::SampledSyscall> {
+        let observation = state.syscall.take()?;
+        let stopped = match state.stop {
+            SamplingThreadStop::Stopped(stopped) => Some(stopped),
+            SamplingThreadStop::Pending(_) | SamplingThreadStop::Unavailable => None,
+        };
+        let interrupt_stop = stopped.is_some_and(chronon_suspend::ThreadStopped::is_interrupt_stop);
+        let captured = match (&state.native_state, stopped) {
+            (Some(CapturedNativeState::Live(state) | CapturedNativeState::Core(state)), _) => {
+                Some(state.syscall)
+            }
+            (None, Some(stopped)) => Some(
+                chronon_process::syscall::SyscallSnapshot::from_stopped_thread(stopped.tid())
+                    .unwrap_or_default(),
+            ),
+            (None, None) => None,
+        };
+        Some(
+            self.core
+                .syscall_sampler
+                .as_ref()?
+                .finish(observation, captured, interrupt_stop),
+        )
+    }
+
+    /// Prepare a thread for unwinding by stopping it and capturing native state.
+    ///
+    /// Returns state that must be passed to `finish_thread_unwind` after unwinding.
+    pub(super) fn prepare_thread_for_unwind(
+        &mut self,
+        tstate_addr: ThreadStateAddr,
+    ) -> Result<StoppedThreadState> {
+        let Some(tid) = self.get_thread_id_for_tstate(tstate_addr)? else {
+            return Ok(StoppedThreadState::default());
+        };
+        #[cfg(target_os = "linux")]
+        let syscall = self.observe_syscall(tid);
+        Ok(self.prepare_native_thread(
+            tid,
+            #[cfg(target_os = "linux")]
+            syscall,
+        ))
+    }
+
+    pub(super) fn prepare_native_thread(
+        &mut self,
+        tid: NativeThreadId,
+        #[cfg(target_os = "linux")] syscall: Option<chronon_process::syscall::SyscallObservation>,
+    ) -> StoppedThreadState {
+        let stop = self.stop_thread(
+            tid,
+            #[cfg(target_os = "linux")]
+            syscall
+                .as_ref()
+                .is_some_and(chronon_process::syscall::SyscallObservation::is_kernel_blocked),
+        );
+        let stopped_at = self.core.collect_stats.then(Instant::now);
+        let native_state = if self.native_enabled() {
+            time_phase!(
+                self.core.collect_stats,
+                self.core.stats.phase_timing.native_capture,
+                self.capture_native_state(tid, stop.stopped())
+            )
+        } else {
+            None
+        };
+        StoppedThreadState {
+            stop,
+            native_state,
+            stopped_at,
+            #[cfg(target_os = "linux")]
+            syscall,
+        }
+    }
+
+    /// Read CPU state before suspension so cpu-mode filtering reflects the live scheduler state.
+    pub(super) fn precompute_cpu_state(
+        &mut self,
+        tstate_addr: ThreadStateAddr,
+    ) -> Option<CpuState> {
+        if !matches!(
+            self.core.profiling_config.mode,
+            ProfilingMode::Cpu | ProfilingMode::All
+        ) {
+            return None;
+        }
+
+        let ts = chronon_python_engine::RemoteThreadState::read(
+            &self.core.handle,
+            tstate_addr,
+            &self.core.debug_offsets,
+        )
+        .ok()?;
+        let tid = ts.native_thread_id().ok().flatten()?;
+        let pthread_id = ts.thread_id().ok()?;
+
+        // Use a single pre-stop scheduler read here. A second immediate read in
+        // this hot path does not improve classification and only adds overhead.
+        Some(threads::get_thread_status(self, tid, pthread_id))
+    }
+}

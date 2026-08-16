@@ -1,0 +1,204 @@
+//! Linux ptrace detach convergence.
+
+use super::ptrace_wait::{
+    detach_idle_backoff, detach_timeout_for_thread_count, DETACH_WAIT_TIMEOUT,
+};
+use super::*;
+
+/// Short grace window for the timeout fallback retry loop.
+///
+/// `detach_all()` already spent the full detach convergence budget. The
+/// final pass gets a smaller retry window so it can recover stops that land
+/// just after the main deadline without paying the whole wait again.
+pub(super) const DETACH_FINAL_RETRY_TIMEOUT: Duration = Duration::from_millis(100);
+
+impl ProcessController {
+    fn handle_detach_result(&mut self, tid: i32, result: nix::Result<()>) -> bool {
+        match result {
+            Ok(()) | Err(nix::errno::Errno::ECHILD) => {
+                self.threads.remove(&tid);
+                true
+            }
+            Err(nix::errno::Errno::ESRCH) => {
+                if self.reap_detach_race(tid) || thread_is_terminal(self.pid, tid) {
+                    self.threads.remove(&tid);
+                    true
+                } else {
+                    debug!(
+                        target: "chronon::ptrace::detach",
+                        tid,
+                        "detach reported ESRCH without a terminal wait status; keeping it tracked"
+                    );
+                    false
+                }
+            }
+            Err(e) => {
+                debug!(target: "chronon::ptrace::detach", tid, "failed to detach thread: {}", e);
+                false
+            }
+        }
+    }
+
+    pub(super) fn detach_single_thread(&mut self, tid: i32) -> bool {
+        #[cfg(test)]
+        if let Some(errno) = self.test_detach_errno.remove(&tid) {
+            return self.handle_detach_result(tid, Err(errno));
+        }
+
+        let nix_tid = Pid::from_raw(tid);
+        self.handle_detach_result(tid, ptrace::detach(nix_tid, None))
+    }
+
+    fn detach_convergence_iteration(
+        &mut self,
+        pending_stop_deadline: Option<Instant>,
+    ) -> Result<bool> {
+        let before_drain = self.threads.len();
+        self.drain_events_internal()?;
+        let mut made_progress = self.threads.len() != before_drain;
+
+        let tids: Vec<i32> = self.threads.keys().copied().collect();
+        for tid in tids {
+            let Some(state) = self.threads.get(&tid).copied() else {
+                continue;
+            };
+
+            match state {
+                ThreadState::Running { .. } => match self.request_stop_if_running(tid) {
+                    Ok(_) | Err(Error::ThreadNotFound { .. }) => {
+                        made_progress = true;
+                    }
+                    Err(e) => {
+                        debug!(
+                            target: "chronon::ptrace::detach",
+                            tid,
+                            error = %e,
+                            "failed to request stop during detach"
+                        );
+                    }
+                },
+                ThreadState::PendingStop { generation } => {
+                    if let Some(deadline) = pending_stop_deadline {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        let per_thread_timeout = remaining.min(DETACH_WAIT_TIMEOUT);
+                        if per_thread_timeout.is_zero() {
+                            continue;
+                        }
+                        match self.wait_for_owned_stop(tid, generation, per_thread_timeout) {
+                            Ok(_) | Err(Error::ThreadNotFound { .. }) => {
+                                made_progress = true;
+                            }
+                            Err(Error::OperationTimedOut { .. }) => {
+                                // Timeout: thread stays PendingStop, will retry next iteration.
+                            }
+                            Err(e) => {
+                                debug!(
+                                    target: "chronon::ptrace::detach",
+                                    tid,
+                                    error = %e,
+                                    "failed while waiting for pending stop during detach"
+                                );
+                            }
+                        }
+                    }
+                    // else: skip PendingStop in best-effort mode
+                }
+                ThreadState::Stopped { .. } => made_progress |= self.detach_single_thread(tid),
+            }
+        }
+
+        Ok(made_progress)
+    }
+
+    pub(super) fn detach_all(&mut self) -> Result<()> {
+        self.next_thread_discovery = None;
+        self.detach_timed_out = false;
+        if self.threads.is_empty() {
+            return Ok(());
+        }
+
+        let deadline = Instant::now() + detach_timeout_for_thread_count(self.threads.len());
+        let mut idle_iterations: u32 = 0;
+
+        loop {
+            let made_progress = self.detach_convergence_iteration(Some(deadline))?;
+
+            if self.threads.is_empty() {
+                return Ok(());
+            }
+
+            if Instant::now() >= deadline {
+                self.detach_timed_out = true;
+                return Err(Error::OperationTimedOut {
+                    operation: "detach threads",
+                    target: format!(
+                        "pid {} with {} thread(s) remaining",
+                        self.pid,
+                        self.threads.len()
+                    ),
+                });
+            }
+
+            detach_idle_backoff(&mut idle_iterations, made_progress);
+        }
+    }
+
+    pub(super) fn detach_all_best_effort(&mut self) {
+        if self.detach_timed_out {
+            self.best_effort_final_detach_pass();
+            return;
+        }
+
+        if let Err(error) = self.detach_all() {
+            debug!(
+                target: "chronon::ptrace::detach",
+                pid = self.pid,
+                error = %error,
+                "best-effort detach failed"
+            );
+            self.best_effort_final_detach_pass();
+        }
+    }
+
+    fn best_effort_final_detach_pass(&mut self) {
+        if self.threads.is_empty() {
+            self.detach_timed_out = false;
+            return;
+        }
+
+        let retry_deadline = Instant::now() + DETACH_FINAL_RETRY_TIMEOUT;
+        let mut idle_iterations: u32 = 0;
+
+        while !self.threads.is_empty() {
+            let made_progress = match self.detach_convergence_iteration(None) {
+                Ok(made_progress) => made_progress,
+                Err(error) => {
+                    debug!(
+                        target: "chronon::ptrace::detach",
+                        pid = self.pid,
+                        error = %error,
+                        "best-effort final drain failed"
+                    );
+                    false
+                }
+            };
+
+            if self.threads.is_empty() || Instant::now() >= retry_deadline {
+                break;
+            }
+
+            detach_idle_backoff(&mut idle_iterations, made_progress);
+        }
+
+        self.detach_timed_out = !self.threads.is_empty();
+    }
+
+    fn reap_detach_race(&mut self, tid: i32) -> bool {
+        let nix_tid = Pid::from_raw(tid);
+        match waitpid_tid_only(nix_tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+            Ok(status) => self.record_terminal_wait_status(status).is_some(),
+            Err(nix::errno::Errno::ECHILD) => true,
+            Err(_) => false,
+        }
+    }
+}

@@ -19,9 +19,10 @@ use super::binary_format::{
     Result as BinaryResult, StatusFlags, WriteOptions,
 };
 use super::capture::CaptureMetadata;
+use super::output_fs::TemporaryFileGuard;
 use super::prepared_replay::ReplayStrategy;
 use super::stacks::{FrameFilters, ImportlibFrameCache};
-use super::utils::{TemporaryFileGuard, ThreadKey};
+use super::thread_key::ThreadKey;
 
 use super::{Collector, ReplaySampleInfo, SampleInterval, SampleRun};
 

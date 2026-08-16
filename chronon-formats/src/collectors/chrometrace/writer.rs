@@ -25,8 +25,8 @@ use perfetto_protos::track_descriptor::{
 use perfetto_protos::track_event::{track_event, EventCategory, EventName, TrackEvent};
 use protobuf::{CodedOutputStream, EnumOrUnknown, MessageField};
 
+use super::super::capture::write_capture_metadata_json;
 use super::super::capture::CaptureMetadata;
-use super::super::utils::write_capture_metadata_json;
 use super::{FrameKind, FrameMeta};
 
 pub(super) const OUTPUT_BUFFER_SIZE: usize = 256 * 1024;

@@ -6,10 +6,8 @@
 use crate::buffer::{get_member_u32, get_member_usize};
 use crate::offsets::PyDebugOffsets;
 use crate::preview::{Bounded, Omitted};
-use chronon_process::{
-    Error, ErrorContext, ProcessMemory, RemoteAddress, RemoteObjectErrorCause, RemoteObjectKind,
-    Result,
-};
+use crate::{Error, ErrorContext, RemoteObjectErrorCause, RemoteObjectKind, Result};
+use chronon_process::{ProcessMemory, RemoteAddress};
 
 #[derive(Debug)]
 struct UnicodeState {

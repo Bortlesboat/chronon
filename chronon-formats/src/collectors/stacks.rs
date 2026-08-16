@@ -13,8 +13,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use chronon_unwind::NativeFrame;
 use chronon_unwind::{FrameInfo, FrameList, FrameRef};
 
+use super::frame_key::{RcStrPtrCache, StringHashCache};
 use super::opcode_labels::OpcodeLabels;
-use super::utils::{RcStrPtrCache, StringHashCache};
 
 const FRAME_BUF_CAPACITY: usize = 32;
 
@@ -229,7 +229,7 @@ impl FrameData {
                 );
             }
             FrameData::Unsymbolized { pc } => {
-                let _ = crate::collectors::utils::write_unknown_pc_name(buf, *pc);
+                let _ = crate::collectors::frame_key::write_unknown_pc_name(buf, *pc);
             }
         }
     }

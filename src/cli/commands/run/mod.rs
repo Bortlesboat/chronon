@@ -16,8 +16,6 @@ use crate::cli::{OutputFormat, ProfileMode};
 
 mod attach;
 mod config;
-#[cfg(target_os = "linux")]
-mod deferred_samples;
 mod lifecycle;
 #[cfg(target_os = "linux")]
 mod perf;
@@ -52,7 +50,7 @@ fn build_capture_metadata(
         .cloned()
         .map(crate::cli::ProfileLabel::into_parts)
         .collect();
-    Ok(chronon::capture_metadata_for_process(pid, labels).unwrap_or_default())
+    Ok(chronon_formats::collectors::capture_metadata_for_process(pid, labels).unwrap_or_default())
 }
 
 fn resolve_env_labels(

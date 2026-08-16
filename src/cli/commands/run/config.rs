@@ -1,8 +1,7 @@
 //! Shared configuration helpers for `chronon run`.
 
 use std::fmt;
-use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::{Path, PathBuf};
+use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -13,6 +12,8 @@ use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
 use crate::cli::{
     CaptureOptions, LabelFromEnv, OutputFormat, ProfileLabel, StartupMethod, StatsFormat,
 };
+pub(in crate::cli) use crate::profiler::bundle::BundleConfig;
+use crate::profiler::run::SpawnStartup;
 use crate::pyroscope::PyroscopeOptions;
 
 /// Options for run command.
@@ -54,99 +55,12 @@ pub(in crate::cli) enum RunFormatOptionError {
     GeckoSkipIdle { format: &'static str },
 }
 
-/// How a profiling run participates in the merged-subprocess bundle pipeline.
-///
-/// The variants encode the only valid combinations: a root run that owns the
-/// bundle directory and will produce the final merged output, or a child
-/// subprocess profiler that writes its spool into a parent's bundle directory.
-/// "No bundle" is represented by the surrounding `Option`, not an extra variant
-/// here, so a `BundleConfig` value always carries a real bundle directory.
-pub(in crate::cli) enum BundleConfig {
-    /// Root profiling run with `--merge`: assemble a final merged output by
-    /// replaying every per-process spool inside `bundle_dir`.
-    MergeRoot {
-        bundle_dir: PathBuf,
-        /// Keep every Nth logical sample per process during the final replay merge.
-        downsample_stride: Option<NonZeroUsize>,
-    },
-    /// Child subprocess profiler writing its spool into a parent run's bundle.
-    ChildSpool { bundle_dir: PathBuf },
-}
-
-impl BundleConfig {
-    /// Build a merge-root bundle for the given final output path.
-    #[must_use]
-    pub(in crate::cli) fn merge_root(
-        output: &str,
-        downsample_stride: Option<NonZeroUsize>,
-    ) -> Self {
-        Self::MergeRoot {
-            bundle_dir: crate::cli::merge_bundle::bundle_dir_for_output(output),
-            downsample_stride,
-        }
-    }
-
-    /// Build a child-spool bundle from an existing bundle directory.
-    #[must_use]
-    pub(in crate::cli) fn child_spool(bundle_dir: PathBuf) -> Self {
-        Self::ChildSpool { bundle_dir }
-    }
-
-    /// The directory holding subprocess binary spools and the merge manifest.
-    #[must_use]
-    pub(super) fn bundle_dir(&self) -> &Path {
-        match self {
-            Self::MergeRoot { bundle_dir, .. } | Self::ChildSpool { bundle_dir } => bundle_dir,
-        }
-    }
-
-    /// Whether this run is the merge root (responsible for finalizing the merged output).
-    #[must_use]
-    pub(super) fn is_merge_root(&self) -> bool {
-        matches!(self, Self::MergeRoot { .. })
-    }
-
-    /// Whether this run is a child spool writing into a parent run's bundle directory
-    /// rather than to the user-specified output path.
-    #[must_use]
-    pub(super) fn is_child_spool(&self) -> bool {
-        matches!(self, Self::ChildSpool { .. })
-    }
-
-    /// Per-process downsample stride applied during the final replay merge.
-    #[must_use]
-    pub(super) fn merge_root_downsample(&self) -> Option<NonZeroUsize> {
-        match self {
-            Self::MergeRoot {
-                downsample_stride, ..
-            } => *downsample_stride,
-            Self::ChildSpool { .. } => None,
-        }
-    }
-}
-
-/// Resolution of `--startup-method` and `--native-only` into the actual
-/// spawn-startup behavior.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum SpawnStartup {
-    /// Observe exec transitions, then attach a Python-aware unwinder.
-    TraceExec,
-    /// Wait via polling for Python readiness, then attach a Python-aware unwinder.
-    Poll,
-    /// Don't wait — attach a native-only unwinder by pid.
-    Direct,
-}
-
-impl SpawnStartup {
-    pub(super) fn from_config(config: &RunConfig) -> Self {
-        if config.opts.capture.native_only() {
-            return Self::Direct;
-        }
-        match config.startup_method {
-            StartupMethod::TraceExec => Self::TraceExec,
-            StartupMethod::Poll => Self::Poll,
-        }
-    }
+pub(super) fn spawn_startup(config: &RunConfig) -> SpawnStartup {
+    let requested = match config.startup_method {
+        StartupMethod::TraceExec => SpawnStartup::TraceExec,
+        StartupMethod::Poll => SpawnStartup::Poll,
+    };
+    requested.for_stack_mode(config.opts.capture.stack_mode())
 }
 
 /// Full configuration for a profiling run, combining output settings with runtime options.
@@ -414,10 +328,11 @@ mod tests {
     use clap::Parser;
 
     use super::{
-        high_overhead_warning, parse_rate_arg, RunOptions, SampleRate, SampleRateParseError,
-        SpawnStartup,
+        high_overhead_warning, parse_rate_arg, spawn_startup, RunOptions, SampleRate,
+        SampleRateParseError,
     };
     use crate::cli::{Cli, Commands};
+    use crate::profiler::run::SpawnStartup;
 
     fn parsed_hz(value: &str) -> Option<u64> {
         parse_rate_arg(value)
@@ -439,7 +354,7 @@ mod tests {
         let Commands::Run(args) = cli.command else {
             panic!("expected run command");
         };
-        SpawnStartup::from_config(&args.resolve().config)
+        spawn_startup(&args.resolve().config)
     }
 
     #[test]

@@ -18,7 +18,7 @@ use super::stacks::{FrameFilters, StackCounts};
 use super::{Collector, OpcodeLabels};
 use std::path::Path;
 
-use super::utils::write_atomic;
+use super::output_fs::write_atomic;
 
 /// Buffer size for the atomic collapsed-stack write.
 const IO_BUF_CAPACITY: usize = 256 * 1024;

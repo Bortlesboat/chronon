@@ -89,10 +89,7 @@ impl crate::ProcessController {
     ///
     /// # Errors
     /// Returns an error if the thread cannot be stopped.
-    pub fn stop_thread_scoped(
-        &mut self,
-        tid: ThreadId,
-    ) -> chronon_process::Result<StoppedThread<'_>> {
+    pub fn stop_thread_scoped(&mut self, tid: ThreadId) -> crate::Result<StoppedThread<'_>> {
         let token = self.stop_thread(tid)?;
         Ok(self.guard_stopped_thread(token))
     }
@@ -104,12 +101,9 @@ impl StoppedThread<'_> {
     /// # Errors
     /// Returns an error if the controller cannot resume the thread. The guard
     /// remains armed and makes a best-effort retry before returning the error.
-    pub fn resume(
-        mut self,
-        signal: Option<nix::sys::signal::Signal>,
-    ) -> chronon_process::Result<()> {
+    pub fn resume(mut self, signal: Option<nix::sys::signal::Signal>) -> crate::Result<()> {
         let Some(token) = self.token else {
-            return Err(chronon_process::Error::InvalidData(
+            return Err(crate::Error::InvalidData(
                 "stopped-thread guard has no stop token".to_string(),
             ));
         };

@@ -9,8 +9,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 #[cfg(target_os = "linux")]
-use chronon_process::startup::lib_name_matches_libpython;
-use chronon_process::startup::{is_python_executable_name, is_python_module};
+use crate::startup::lib_name_matches_libpython;
+use crate::startup::{is_python_executable_name, is_python_module};
 use regex::bytes::Regex;
 
 #[cfg(target_os = "linux")]
@@ -87,7 +87,7 @@ pub fn detect_python_version_from_executable(executable: &str) -> Option<Detecte
     if !is_python_executable_name(basename) {
         return None;
     }
-    let resolved = chronon_process::startup::resolve_executable(executable)?;
+    let resolved = crate::startup::resolve_executable(executable)?;
     let resolved = resolved.to_string_lossy();
     detect_python_version_from_binary(resolved.as_ref())
         .or_else(|| parse_version_from_module_name(module_basename(&resolved)))

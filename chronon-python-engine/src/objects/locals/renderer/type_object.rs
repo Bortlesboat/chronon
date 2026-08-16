@@ -37,7 +37,7 @@ impl TypeInfo {
         handle: &P,
         offsets: &PyDebugOffsets,
         obj_addr: RemoteAddress,
-    ) -> chronon_process::Result<Option<Self>> {
+    ) -> crate::Result<Option<Self>> {
         let Some(type_addr) = read_object_type_addr(handle, offsets, obj_addr)? else {
             return Ok(None);
         };
@@ -48,7 +48,7 @@ impl TypeInfo {
         handle: &P,
         offsets: &PyDebugOffsets,
         type_addr: RemoteAddress,
-    ) -> chronon_process::Result<Self> {
+    ) -> crate::Result<Self> {
         let layout = type_object_layout(offsets);
         let flags_size = if layout.tp_flags_from_debug_offsets {
             U64_BYTES
@@ -86,7 +86,7 @@ pub(super) fn read_object_type_addr<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
-) -> chronon_process::Result<Option<RemoteAddress>> {
+) -> crate::Result<Option<RemoteAddress>> {
     let type_addr = handle.read_ptr(crate::types::checked_remote_add(
         obj_addr,
         offsets.pyobject.ob_type.as_usize(),
@@ -99,7 +99,7 @@ pub(super) fn read_type_name<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     type_addr: RemoteAddress,
     max_len: usize,
-) -> chronon_process::Result<String> {
+) -> crate::Result<String> {
     let layout = type_object_layout(offsets);
     let name_addr = read_type_ptr_field(handle, type_addr, layout.tp_name)?;
     read_c_string(handle, name_addr, max_len)
@@ -109,7 +109,7 @@ fn read_c_string<P: ProcessMemory>(
     handle: &P,
     addr: RemoteAddress,
     max_len: usize,
-) -> chronon_process::Result<String> {
+) -> crate::Result<String> {
     if addr.is_null() {
         return Ok(String::new());
     }
@@ -122,15 +122,15 @@ fn read_type_ptr_field<P: ProcessMemory>(
     handle: &P,
     type_addr: RemoteAddress,
     field_offset: usize,
-) -> chronon_process::Result<RemoteAddress> {
-    handle.read_ptr(crate::types::checked_remote_add(type_addr, field_offset)?)
+) -> crate::Result<RemoteAddress> {
+    Ok(handle.read_ptr(crate::types::checked_remote_add(type_addr, field_offset)?)?)
 }
 
 pub(super) fn read_type_dict<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     type_addr: RemoteAddress,
-) -> chronon_process::Result<RemoteAddress> {
+) -> crate::Result<RemoteAddress> {
     let layout = type_object_layout(offsets);
     read_type_ptr_field(handle, type_addr, layout.tp_dict)
 }
@@ -140,7 +140,7 @@ pub(super) fn type_module_has_prefix<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     type_addr: RemoteAddress,
     module_prefix: &str,
-) -> chronon_process::Result<bool> {
+) -> crate::Result<bool> {
     let dict_addr = read_type_dict(handle, offsets, type_addr)?;
     if dict_addr.is_null() {
         return Ok(false);
@@ -193,7 +193,7 @@ pub(super) fn type_has_descr_set<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     type_addr: RemoteAddress,
-) -> chronon_process::Result<bool> {
+) -> crate::Result<bool> {
     let layout = type_object_layout(offsets);
     read_type_ptr_field(handle, type_addr, layout.tp_descr_set).map(|addr| !addr.is_null())
 }
@@ -202,7 +202,7 @@ pub(super) fn read_type_mro<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     type_addr: RemoteAddress,
-) -> chronon_process::Result<Vec<RemoteAddress>> {
+) -> crate::Result<Vec<RemoteAddress>> {
     let layout = type_object_layout(offsets);
     let mro_addr = read_type_ptr_field(handle, type_addr, layout.tp_mro)?;
     if mro_addr.is_null() {

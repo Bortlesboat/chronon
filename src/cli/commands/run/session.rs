@@ -8,18 +8,14 @@ use serde_json::json;
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use colored::Colorize;
 
-use chronon_formats::collectors::{CaptureMetadata, Collector, FrameFilters};
+use chronon_formats::collectors::FrameFilters;
 
-use crate::cli::collector_factory;
-use crate::cli::commands::replay::{run_merge_from_bundle, MergeReplayOptions};
-use crate::cli::merge_bundle::{
-    build_manifest_from_bundle, ensure_bundle_dir, live_snapshot_dir, reset_bundle_dir,
-    spool_path_for_process, write_manifest, write_process_metadata, MergeBundle, ProcessMetadata,
-};
+use crate::cli::commands::replay::{run_merge_from_bundle, MergeBundleOutcome};
+use crate::cli::control_transport::{self as control, ControlCommand};
 use crate::cli::output::{
     fatal_with, internal_subprocess_profiler_active, output_write_error_diagnostic,
     pyroscope_upload_error_diagnostic, symbols, warn_with, write_profile_summary,
@@ -34,17 +30,15 @@ use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 #[cfg(target_os = "linux")]
 use crate::cli::ProfileMode;
 use crate::cli::{OutputFormat, StatsFormat};
-use crate::control::{self, ControlCommand};
+use crate::profiler::collector;
+use crate::profiler::run::session as profiler_session;
 
 use super::config::{calculate_sample_interval, SampleRate};
 use super::lifecycle::{bundle_dir_create_error, start_subprocess_tracker};
 use super::sampling::{
-    sample_loop, MergeSnapshotter, SampleLoopContext, SampleLoopResult, SampleTiming, SnapshotSink,
+    sample_loop, SampleLoopContext, SampleLoopResult, SampleTiming, SnapshotSink,
 };
 use super::{BundleConfig, RunConfig};
-
-/// Microseconds per second for interval calculations.
-const MICROS_PER_SECOND: u64 = 1_000_000;
 
 /// Runtime state for an active profiling session.
 pub(super) struct ProfilingSession<'a> {
@@ -108,7 +102,11 @@ pub(super) fn run_profiling_session(
         .filter(|bundle| bundle.is_merge_root());
 
     if let Some(bundle) = merge_root {
-        prepare_fresh_merge_bundle(bundle.bundle_dir())?;
+        profiler_session::prepare_merge_bundle(bundle.bundle_dir()).map_err(|err| {
+            CliDiagnostic::error("Chronon couldn't prepare a fresh merged replay bundle directory.")
+                .cause(err.to_string())
+                .fix("Check the output path and directory permissions, then retry.")
+        })?;
     }
 
     let mut tracker_handle = if session.config.subprocesses {
@@ -132,17 +130,6 @@ pub(super) fn run_profiling_session(
     Ok(())
 }
 
-fn prepare_fresh_merge_bundle(bundle_dir: &std::path::Path) -> Result<(), CliDiagnostic> {
-    // reset_bundle_dir removes files only; stale live spools would enter the first merge.
-    let _ = std::fs::remove_dir_all(live_snapshot_dir(bundle_dir));
-
-    reset_bundle_dir(bundle_dir).map_err(|err| {
-        CliDiagnostic::error("Chronon couldn't prepare a fresh merged replay bundle directory.")
-            .cause(err.to_string())
-            .fix("Check the output path and directory permissions, then retry.")
-    })
-}
-
 /// Build a collector, run the sampling loop, finalize output, and optionally
 /// print error statistics.
 ///
@@ -156,19 +143,12 @@ fn run_profiling_loop(
     session: &ProfilingSession<'_>,
     tracker: Option<&mut super::lifecycle::TrackerGuard>,
 ) -> Result<(), CliDiagnostic> {
-    let merge_root_bundle_dir = session
-        .config
-        .bundle
-        .as_ref()
-        .filter(|bundle| bundle.is_merge_root())
-        .map(BundleConfig::bundle_dir);
-    let collector_output = if let Some(bundle_dir) = merge_root_bundle_dir {
-        spool_path_for_process(bundle_dir, session.pid)
-            .to_string_lossy()
-            .into_owned()
-    } else {
-        session.config.output.clone()
-    };
+    let output_plan = profiler_session::SessionOutputPlan::new(
+        session.pid,
+        &session.config.output,
+        session.config.bundle.as_ref(),
+    );
+    let merge_root_bundle_dir = output_plan.merge_root_bundle_dir();
     let merge_formats = [OutputFormat::Binary];
     let collector_formats: &[OutputFormat] = if merge_root_bundle_dir.is_some() {
         &merge_formats
@@ -176,70 +156,89 @@ fn run_profiling_loop(
         &session.config.formats
     };
     let collector_format = OutputFormat::primary(collector_formats);
-    let start_time = Instant::now();
-    let epoch_duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| {
-            CliDiagnostic::error("Chronon could not determine the profile start timestamp.")
-                .cause(error.to_string())
-        })?;
-    let start_timestamp_us = u64::try_from(epoch_duration.as_micros()).map_err(|error| {
-        CliDiagnostic::error("The profile start timestamp exceeds the supported range.")
-            .cause(error.to_string())
-    })?;
-    let sample_interval_us = session
-        .config
-        .rate
-        .per_second()
-        .and_then(|rate| std::num::NonZeroU64::new((MICROS_PER_SECOND / rate.get()).max(1)));
-    let python_version = unwinder.python_version().map_err(|error| {
-        CliDiagnostic::error("Chronon could not represent the target Python version.")
-            .cause(error.to_string())
-    })?;
-    let opcode_format = collector_formats
-        .iter()
-        .copied()
-        .find(|format| !matches!(format, OutputFormat::Binary))
-        .unwrap_or(collector_format);
-    let opcode_plan = collector_factory::plan_opcode_labels(
-        opcode_format,
-        python_version,
+    let mut prepared = match profiler_session::prepare_run_collector(
+        session.pid,
+        &output_plan,
+        session.config.rate.per_second(),
+        unwinder,
+        collector_formats.iter().copied().map(Into::into),
+        collector_format.into(),
+        || collector::RunCollectorOptions {
+            filters: FrameFilters {
+                python_runtime: session.config.opts.capture.filters_python_runtime(),
+                importlib: session.config.opts.capture.hide_importlib(),
+            },
+            binary_compression: session.config.opts.binary_compression_enabled(),
+            gecko_skip_idle: session.config.opts.gecko_skip_idle,
+            full_filenames: session.config.opts.full_filenames,
+            pyroscope: &session.config.opts.pyroscope,
+            profiling_mode: session.config.opts.capture.mode().to_profiling_mode(),
+            native_only: session.config.opts.capture.native_only(),
+        },
         session.config.opts.capture.opcodes(),
-    );
-    if let Some(message) = opcode_plan.warning.as_deref() {
-        warn_with(CliDiagnostic::warning(message));
-    }
-
-    let collector_ctx = collector_factory::CollectorContext {
-        formats: collector_formats,
-        pid: session.pid,
-        output: &collector_output,
-        python_version,
-        start_timestamp_us,
-        sample_interval_us,
+        &mut |message| warn_with(CliDiagnostic::warning(message)),
+    ) {
+        Ok(prepared) => prepared,
+        Err(profiler_session::PrepareRunCollectorError::Clock(
+            profiler_session::SessionClockError::BeforeEpoch(source),
+        )) => {
+            return Err(CliDiagnostic::error(
+                "Chronon could not determine the profile start timestamp.",
+            )
+            .cause(source.to_string()));
+        }
+        Err(profiler_session::PrepareRunCollectorError::Clock(
+            profiler_session::SessionClockError::TimestampOutOfRange(source),
+        )) => {
+            return Err(CliDiagnostic::error(
+                "The profile start timestamp exceeds the supported range.",
+            )
+            .cause(source.to_string()));
+        }
+        Err(profiler_session::PrepareRunCollectorError::PythonVersion(source)) => {
+            return Err(CliDiagnostic::error(
+                "Chronon could not represent the target Python version.",
+            )
+            .cause(source.to_string()));
+        }
+        Err(profiler_session::PrepareRunCollectorError::Collector(source)) => {
+            let fix = if collector_format.writes_local_file() {
+                "Check the requested format and output path, then retry."
+            } else {
+                "Check --pyroscope-base-url, the Pyroscope service name, authentication, tenant, labels and target environment label variables, then retry."
+            };
+            fatal_with(
+                CliDiagnostic::error("Chronon couldn't create the requested output collector.")
+                    .cause(source.to_string())
+                    .fix(fix),
+            )
+        }
     };
-    let mut collector = collector_factory::build_run_collector(
-        &collector_ctx,
-        &session.config.opts,
-        opcode_plan.labels,
-    )
-    .unwrap_or_else(|err| {
-        let fix = if collector_format.writes_local_file() {
-            "Check the requested format and output path, then retry."
-        } else {
-            "Check --pyroscope-base-url, the Pyroscope service name, authentication, tenant, labels and target environment label variables, then retry."
-        };
-        fatal_with(
-            CliDiagnostic::error("Chronon couldn't create the requested output collector.")
-                .cause(err.to_string())
-                .fix(fix),
-        )
-    });
 
     let capture_metadata = super::build_capture_metadata(session.pid, session.config)?;
-    collector.set_capture_metadata(&capture_metadata);
+    profiler_session::install_capture_metadata(
+        &mut prepared,
+        &output_plan,
+        session.pid,
+        &capture_metadata,
+    )
+    .map_err(|error| match error {
+        profiler_session::BundleProcessMetadataError::EnsureBundle(source) => {
+            bundle_dir_create_error(source)
+        }
+        profiler_session::BundleProcessMetadataError::WriteMetadata(source) => {
+            CliDiagnostic::error("Chronon couldn't write subprocess metadata for merged replay.")
+                .cause(source.to_string())
+                .fix("Check the output directory permissions and retry.")
+        }
+    })?;
 
-    write_process_bundle_metadata_if_needed(session, &collector_output, &capture_metadata)?;
+    let profiler_session::PreparedRunCollector {
+        clock,
+        mut collector,
+    } = prepared;
+    let start_time = clock.started_at;
+    let start_timestamp_us = clock.start_timestamp_us;
 
     let timing = SampleTiming {
         start_time,
@@ -270,27 +269,27 @@ fn run_profiling_loop(
         .then(crate::subprocess_tracker::child_control_dir);
 
     // Keep these owners outside SampleLoopContext so the snapshot sink can borrow.
-    let bundle = session.config.bundle.as_ref();
-    let snap_spool = bundle
-        .map(|bundle| spool_path_for_process(&live_snapshot_dir(bundle.bundle_dir()), session.pid));
-    let merge_snapshotter = bundle
-        .filter(|bundle| bundle.is_merge_root())
-        .map(|bundle| {
-            MergeSnapshotter::new(
-                live_snapshot_dir(bundle.bundle_dir()),
-                session.config.output.clone(),
-                session.config.primary_format(),
-                session.config.opts.capture.opcodes(),
-                merge_replay_options(session, bundle),
-            )
-        });
+    let snap_spool = output_plan.snapshot_spool(session.pid);
+    let merge_snapshotter = output_plan.merge_snapshotter(&session.config.output, |bundle| {
+        (
+            session.config.primary_format().into(),
+            session.config.opts.capture.opcodes(),
+            profiler_session::merge_replay_options(
+                bundle,
+                session.config.opts.capture.hide_importlib(),
+                session.config.opts.gecko_skip_idle,
+                session.config.opts.full_filenames,
+                session.config.opts.binary_compression_enabled(),
+            ),
+        )
+    });
     let snapshot_sink = match snap_spool.as_deref() {
         Some(spool) => SnapshotSink::Merge {
             spool,
             root: merge_snapshotter.as_ref(),
         },
         None => SnapshotSink::Direct {
-            output_base: &collector_output,
+            output_base: output_plan.collector_output(),
         },
     };
 
@@ -317,7 +316,7 @@ fn run_profiling_loop(
     if let Some(tracker) = tracker {
         tracker.shutdown();
     }
-    crate::telemetry::record_run_efficiency(crate::telemetry::RunEfficiency {
+    crate::cli::telemetry::record_run_efficiency(crate::cli::telemetry::RunEfficiency {
         samples: sample_count,
         iterations: result.total_attempts,
         errors: result.error_count,
@@ -329,7 +328,7 @@ fn run_profiling_loop(
         collector,
         &result,
         elapsed_secs,
-        &collector_output,
+        output_plan.collector_output(),
         collector_formats,
         session.config.stats_format.is_some(),
     );
@@ -344,7 +343,7 @@ fn run_profiling_loop(
             }
         }
     }
-    let wrote_profile = finalize_result?;
+    let finalization = finalize_result?;
 
     if let Some(stats_format) = session.config.stats_format {
         print_stats(unwinder, &result, sample_count, elapsed_secs, stats_format);
@@ -353,7 +352,9 @@ fn run_profiling_loop(
     // In merge mode the per-process output here is just a binary spool;
     // the user-facing summary comes from the replay step that produces the
     // merged file (finish_replay_output → write_profile_summary).
-    if wrote_profile && merge_root_bundle_dir.is_none() {
+    if matches!(finalization, profiler_session::OutputFinalization::Written)
+        && merge_root_bundle_dir.is_none()
+    {
         if session.config.has_format(OutputFormat::Pyroscope) {
             write_summary_line(format_args!(
                 "{} Uploaded profile windows to Pyroscope at {}",
@@ -362,7 +363,10 @@ fn run_profiling_loop(
             ));
         }
         if session.config.primary_format().writes_local_file() {
-            write_profile_summary(&collector_output, session.config.primary_format());
+            write_profile_summary(
+                output_plan.collector_output(),
+                session.config.primary_format(),
+            );
         }
     }
 
@@ -371,16 +375,16 @@ fn run_profiling_loop(
 
 /// Print summary and write the collected profile to disk.
 ///
-/// Returns `true` if a profile file was written, `false` if `sample_count`
-/// was zero (collector skips the write in that case).
+/// Reports whether a profile file was written or `sample_count` was zero and
+/// the collector skipped the write.
 fn finalize_output(
-    collector: Box<dyn Collector>,
+    collector: Box<dyn chronon_formats::collectors::Collector>,
     loop_result: &SampleLoopResult,
     elapsed_secs: f64,
     output: &str,
     formats: &[OutputFormat],
     show_stats: bool,
-) -> Result<bool, CliDiagnostic> {
+) -> Result<profiler_session::OutputFinalization, CliDiagnostic> {
     let sample_count = collector.sample_count();
     let internal_subprocess = internal_subprocess_profiler_active();
     if !internal_subprocess {
@@ -434,11 +438,9 @@ fn finalize_output(
         }
     }
 
-    collector.finish(output).map_err(|err| {
+    profiler_session::finish_output(collector, output, has_samples).map_err(|err| {
         collector_finish_error_diagnostic(writes_local, streams_pyroscope, output, &err)
-    })?;
-
-    Ok(has_samples)
+    })
 }
 
 fn collector_finish_error_diagnostic(
@@ -456,52 +458,24 @@ fn collector_finish_error_diagnostic(
     }
 }
 
-fn write_process_bundle_metadata_if_needed(
-    session: &ProfilingSession<'_>,
-    collector_output: &str,
-    capture_metadata: &CaptureMetadata,
-) -> Result<(), CliDiagnostic> {
-    let Some(bundle_dir) = session.config.bundle.as_ref().map(BundleConfig::bundle_dir) else {
-        return Ok(());
-    };
-
-    ensure_bundle_dir(bundle_dir).map_err(bundle_dir_create_error)?;
-
-    let metadata = ProcessMetadata {
-        pid: session.pid,
-        display_name: capture_metadata
-            .processes
-            .first()
-            .and_then(|process| process.name.clone()),
-    };
-
-    write_process_metadata(std::path::Path::new(collector_output), &metadata).map_err(|err| {
-        CliDiagnostic::error("Chronon couldn't write subprocess metadata for merged replay.")
-            .cause(err.to_string())
-            .fix("Check the output directory permissions and retry.")
-    })
-}
-
 fn finalize_merged_output(
     session: &ProfilingSession<'_>,
     bundle: &BundleConfig,
 ) -> Result<(), CliDiagnostic> {
     let bundle_dir = bundle.bundle_dir();
-    let manifest =
-        build_manifest_from_bundle(bundle_dir, Some(&session.config.output)).map_err(|err| {
-            CliDiagnostic::error("Chronon couldn't assemble the merged replay bundle.")
-                .cause(err.to_string())
-                .fix("Check that the binary spool files still exist and retry.")
+    let merge_bundle = profiler_session::assemble_merge_bundle(bundle_dir, &session.config.output)
+        .map_err(|error| match error {
+            profiler_session::AssembleMergeBundleError::BuildManifest(source) => {
+                CliDiagnostic::error("Chronon couldn't assemble the merged replay bundle.")
+                    .cause(source.to_string())
+                    .fix("Check that the binary spool files still exist and retry.")
+            }
+            profiler_session::AssembleMergeBundleError::WriteManifest(source) => {
+                CliDiagnostic::error("Chronon couldn't write the merged replay manifest.")
+                    .cause(source.to_string())
+                    .fix("Check the bundle directory permissions and retry.")
+            }
         })?;
-    write_manifest(bundle_dir, &manifest).map_err(|err| {
-        CliDiagnostic::error("Chronon couldn't write the merged replay manifest.")
-            .cause(err.to_string())
-            .fix("Check the bundle directory permissions and retry.")
-    })?;
-    let merge_bundle = MergeBundle {
-        dir: bundle_dir.to_path_buf(),
-        manifest,
-    };
 
     if merge_bundle.manifest.processes.is_empty() {
         warn_with(
@@ -514,12 +488,21 @@ fn finalize_merged_output(
         return Ok(());
     }
 
-    if !run_merge_from_bundle(
-        &merge_bundle,
-        session.config.primary_format(),
-        &session.config.output,
-        session.config.opts.capture.opcodes(),
-        &merge_replay_options(session, bundle),
+    if matches!(
+        run_merge_from_bundle(
+            &merge_bundle,
+            session.config.primary_format(),
+            &session.config.output,
+            session.config.opts.capture.opcodes(),
+            &profiler_session::merge_replay_options(
+                bundle,
+                session.config.opts.capture.hide_importlib(),
+                session.config.opts.gecko_skip_idle,
+                session.config.opts.full_filenames,
+                session.config.opts.binary_compression_enabled(),
+            ),
+        ),
+        MergeBundleOutcome::Empty
     ) {
         warn_with(
             CliDiagnostic::warning(
@@ -531,27 +514,8 @@ fn finalize_merged_output(
     }
 
     // The final merge uses top-level spools, not the live generation cache.
-    let _ = std::fs::remove_dir_all(live_snapshot_dir(bundle_dir));
+    profiler_session::clear_live_snapshots(bundle_dir);
     Ok(())
-}
-
-/// Shared by live snapshots and final merge so replay options cannot drift.
-fn merge_replay_options(
-    session: &ProfilingSession<'_>,
-    bundle: &BundleConfig,
-) -> MergeReplayOptions {
-    MergeReplayOptions {
-        downsample_stride: bundle.merge_root_downsample(),
-        collector: collector_factory::ReplayOptions {
-            filters: FrameFilters {
-                importlib: session.config.opts.capture.hide_importlib(),
-                ..Default::default()
-            },
-            gecko_skip_idle: session.config.opts.gecko_skip_idle,
-            full_filenames: session.config.opts.full_filenames,
-            binary_compression: session.config.opts.binary_compression_enabled(),
-        },
-    }
 }
 
 /// Print benchmark-style sampling metrics, then unwinder and failed-sample statistics.

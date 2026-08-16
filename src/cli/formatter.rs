@@ -4,9 +4,9 @@ use chronon::{FrameInfo, FrameRef, NativeFrame};
 use chronon_formats::collectors::is_importlib_frame;
 use colored::Colorize;
 
-use super::opcode_names;
 use super::source::SourceProvider;
 use super::PythonVersion;
+use crate::profiler::opcode_names;
 
 /// Filters applied while rendering frames for the `dump` command.
 #[derive(Copy, Clone, Default)]

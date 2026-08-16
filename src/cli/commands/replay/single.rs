@@ -1,26 +1,26 @@
 //! Single-source replay: read one binary profile and stream its samples
 //! through a collector.
 
-use std::io::{self, Write};
-use std::path::Path;
-
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use std::io::{self, Write};
 
 use chronon_formats::collectors::binary_format::{Error as BinaryProfileError, ProfileReader};
 use chronon_formats::collectors::{Collector, FrameFilters};
 
-use crate::cli::collector_factory;
 use crate::cli::output::{
     fatal_with, progress_ui_enabled, symbols, warn_with, write_profile_summary, CliDiagnostic,
 };
 use crate::cli::{OutputFormat, ReplayOutputFormat};
+use crate::profiler::collector;
 
-use super::driver::{IdentityReplayPolicy, ReplayDriver, REPLAY_PREPARED_BATCH_LIMIT};
-use super::frame_table::build_frame_table;
-use super::types::{
-    new_replay_progress_bar, validate_replay_output_path, ReplayError, ReplayFrame,
+use super::merge::replay_output_diagnostic;
+use super::progress::new_replay_progress_bar;
+#[cfg(test)]
+use crate::profiler::replay::{
+    IdentityReplayPolicy, ReplayDriver, ReplayError, ReplayFrame, REPLAY_PREPARED_BATCH_LIMIT,
 };
+use crate::profiler::replay::{SingleReplay, SingleReplayError};
 
 pub(super) fn run_single(
     out: &mut impl Write,
@@ -34,15 +34,12 @@ pub(super) fn run_single(
     let format = format
         .unwrap_or(ReplayOutputFormat::Flamegraph)
         .as_output_format();
-
-    let reader =
-        ProfileReader::open(input).unwrap_or_else(|e| fatal_with(replay_open_diagnostic(input, e)));
-
-    print_metadata(out, input, &reader)?;
-
     let output = output.as_deref().unwrap_or(format.default_filename());
-    validate_replay_output_path(Path::new(output), std::iter::once(Path::new(input)))
-        .unwrap_or_else(|err| fatal_with(err));
+    let replay = SingleReplay::open(input)
+        .unwrap_or_else(|error| fatal_with(single_replay_diagnostic(input, error)));
+    print_metadata(out, input, replay.reader())?;
+    SingleReplay::validate_output(input, output)
+        .unwrap_or_else(|error| fatal_with(single_replay_diagnostic(input, error)));
 
     writeln!(
         out,
@@ -52,13 +49,8 @@ pub(super) fn run_single(
         output.cyan().bold(),
         format.label().bright_black()
     )?;
-    let python_version = reader.python_version().into();
-    let opcode_plan = collector_factory::plan_opcode_labels(format, python_version, opcodes);
-    if let Some(message) = opcode_plan.warning.as_deref() {
-        warn_with(CliDiagnostic::warning(message));
-    }
 
-    let replay_options = collector_factory::ReplayOptions {
+    let options = collector::ReplayOptions {
         full_filenames,
         filters: FrameFilters {
             importlib: hide_importlib,
@@ -66,64 +58,41 @@ pub(super) fn run_single(
         },
         ..Default::default()
     };
-    let mut collector = match collector_factory::build_replay_collector_with_options(
-        format,
-        output,
-        reader.start_timestamp(),
-        reader.sample_interval(),
-        python_version,
-        opcode_plan.labels,
-        &replay_options,
-    ) {
-        Ok(collector) => collector,
-        Err(err) => fatal_with(
-            CliDiagnostic::error("Chronon couldn't create the requested replay output collector.")
-                .cause(err.to_string())
-                .fix("Check the requested format and output path, then retry."),
-        ),
-    };
+    let prepared = replay
+        .prepare(format.into(), output, opcodes, &options, &mut |message| {
+            warn_with(CliDiagnostic::warning(message));
+        })
+        .unwrap_or_else(|error| fatal_with(single_replay_diagnostic(input, error)));
 
-    if let Some(metadata) = reader.capture_metadata() {
-        collector.set_capture_metadata(metadata);
-    }
-
-    let frame_table = build_frame_table(&reader).unwrap_or_else(|error| {
-        fatal_with(
-            CliDiagnostic::error("Chronon couldn't read the profile frame table.")
-                .cause(error.to_string())
-                .fix("The profile may be truncated or corrupted."),
-        )
-    });
-
-    replay_with_collector(&reader, &frame_table, collector.as_mut()).unwrap_or_else(|e| {
-        fatal_with(
-            CliDiagnostic::error(
-                "Chronon couldn't replay the profile into the requested output format.",
-            )
-            .cause(e.to_string())
-            .fix("The profile may be truncated or incompatible with the selected output format."),
-        )
-    });
-
+    let progress = new_replay_progress_bar(u64::from(replay.reader().stats().sample_count));
+    let replay_result = replay.replay(prepared, &mut |count| progress.inc(count));
+    progress.finish_and_clear();
+    let collector =
+        replay_result.unwrap_or_else(|error| fatal_with(single_replay_diagnostic(input, error)));
     finish_replay_output(collector, output, format);
     Ok(())
 }
 
-fn replay_with_collector(
-    reader: &ProfileReader,
-    frame_table: &[ReplayFrame],
-    collector: &mut dyn Collector,
-) -> Result<(), ReplayError> {
-    let pb = new_replay_progress_bar(reader.stats().sample_count as u64);
-    let result = replay_with_collector_progress(
-        reader,
-        frame_table,
-        collector,
-        Some(&pb),
-        REPLAY_PREPARED_BATCH_LIMIT,
-    );
-    pb.finish_and_clear();
-    result
+fn single_replay_diagnostic(input: &str, error: SingleReplayError) -> CliDiagnostic {
+    match error {
+        SingleReplayError::Open(error) => replay_open_diagnostic(input, &error),
+        SingleReplayError::Output(error) => replay_output_diagnostic(&error),
+        SingleReplayError::Collector(error) => {
+            CliDiagnostic::error("Chronon couldn't create the requested replay output collector.")
+                .cause(error.to_string())
+                .fix("Check the requested format and output path, then retry.")
+        }
+        SingleReplayError::FrameTable(error) => {
+            CliDiagnostic::error("Chronon couldn't read the profile frame table.")
+                .cause(error.to_string())
+                .fix("The profile may be truncated or corrupted.")
+        }
+        SingleReplayError::Replay(error) => CliDiagnostic::error(
+            "Chronon couldn't replay the profile into the requested output format.",
+        )
+        .cause(error.to_string())
+        .fix("The profile may be truncated or incompatible with the selected output format."),
+    }
 }
 
 #[cfg(test)]
@@ -141,6 +110,7 @@ pub(super) fn replay_with_collector_hidden(
     )
 }
 
+#[cfg(test)]
 fn replay_with_collector_progress(
     reader: &ProfileReader,
     frame_table: &[ReplayFrame],
@@ -150,7 +120,9 @@ fn replay_with_collector_progress(
 ) -> Result<(), ReplayError> {
     let mut cursor = reader.replay_records()?;
     let mut policy = IdentityReplayPolicy;
-    let mut driver = ReplayDriver::new(collector, pb, prepared_batch_limit);
+    let mut advance_progress = |count| pb.expect("progress callback requires a bar").inc(count);
+    let progress = pb.map(|_| &mut advance_progress);
+    let mut driver = ReplayDriver::new(collector, progress, prepared_batch_limit);
     let result = driver.run(&mut cursor, frame_table, &mut policy);
     driver.flush_progress();
     result
@@ -164,14 +136,14 @@ fn truncated_profile_diagnostic(input: &str) -> CliDiagnostic {
         .fix("Retry with a complete `.bin` or `.chronon` file produced by Chronon.")
 }
 
-pub(super) fn replay_open_diagnostic(input: &str, err: BinaryProfileError) -> CliDiagnostic {
+pub(super) fn replay_open_diagnostic(input: &str, err: &BinaryProfileError) -> CliDiagnostic {
     match err {
         BinaryProfileError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
             CliDiagnostic::error("Chronon couldn't open the binary profile for replay.")
                 .cause(io_err.to_string())
                 .fix("Check that the input path exists and points to a valid `.bin` or `.chronon` profile.")
         }
-        BinaryProfileError::Io(ref io_err)
+        BinaryProfileError::Io(io_err)
             if io_err.kind() == std::io::ErrorKind::UnexpectedEof =>
         {
             truncated_profile_diagnostic(input)
@@ -276,16 +248,14 @@ pub(super) fn finish_replay_output(
     spinner.set_message(output.to_string());
     spinner.enable_steady_tick(std::time::Duration::from_millis(80));
 
-    collector.finish(output).unwrap_or_else(|e| {
+    collector.finish(output).unwrap_or_else(|error| {
         fatal_with(
             CliDiagnostic::error("Chronon couldn't write the replay output.")
-                .cause(e.to_string())
+                .cause(error.to_string())
                 .fix("Check the destination path and make sure Chronon can create or overwrite the file."),
         )
     });
-
     spinner.finish_and_clear();
-
     write_profile_summary(output, format);
 }
 
@@ -303,11 +273,11 @@ pub(super) mod tests {
     };
     use tempfile::{NamedTempFile, TempDir};
 
-    use super::super::driver::materialize_frame_list;
-    use super::super::frame_table::build_frame_table;
-    use super::super::types::statusflags_to_threadstatus;
     use super::{replay_with_collector_hidden, run_single};
     use crate::cli::ReplayOutputFormat;
+    use crate::profiler::replay::build_frame_table;
+    use crate::profiler::replay::driver::materialize_frame_list;
+    use crate::profiler::replay::driver::statusflags_to_threadstatus;
 
     pub(in super::super) fn simple_frame_list(func: &str) -> FrameList {
         FrameList::owned(vec![FrameInfo {

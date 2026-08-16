@@ -63,29 +63,18 @@ impl ProfileMode {
         }
     }
 
-    /// Returns true if this mode requires Python 3.15 for exception detection.
-    pub(super) fn requires_exception_detection(self) -> bool {
-        matches!(self, ProfileMode::Exception)
-    }
-
     /// Returns true if this mode requires a Python process.
     ///
     /// GIL and Exception modes are Python-specific concepts that have no
     /// meaning for native-only profiling.
     pub(super) fn requires_python(self) -> bool {
-        matches!(self, ProfileMode::Gil | ProfileMode::Exception)
+        crate::profiler::run::startup::mode_requires_python(self.to_profiling_mode())
     }
 
     /// Returns the CLI name of this mode for use in error messages.
     #[inline]
     pub(crate) fn name(self) -> &'static str {
-        match self {
-            ProfileMode::Wall => "wall",
-            ProfileMode::Cpu => "cpu",
-            ProfileMode::Gil => "gil",
-            ProfileMode::All => "all",
-            ProfileMode::Exception => "exception",
-        }
+        crate::profiler::run::startup::mode_name(self.to_profiling_mode())
     }
 }
 
@@ -162,6 +151,20 @@ pub(crate) enum OutputFormat {
     Stackcollapse,
     /// Stream pprof windows to Grafana Pyroscope
     Pyroscope,
+}
+
+impl From<OutputFormat> for crate::profiler::collector::CollectorFormat {
+    fn from(format: OutputFormat) -> Self {
+        match format {
+            OutputFormat::Flamegraph => Self::Flamegraph,
+            OutputFormat::Binary => Self::Binary,
+            OutputFormat::Gecko => Self::Gecko,
+            OutputFormat::Speedscope => Self::Speedscope,
+            OutputFormat::Chrometrace => Self::Chrometrace,
+            OutputFormat::Stackcollapse => Self::Stackcollapse,
+            OutputFormat::Pyroscope => Self::Pyroscope,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

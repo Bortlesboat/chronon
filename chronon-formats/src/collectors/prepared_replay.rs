@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chronon_unwind::{FrameList, ThreadStatus};
 
-use super::utils::ThreadKey;
+use super::thread_key::ThreadKey;
 use super::{
     BinaryCollector, CaptureMetadata, ChrometraceCollector, Collector, FlamegraphCollector,
     GeckoCollector, ReplaySampleInfo, SpeedscopeCollector, StackCollapseCollector,

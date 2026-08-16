@@ -1,8 +1,12 @@
 //! Capture metadata shared by all output formats.
 
 use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::Path;
 
 use rustc_hash::FxHashMap;
+
+use super::json::{write_escaped_json, Separator};
 
 /// Per-process capture context.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -28,6 +32,42 @@ pub struct CaptureMetadata {
     pub profiler_version: Option<String>,
     /// Per-process capture context.
     pub processes: Vec<ProcessCaptureInfo>,
+}
+
+fn process_name(pid: i32) -> Option<String> {
+    let executable = chronon_process::executable_path(pid).ok().flatten()?;
+    let executable = executable.to_string_lossy();
+    let displayed = Path::new(executable.as_ref())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(executable.as_ref());
+    Some(
+        displayed
+            .strip_suffix(" (deleted)")
+            .unwrap_or(displayed)
+            .to_owned(),
+    )
+}
+
+/// Build capture metadata for a live process.
+#[must_use]
+pub fn capture_metadata_for_process(
+    pid: i32,
+    labels: BTreeMap<String, String>,
+) -> Option<CaptureMetadata> {
+    let pid_value = u32::try_from(pid).ok()?;
+    Some(CaptureMetadata {
+        profiler_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        processes: vec![ProcessCaptureInfo {
+            pid: pid_value,
+            host: Some(super::current_host()),
+            user: chronon_process::process_owner(pid),
+            command_line: chronon_process::command_line(pid),
+            name: process_name(pid),
+            labels,
+        }],
+    })
 }
 
 #[derive(Default)]
@@ -68,6 +108,66 @@ impl CaptureMetadata {
         }
         ProcessNames(names)
     }
+}
+
+fn write_labels_json(
+    writer: &mut impl Write,
+    labels: &std::collections::BTreeMap<String, String>,
+) -> io::Result<()> {
+    writer.write_all(b"{")?;
+    let mut separator = Separator::default();
+    for (key, value) in labels {
+        separator.next(writer)?;
+        writer.write_all(b"\"")?;
+        write_escaped_json(writer, key)?;
+        writer.write_all(b"\":\"")?;
+        write_escaped_json(writer, value)?;
+        writer.write_all(b"\"")?;
+    }
+    writer.write_all(b"}")
+}
+
+fn write_optional_string_field(
+    writer: &mut impl Write,
+    name: &str,
+    value: Option<&str>,
+) -> io::Result<()> {
+    if let Some(value) = value {
+        write!(writer, r#","{name}":""#)?;
+        write_escaped_json(writer, value)?;
+        writer.write_all(b"\"")?;
+    }
+    Ok(())
+}
+
+/// Write capture metadata as a JSON object value.
+pub(crate) fn write_capture_metadata_json(
+    writer: &mut impl Write,
+    metadata: &CaptureMetadata,
+) -> io::Result<()> {
+    writer.write_all(b"{")?;
+    if let Some(version) = &metadata.profiler_version {
+        write!(writer, r#""profilerVersion":""#)?;
+        write_escaped_json(writer, version)?;
+        writer.write_all(br#"","#)?;
+    }
+
+    writer.write_all(br#""processes":["#)?;
+    let mut separator = Separator::default();
+    for process in &metadata.processes {
+        separator.next(writer)?;
+        write!(writer, r#"{{"pid":{}"#, process.pid)?;
+        write_optional_string_field(writer, "host", process.host.as_deref())?;
+        write_optional_string_field(writer, "user", process.user.as_deref())?;
+        write_optional_string_field(writer, "commandLine", process.command_line.as_deref())?;
+        write_optional_string_field(writer, "name", process.name.as_deref())?;
+        if !process.labels.is_empty() {
+            writer.write_all(br#","labels":"#)?;
+            write_labels_json(writer, &process.labels)?;
+        }
+        writer.write_all(b"}")?;
+    }
+    writer.write_all(b"]}")
 }
 
 #[cfg(test)]

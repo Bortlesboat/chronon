@@ -107,7 +107,7 @@ pub fn proc_maps_entries(content: &str) -> Result<Vec<ProcMapEntry>, ProcMapsPar
     proc_maps_entries_iter(content).collect()
 }
 
-pub(crate) fn proc_maps_entries_iter(
+pub fn proc_maps_entries_iter(
     content: &str,
 ) -> impl Iterator<Item = Result<ProcMapEntry, ProcMapsParseError>> + '_ {
     content.lines().enumerate().map(|(line, value)| {

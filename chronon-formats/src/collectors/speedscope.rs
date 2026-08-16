@@ -8,14 +8,14 @@ use rustc_hash::FxHashMap;
 
 use chronon_unwind::{FrameList, FrameRef};
 
-use super::capture::{CaptureMetadata, ProcessNames};
+use super::capture::{write_capture_metadata_json, CaptureMetadata, ProcessNames};
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
+use super::json::{write_escaped_json, Separator};
+use super::output_fs::{remove_file_quiet, write_atomic};
 use super::prepared_replay::ReplayStrategy;
+use super::spool::{read_u32, read_u64_opt};
 use super::spool::{SpoolDir, SpoolRecord, ThreadSpool, IO_BUF_CAPACITY};
-use super::utils::{
-    read_u32, read_u64_opt, remove_file_quiet, write_atomic, write_capture_metadata_json,
-    write_escaped_json, Separator, ThreadKey,
-};
+use super::thread_key::ThreadKey;
 use super::FrameFilters;
 use super::{Collector, OpcodeLabels, ReplaySampleInfo, SampleRun};
 const THREAD_SPOOL_MAGIC: &[u8] = b"CHSSTSPL2";

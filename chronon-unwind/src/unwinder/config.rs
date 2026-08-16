@@ -334,6 +334,47 @@ mod tests {
     }
 
     #[test]
+    fn test_unwinder_config_partial_update() {
+        let native_defaults = crate::native::NativeConfig::default();
+        let config = super::UnwinderConfig {
+            python: super::PythonUnwindConfig {
+                gc: true,
+                ..Default::default()
+            },
+            collect_stats: true,
+            ..Default::default()
+        };
+
+        let expected = super::UnwinderConfig {
+            attach: chronon_process::ProcessAttachOptions::default(),
+            profiling: super::ProfilingConfig {
+                mode: super::ProfilingMode::Wall,
+                blocking: false,
+                capture_syscalls: false,
+                skip_non_matching_threads: false,
+            },
+            native: NativeUnwindConfig {
+                enabled: false,
+                stack_size: crate::NativeStackSize::default(),
+                symbolize: native_defaults.symbolize,
+                inline_frames: native_defaults.inline_frames,
+                max_frames: native_defaults.max_frames,
+                hide_python_runtime: native_defaults.hide_python_runtime,
+                include_native_threads: false,
+            },
+            python: super::PythonUnwindConfig {
+                gc: true,
+                opcodes: false,
+                frame_cache: None,
+                locals: None,
+                track_imports: false,
+            },
+            collect_stats: true,
+        };
+        assert_eq!(config, expected);
+    }
+
+    #[test]
     fn native_stack_size_rejects_oversized_value() {
         assert!(NativeStackSize::try_from(MAX_NATIVE_STACK_SIZE + 1).is_err());
     }

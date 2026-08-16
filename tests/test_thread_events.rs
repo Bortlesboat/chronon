@@ -185,7 +185,7 @@ fn test_stop_thread_returns_when_process_exits() {
     let start = Instant::now();
     loop {
         match controller.stop_thread(native_tid(pid)) {
-            Err(chronon_process::Error::ThreadNotFound { .. }) => break,
+            Err(chronon_suspend::Error::ThreadNotFound { .. }) => break,
             Ok(stopped) => {
                 let _ = controller.continue_thread(stopped, None);
             }

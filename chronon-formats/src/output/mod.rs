@@ -11,7 +11,7 @@ use std::hash::BuildHasher;
 use std::io;
 use std::path::Path;
 
-use crate::collectors::utils::write_atomic;
+use crate::collectors::output_fs::write_atomic;
 
 /// Buffer size for the atomic SVG write.
 const FLAMEGRAPH_IO_CAPACITY: usize = 256 * 1024;

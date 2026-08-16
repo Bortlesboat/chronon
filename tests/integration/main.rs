@@ -38,6 +38,9 @@ macro_rules! assert_no_funcs {
 #[path = "../common/mod.rs"]
 mod common;
 mod support;
+#[path = "../../src/cli/value_render/mod.rs"]
+#[allow(dead_code, unused_imports)]
+mod value_render;
 
 mod caching;
 mod children;

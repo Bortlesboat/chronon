@@ -1,0 +1,285 @@
+//! Perf completion summaries and statistics rendering.
+
+use std::fmt::Write as _;
+use std::io::Write;
+
+use colored::{Color, Colorize};
+
+use crate::cli::output::{symbols, warn_with, write_profile_summary, write_status_line};
+use crate::cli::stats_output::{format_count, print_section_header, print_stat};
+
+use super::diagnostics::{high_perf_loss_diagnostic, zero_perf_samples_diagnostic};
+use super::RunConfig;
+
+pub(super) fn finish_perf_run(config: &RunConfig, outcome: chronon_perf::PerfRunOutcome) {
+    write_perf_summary(&outcome, config);
+
+    if outcome.replay.output_samples > 0 {
+        write_profile_summary(&config.output, config.primary_format());
+    }
+}
+
+fn write_perf_summary(outcome: &chronon_perf::PerfRunOutcome, config: &RunConfig) {
+    write_status_line(format_args!(""));
+    let output_samples = outcome.replay.output_samples;
+    let sources = if config.stats_format.is_some() || outcome.summary.lost_events > 0 {
+        format!(
+            " from {} recorded perf events ({} lost)",
+            outcome.summary.sample_events.to_string().cyan(),
+            outcome.summary.lost_events.to_string().yellow()
+        )
+    } else {
+        String::new()
+    };
+    write_status_line(format_args!(
+        "{} Collected {} samples{sources} in {:.1}s",
+        symbols::BULLET.green(),
+        output_samples.to_string().cyan().bold(),
+        outcome.elapsed_secs
+    ));
+
+    if output_samples == 0 {
+        warn_with(zero_perf_samples_diagnostic(outcome));
+    }
+    if let Some(diagnostic) = high_perf_loss_diagnostic(outcome) {
+        warn_with(diagnostic);
+    }
+
+    match config.stats_format {
+        Some(crate::cli::StatsFormat::Text) => print_perf_stats(outcome),
+        Some(crate::cli::StatsFormat::Json) => print_perf_stats_json(outcome),
+        None => {}
+    }
+}
+
+fn print_perf_stats_json(outcome: &chronon_perf::PerfRunOutcome) {
+    let value = perf_stats_json_value(outcome);
+    if let Ok(rendered) = serde_json::to_string(&value) {
+        let _ = writeln!(std::io::stderr(), "{rendered}");
+    }
+}
+
+pub(super) fn perf_stats_json_value(outcome: &chronon_perf::PerfRunOutcome) -> serde_json::Value {
+    let summary = &outcome.summary;
+    let recording_failures = summary.sample_events.saturating_sub(summary.samples);
+    let sample_errors: serde_json::Map<String, serde_json::Value> = summary
+        .error_stats
+        .iter_nonzero()
+        .map(|(kind, count)| (format!("{kind:?}"), serde_json::json!(count)))
+        .collect();
+    serde_json::json!({
+        "perf_stats": {
+            "wall_time_secs": outcome.elapsed_secs,
+            "target_rate_hz": outcome.effective_rate,
+            "perf_events": summary.sample_events,
+            "decoded_samples": summary.samples,
+            "output_samples": outcome.replay.output_samples,
+            "recording_failures": recording_failures,
+            "success_rate": percentage(summary.samples, summary.sample_events),
+            "kernel_stacks_enabled": summary.kernel_enabled,
+            "recording_drops": {
+                "kernel_lost_events": summary.lost_events,
+                "missing_pid_samples": summary.missing_pid_samples,
+                "missing_tid_samples": summary.missing_tid_samples,
+                "idle_tid_samples": summary.idle_tid_samples,
+                "missing_timestamp_samples": summary.missing_timestamp_samples,
+                "empty_stack_samples": summary.empty_stack_samples,
+            },
+            "unwind_quality": {
+                "truncated_stack_markers": summary.truncated_frame_markers,
+                "ignored_user_callchain_frames": summary.ignored_user_callchain_frames,
+                "filtered_stack_samples": outcome.replay.filtered_stack_samples,
+                "sample_error_total": summary.error_stats.total(),
+            },
+            "sample_errors": sample_errors,
+        }
+    })
+}
+
+fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
+    let summary = &outcome.summary;
+    let recording_failures = summary.sample_events.saturating_sub(summary.samples);
+    let success_rate = percentage(summary.samples, summary.sample_events);
+
+    print_section_header("Perf Recording Statistics", Color::Green);
+
+    write_status_line(format_args!("\n{}", "Basic Statistics:".cyan().bold()));
+    print_stat(
+        "Wall time:",
+        format!("{:.3} seconds", outcome.elapsed_secs),
+        Color::Yellow,
+    );
+    print_stat(
+        "Target rate:",
+        format!("{} Hz", outcome.effective_rate),
+        Color::Magenta,
+    );
+    print_stat(
+        "Perf events:",
+        summary.sample_events.to_string(),
+        Color::Magenta,
+    );
+    print_stat(
+        "Decoded samples:",
+        summary.samples.to_string(),
+        Color::Green,
+    );
+    print_stat(
+        "Output samples:",
+        outcome.replay.output_samples.to_string(),
+        Color::Green,
+    );
+    print_stat(
+        "Recording failures:",
+        format!(
+            "{recording_failures} ({:.2}%)",
+            percentage(recording_failures, summary.sample_events)
+        ),
+        if recording_failures == 0 {
+            Color::Green
+        } else {
+            Color::Yellow
+        },
+    );
+    print_stat(
+        "Success rate:",
+        format!("{success_rate:.2}%"),
+        if success_rate >= 95.0 {
+            Color::Green
+        } else {
+            Color::Yellow
+        },
+    );
+
+    write_status_line(format_args!("\n{}", "Recording Drops:".cyan().bold()));
+    print_perf_counter("Kernel lost events:", summary.lost_events);
+    print_perf_counter("Missing PID samples:", summary.missing_pid_samples);
+    print_perf_counter("Missing TID samples:", summary.missing_tid_samples);
+    print_perf_counter("Idle TID samples:", summary.idle_tid_samples);
+    print_perf_counter(
+        "Missing timestamp samples:",
+        summary.missing_timestamp_samples,
+    );
+    print_perf_counter("Empty stack samples:", summary.empty_stack_samples);
+
+    write_status_line(format_args!("\n{}", "Unwind Quality:".cyan().bold()));
+    print_perf_counter("Truncated stack markers:", summary.truncated_frame_markers);
+    print_perf_counter(
+        "Ignored user callchain frames:",
+        summary.ignored_user_callchain_frames,
+    );
+    print_perf_counter(
+        "Chronon filtered bad stacks:",
+        outcome.replay.filtered_stack_samples,
+    );
+    print_perf_counter("Sample decode errors:", summary.error_stats.total());
+    print_stat(
+        "Kernel stacks:",
+        if summary.kernel_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        if summary.kernel_enabled {
+            Color::Green
+        } else {
+            Color::Yellow
+        },
+    );
+
+    write_status_line(format_args!(
+        "\n{}",
+        "Perf Sample Error Statistics".cyan().bold()
+    ));
+    let error_stats =
+        format_perf_error_stats(&summary.error_stats, summary.sample_events, summary.samples);
+    for line in error_stats.lines() {
+        write_status_line(format_args!("{line}"));
+    }
+}
+
+fn format_perf_error_stats(
+    stats: &chronon_perf::SampleErrorStats,
+    total_samples: u64,
+    successful_samples: u64,
+) -> String {
+    const MIN_DESCRIPTION_WIDTH: usize = 24;
+    const BAR_WIDTH: usize = 20;
+
+    let total_errors = stats.total();
+    let entries: Vec<_> = stats.iter_nonzero().collect();
+    let description_width = entries
+        .iter()
+        .map(|(kind, _)| kind.description().len() + 1)
+        .max()
+        .unwrap_or(MIN_DESCRIPTION_WIDTH)
+        .max(MIN_DESCRIPTION_WIDTH);
+    let mut output = String::new();
+    writeln!(output, "\nOverview:").expect("writing to a String cannot fail");
+    writeln!(
+        output,
+        "  Total samples:       {}",
+        format_count(total_samples)
+    )
+    .expect("writing to a String cannot fail");
+    writeln!(
+        output,
+        "  Successful:          {} ({:.2}%)",
+        format_count(successful_samples),
+        percentage(successful_samples, total_samples)
+    )
+    .expect("writing to a String cannot fail");
+    writeln!(
+        output,
+        "  Sample errors:       {} ({:.2}%)",
+        format_count(total_errors),
+        percentage(total_errors, total_samples)
+    )
+    .expect("writing to a String cannot fail");
+
+    if total_errors == 0 {
+        writeln!(output, "\n  No sample errors recorded").expect("writing to a String cannot fail");
+        return output;
+    }
+
+    writeln!(output, "\nNative Unwinding:").expect("writing to a String cannot fail");
+    for (kind, count) in entries {
+        let error_percentage = percentage(count, total_errors);
+        let sample_percentage = percentage(count, total_samples);
+        let filled = ((error_percentage / 100.0) * BAR_WIDTH as f64).round() as usize;
+        let bar = format!(
+            "{}{}",
+            "█".repeat(filled),
+            "░".repeat(BAR_WIDTH.saturating_sub(filled))
+        );
+        writeln!(
+            output,
+            "  {:3} {:<description_width$} {:>8} ({:>5.1}% of errors, {:>5.2}% of samples)  {}",
+            "●",
+            format!("{}:", kind.description()),
+            format_count(count),
+            error_percentage,
+            sample_percentage,
+            bar
+        )
+        .expect("writing to a String cannot fail");
+    }
+    output
+}
+
+fn print_perf_counter(label: &str, value: u64) {
+    let color = if value == 0 {
+        Color::Green
+    } else {
+        Color::Yellow
+    };
+    print_stat(label, value.to_string(), color);
+}
+
+pub(super) fn percentage(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        part as f64 / total as f64 * 100.0
+    }
+}

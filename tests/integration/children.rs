@@ -340,7 +340,11 @@ fn test_monitor_with_python_filter() -> Result<(), Box<dyn std::error::Error>> {
         .copied()
         .map(Pid::as_raw)
         .filter(|pid| *pid == py_fixture.pid() || *pid == native_pid)
-        .map(|pid| chronon::is_python_process(pid).map(|is_python| (pid, is_python)))
+        .map(|pid| {
+            chronon::is_python_process(pid)
+                .map(|is_python| (pid, is_python))
+                .map_err(chronon::Error::from)
+        })
         .collect::<chronon::Result<Vec<_>>>()?;
     let python_pids: Vec<i32> = process_kinds
         .into_iter()

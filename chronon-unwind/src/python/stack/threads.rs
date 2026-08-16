@@ -10,14 +10,11 @@ use crate::python::stack::prefetch::{FrameReadBuffer, FrameSnapshot, ThreadState
 use crate::stats::SampleErrorKind;
 use crate::types::FrameWalkContext;
 use crate::unwinder::RemoteUnwinder;
-use crate::ProcessMemory;
-use crate::ProfilingMode;
+use crate::{Error, ErrorContext, ProcessMemory, ProfilingMode, Result};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
 use chronon_process::state::CpuState;
-use chronon_process::{
-    Error, ErrorContext, NativeThreadId, RemoteAddress, RemoteRead, Result, StructOffset,
-};
+use chronon_process::{NativeThreadId, RemoteAddress, RemoteRead, StructOffset};
 use chronon_python_engine::constants::{
     FRAME_CACHE_MAX_FRAMES, SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE,
 };

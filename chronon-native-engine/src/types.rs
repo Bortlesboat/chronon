@@ -4,7 +4,21 @@ use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 pub(crate) use chronon_process::basename_start;
-pub use chronon_process::NativeFramehopErrorKind;
+
+/// Reasons framehop aborted a native unwind.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+pub enum NativeFramehopErrorKind {
+    #[error("could not read the stack")]
+    CouldNotReadStack,
+    #[error("frame pointer unwinding moved backwards")]
+    FramepointerUnwindingMovedBackwards,
+    #[error("unwinding did not advance")]
+    DidNotAdvance,
+    #[error("integer overflow during unwinding")]
+    IntegerOverflow,
+    #[error("return address is null")]
+    ReturnAddressIsNull,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeFrame {
@@ -132,18 +146,6 @@ impl NativeStack {
             NativeUnwindStopReason::Complete => false,
             NativeUnwindStopReason::MaxFrames | NativeUnwindStopReason::FramehopError(_) => true,
         }
-    }
-}
-
-pub(crate) fn classify_framehop_error(error: framehop::Error) -> NativeFramehopErrorKind {
-    match error {
-        framehop::Error::CouldNotReadStack(_) => NativeFramehopErrorKind::CouldNotReadStack,
-        framehop::Error::FramepointerUnwindingMovedBackwards => {
-            NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards
-        }
-        framehop::Error::DidNotAdvance => NativeFramehopErrorKind::DidNotAdvance,
-        framehop::Error::IntegerOverflow => NativeFramehopErrorKind::IntegerOverflow,
-        framehop::Error::ReturnAddressIsNull => NativeFramehopErrorKind::ReturnAddressIsNull,
     }
 }
 

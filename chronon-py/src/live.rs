@@ -133,8 +133,8 @@ mod tests {
     fn native_merge_alignment_failures_are_retryable() {
         let error = chronon::SamplerError::Sample {
             source: chronon::Error::native_python_merge_alignment_failed(
-                chronon_process::MergeAlignmentCause::NativeFramehop(
-                    chronon_process::NativeFramehopErrorKind::CouldNotReadStack,
+                chronon::MergeAlignmentCause::NativeFramehop(
+                    chronon::NativeFramehopErrorKind::CouldNotReadStack,
                 ),
             ),
         };

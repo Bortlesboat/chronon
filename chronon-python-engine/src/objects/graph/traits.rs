@@ -1,7 +1,8 @@
 use crate::preview::ScalarPreview;
 
 use super::model::{GraphEdge, NodeSummary};
-use chronon_process::{ProcessMemory, RemoteAddress, Result};
+use crate::Result;
+use chronon_process::{ProcessMemory, RemoteAddress};
 
 /// One item yielded by a [`ChildCursor`]: either a single element address
 /// (lists, tuples, sets), a key-value pair of addresses (dicts), or a labeled

@@ -284,7 +284,8 @@ pub use chronon_python_engine::{FrameInfo, LocationInfo};
 
 // Re-export process types
 pub use chronon_process::NativeThreadId;
-pub use chronon_process::{Error, Result};
+mod error;
+pub use error::{Error, ErrorContext, MergeAlignmentCause, Result};
 
 // Re-export types that remain in chronon-unwind
 pub use chronon_python_engine::SYNTHETIC_FILENAME;
@@ -306,8 +307,9 @@ pub use unwinder::{HybridUnwinder, InitializedHybridUnwinder, MACOS_EAGER_MODULE
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::{
-    HybridFrame, NativeFrame, NativeFrameKind, NativeStack, NativeSymbol, NativeSymbolFlags,
-    NativeUnwinder, NativeUnwinderStats, SourceLocation,
+    HybridFrame, NativeFrame, NativeFrameKind, NativeFramehopErrorKind, NativeOnlyUnwinder,
+    NativeStack, NativeSymbol, NativeSymbolFlags, NativeUnwinder, NativeUnwinderStats,
+    SourceLocation,
 };
 
 #[cfg(target_os = "macos")]
@@ -319,7 +321,7 @@ pub use native::get_thread_identifier;
 pub use native::RDebugReader;
 
 #[cfg(target_os = "linux")]
-pub use native::{CoreFileCapture, LinuxLiveCapture};
+pub use native::{CoreFileCapture, CoreNativeOnlyUnwinder, LinuxLiveCapture};
 
 #[cfg(target_os = "macos")]
 pub use native::MacOSLiveCapture;

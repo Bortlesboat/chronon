@@ -3,6 +3,7 @@ members = [
     ".",
     "chronon-formats",
     "chronon-native-engine",
+    "chronon-perf",
     "chronon-py",
     "chronon-python-engine",
     "chronon-process",
@@ -20,7 +21,6 @@ default-members = [
     "chronon-suspend",
     "chronon-unwind",
 ]
-exclude = ["chronon-perf"]
 resolver = "2"
 
 [workspace.package]
@@ -72,35 +72,58 @@ bench = false
 [[bin]]
 name = "chronon"
 path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = [
+    "dep:chronon-formats",
+    "dep:chronon-perf",
+    "dep:chronon-suspend",
+    "dep:clap",
+    "dep:colored",
+    "dep:ctrlc",
+    "dep:indicatif",
+    "dep:libc",
+    "dep:miette",
+    "dep:mimalloc",
+    "dep:nix",
+    "dep:rustc-hash",
+    "dep:serde_json",
+    "dep:syslog",
+    "dep:tracing",
+    "dep:tracing-error",
+    "dep:tracing-subscriber",
+]
 
 [dependencies]
-mimalloc = { version = "0.1", default-features = false }
+mimalloc = { version = "0.1", default-features = false, optional = true }
 # Workspace crates
 chronon-process = { path = "chronon-process" }
 chronon-python-engine = { path = "chronon-python-engine" }
-chronon-suspend = { path = "chronon-suspend" }
+chronon-suspend = { path = "chronon-suspend", optional = true }
 chronon-unwind = { path = "chronon-unwind" }
-chronon-formats = { path = "chronon-formats", features = ["pyroscope"] }
+chronon-formats = { path = "chronon-formats", features = ["pyroscope"], optional = true }
 
 # Core dependencies
-libc.workspace = true
-nix = { workspace = true, features = ["process", "fs", "signal", "socket"] }
+libc = { workspace = true, optional = true }
+nix = { workspace = true, features = ["process", "fs", "signal", "socket"], optional = true }
 # NOTE: release_max_level_debug compiles debug!() into release builds. Avoid adding debug!() on hot paths.
-tracing = { workspace = true, features = ["release_max_level_debug"] }
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-tracing-error = "0.2"
-colored = "2.1"
-indicatif = "0.17"
-clap = { version = "4", features = ["derive", "wrap_help", "suggestions", "error-context"] }
-ctrlc = { version = "3.4", features = ["termination"] }
-rustc-hash.workspace = true
-miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"] }
-syslog = "7"
-serde_json = "1.0"
+tracing = { workspace = true, features = ["release_max_level_debug"], optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], optional = true }
+tracing-error = { version = "0.2", optional = true }
+colored = { version = "2.1", optional = true }
+indicatif = { version = "0.17", optional = true }
+clap = { version = "4", features = ["derive", "wrap_help", "suggestions", "error-context"], optional = true }
+ctrlc = { version = "3.4", features = ["termination"], optional = true }
+rustc-hash = { workspace = true, optional = true }
+miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"], optional = true }
+syslog = { version = "7", optional = true }
+serde_json = { version = "1.0", optional = true }
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-chronon-perf = { path = "chronon-perf" }
+chronon-perf = { path = "chronon-perf", optional = true }
 [dev-dependencies]
 chronon-test-support = { path = "chronon-test-support" }
 divan = "0.1"

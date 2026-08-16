@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use chronon_unwind::FrameList;
 use chronon_unwind::ThreadStatus;
 
-use crate::collectors::utils::ThreadKey;
+use crate::collectors::thread_key::ThreadKey;
 use crate::collectors::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo, SampleRun};
 
 use super::config::PyroscopeConfig;

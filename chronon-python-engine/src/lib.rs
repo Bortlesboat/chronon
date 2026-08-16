@@ -98,7 +98,7 @@
 //!
 //! ```rust
 //! use chronon_python_engine::get_member_usize;
-//! # fn main() -> chronon_process::Result<()> {
+//! # fn main() -> chronon_python_engine::Result<()> {
 //!
 //! // Simulate a struct read from process memory into a local buffer.
 //! let mut buf = vec![0u8; 0x18];
@@ -112,12 +112,17 @@
 //!
 mod buffer;
 pub mod constants;
+mod error;
 pub mod objects;
 pub mod offsets;
 pub mod runtime;
+pub mod startup;
 mod types;
 
 pub use buffer::get_member_usize;
+pub use error::{
+    Error, ErrorContext, PyLongOverflowCause, RemoteObjectErrorCause, RemoteObjectKind, Result,
+};
 pub use objects::preview;
 pub use objects::remote::RemoteThreadState;
 pub use objects::{
@@ -139,7 +144,7 @@ pub use types::tlbc::TLBCIndex;
 ///
 /// # Errors
 /// Returns an error when the process cannot be inspected.
-pub fn is_python_process(pid: libc::pid_t) -> chronon_process::Result<bool> {
+pub fn is_python_process(pid: libc::pid_t) -> Result<bool> {
     classify_python_runtime(runtime::get_py_runtime_address(pid))
 }
 
@@ -150,7 +155,7 @@ pub fn is_python_process(pid: libc::pid_t) -> chronon_process::Result<bool> {
 pub fn is_python_process_with_options(
     pid: libc::pid_t,
     options: chronon_process::ProcessAttachOptions,
-) -> chronon_process::Result<bool> {
+) -> Result<bool> {
     #[cfg(target_os = "linux")]
     {
         let process =
@@ -165,9 +170,7 @@ pub fn is_python_process_with_options(
     }
 }
 
-fn classify_python_runtime(
-    result: chronon_process::Result<usize>,
-) -> chronon_process::Result<bool> {
+fn classify_python_runtime(result: Result<usize>) -> Result<bool> {
     match result {
         Ok(_) => Ok(true),
         Err(error) if error.is_not_python() => Ok(false),

@@ -118,16 +118,19 @@ pub mod capture;
 pub mod children;
 pub mod command;
 pub mod elf;
+mod error;
 #[cfg(target_os = "linux")]
 pub mod proc_maps;
 pub mod process;
-pub mod startup;
 pub mod state;
 #[cfg(target_os = "linux")]
 pub mod syscall;
 mod types;
 
 pub use capture::ThreadCapture;
+pub use error::{
+    Error, ErrorContext, MemoryOperation, ObjectFormat, PermissionDeniedCause, Result,
+};
 pub use nix::unistd::Pid;
 pub use process::{
     attach, command_line, environment_variables, executable_path, process_owner, Process,
@@ -136,11 +139,6 @@ pub use process::{
 #[cfg(target_os = "macos")]
 pub use types::address::LibprocThreadHandle;
 pub use types::address::{NativeThreadId, RemoteAddress, StructOffset};
-pub use types::error::{
-    BinaryFormat, Error, ErrorContext, MemoryOperation, MergeAlignmentCause,
-    NativeFramehopErrorKind, PermissionDeniedCause, PyLongOverflowCause, RemoteObjectErrorCause,
-    RemoteObjectKind, Result,
-};
 pub use types::registers::{Aarch64Regs, CapturedRegs, X86_64Regs};
 
 /// Index of the basename within a path string, or 0 if no `/` is present.

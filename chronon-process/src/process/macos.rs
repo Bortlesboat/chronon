@@ -2,7 +2,7 @@
 
 use crate::process::ProcessMemory;
 use crate::types::address::RemoteAddress;
-use crate::types::error::{Error, Result};
+use crate::{Error, Result};
 use mach2::kern_return::{
     KERN_CODESIGN_ERROR, KERN_FAILURE, KERN_INVALID_ADDRESS, KERN_INVALID_ARGUMENT,
     KERN_INVALID_TASK, KERN_NO_ACCESS, KERN_PROTECTION_FAILURE, KERN_SUCCESS, KERN_TERMINATED,

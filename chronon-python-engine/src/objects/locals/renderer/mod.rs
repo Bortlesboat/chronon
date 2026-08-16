@@ -34,9 +34,8 @@ use set::{read_set_used_hint, SetCursor};
 use tuple::{read_tuple_len, TupleCursor};
 use type_object::{read_object_type_addr, read_type_name, TypeInfo};
 
-fn nonnegative_size(value: isize, field: &'static str) -> chronon_process::Result<usize> {
-    usize::try_from(value)
-        .map_err(|_| chronon_process::Error::InvalidData(format!("negative {field}")))
+fn nonnegative_size(value: isize, field: &'static str) -> crate::Result<usize> {
+    usize::try_from(value).map_err(|_| crate::Error::InvalidData(format!("negative {field}")))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -290,7 +289,7 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     mapping_addr: RemoteAddress,
     render_policy: &RenderPolicy,
-) -> chronon_process::Result<(Vec<LocalBinding>, bool)> {
+) -> crate::Result<(Vec<LocalBinding>, bool)> {
     // We only know how to walk CPython dict storage here. Other mapping types
     // could execute Python code for iteration, so they intentionally degrade to
     // "no locals" instead of guessing at their internals.
@@ -382,7 +381,7 @@ impl PythonGraphAdapter<'_> {
         &self,
         handle: &P,
         addr: RemoteAddress,
-    ) -> chronon_process::Result<Option<RemoteAddress>> {
+    ) -> crate::Result<Option<RemoteAddress>> {
         if let Some(type_addr) = self.object_type_cache.borrow().get(&addr).copied() {
             return Ok(type_addr);
         }
@@ -397,7 +396,7 @@ impl PythonGraphAdapter<'_> {
         handle: &P,
         addr: RemoteAddress,
         type_name: &str,
-    ) -> chronon_process::Result<Option<printers::PathFlavor>> {
+    ) -> crate::Result<Option<printers::PathFlavor>> {
         let Some(type_addr) = self.object_type_addr(handle, addr)? else {
             return Ok(None);
         };
@@ -418,7 +417,7 @@ impl PythonGraphAdapter<'_> {
         addr: RemoteAddress,
         type_name: &str,
         max_chars: usize,
-    ) -> chronon_process::Result<Option<ScalarPreview>> {
+    ) -> crate::Result<Option<ScalarPreview>> {
         if let Some(cached) = self.path_repr_cache.borrow().get(&addr).cloned() {
             return Ok(cached);
         }
@@ -435,7 +434,7 @@ impl PythonGraphAdapter<'_> {
 }
 
 impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
-    fn summarize(&self, handle: &P, addr: RemoteAddress) -> chronon_process::Result<NodeSummary> {
+    fn summarize(&self, handle: &P, addr: RemoteAddress) -> crate::Result<NodeSummary> {
         if addr.is_null() {
             return Ok(NodeSummary {
                 kind: NodeKind::None,
@@ -513,7 +512,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         handle: &P,
         addr: RemoteAddress,
         summary: &NodeSummary,
-    ) -> chronon_process::Result<Option<Box<dyn ChildCursor<P>>>> {
+    ) -> crate::Result<Option<Box<dyn ChildCursor<P>>>> {
         let cursor: Option<Box<dyn ChildCursor<P>>> = match summary.kind {
             NodeKind::List => Some(Box::new(ListCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Tuple => Some(Box::new(TupleCursor::new(handle, self.offsets, addr)?)),
@@ -538,7 +537,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
         handle: &P,
         addr: RemoteAddress,
         summary: &NodeSummary,
-    ) -> chronon_process::Result<ScalarPreview> {
+    ) -> crate::Result<ScalarPreview> {
         let max_units = self.policy.max_value_chars;
         match summary.kind {
             NodeKind::None => Ok(ScalarPreview::Atom {
@@ -600,7 +599,7 @@ fn classify_type<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     max_type_name: usize,
     type_ptr: RemoteAddress,
-) -> chronon_process::Result<(NodeKind, String)> {
+) -> crate::Result<(NodeKind, String)> {
     let type_info = TypeInfo::read_type(handle, offsets, type_ptr)?;
     let flags = type_info.flags;
 

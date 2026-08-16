@@ -19,7 +19,7 @@ fn read_py_float<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-) -> chronon_process::Result<f64> {
+) -> crate::Result<f64> {
     let size = offsets.float_object.size.as_usize();
     let off = offsets.float_object.ob_fval.as_usize();
     let read_len = size.max(off + std::mem::size_of::<f64>());
@@ -32,7 +32,7 @@ pub(super) fn build_scalar<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-) -> chronon_process::Result<ScalarPreview> {
+) -> crate::Result<ScalarPreview> {
     read_py_float(handle, offsets, addr).map(format_py_float)
 }
 

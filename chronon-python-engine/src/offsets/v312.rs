@@ -5,8 +5,9 @@
 //! and exports later additions through an extensible tail block. It still lacks
 //! free-threaded-only features such as TLBC.
 
+use crate::{ErrorContext, Result as PythonResult};
 use bytemuck::{Pod, Zeroable};
-use chronon_process::{ErrorContext, ProcessMemory, Result as ProcessResult};
+use chronon_process::ProcessMemory;
 
 use super::canonical::{
     CodeObjectOffsets, GCOffsets, InterpreterFrameOffsets, InterpreterStateOffsets, PyDebugOffsets,
@@ -212,12 +213,12 @@ pub fn read_code_object_generation<P: ProcessMemory>(
     process: &P,
     interp_addr: InterpreterStateAddr,
     offsets: &PyDebugOffsets,
-) -> ProcessResult<u64> {
+) -> PythonResult<u64> {
     let generation_offset = offsets
         .interpreter_state
         .code_object_generation
         .ok_or_else(|| {
-            chronon_process::Error::InvalidData(
+            crate::Error::InvalidData(
                 "Python 3.12 code-object generation offset is unavailable".to_string(),
             )
         })?;

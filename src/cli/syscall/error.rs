@@ -84,7 +84,7 @@ pub(super) fn argument_error_diagnostic(error: ArgumentResolutionError) -> CliDi
 fn syscall_permission_diagnostic(summary: String, cause: String) -> CliDiagnostic {
     permission_error_diagnostic(
         CliDiagnostic::warning(summary),
-        &chronon::Error::permission_denied(cause),
+        &chronon_process::Error::permission_denied(cause),
     )
 }
 

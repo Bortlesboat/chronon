@@ -361,6 +361,7 @@ version = "0.11.0"
 dependencies = [
  "bitflags",
  "bytes",
+ "chronon-process",
  "chronon-unwind",
  "fastrand",
  "flate2",
@@ -390,6 +391,7 @@ version = "0.11.0"
 dependencies = [
  "bytemuck",
  "chronon-process",
+ "chronon-python-engine",
  "flate2",
  "framehop 0.16.0 (git+https://github.com/pablogsal/framehop?rev=127c1322bc8e07acb065e6a0bd341d118b6f1e9d)",
  "gimli 0.32.3",
@@ -409,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "chronon-perf"
-version = "0.8.0"
+version = "0.11.0"
 dependencies = [
  "chronon-formats",
  "chronon-native-engine",
@@ -475,6 +477,7 @@ dependencies = [
  "rustc-hash",
  "thiserror 2.0.18",
  "tracing",
+ "tracing-error",
 ]
 
 [[package]]
@@ -514,6 +517,7 @@ dependencies = [
  "rustc-hash",
  "thiserror 2.0.18",
  "tracing",
+ "tracing-error",
 ]
 
 [[package]]

@@ -6,7 +6,8 @@
 //! Each thread port returned by `task_threads` carries a send right. Enumeration
 //! retains one right per tracked thread and releases rights that are not retained.
 
-use chronon_process::{Error, NativeThreadId, Result};
+use crate::{Error, Result};
+use chronon_process::NativeThreadId;
 use mach2::kern_return::{KERN_SUCCESS, KERN_TERMINATED};
 use mach2::mach_types::thread_act_t;
 use mach2::port::mach_port_t;

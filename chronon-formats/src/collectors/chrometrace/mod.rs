@@ -14,8 +14,9 @@ use lru::LruCache;
 
 use super::capture::CaptureMetadata;
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
+use super::output_fs::{write_atomic, TemporaryFileGuard};
 use super::prepared_replay::ReplayStrategy;
-use super::utils::{write_atomic, TemporaryFileGuard, ThreadKey};
+use super::thread_key::ThreadKey;
 use super::{
     is_blocked_syscall_frame, Collector, FrameFilters, OpcodeLabels, PreparedStackId,
     ReplaySampleInfo, SampleRun,

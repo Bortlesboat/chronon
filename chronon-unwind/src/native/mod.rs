@@ -7,16 +7,18 @@
 //! capture and dyld for module discovery.
 
 pub(crate) mod hybrid;
+mod native_only;
 mod unwinder;
 
-pub(crate) use chronon_native_engine::{
-    NativeConfig, NativeFramehopErrorKind, NativeUnwindStopReason,
-};
+pub(crate) use chronon_native_engine::{NativeConfig, NativeUnwindStopReason};
 pub use chronon_native_engine::{
-    NativeFrame, NativeFrameKind, NativeStack, NativeSymbol, NativeSymbolFlags,
-    NativeUnwinderStats, SourceLocation,
+    NativeFrame, NativeFrameKind, NativeFramehopErrorKind, NativeStack, NativeSymbol,
+    NativeSymbolFlags, NativeUnwinderStats, SourceLocation,
 };
 pub use hybrid::HybridFrame;
+#[cfg(target_os = "linux")]
+pub use native_only::CoreNativeOnlyUnwinder;
+pub use native_only::NativeOnlyUnwinder;
 pub use unwinder::NativeUnwinder;
 
 #[cfg(target_os = "macos")]

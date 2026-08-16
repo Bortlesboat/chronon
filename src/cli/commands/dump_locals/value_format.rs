@@ -3,8 +3,8 @@
 mod bindings;
 mod layout;
 
+use crate::cli::value_render::output_width;
 use bindings::{inline_arguments, push_omitted_marker, render_bindings_section};
-use chronon::value_render::output_width;
 use layout::{continuation_connector, ARGUMENTS_TITLE, GLOBALS_TITLE, LOCALS_TITLE};
 
 pub(in crate::cli::commands) fn format_frame_locals(

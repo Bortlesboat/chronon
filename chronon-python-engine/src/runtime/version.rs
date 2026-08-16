@@ -4,7 +4,7 @@ use crate::objects::remote::{RemoteInterpreterFrame, RemoteThreadState};
 use crate::offsets::{PyDebugOffsets, PY_TAG_BITS};
 use crate::types::address::{CodeObjectAddr, ThreadStateAddr};
 use crate::types::tlbc::TLBCIndex;
-use chronon_process::Result;
+use crate::Result;
 
 /// Python runtime variant - detected ONCE at initialization.
 ///
@@ -180,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn only_free_threaded_314_uses_the_frame_tlbc_index() -> chronon_process::Result<()> {
+    fn only_free_threaded_314_uses_the_frame_tlbc_index() -> crate::Result<()> {
         let mut offsets = crate::offsets::test_offsets();
         offsets.interpreter_frame.tlbc_index = Some(StructOffset::new(24));
         let mut buffer = [0; SIZEOF_INTERP_FRAME];
@@ -202,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn thread_has_gil_dispatches_by_runtime_layout() -> chronon_process::Result<()> {
+    fn thread_has_gil_dispatches_by_runtime_layout() -> crate::Result<()> {
         let thread_addr = ThreadStateAddr::new(0x1000);
         let mut offsets = crate::offsets::test_offsets();
         offsets.thread_state.size = crate::offsets::RemoteStructSize::try_new(SIZEOF_THREAD_STATE)

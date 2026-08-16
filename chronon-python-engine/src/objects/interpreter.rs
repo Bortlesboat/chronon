@@ -1,6 +1,7 @@
 use std::hash::Hash;
 
-use chronon_process::{Error, ErrorContext, ProcessMemory, RemoteAddress, Result, StructOffset};
+use crate::{Error, ErrorContext, Result};
+use chronon_process::{ProcessMemory, RemoteAddress, StructOffset};
 use rustc_hash::FxHashSet;
 
 use crate::buffer::{

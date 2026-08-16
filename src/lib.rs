@@ -13,7 +13,8 @@
 //! ```rust,no_run
 //! use chronon::SamplerBuilder;
 //!
-//! let pid = chronon_process::process_id_from_u32(std::process::id())?;
+//! let pid = chronon_process::process_id_from_u32(std::process::id())
+//!     .map_err(chronon::Error::from)?;
 //! let mut sampler = SamplerBuilder::default().attach(pid)?;
 //! let trace = sampler.sample()?;
 //!
@@ -276,8 +277,6 @@
 //! }
 //! ```
 mod api;
-pub mod error_messages;
-pub mod value_render;
 
 pub use api::{Error as SamplerError, Frame, Sampler, SamplerBuilder, StackTrace, Thread};
 pub use chronon_python_engine::{is_python_process, is_python_process_with_options};
@@ -285,10 +284,10 @@ pub use chronon_python_engine::{is_python_process, is_python_process_with_option
 pub use chronon_unwind::{
     CodeObjectCacheStats, Error, FrameCacheConfig, FrameCacheStats, FrameInfo, FrameList, FrameRef,
     IncompleteFrameWalkReason, InitializedPythonUnwinder, InterpreterResult, LocalRenderMode,
-    LocationInfo, NativeStackSize, NativeStackSizeError, NativeThreadId, NativeUnwindConfig,
-    PhaseTimingStats, ProfilingConfig, ProfilingMode, PythonUnwindConfig, PythonUnwinder,
-    RemoteUnwinder, Result, SampleErrorKind, TLBCCacheStats, ThreadSample, ThreadSelection,
-    ThreadStatus, UnwinderConfig, UnwinderStats,
+    LocationInfo, MergeAlignmentCause, NativeFramehopErrorKind, NativeStackSize,
+    NativeStackSizeError, NativeThreadId, NativeUnwindConfig, PhaseTimingStats, ProfilingConfig,
+    ProfilingMode, PythonUnwindConfig, PythonUnwinder, RemoteUnwinder, Result, SampleErrorKind,
+    TLBCCacheStats, ThreadSample, ThreadSelection, ThreadStatus, UnwinderConfig, UnwinderStats,
 };
 
 #[cfg(target_os = "linux")]
@@ -307,33 +306,3 @@ pub use chronon_process::ProcessAttachOptions;
 pub use chronon_unwind::{
     HybridFrame, NativeFrame, NativeFrameKind, NativeStack, NativeUnwinder, NativeUnwinderStats,
 };
-
-#[doc(hidden)]
-#[must_use]
-pub fn process_name(pid: i32) -> Option<String> {
-    let executable = chronon_process::executable_path(pid).ok().flatten()?;
-    let name = error_messages::program_display_name(&executable.to_string_lossy());
-    Some(name.strip_suffix(" (deleted)").unwrap_or(&name).to_owned())
-}
-
-#[doc(hidden)]
-#[must_use]
-pub fn capture_metadata_for_process(
-    pid: i32,
-    labels: std::collections::BTreeMap<String, String>,
-) -> Option<chronon_formats::collectors::CaptureMetadata> {
-    use chronon_formats::collectors::{current_host, ProcessCaptureInfo};
-
-    let pid_value = u32::try_from(pid).ok()?;
-    Some(chronon_formats::collectors::CaptureMetadata {
-        profiler_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        processes: vec![ProcessCaptureInfo {
-            pid: pid_value,
-            host: Some(current_host()),
-            user: chronon_process::process_owner(pid),
-            command_line: chronon_process::command_line(pid),
-            name: process_name(pid),
-            labels,
-        }],
-    })
-}

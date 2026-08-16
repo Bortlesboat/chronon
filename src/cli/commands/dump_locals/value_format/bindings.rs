@@ -8,7 +8,7 @@ use super::layout::{
     FRAME_INDENT, GLOBALS_TITLE, INLINE_ARG_VALUE_LIMIT, LOCALS_TITLE, MAX_INLINE_ARGUMENT_WIDTH,
     MIN_VALUE_WIDTH, MULTILINE_VALUE_INDENT, SECTION_INDENT,
 };
-use chronon::value_render::{
+use crate::cli::value_render::{
     multiline, render_name, render_preview, style_delimiter, style_separator, style_truncation,
     Rendered,
 };

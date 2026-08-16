@@ -24,7 +24,7 @@ pub(super) fn read_list_len<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-) -> chronon_process::Result<usize> {
+) -> crate::Result<usize> {
     let size_off = offsets.list_object.ob_size.as_usize();
     let obj_size = offsets.list_object.size.as_usize();
     let buf = handle.read_memory(addr, obj_size)?;
@@ -42,7 +42,7 @@ impl ListCursor {
         handle: &P,
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
-    ) -> chronon_process::Result<Self> {
+    ) -> crate::Result<Self> {
         let obj_size = offsets.list_object.size.as_usize();
         let buf = handle.read_memory(addr, obj_size)?;
         let len = nonnegative_size(
@@ -66,7 +66,7 @@ impl ListCursor {
 }
 
 impl<P: ProcessMemory> ChildCursor<P> for ListCursor {
-    fn next(&mut self, handle: &P) -> chronon_process::Result<Option<CursorItem>> {
+    fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
         if self.items_ptr.is_null() || self.idx >= self.len {
             return Ok(None);
         }

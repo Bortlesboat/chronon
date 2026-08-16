@@ -6,6 +6,36 @@ use pyo3::PyErr;
 use std::io;
 use std::sync::Arc;
 
+fn permission_denied_message(error: &chronon::Error) -> String {
+    if error.is_self_ptrace_denied() {
+        return concat!(
+            "Chronon blocked ptrace on the process's own PID. ",
+            "Linux does not allow a process to ptrace its own threads. ",
+            "Use native=True only when profiling a different process."
+        )
+        .to_string();
+    }
+
+    let error_text = error.to_string();
+    let detail = error_text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    #[cfg(target_os = "linux")]
+    let help = "Retry with elevated privileges (`sudo -E`), or grant CAP_SYS_PTRACE to the binary.";
+    #[cfg(target_os = "macos")]
+    let help =
+        "Retry with elevated privileges (`sudo -E`). Apple's system Python cannot be profiled.";
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let help = "Retry with elevated privileges (`sudo -E`), or adjust the OS policy that controls process tracing.";
+    if detail.is_empty() {
+        format!("Chronon does not have permission to access the target process. {help}")
+    } else {
+        format!("Chronon does not have permission to access the target process ({detail}). {help}")
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum SamplingError {
     #[error("{message}")]
@@ -101,11 +131,15 @@ impl From<chronon::SamplerError> for SamplingError {
     fn from(error: chronon::SamplerError) -> Self {
         match error {
             chronon::SamplerError::PermissionDenied { source } => Self::PermissionDenied {
-                message: chronon::error_messages::format_permission_denied(&source),
+                message: permission_denied_message(&source),
                 source: Arc::new(source),
             },
             chronon::SamplerError::NotPython => {
-                Self::NotPython(chronon::error_messages::not_python_message().to_string())
+                Self::NotPython(concat!(
+                    "The target process is not a Python interpreter. ",
+                    "Chronon's default mode reads Python stack frames, so it only works once a Python runtime is present. ",
+                    "Enable native profiling to profile non-Python code instead."
+                ).to_string())
             }
             chronon::SamplerError::Internal(error) => Self::Internal(Arc::new(error)),
             error => Self::Api(Arc::new(error)),
@@ -182,11 +216,12 @@ mod tests {
 
     #[test]
     fn self_ptrace_wording_survives_context_wrapping() {
-        let source = chronon::Error::PermissionDenied {
+        let source = chronon_process::Error::PermissionDenied {
             cause: chronon_process::PermissionDeniedCause::SelfPtrace,
             detail: "cannot ptrace own process (pid 1): a process cannot ptrace itself".to_string(),
         }
-        .with_context("failed to initialize process controller for pid 1");
+        .with_context("failed to initialize process controller for pid 1")
+        .into();
         let error = SamplingError::from(chronon::SamplerError::PermissionDenied { source });
 
         assert!(error

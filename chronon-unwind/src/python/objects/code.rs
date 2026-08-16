@@ -7,9 +7,10 @@ use crate::cache::CachedCodeMetadata;
 use crate::stats::SampleErrorKind;
 use crate::unwinder::RemoteUnwinder;
 use crate::ProcessMemory;
+use crate::{Error, ErrorContext, Result};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
-use chronon_process::{Error, ErrorContext, RemoteAddress, Result};
+use chronon_process::RemoteAddress;
 use chronon_python_engine::objects::code::parse_linetable;
 use chronon_python_engine::objects::remote::{RemoteCodeObject, TlbcArrayError};
 use chronon_python_engine::objects::{read_py_bytes_raw, read_py_unicode_raw};
@@ -106,7 +107,7 @@ fn read_tlbc_array<P: ProcessMemory, C: ThreadCapture, S>(
         code_addr,
         &unwinder.core.debug_offsets,
     )
-    .map_err(TlbcError::CodeObjectRead)?;
+    .map_err(|error| TlbcError::CodeObjectRead(error.into()))?;
 
     code_object
         .read_tlbc_array(&unwinder.core.handle, crate::cache::MAX_TLBC_SIZE)

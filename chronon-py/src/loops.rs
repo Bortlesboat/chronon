@@ -48,7 +48,7 @@ fn sampling_loop_tick(
         return Ok(false);
     }
     if chronon_process::state::process_liveness(chronon_process::Pid::from_raw(pid))
-        .map_err(|error| SamplingError::Internal(std::sync::Arc::new(error)))?
+        .map_err(|error| SamplingError::Internal(std::sync::Arc::new(error.into())))?
         == chronon_process::state::ProcessLiveness::Gone
     {
         return Ok(false);
@@ -148,7 +148,9 @@ fn build_writer(
     let minor = version_component("minor", minor)?;
     let micro = version_component("micro", micro)?;
     writer.set_python_version(major, minor, micro);
-    if let Some(metadata) = chronon::capture_metadata_for_process(pid, Default::default()) {
+    if let Some(metadata) =
+        chronon_formats::collectors::capture_metadata_for_process(pid, Default::default())
+    {
         writer.set_capture_metadata(metadata);
     }
     Ok((writer, start_timestamp_us))
@@ -259,7 +261,7 @@ impl AttachedSampler {
                         for thread in threads {
                             let thread_id = chronon::NativeThreadId::try_from(thread.id())
                                 .map_err(|error| {
-                                    SamplingError::Internal(std::sync::Arc::new(error))
+                                    SamplingError::Internal(std::sync::Arc::new(error.into()))
                                 })?;
                             write_thread_sample(
                                 &mut writer,

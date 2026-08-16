@@ -831,13 +831,17 @@ jobs:
             -p chronon-suspend
             -p chronon-unwind
           )
-          cargo llvm-cov report --locked "${packages[@]}" \
+          coverage_sources=(
+            --no-default-ignore-filename-regex
+            --ignore-filename-regex '/rustc/([0-9a-f]+|[0-9]+\.[0-9]+\.[0-9]+)/|/(\.cargo/(registry|git)|\.rustup/toolchains|target/llvm-cov-target)(/|$)|/(tests|examples|benches)/|/(chronon-perf|chronon-py|chronon-test-support|images|docs|scripts|python|\.github|\.cargo)(/|$)'
+          )
+          cargo llvm-cov report --locked "${packages[@]}" "${coverage_sources[@]}" \
             --lcov --output-path lcov.info
-          cargo llvm-cov report --locked "${packages[@]}" \
+          cargo llvm-cov report --locked "${packages[@]}" "${coverage_sources[@]}" \
             --cobertura --output-path coverage.xml
-          cargo llvm-cov report --locked "${packages[@]}" \
+          cargo llvm-cov report --locked "${packages[@]}" "${coverage_sources[@]}" \
             --json --summary-only --output-path coverage-summary.json
-          cargo llvm-cov report --locked "${packages[@]}" \
+          cargo llvm-cov report --locked "${packages[@]}" "${coverage_sources[@]}" \
             --html --output-dir coverage-html
 
       - name: Enforce 85% line coverage
@@ -855,7 +859,11 @@ jobs:
             -p chronon-suspend
             -p chronon-unwind
           )
-          cargo llvm-cov report --locked "${packages[@]}" \
+          coverage_sources=(
+            --no-default-ignore-filename-regex
+            --ignore-filename-regex '/rustc/([0-9a-f]+|[0-9]+\.[0-9]+\.[0-9]+)/|/(\.cargo/(registry|git)|\.rustup/toolchains|target/llvm-cov-target)(/|$)|/(tests|examples|benches)/|/(chronon-perf|chronon-py|chronon-test-support|images|docs|scripts|python|\.github|\.cargo)(/|$)'
+          )
+          cargo llvm-cov report --locked "${packages[@]}" "${coverage_sources[@]}" \
             --json --summary-only --output-path /dev/null \
             --fail-under-lines 85
 

@@ -1,6 +1,6 @@
 //! Typed snapshots from speculative batched Python reads.
 
-use chronon_process::Result;
+use crate::Result;
 use chronon_python_engine::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
 use chronon_python_engine::objects::remote::{
     RemoteInterpreterFrame, RemoteThreadState, RemoteThreadStateReadSpec,
@@ -75,7 +75,7 @@ mod tests {
     use chronon_python_engine::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
 
     #[test]
-    fn thread_snapshot_ignores_stale_predicted_frame() -> chronon_process::Result<()> {
+    fn thread_snapshot_ignores_stale_predicted_frame() -> crate::Result<()> {
         let mut debug_offsets = chronon_python_engine::offsets::test_support::debug_offsets();
         debug_offsets.thread_state.size = chronon_python_engine::offsets::RemoteStructSize::new(
             std::num::NonZeroUsize::new(SIZEOF_THREAD_STATE)

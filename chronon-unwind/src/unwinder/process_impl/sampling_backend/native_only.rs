@@ -1,0 +1,264 @@
+//! Native-only thread streaming and operating-system thread enumeration.
+
+use chronon_process::capture::ThreadCapture;
+use chronon_process::state::CpuState;
+use chronon_process::{NativeThreadId, Process};
+
+use crate::python::stack::threads;
+use crate::types::frame::FrameList;
+#[cfg(target_os = "macos")]
+use crate::Error;
+#[cfg(target_os = "linux")]
+use crate::ProcessMemory;
+use crate::{ProfilingMode, Result, ThreadInfo};
+
+#[cfg(target_os = "macos")]
+use super::super::MacThreadSnapshot;
+#[cfg(not(target_os = "macos"))]
+use super::super::OsThread;
+use super::super::{
+    Initialized, OwnedThreadSample, ProcessedNativeUnwind, RemoteUnwinder, ThreadSampleEvent,
+};
+
+impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
+    /// Unwind a native-only thread (no Python frames).
+    fn unwind_native_only_thread(
+        &mut self,
+        tid: NativeThreadId,
+        status: threads::ThreadStatus,
+        #[cfg(target_os = "linux")] syscall: Option<chronon_process::syscall::SyscallObservation>,
+    ) -> Result<Option<OwnedThreadSample>> {
+        let mut state = self.prepare_native_thread(
+            tid,
+            #[cfg(target_os = "linux")]
+            syscall,
+        );
+        let stop_state = state.stop.state();
+        #[cfg(target_os = "linux")]
+        let syscall = self.capture_syscall(&mut state);
+
+        #[cfg(target_os = "macos")]
+        self.unwind_native_while_stopped(&mut state);
+
+        let stack = match self
+            .finish_thread_unwind(state)?
+            .and_then(|state| self.unwind_native_stack(state))
+            .map(|r| self.process_native_unwind_result(r))
+        {
+            Some(ProcessedNativeUnwind::Stack(stack)) if !stack.is_empty() => {
+                FrameList::from_hybrid(
+                    stack
+                        .frames
+                        .into_iter()
+                        .map(crate::native::HybridFrame::Native)
+                        .collect(),
+                )
+            }
+            Some(ProcessedNativeUnwind::Stack(_))
+            | Some(ProcessedNativeUnwind::FatalTruncation)
+            | Some(ProcessedNativeUnwind::ReadError)
+            | None => FrameList::default(),
+        };
+        let sample = OwnedThreadSample {
+            interpreter_id: None,
+            stop_state,
+            thread_info: ThreadInfo {
+                thread_id: tid,
+                status,
+                stack,
+                incomplete_reason: None,
+                python_frame_locals: None,
+                #[cfg(target_os = "linux")]
+                syscall,
+            },
+        };
+        let report = !sample.thread_info.stack.is_empty()
+            || sample.stop_state != crate::ThreadStopState::None;
+        Ok(report.then_some(sample))
+    }
+
+    /// Sample pure native threads (not registered with Python's interpreter).
+    ///
+    /// These are threads created via `pthread_create`, `std::thread`, etc. that
+    /// don't have a Python thread state.
+    pub(in super::super) fn sample_native_only_threads<F>(&mut self, callback: &mut F) -> Result<()>
+    where
+        F: FnMut(ThreadSampleEvent) -> Result<()>,
+    {
+        let os_threads = self.enumerate_os_threads()?;
+        let result = (|| {
+            if os_threads.is_empty() {
+                return Ok(());
+            }
+
+            let total_threads = os_threads.len();
+            let python_thread_count = self.core.caches.observed_thread_count();
+            let native_only_count = os_threads
+                .iter()
+                .filter(|thread| !self.core.caches.observed_thread(thread.id))
+                .count();
+            if native_only_count == 0 {
+                return Ok(());
+            }
+
+            tracing::debug!(
+                target: "chronon::unwinder::native",
+                "Sampling {} native-only threads (out of {} total, {} Python)",
+                native_only_count,
+                total_threads,
+                python_thread_count
+            );
+
+            for thread in &os_threads {
+                let tid = thread.id;
+                if self.core.caches.observed_thread(tid) {
+                    continue;
+                }
+                #[cfg(target_os = "linux")]
+                let syscall = self.observe_syscall(tid);
+                let mut status = threads::ThreadStatus::empty();
+                if matches!(
+                    self.core.profiling_config.mode,
+                    ProfilingMode::Cpu | ProfilingMode::All
+                ) {
+                    let cpu_state = {
+                        #[cfg(target_os = "linux")]
+                        {
+                            if self.core.profiling_config.capture_syscalls {
+                                syscall
+                                    .as_ref()
+                                    .map_or(CpuState::Unknown, |syscall| syscall.cpu_state())
+                            } else {
+                                threads::get_native_thread_status(self, tid)
+                            }
+                        }
+                        #[cfg(target_os = "macos")]
+                        {
+                            threads::get_native_thread_status(self, thread.libproc_handle)
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                        {
+                            CpuState::Unknown
+                        }
+                    };
+                    match cpu_state {
+                        CpuState::Running => status |= threads::ThreadStatus::ON_CPU,
+                        CpuState::Unknown
+                            if self.core.profiling_config.mode == ProfilingMode::Cpu =>
+                        {
+                            status |= threads::ThreadStatus::UNKNOWN;
+                        }
+                        CpuState::Idle | CpuState::Unknown => {}
+                    }
+                }
+
+                if self.core.profiling_config.skip_non_matching_threads
+                    && status.should_skip(self.core.profiling_config.mode)
+                {
+                    continue;
+                }
+
+                #[cfg(target_os = "linux")]
+                let sample = self.unwind_native_only_thread(tid, status, syscall)?;
+                #[cfg(not(target_os = "linux"))]
+                let sample = self.unwind_native_only_thread(tid, status)?;
+                if let Some(sample) = sample {
+                    if !sample.thread_info.stack.is_empty() {
+                        self.core.caches.observe_thread(tid);
+                    }
+                    callback(ThreadSampleEvent::Thread(sample))?;
+                }
+            }
+
+            Ok(())
+        })();
+
+        #[cfg(target_os = "macos")]
+        {
+            let mut os_threads = os_threads;
+            os_threads.clear();
+            debug_assert!(self.core.mac_threads_scratch.is_empty());
+            self.core.mac_threads_scratch = os_threads;
+        }
+
+        result
+    }
+
+    /// Enumerate all OS-level threads for the target process.
+    // Priority: core-file backends enumerate threads from ELF core notes;
+    // live backends return empty and fall through to process controller or /proc.
+    #[cfg(target_os = "linux")]
+    fn enumerate_os_threads(&mut self) -> Result<Vec<OsThread>> {
+        let tids = self.core.native_capture.thread_ids();
+        if !tids.is_empty() {
+            return Ok(tids.into_iter().map(|id| OsThread { id }).collect());
+        }
+
+        if let Some(controller) = self.process_controller_mut() {
+            Ok(controller
+                .enumerate_threads()?
+                .into_iter()
+                .map(|id| OsThread { id })
+                .collect())
+        } else {
+            // Fallback: read /proc/PID/task directly
+            let task_path = format!("/proc/{}/task", self.core.handle.pid());
+            let mut threads = Vec::new();
+            for entry in std::fs::read_dir(&task_path)? {
+                let entry = entry?;
+                let Some(id) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                threads.push(OsThread {
+                    id: NativeThreadId::try_from(id)?,
+                });
+            }
+            Ok(threads)
+        }
+    }
+
+    /// Enumerate all OS-level threads for the target process.
+    #[cfg(target_os = "macos")]
+    fn enumerate_os_threads(&mut self) -> Result<Vec<MacThreadSnapshot>> {
+        let thread_acts = match self.core.process_controller.as_ref() {
+            Some(controller) => controller.enumerate_threads()?,
+            None => {
+                self.core.mac_threads_scratch.clear();
+                return Ok(std::mem::take(&mut self.core.mac_threads_scratch));
+            }
+        };
+
+        self.core.mac_threads_scratch.clear();
+        for thread_act in thread_acts {
+            let info = crate::native::get_thread_identifier(thread_act).map_err(|source| {
+                Error::NativeUnwind {
+                    source: Box::new(source),
+                }
+            })?;
+            self.core.mac_threads_scratch.push(MacThreadSnapshot {
+                port: thread_act,
+                id: info.thread_id,
+                libproc_handle: info.thread_handle,
+            });
+        }
+        std::mem::swap(
+            &mut self.core.mac_threads,
+            &mut self.core.mac_threads_scratch,
+        );
+        self.core.mac_threads_scratch.clear();
+        self.core
+            .mac_threads_scratch
+            .extend_from_slice(&self.core.mac_threads);
+        Ok(std::mem::take(&mut self.core.mac_threads_scratch))
+    }
+
+    /// Enumerate all OS-level threads for the target process.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn enumerate_os_threads(&mut self) -> Result<Vec<OsThread>> {
+        Ok(Vec::new())
+    }
+}

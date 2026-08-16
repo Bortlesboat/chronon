@@ -6,11 +6,12 @@
 use std::fs::File;
 use std::path::Path;
 
+use crate::{Error, Result};
 #[cfg(target_os = "linux")]
 use chronon_process::proc_maps::{proc_maps_entries, ProcMapEntry};
+use chronon_process::ObjectFormat;
 #[cfg(target_os = "macos")]
 use chronon_process::RemoteAddress;
-use chronon_process::{BinaryFormat, Error, Result};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use memmap2::Mmap;
 
@@ -209,7 +210,8 @@ fn dump_elf_diagnostics(path: &Path, expected_secname: &str) -> String {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn map_file_readonly(path: &Path, file_kind: &str) -> Result<Mmap> {
     let file = File::open(path).map_err(|e| {
-        Error::Io(e).with_context(format!("cannot open {file_kind} '{}'", path.display()))
+        Error::from(chronon_process::Error::Io(e))
+            .with_context(format!("cannot open {file_kind} '{}'", path.display()))
     })?;
 
     // SAFETY: Memory-mapping a file is safe when:
@@ -217,7 +219,7 @@ fn map_file_readonly(path: &Path, file_kind: &str) -> Result<Mmap> {
     // - We treat the mapped memory as read-only (Mmap default)
     // - The file is not modified while mapped by this process
     unsafe { Mmap::map(&file) }.map_err(|e| {
-        Error::Io(e).with_context(format!(
+        Error::from(chronon_process::Error::Io(e)).with_context(format!(
             "cannot memory map {file_kind} '{}'",
             path.display()
         ))
@@ -263,7 +265,7 @@ pub fn locate_py_runtime(pid: i32) -> Result<PyRuntimeLocation> {
 
     let process = chronon_process::attach(chronon_process::Pid::from_raw(pid)).map_err(
         |error| match error {
-            Error::ProcessNotFound { .. } => error,
+            chronon_process::Error::ProcessNotFound { .. } => error.into(),
             _ => macos_permission_denied(format!("Cannot get task port for PID {pid}")),
         },
     )?;
@@ -347,18 +349,29 @@ pub fn get_py_runtime_address_from_core(
     use goblin::elf::Elf;
 
     // Try libpython first (shared library builds), then python executable (static builds)
-    let python_lib = core
-        .find_python_library()
+    let find_by = |predicate: fn(&str) -> bool| {
+        core.shared_libs().iter().find(move |library| {
+            library
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(predicate)
+        })
+    };
+    let python_lib = find_by(crate::startup::lib_name_matches_libpython)
+        .or_else(|| find_by(crate::startup::is_python_executable_name))
         .ok_or_else(|| Error::NotPython("Python binary not found in core file link_map".into()))?;
 
     let python_path = &python_lib.path;
 
     let mmap = map_file_readonly(python_path, "Python binary")?;
 
-    let elf = Elf::parse(&mmap).map_err(|source| Error::BinaryParse {
-        format: BinaryFormat::Elf,
-        path: Some(python_path.clone()),
-        source,
+    let elf = Elf::parse(&mmap).map_err(|source| {
+        Error::from(chronon_process::Error::BinaryParse {
+            format: ObjectFormat::Elf,
+            path: Some(python_path.clone()),
+            source,
+        })
     })?;
 
     let section = elf
@@ -367,7 +380,7 @@ pub fn get_py_runtime_address_from_core(
         .find(|s| {
             elf.shdr_strtab
                 .get_at(s.sh_name)
-                .is_some_and(chronon_process::startup::is_pyruntime_section_name)
+                .is_some_and(crate::startup::is_pyruntime_section_name)
         })
         .ok_or_else(|| Error::NotPython("PyRuntime section not found in Python binary".into()))?;
 
@@ -384,11 +397,12 @@ pub fn get_py_runtime_address_from_core(
 #[cfg(target_os = "linux")]
 fn map_proc_maps_read_error(pid: i32, maps_file_path: &str, err: std::io::Error) -> Error {
     match err.kind() {
-        std::io::ErrorKind::NotFound => Error::ProcessNotFound { pid },
-        std::io::ErrorKind::PermissionDenied => Error::permission_denied(format!(
+        std::io::ErrorKind::NotFound => chronon_process::Error::ProcessNotFound { pid }.into(),
+        std::io::ErrorKind::PermissionDenied => chronon_process::Error::permission_denied(format!(
             "Cannot read process memory map file '{maps_file_path}' for PID {pid}: {err}"
-        )),
-        _ => Error::Io(err).with_context(format!(
+        ))
+        .into(),
+        _ => Error::from(chronon_process::Error::Io(err)).with_context(format!(
             "cannot read process memory map file '{maps_file_path}' for PID {pid}"
         )),
     }
@@ -426,8 +440,8 @@ fn search_process_maps(pid: i32, process: &chronon_process::LinuxProcess) -> Res
     // instead of a generic "not Python".
     let mut unsupported_fallback = None;
 
-    let mut entries =
-        proc_maps_entries(&maps_content).map_err(|source| Error::ProcMapsParse { source })?;
+    let mut entries = proc_maps_entries(&maps_content)
+        .map_err(|source| Error::from(chronon_process::Error::ProcMapsParse { source }))?;
     entries.sort_unstable_by_key(|entry| {
         entry
             .path()
@@ -656,10 +670,12 @@ fn pyruntime_base_from_cookie_hit<P: chronon_process::ProcessMemory>(
 fn find_section_in_elf(data: &[u8], secname: &str, elf_file: &Path) -> Result<Option<usize>> {
     use goblin::elf::{program_header::PT_LOAD, Elf};
 
-    let elf = Elf::parse(data).map_err(|source| Error::BinaryParse {
-        format: BinaryFormat::Elf,
-        path: Some(elf_file.to_path_buf()),
-        source,
+    let elf = Elf::parse(data).map_err(|source| {
+        Error::from(chronon_process::Error::BinaryParse {
+            format: ObjectFormat::Elf,
+            path: Some(elf_file.to_path_buf()),
+            source,
+        })
     })?;
 
     let section = elf.section_headers.iter().find(|shdr| {
@@ -693,15 +709,16 @@ fn find_section_in_elf(data: &[u8], secname: &str, elf_file: &Path) -> Result<Op
     Ok(Some(result))
 }
 
-/// Wrap a macOS permission failure in [`Error::PermissionDenied`] with the
+/// Wrap a macOS permission failure with the
 /// shared entitlement guidance, so log/cause chains for `task_for_pid` and
 /// `mach_vm_read_overwrite` failures all read the same way.
 #[cfg(target_os = "macos")]
 fn macos_permission_denied(detail: impl std::fmt::Display) -> Error {
-    Error::permission_denied(format!(
+    chronon_process::Error::permission_denied(format!(
         "{detail}. This typically requires running as root or having the \
          'com.apple.system-task-ports' entitlement."
     ))
+    .into()
 }
 
 #[cfg(target_os = "macos")]
@@ -831,10 +848,12 @@ fn search_macho_file(secname: &str, path: &Path, base: usize) -> Result<Option<u
     use goblin::mach::{Mach, MachO};
     let mmap = map_file_readonly(path, "binary file")?;
 
-    let mach = Mach::parse(&mmap).map_err(|source| Error::BinaryParse {
-        format: BinaryFormat::MachO,
-        path: Some(path.to_path_buf()),
-        source,
+    let mach = Mach::parse(&mmap).map_err(|source| {
+        Error::from(chronon_process::Error::BinaryParse {
+            format: ObjectFormat::MachO,
+            path: Some(path.to_path_buf()),
+            source,
+        })
     })?;
 
     match mach {
@@ -847,10 +866,12 @@ fn search_macho_file(secname: &str, path: &Path, base: usize) -> Result<Option<u
             let target_arch = goblin::mach::cputype::CPU_TYPE_ARM64;
 
             for arch in fat.iter_arches() {
-                let arch = arch.map_err(|source| Error::BinaryParse {
-                    format: BinaryFormat::FatMachO,
-                    path: Some(path.to_path_buf()),
-                    source,
+                let arch = arch.map_err(|source| {
+                    Error::from(chronon_process::Error::BinaryParse {
+                        format: ObjectFormat::FatMachO,
+                        path: Some(path.to_path_buf()),
+                        source,
+                    })
                 })?;
 
                 if arch.cputype() == target_arch {
@@ -863,10 +884,12 @@ fn search_macho_file(secname: &str, path: &Path, base: usize) -> Result<Option<u
                         )));
                     }
                     let data = &mmap[slice_start..slice_end];
-                    let macho = MachO::parse(data, 0).map_err(|source| Error::BinaryParse {
-                        format: BinaryFormat::MachOSlice,
-                        path: Some(path.to_path_buf()),
-                        source,
+                    let macho = MachO::parse(data, 0).map_err(|source| {
+                        Error::from(chronon_process::Error::BinaryParse {
+                            format: ObjectFormat::MachOSlice,
+                            path: Some(path.to_path_buf()),
+                            source,
+                        })
                     })?;
                     return Ok(find_section_in_macho(secname, base, &macho));
                 }

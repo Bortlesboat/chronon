@@ -147,11 +147,7 @@ mod tests {
     struct StubAdapter;
 
     impl<P: ProcessMemory> GraphAdapter<P> for StubAdapter {
-        fn summarize(
-            &self,
-            _handle: &P,
-            _addr: RemoteAddress,
-        ) -> chronon_process::Result<NodeSummary> {
+        fn summarize(&self, _handle: &P, _addr: RemoteAddress) -> crate::Result<NodeSummary> {
             Ok(NodeSummary {
                 kind: NodeKind::Int,
                 type_name: String::new(),
@@ -165,7 +161,7 @@ mod tests {
             _handle: &P,
             _addr: RemoteAddress,
             _summary: &NodeSummary,
-        ) -> chronon_process::Result<Option<Box<dyn ChildCursor<P>>>> {
+        ) -> crate::Result<Option<Box<dyn ChildCursor<P>>>> {
             Ok(None)
         }
 
@@ -174,7 +170,7 @@ mod tests {
             _handle: &P,
             addr: RemoteAddress,
             _summary: &NodeSummary,
-        ) -> chronon_process::Result<ScalarPreview> {
+        ) -> crate::Result<ScalarPreview> {
             Ok(ScalarPreview::Atom {
                 text: addr.as_usize().to_string(),
                 kind: AtomKind::Number,

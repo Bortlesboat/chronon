@@ -1,0 +1,111 @@
+//! CLI tracing subscriber and terminal log formatting.
+
+use std::env;
+use std::fmt as stdfmt;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use tracing::{Event, Level, Metadata, Subscriber};
+use tracing_error::ErrorLayer;
+use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
+use tracing_subscriber::fmt::{self as tracing_fmt, FmtContext};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::{prelude::*, EnvFilter, Registry};
+
+struct ChrononLogFormatter;
+
+static LOG_START: OnceLock<Instant> = OnceLock::new();
+
+impl<S, N> FormatEvent<S, N> for ChrononLogFormatter
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+    N: for<'writer> FormatFields<'writer> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> stdfmt::Result {
+        let meta = event.metadata();
+        let ansi = writer.has_ansi_escapes();
+        write_prefix(&mut writer, meta, ansi)?;
+        ctx.format_fields(writer.by_ref(), event)?;
+        writeln!(writer)
+    }
+}
+
+fn write_prefix(writer: &mut Writer<'_>, meta: &Metadata<'_>, ansi: bool) -> stdfmt::Result {
+    let start = LOG_START.get_or_init(Instant::now);
+    let elapsed_secs = start.elapsed().as_secs_f64();
+    write!(writer, "[{elapsed_secs:>7.3}s] ")?;
+    write_styled(
+        writer,
+        meta.level().as_str(),
+        level_style(meta.level()),
+        ansi,
+    )?;
+    if let Some(category) = explicit_category(meta) {
+        write_styled(writer, "/", "2", ansi)?;
+        write_styled(writer, category, "1;36", ansi)?;
+    }
+    writer.write_char(' ')?;
+    Ok(())
+}
+
+fn explicit_category<'a>(meta: &'a Metadata<'a>) -> Option<&'a str> {
+    meta.target().strip_prefix("chronon::")
+}
+
+fn level_style(level: &Level) -> &'static str {
+    match *level {
+        Level::TRACE => "2",
+        Level::DEBUG => "1;34",
+        Level::INFO => "1;32",
+        Level::WARN => "1;33",
+        Level::ERROR => "1;31",
+    }
+}
+
+fn write_styled(writer: &mut Writer<'_>, text: &str, style: &str, ansi: bool) -> stdfmt::Result {
+    if ansi {
+        write!(writer, "\x1b[{style}m{text}\x1b[0m")
+    } else {
+        writer.write_str(text)
+    }
+}
+
+const DEFAULT_LOG_FILTER: &str = "warn";
+
+fn load_log_filter() -> EnvFilter {
+    match env::var("RUST_LOG") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                EnvFilter::new(DEFAULT_LOG_FILTER)
+            } else {
+                EnvFilter::try_new(trimmed).unwrap_or_else(|error| {
+                    eprintln!(
+                        "Warning: invalid RUST_LOG filter ({error}), falling back to '{DEFAULT_LOG_FILTER}'"
+                    );
+                    EnvFilter::new(DEFAULT_LOG_FILTER)
+                })
+            }
+        }
+        Err(_) => EnvFilter::new(DEFAULT_LOG_FILTER),
+    }
+}
+
+pub(crate) fn init() -> Result<(), tracing::subscriber::SetGlobalDefaultError> {
+    LOG_START.get_or_init(Instant::now);
+
+    let fmt_layer = tracing_fmt::layer()
+        .with_writer(std::io::stderr)
+        .event_format(ChrononLogFormatter)
+        .with_filter(load_log_filter());
+
+    let subscriber = Registry::default()
+        .with(fmt_layer)
+        .with(ErrorLayer::default());
+    tracing::subscriber::set_global_default(subscriber)
+}

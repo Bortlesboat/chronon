@@ -4,9 +4,9 @@
 //! delegating framehop unwinding and symbolization to `chronon-native-engine`.
 
 use crate::native::{NativeConfig, NativeStack, NativeUnwinderStats};
+use crate::{Error, Result};
 use chronon_native_engine::{Error as NativeError, ModuleSource, NativeUnwinderCore, SymModule};
 use chronon_process::capture::CapturedState;
-use chronon_process::{Error, Result};
 
 #[cfg(target_os = "linux")]
 use chronon_process::CapturedRegs;
@@ -589,7 +589,9 @@ mod tests {
                 libc::EACCES,
             ),
             (
-                NativeError::Process(Error::Io(std::io::Error::from_raw_os_error(libc::EPERM))),
+                NativeError::Process(chronon_process::Error::Io(
+                    std::io::Error::from_raw_os_error(libc::EPERM),
+                )),
                 libc::EPERM,
             ),
         ] {

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::StringIdx;
-use crate::collectors::utils::RcStrPtrCache;
+use crate::collectors::frame_key::RcStrPtrCache;
 
 const POINTER_CACHE_CAPACITY: usize = 4096;
 

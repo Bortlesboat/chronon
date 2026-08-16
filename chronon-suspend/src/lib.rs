@@ -99,10 +99,12 @@
 //! On Linux, `continue_thread(stopped, None)` transparently re-delivers a
 //! pending signal that caused the stop; pass `Some(other_sig)` to override it.
 //! Signal suppression is not currently supported by this API.
+mod error;
 mod process_exit;
 pub mod spawn_tracing;
 mod suspension;
 
+pub use error::{Error, Result};
 pub use process_exit::ProcessExit;
 pub use suspension::drain_and_confirm_exit;
 pub use suspension::{ProcessController, StoppedThread, ThreadId, ThreadStopped};

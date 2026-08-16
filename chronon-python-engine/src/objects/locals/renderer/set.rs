@@ -39,7 +39,7 @@ pub(super) fn read_set_used_hint<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-) -> chronon_process::Result<usize> {
+) -> crate::Result<usize> {
     let layout = set_object_layout(offsets);
     let read_size = set_object_read_size(offsets, layout);
     let buf = handle.read_memory(addr, read_size)?;
@@ -60,7 +60,7 @@ impl SetCursor {
         handle: &P,
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
-    ) -> chronon_process::Result<Self> {
+    ) -> crate::Result<Self> {
         let layout = set_object_layout(offsets);
         let read_size = set_object_read_size(offsets, layout);
         let buf = handle.read_memory(addr, read_size)?;
@@ -69,9 +69,7 @@ impl SetCursor {
         let table = RemoteAddress::new(get_member_usize(&buf, layout.table)?);
         let slots = nonnegative_size(mask, "set table mask")?
             .checked_add(1)
-            .ok_or_else(|| {
-                chronon_process::Error::InvalidData("set slot count overflow".to_string())
-            })?;
+            .ok_or_else(|| crate::Error::InvalidData("set slot count overflow".to_string()))?;
         let entry = set_entry_layout();
         Ok(Self {
             table,
@@ -85,7 +83,7 @@ impl SetCursor {
 }
 
 impl<P: ProcessMemory> ChildCursor<P> for SetCursor {
-    fn next(&mut self, handle: &P) -> chronon_process::Result<Option<CursorItem>> {
+    fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
         if self.table.is_null() {
             return Ok(None);
         }

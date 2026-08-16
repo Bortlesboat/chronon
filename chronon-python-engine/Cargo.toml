@@ -27,6 +27,7 @@ regex = "1"
 rustc-hash.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tracing-error = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"

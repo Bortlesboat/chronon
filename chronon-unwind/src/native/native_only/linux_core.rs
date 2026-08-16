@@ -1,0 +1,113 @@
+//! Linux core-file native-only unwinding.
+
+use super::{
+    get_stats_gated, native_frames_to_frame_list, native_thread_sample, CoreNativeOnlyUnwinder,
+};
+use crate::{
+    time_phase, CoreFileCapture, LibDiscoveryMethod, NativeUnwindConfig, NativeUnwinder, Result,
+    ThreadSample, ThreadStatus, ThreadStopState, UnwinderStats,
+};
+use chronon_process::capture::{CapturedThreadIdentity, ThreadCapture};
+use chronon_process::CoreFileProcess;
+use std::path::Path;
+
+#[cfg(target_os = "linux")]
+impl CoreNativeOnlyUnwinder {
+    pub fn from_core_file(
+        path: &Path,
+        lib_method: LibDiscoveryMethod,
+        native_config: NativeUnwindConfig,
+        collect_stats: bool,
+    ) -> Result<Self> {
+        let core = CoreFileProcess::open(path, lib_method)?;
+        let thread_states = core.parse_thread_states()?;
+
+        if thread_states.is_empty() {
+            return Err(crate::Error::CoreFileHasNoThreadStates);
+        }
+
+        let mut native_unwinder =
+            NativeUnwinder::for_core_file(core.shared_libs(), native_config.into())?;
+        native_unwinder.prepare_core_file()?;
+        let capture = CoreFileCapture::new(thread_states, core);
+
+        Ok(Self {
+            capture,
+            native_unwinder,
+            stats: UnwinderStats::default(),
+            collect_stats,
+        })
+    }
+
+    pub fn get_stats(&self) -> Result<&UnwinderStats> {
+        get_stats_gated(self.collect_stats, &self.stats)
+    }
+
+    /// Sample all threads in the core file and invoke the callback for each native stack.
+    pub fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
+    where
+        F: FnMut(ThreadSample<'_>) -> Result<()>,
+    {
+        if self.collect_stats {
+            self.stats.total_samples += 1;
+        }
+
+        let thread_ids = self.capture.thread_ids();
+
+        for tid in thread_ids {
+            let mut captured = match self
+                .capture
+                .capture_inner(CapturedThreadIdentity::Native(tid))
+            {
+                Ok(captured) => captured,
+                Err(error) => {
+                    tracing::trace!(
+                        target: "chronon::unwinder::native",
+                        tid = %tid,
+                        error = %error,
+                        "failed to capture native thread state"
+                    );
+                    continue;
+                }
+            };
+
+            let regs = captured.regs;
+            let mut read_fn = |address| captured.stack.read_u64(address).ok_or(());
+            let native_stack = match time_phase!(
+                self.collect_stats,
+                self.stats.phase_timing.native_unwind,
+                self.native_unwinder
+                    .unwind_with_memory_reader(&regs, &mut read_fn)
+            ) {
+                Ok(stack) => stack,
+                Err(e) => {
+                    tracing::trace!(
+                        target: "chronon::unwinder::native",
+                        tid = %tid,
+                        error = %e,
+                        "core native unwind failed"
+                    );
+                    continue;
+                }
+            };
+
+            if native_stack.is_empty() {
+                continue;
+            }
+
+            let frame_list = native_frames_to_frame_list(native_stack.frames);
+
+            if !frame_list.is_empty() {
+                callback(native_thread_sample(
+                    tid,
+                    &frame_list,
+                    ThreadStatus::UNKNOWN,
+                    ThreadStopState::None,
+                    None,
+                ))?;
+            }
+        }
+
+        Ok(())
+    }
+}

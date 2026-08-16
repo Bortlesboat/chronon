@@ -24,7 +24,7 @@ pub(super) fn path_flavor_for_type<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     type_addr: RemoteAddress,
     type_name: &str,
-) -> chronon_process::Result<Option<PathFlavor>> {
+) -> crate::Result<Option<PathFlavor>> {
     let mut has_pure_path = false;
     let mut flavor = None;
 
@@ -53,7 +53,7 @@ pub(super) fn render_path<P: ProcessMemory>(
     type_name: &str,
     flavor: PathFlavor,
     max_units: usize,
-) -> chronon_process::Result<Option<ScalarPreview>> {
+) -> crate::Result<Option<ScalarPreview>> {
     // `max_units` is the reader budget — how many source codepoints to pull. The
     // CLI's fitter reserves the `TypeName('…')` affixes at display time, so we
     // must not also reserve them here (that would double-count).
@@ -83,7 +83,7 @@ impl PathSlotAddrs {
         handle: &P,
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
-    ) -> chronon_process::Result<Self> {
+    ) -> crate::Result<Self> {
         let addrs = read_slot_values_by_names(
             handle,
             offsets,
@@ -102,7 +102,7 @@ fn read_cached_path_string<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     str_addr: Option<RemoteAddress>,
     max_units: usize,
-) -> chronon_process::Result<Option<Bounded<String>>> {
+) -> crate::Result<Option<Bounded<String>>> {
     let Some(str_addr) = str_addr else {
         return Ok(None);
     };
@@ -117,7 +117,7 @@ fn read_raw_path_string<P: ProcessMemory>(
     raw_paths_addr: Option<RemoteAddress>,
     flavor: PathFlavor,
     max_units: usize,
-) -> chronon_process::Result<Option<Bounded<String>>> {
+) -> crate::Result<Option<Bounded<String>>> {
     let Some(raw_paths_addr) = raw_paths_addr else {
         return Ok(None);
     };

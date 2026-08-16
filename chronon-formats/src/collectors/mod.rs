@@ -4,11 +4,16 @@ mod binary;
 mod capture;
 mod capture_env;
 mod chrometrace;
+#[cfg(test)]
+mod cross_module_tests;
 mod flamegraph;
 mod frame_intern;
+mod frame_key;
 mod gecko;
+mod json;
 mod multiplex;
 mod opcode_labels;
+pub(crate) mod output_fs;
 mod prepared_replay;
 #[cfg(feature = "pyroscope")]
 pub mod pyroscope;
@@ -16,16 +21,17 @@ mod speedscope;
 mod spool;
 mod stackcollapse;
 mod stacks;
-pub(crate) mod utils;
+mod thread_key;
 
 pub use binary::BinaryCollector;
-pub use capture::{CaptureMetadata, ProcessCaptureInfo};
+pub use capture::{capture_metadata_for_process, CaptureMetadata, ProcessCaptureInfo};
 pub use capture_env::current_host;
 pub use chrometrace::ChrometraceCollector;
 pub use flamegraph::FlamegraphCollector;
 pub use gecko::{GeckoCollector, GeckoOptions};
 pub use multiplex::MultiplexCollector;
 pub use opcode_labels::{OpcodeLabels, OpcodeNameTable};
+pub use output_fs::sidecar_path;
 pub use prepared_replay::{
     PreparedReplay, PreparedReplayError, PreparedSample, PreparedSampleBatch,
     PreparedSampleBatchPushError, PreparedStackId,
@@ -33,7 +39,6 @@ pub use prepared_replay::{
 pub use speedscope::SpeedscopeCollector;
 pub use stackcollapse::StackCollapseCollector;
 pub use stacks::{is_importlib_frame, FrameFilters};
-pub use utils::sidecar_path;
 
 const SYSCALL_FRAME_PREFIX: &str = "syscall: ";
 const MAX_SYSCALL_LABEL_BYTES: usize = 1024;
@@ -203,7 +208,7 @@ impl SampleRun {
 /// Collectors that write a local file must leave the destination path holding
 /// only a complete file: a failed or dropped run must leave the previous file
 /// (or nothing) rather than a partial output at the destination name. The
-/// shared `utils::write_atomic` helper and `utils::TemporaryFileGuard` provide
+/// shared `output_fs::write_atomic` helper and `output_fs::TemporaryFileGuard` provide
 /// the temp-then-rename machinery every local-file collector uses.
 pub trait Collector {
     /// Process a single profiling sample.

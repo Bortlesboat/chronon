@@ -3,7 +3,8 @@
 //! This module provides a generic trait and helper functions for reading
 //! typed values from byte buffers in native-endian format.
 
-use chronon_process::{Error, Result, StructOffset};
+use crate::{Error, Result};
+use chronon_process::StructOffset;
 
 use crate::offsets::RemoteStructSize;
 

@@ -8,11 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chronon_formats::collectors::CaptureMetadata;
-
 pub use stackpulse::{
-    max_sample_rate, ErrorStatsFormatter, PerfSummary, SampleErrorKind, SampleErrorStats,
-    MAX_SAMPLE_USER_STACK,
+    max_sample_rate, PerfSummary, SampleErrorKind, SampleErrorStats, MAX_SAMPLE_USER_STACK,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -95,16 +92,6 @@ pub fn python_perf_map_path(pid: i32) -> PathBuf {
     PathBuf::from(format!("/tmp/perf-{pid}.map"))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PerfOutputFormat {
-    Flamegraph,
-    Binary,
-    Gecko,
-    Speedscope,
-    Chrometrace,
-    Stackcollapse,
-}
-
 pub type PerfProgressCallback = Arc<dyn Fn(PerfProgressSnapshot) + Send + Sync + 'static>;
 pub type PerfReplayProgressCallback =
     Arc<dyn Fn(PerfReplayProgressSnapshot) + Send + Sync + 'static>;
@@ -112,20 +99,18 @@ pub type PerfReplayProgressCallback =
 /// the recorder's permission fallback had to disable them.
 pub type KernelUnavailableCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
+#[derive(Clone, Copy, Debug)]
+pub struct PerfCollectorContext {
+    pub root_pid: i32,
+    pub start_timestamp_us: u64,
+    pub sample_interval_us: u64,
+}
+
 #[derive(Clone)]
 pub struct PerfRunOptions {
     pub output: String,
-    pub format: PerfOutputFormat,
     pub duration: Duration,
     pub rate: u64,
-    pub binary_compression: bool,
-    pub gecko_skip_idle: bool,
-    pub full_filenames: bool,
-    pub show_python_runtime: bool,
-    pub hide_importlib: bool,
-    pub python_version: (u8, u8, u8),
-    /// Self-describing context persisted by metadata-capable output formats.
-    pub capture_metadata: CaptureMetadata,
     pub include_kernel: bool,
     pub inherit_child_processes: bool,
     /// Native stack capture size in bytes. `None` defaults to
