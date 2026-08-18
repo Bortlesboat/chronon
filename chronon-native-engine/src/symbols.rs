@@ -17,7 +17,7 @@ use linux_backend::{build_symbol_manager_config, find_linux_debug_file, parse_de
 #[cfg(all(test, target_os = "linux"))]
 use linux_backend::{lookup_local_debug_file, recovery_header_avma};
 #[cfg(all(test, target_os = "linux"))]
-use linux_memory::elf_function_table;
+use linux_memory::{elf_function_table, symbol_name_offset, MemSymEntry, SymEntry, SymbolNames};
 #[cfg(target_os = "linux")]
 use linux_memory::{ElfSymbolScope, MemSymTable};
 #[cfg(all(test, target_os = "macos"))]

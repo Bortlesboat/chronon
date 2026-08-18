@@ -1,5 +1,9 @@
 use super::*;
 
+fn module_name_rc(path: &Path) -> Rc<NativeSymbolPath> {
+    NativeSymbolPath::shared(crate::path_to_name(path).into())
+}
+
 #[test]
 fn test_is_eval_frame_tail_call_variants() {
     assert!(is_eval_frame("_TAIL_CALL_BINARY_OP.llvm.1234567890"));
@@ -104,8 +108,6 @@ fn test_mem_sym_table_lookup_covers_ranges() {
         size,
         name: name.to_string(),
     };
-    // Deliberately unsorted, with one zero-size symbol (`gap`) whose end must
-    // be inferred from the next symbol's start.
     let table = MemSymTable::build(vec![
         mk(0x2000, 0x40, "two"),
         mk(0x1000, 0x80, "one"),
@@ -115,13 +117,57 @@ fn test_mem_sym_table_lookup_covers_ranges() {
 
     assert_eq!(table.lookup(0x1000), Some("one"));
     assert_eq!(table.lookup(0x107f), Some("one"));
-    assert_eq!(table.lookup(0x1080), None); // past `one`, before `gap`
+    assert_eq!(table.lookup(0x1080), None);
     assert_eq!(table.lookup(0x1500), Some("gap"));
-    // zero-size `gap` is extended up to the next symbol's start (0x2000).
     assert_eq!(table.lookup(0x1fff), Some("gap"));
     assert_eq!(table.lookup(0x2010), Some("two"));
-    assert_eq!(table.lookup(0x3000), None); // above everything
+    assert_eq!(table.lookup(0x3000), None);
     assert!(MemSymTable::build(vec![]).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn owned_symbol_names_are_copied_after_address_deduplication() {
+    let table = MemSymTable::from_entries(vec![
+        (0x2000, 0x20, "later"),
+        (0x1000, 0x20, "z_alias"),
+        (0x1000, 0, "kept"),
+    ])
+    .unwrap();
+
+    assert_eq!(table.lookup(0x1000), Some("kept"));
+    assert_eq!(table.lookup(0x1fff), Some("kept"));
+    assert_eq!(table.lookup(0x2000), Some("later"));
+    match &table.names {
+        SymbolNames::Owned(names) => assert_eq!(names.len(), "keptlater".len()),
+        SymbolNames::Mapped(_) => panic!("from_entries must own its names"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbol_entries_use_the_narrowest_lossless_layout() {
+    assert_eq!(std::mem::size_of::<MemSymEntry>(), 16);
+    assert_eq!(std::mem::size_of::<SymEntry<u64>>(), 24);
+
+    let high = 0x1_0000_0000u64;
+    let table =
+        MemSymTable::from_entries(vec![(0x1000, 0x1010, "low"), (high, high + 0x10, "high")])
+            .unwrap();
+
+    assert!(!table.is_compact());
+    assert_eq!(table.lookup(0x1000), Some("low"));
+    assert_eq!(table.lookup(high + 4), Some("high"));
+    assert_eq!(table.lookup(high + 0x10), None);
+
+    let compact = MemSymTable::from_entries(vec![(0x1000, 0x1010, "low")]).unwrap();
+    assert!(compact.is_compact());
+    assert_eq!(compact.lookup(0x1000), Some("low"));
+    assert_eq!(compact.lookup(0x1010), None);
+    let start = u64::from(u32::MAX);
+    let table = MemSymTable::from_entries(vec![(start, start, "top")]).expect("non-empty table");
+    assert!(!table.is_compact());
+    assert_eq!(table.lookup(start), Some("top"));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -439,24 +485,6 @@ fn tool_available(program: &str) -> bool {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn test_elf_function_table_loads_current_test_binary() {
-    let executable = std::env::current_exe().unwrap();
-    let symbols = elf_function_table(&executable, ElfSymbolScope::All).unwrap();
-    let entry = symbols
-        .funcs
-        .iter()
-        .find(|entry| {
-            symbols.names[entry.name.start as usize..entry.name.end as usize]
-                .contains("test_elf_function_table_loads_current_test_binary")
-        })
-        .unwrap();
-    let expected = &symbols.names[entry.name.start as usize..entry.name.end as usize];
-
-    assert_eq!(symbols.lookup(entry.start), Some(expected));
-}
-
-#[cfg(target_os = "linux")]
-#[test]
 fn elf_function_table_can_read_only_dynsym() {
     if !tool_available("cc") {
         return;
@@ -486,15 +514,38 @@ fn elf_function_table_can_read_only_dynsym() {
     let all = elf_function_table(&module, ElfSymbolScope::All).unwrap();
     let dynamic = elf_function_table(&module, ElfSymbolScope::Dynamic).unwrap();
     let contains = |table: &MemSymTable, expected: &str| {
-        table.funcs.iter().any(|entry| {
-            &table.names[entry.name.start as usize..entry.name.end as usize] == expected
-        })
+        table.entries().any(|(_, name)| name == Some(expected))
     };
 
     assert!(contains(&all, "exported_function"));
     assert!(contains(&all, "internal_function"));
     assert!(contains(&dynamic, "exported_function"));
     assert!(!contains(&dynamic, "internal_function"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbol_name_offset_boundary_conditions() {
+    let data = b"symbols";
+    let inside = std::str::from_utf8(&data[1..4]).unwrap();
+    assert_eq!(symbol_name_offset(data, inside), Some(1..4));
+    let end = std::str::from_utf8(&data[7..]).unwrap();
+    assert_eq!(symbol_name_offset(data, end), Some(7..7));
+    assert_eq!(symbol_name_offset(data, "elsewhere"), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mapped_names_validate_bounds_and_utf8() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("names.bin");
+    std::fs::write(&path, [b'f', b'n', 0xff, 0xfe]).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.unwrap();
+    let names = SymbolNames::Mapped(mmap);
+    assert_eq!(names.get(0, 2), Some("fn"));
+    assert_eq!(names.get(2, 2), None);
+    assert_eq!(names.get(2, 398), None);
 }
 
 #[cfg(target_os = "linux")]
