@@ -57,7 +57,7 @@ impl CachedFrameKey {
             FrameRef::Native(frame) => match frame.symbol.as_ref() {
                 Some(symbol) => Self::NativeSymbol {
                     name: Rc::clone(&symbol.name),
-                    file: Rc::clone(symbol.file.as_ref().unwrap_or(&symbol.module)),
+                    file: Rc::clone(symbol.file_or_module_rc()),
                     kind: frame.kind,
                 },
                 None => Self::NativeAddress {
@@ -76,7 +76,7 @@ impl CachedFrameKey {
             }
             (Self::NativeSymbol { name, file, kind }, FrameRef::Native(frame)) => {
                 frame.symbol.as_ref().is_some_and(|symbol| {
-                    name == &symbol.name && file == symbol.file.as_ref().unwrap_or(&symbol.module)
+                    name == &symbol.name && file.as_ref() == symbol.file_or_module()
                 }) && kind == &frame.kind
             }
             (Self::NativeAddress { pc, module, kind }, FrameRef::Native(frame)) => {
@@ -105,14 +105,14 @@ fn frame_position(frame: &FrameRef<'_>) -> BinaryResult<ProfileFramePosition> {
         FrameRef::Native(frame) => match frame.symbol.as_ref() {
             Some(symbol) => Ok(ProfileFramePosition {
                 column: symbol
-                    .column
+                    .column()
                     .map(i32::try_from)
                     .transpose()
                     .map_err(|_| BinaryError::IntegerOverflow("frame column"))?
                     .unwrap_or(-1),
                 ..ProfileFramePosition::line_only(
                     symbol
-                        .line
+                        .line()
                         .map(i32::try_from)
                         .transpose()
                         .map_err(|_| BinaryError::IntegerOverflow("frame line"))?
@@ -344,7 +344,7 @@ impl BinaryCollector {
             FrameRef::Native(frame) => {
                 let file_name = frame.symbol.as_ref().map_or_else(
                     || frame.module_name().unwrap_or("<unknown>"),
-                    |symbol| symbol.file.as_deref().unwrap_or(symbol.module.as_ref()),
+                    |symbol| symbol.file_or_module(),
                 );
                 let display_name = FrameRef::Native(frame).display_name();
                 let kind = match frame.kind {

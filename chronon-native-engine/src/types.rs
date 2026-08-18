@@ -40,36 +40,99 @@ pub type NativeSymbolRef = Rc<NativeSymbol>;
 pub type NativeModuleRef = Rc<NativeModule>;
 
 /// Bundles source-location fields to reduce function argument counts.
-#[derive(Default)]
-pub struct SourceLocation {
-    pub file: Option<Rc<str>>,
+pub struct SourceLocation<P = Rc<str>> {
+    pub file: Option<P>,
     pub line: Option<u32>,
     pub column: Option<u32>,
     pub function_start_line: Option<u32>,
     pub function_start_column: Option<u32>,
 }
 
+impl<P> Default for SourceLocation<P> {
+    fn default() -> Self {
+        Self {
+            file: None,
+            line: None,
+            column: None,
+            function_start_line: None,
+            function_start_column: None,
+        }
+    }
+}
+
+/// Debug line and column numbers are one-based, leaving this value as a sentinel.
+const ABSENT: u32 = u32::MAX;
+
+#[inline]
+fn pack_optional(value: Option<u32>) -> u32 {
+    match value {
+        Some(value) => value.min(ABSENT - 1),
+        None => ABSENT,
+    }
+}
+
+#[inline]
+fn unpack_optional(value: u32) -> Option<u32> {
+    (value != ABSENT).then_some(value)
+}
+
+#[inline]
+fn pack_basename_start(value: usize) -> u32 {
+    u32::try_from(value).unwrap_or(0)
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct NativeSymbolPath {
+    path: Rc<str>,
+    basename_start: u32,
+}
+
+impl NativeSymbolPath {
+    #[inline]
+    pub(crate) fn shared(path: Rc<str>) -> Rc<Self> {
+        let basename_start = pack_basename_start(basename_start(&path));
+        Rc::new(Self {
+            path,
+            basename_start,
+        })
+    }
+
+    #[inline]
+    fn basename_start(&self) -> usize {
+        self.basename_start as usize
+    }
+
+    fn as_rc(&self) -> &Rc<str> {
+        &self.path
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct NativeModule {
-    name: Rc<str>,
+    path: Rc<NativeSymbolPath>,
     base_avma: Option<u64>,
 }
 
 impl NativeModule {
-    pub(crate) fn new(name: Rc<str>, base_avma: Option<u64>) -> Self {
-        Self { name, base_avma }
+    pub(crate) fn new(path: Rc<NativeSymbolPath>, base_avma: Option<u64>) -> Self {
+        Self { path, base_avma }
     }
 
     #[must_use]
     #[inline]
     pub fn name(&self) -> &str {
-        &self.name
+        &self.path.path
     }
 
     #[must_use]
     #[inline]
     pub fn name_rc(&self) -> &Rc<str> {
-        &self.name
+        self.path.as_rc()
+    }
+
+    #[inline]
+    pub(crate) fn symbol_path(&self) -> &Rc<NativeSymbolPath> {
+        &self.path
     }
 
     #[must_use]
@@ -79,22 +142,37 @@ impl NativeModule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct NativeSymbol {
     pub name: Rc<str>,
-    pub file: Option<Rc<str>>,
-    pub line: Option<u32>,
-    pub column: Option<u32>,
-    pub function_start_line: Option<u32>,
-    pub function_start_column: Option<u32>,
-    pub module: Rc<str>,
-    /// Precomputed once during symbolization so writers can slice without
-    /// rescanning the path on every emitted frame.
-    pub module_basename_start: usize,
-    pub file_basename_start: usize,
+    file: Option<Rc<NativeSymbolPath>>,
+    module: Rc<NativeSymbolPath>,
     pub offset: u64,
+    line: u32,
+    column: u32,
+    function_start_line: u32,
+    function_start_column: u32,
     pub is_eval_frame: bool,
     pub should_ignore: bool,
+}
+
+impl std::fmt::Debug for NativeSymbol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeSymbol")
+            .field("name", &self.name)
+            .field("file", &self.file())
+            .field("line", &self.line())
+            .field("column", &self.column())
+            .field("function_start_line", &self.function_start_line())
+            .field("function_start_column", &self.function_start_column())
+            .field("module", &self.module())
+            .field("module_basename_start", &self.module_basename_start())
+            .field("file_basename_start", &self.file_basename_start())
+            .field("offset", &self.offset)
+            .field("is_eval_frame", &self.is_eval_frame)
+            .field("should_ignore", &self.should_ignore)
+            .finish()
+    }
 }
 
 #[derive(Default)]
@@ -111,23 +189,121 @@ impl NativeSymbol {
         offset: u64,
         flags: NativeSymbolFlags,
     ) -> Self {
-        let module = module.into();
-        let module_basename_start = basename_start(&module);
-        let file_basename_start = source.file.as_deref().map_or(0, basename_start);
+        let SourceLocation {
+            file,
+            line,
+            column,
+            function_start_line,
+            function_start_column,
+        } = source;
+        Self::with_shared_paths(
+            name,
+            SourceLocation {
+                file: file.map(NativeSymbolPath::shared),
+                line,
+                column,
+                function_start_line,
+                function_start_column,
+            },
+            NativeSymbolPath::shared(module.into()),
+            offset,
+            flags,
+        )
+    }
+
+    pub(crate) fn with_shared_paths(
+        name: impl Into<Rc<str>>,
+        source: SourceLocation<Rc<NativeSymbolPath>>,
+        module: Rc<NativeSymbolPath>,
+        offset: u64,
+        flags: NativeSymbolFlags,
+    ) -> Self {
         Self {
             name: name.into(),
             file: source.file,
-            line: source.line,
-            column: source.column,
-            function_start_line: source.function_start_line,
-            function_start_column: source.function_start_column,
             module,
-            module_basename_start,
-            file_basename_start,
             offset,
+            line: pack_optional(source.line),
+            column: pack_optional(source.column),
+            function_start_line: pack_optional(source.function_start_line),
+            function_start_column: pack_optional(source.function_start_column),
             is_eval_frame: flags.is_eval_frame,
             should_ignore: flags.is_python_runtime,
         }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn file(&self) -> Option<&str> {
+        self.file.as_deref().map(|file| file.as_rc().as_ref())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn file_rc(&self) -> Option<&Rc<str>> {
+        self.file.as_deref().map(NativeSymbolPath::as_rc)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn module(&self) -> &str {
+        self.module.as_rc()
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn module_rc(&self) -> &Rc<str> {
+        self.module.as_rc()
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn file_or_module(&self) -> &str {
+        self.file().unwrap_or_else(|| self.module())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn file_or_module_rc(&self) -> &Rc<str> {
+        self.file_rc().unwrap_or_else(|| self.module_rc())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn line(&self) -> Option<u32> {
+        unpack_optional(self.line)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn column(&self) -> Option<u32> {
+        unpack_optional(self.column)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn function_start_line(&self) -> Option<u32> {
+        unpack_optional(self.function_start_line)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn function_start_column(&self) -> Option<u32> {
+        unpack_optional(self.function_start_column)
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn module_basename_start(&self) -> usize {
+        self.module.basename_start()
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn file_basename_start(&self) -> usize {
+        self.file
+            .as_deref()
+            .map_or(0, NativeSymbolPath::basename_start)
     }
 }
 
@@ -137,7 +313,7 @@ impl NativeFrame {
     pub fn module_name(&self) -> Option<&str> {
         self.symbol
             .as_deref()
-            .map(|symbol| symbol.module.as_ref())
+            .map(NativeSymbol::module)
             .or_else(|| self.module.as_deref().map(NativeModule::name))
     }
 
@@ -145,8 +321,8 @@ impl NativeFrame {
     #[inline]
     pub fn module_rc(&self) -> Option<&Rc<str>> {
         self.symbol
-            .as_ref()
-            .map(|symbol| &symbol.module)
+            .as_deref()
+            .map(NativeSymbol::module_rc)
             .or_else(|| self.module.as_deref().map(NativeModule::name_rc))
     }
 
@@ -311,6 +487,42 @@ pub enum NativeSymbolizationMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_symbol_stays_packed() {
+        assert_eq!(std::mem::size_of::<NativeSymbol>(), 64);
+    }
+
+    #[test]
+    fn optional_fields_round_trip() {
+        let symbol = NativeSymbol::with_flags(
+            "func",
+            SourceLocation {
+                file: Some(Rc::from("/tmp/dir/source.c")),
+                line: Some(12),
+                column: None,
+                function_start_line: Some(0),
+                function_start_column: Some(u32::MAX),
+            },
+            "/tmp/dir/module.so",
+            0x10,
+            NativeSymbolFlags::default(),
+        );
+
+        assert_eq!(symbol.line(), Some(12));
+        assert_eq!(symbol.column(), None);
+        assert_eq!(symbol.function_start_line(), Some(0));
+        // An implausible u32::MAX clamps rather than reading back as absent.
+        assert_eq!(symbol.function_start_column(), Some(u32::MAX - 1));
+        assert_eq!(
+            &symbol.module()[symbol.module_basename_start()..],
+            "module.so"
+        );
+        assert_eq!(
+            &symbol.file().unwrap()[symbol.file_basename_start()..],
+            "source.c"
+        );
+    }
 
     #[test]
     fn basename_offset_preserves_long_paths() {

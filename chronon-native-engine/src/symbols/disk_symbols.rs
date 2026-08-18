@@ -9,19 +9,22 @@ impl SymbolizerWrapper {
         path: &Path,
         lookup_address: LookupAddress,
         module_offset: u64,
-        module_rc: &Rc<str>,
+        module_rc: &Rc<NativeSymbolPath>,
         is_python_runtime: bool,
     ) -> Option<Vec<NativeSymbol>> {
         self.ensure_symbol_map_loaded(path);
-        let symbol_map = self.image_states.get(path)?.symbol_map.get()?;
+        let symbol_map = Rc::clone(self.image_states.get(path)?.symbol_map.get()?);
         let addr_info = self.runtime.block_on(symbol_map.lookup(lookup_address))?;
+        let include_inlines = self.include_inlines;
+        let source_paths = &mut self.image_states.get_mut(path)?.source_paths;
         Some(build_native_symbols_from_wholesym(
             addr_info,
-            symbol_map,
+            &symbol_map,
+            source_paths,
             module_rc,
             module_offset,
             is_python_runtime,
-            self.include_inlines,
+            include_inlines,
         ))
     }
 
@@ -54,10 +57,13 @@ impl SymbolizerWrapper {
         if let Some((maps, key)) = &shared {
             let cached = maps.take_cached(key);
             if cached.is_attempted() {
-                self.image_states
-                    .entry(path.to_path_buf())
-                    .or_default()
-                    .symbol_map = cached;
+                #[cfg(target_os = "linux")]
+                let failed = matches!(cached, LoadState::Failed);
+                self.image_state_mut(path).symbol_map = cached;
+                #[cfg(target_os = "linux")]
+                if failed {
+                    self.fail_symbol_map(path);
+                }
                 return;
             }
         }
@@ -79,7 +85,7 @@ impl SymbolizerWrapper {
             );
         }
         let succeeded = loaded.is_ok();
-        let state = self.image_states.entry(path.to_path_buf()).or_default();
+        let state = self.image_state_mut(path);
         state.symbol_map = loaded
             .map(Rc::new)
             .map_or(LoadState::Failed, LoadState::Loaded);
@@ -113,7 +119,7 @@ impl SymbolizerWrapper {
             return;
         }
         let debug_file = find_linux_debug_file(path, &self.local_debug_dirs);
-        let state = self.image_states.entry(path.to_path_buf()).or_default();
+        let state = self.image_state_mut(path);
         match debug_file {
             Some(debug_file) => state.debug_file.store(debug_file),
             None => state.debug_file.store_failure(),

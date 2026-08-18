@@ -61,11 +61,11 @@
 //! for frame in &native_stack.frames {
 //!     if let Some(sym) = &frame.symbol {
 //!         // sym.name:   function name (e.g. "PyEval_EvalFrameDefault")
-//!         // sym.module: shared library (e.g. "libpython3.13.so")
-//!         // sym.file:   source path (if debug info is available)
-//!         // sym.line:   source line number
+//!         // sym.module(): shared library (e.g. "libpython3.13.so")
+//!         // sym.file():   source path (if debug info is available)
+//!         // sym.line(): source line number
 //!         println!("  0x{:016x}  {} [{}:{}]",
-//!             frame.pc, sym.name, sym.module, sym.line.unwrap_or(0));
+//!             frame.pc, sym.name, sym.module(), sym.line().unwrap_or(0));
 //!     } else {
 //!         println!("  0x{:016x}  <unknown>", frame.pc);
 //!     }

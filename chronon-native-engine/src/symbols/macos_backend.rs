@@ -226,10 +226,7 @@ impl SymbolizerWrapper {
             return;
         }
         let symbol_table = self.load_symbol_table_for_module(path);
-        self.image_states
-            .entry(path.to_path_buf())
-            .or_default()
-            .symbol_table = Some(symbol_table);
+        self.image_state_mut(path).symbol_table = Some(symbol_table);
     }
 
     #[cfg(target_os = "macos")]
@@ -552,7 +549,7 @@ impl SymbolizationBackend for PlatformBackend {
         let mut symbols = Vec::new();
         let name = symbolizer
             .image_states
-            .get(&image.path)
+            .get(image.path.as_ref())
             .and_then(|state| state.symbol_table.as_ref())
             .and_then(|table| table.lookup(image.module_offset));
         if let Some(name) = name {

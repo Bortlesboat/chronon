@@ -229,12 +229,12 @@ impl Sampler {
                         ),
                         module: nf.symbol.as_ref().map_or_else(
                             || native_ref.module_or_unknown().into(),
-                            |symbol| Rc::clone(&symbol.module),
+                            |symbol| Rc::clone(symbol.module_rc()),
                         ),
                         line: nf
                             .symbol
                             .as_ref()
-                            .and_then(|symbol| symbol.line)
+                            .and_then(|symbol| symbol.line())
                             .and_then(|line| i32::try_from(line).ok()),
                     }
                 }

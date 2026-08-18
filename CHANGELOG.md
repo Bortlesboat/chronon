@@ -14,6 +14,14 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 - `--native-symbols` selects exported names, all function names, or full debug
   information. Full debug information is the default.
 
+### Changed
+
+- Linux function symbols borrow names from the module mapping and use compact
+  address entries. Resolved symbols also intern paths and use smaller cache
+  entries.
+- `NativeSymbol` source positions and paths are now accessors. Its packed
+  layout is 64 bytes, down from 112 bytes.
+
 ## 0.11.0 - 2026-08-14
 
 ### Added

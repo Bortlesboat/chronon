@@ -302,9 +302,9 @@ impl StackCounts {
         match nf.symbol {
             Some(ref sym) => FrameData::Native {
                 func_name: sym.name.clone(),
-                module: sym.module.clone(),
-                basename_start: self.basename_offset(sym.module_basename_start),
-                line: sym.line.and_then(|line| i32::try_from(line).ok()),
+                module: Rc::clone(sym.module_rc()),
+                basename_start: self.basename_offset(sym.module_basename_start()),
+                line: sym.line().and_then(|line| i32::try_from(line).ok()),
             },
             None => FrameData::Unsymbolized {
                 pc: nf.pc,

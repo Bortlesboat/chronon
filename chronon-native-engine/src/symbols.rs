@@ -30,6 +30,7 @@ use model::{
     ModuleAddressIndexEntry,
 };
 
+use crate::types::NativeSymbolPath;
 use crate::{
     ModuleImageBase, NativeModule, NativeModuleRef, NativeSymbol, NativeSymbolFlags,
     NativeSymbolRef, NativeSymbolizationMode, SourceLocation,
@@ -46,36 +47,123 @@ use wholesym::MultiArchDisambiguator;
 #[cfg(target_os = "macos")]
 use wholesym::SymbolManagerConfig;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use wholesym::{AddressInfo, LookupAddress, SymbolManager, SymbolMap as WholeSymbolMap};
+use wholesym::{
+    AddressInfo, FrameDebugInfo, LookupAddress, SourceFilePathHandle, SymbolManager,
+    SymbolMap as WholeSymbolMap,
+};
 
 use rustc_hash::FxHashMap as HashMap;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::ops::Deref;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
-/// Cached symbol list; each symbol is reference-counted for cheap frame attachment.
-pub type SymbolsRc = Rc<[NativeSymbolRef]>;
+#[derive(Clone, Debug)]
+pub struct SymbolsRc(SymbolsStorage);
+
+#[derive(Clone, Debug)]
+enum SymbolsStorage {
+    Empty,
+    One(NativeSymbolRef),
+    Many(Rc<[NativeSymbolRef]>),
+}
+
+impl Deref for SymbolsRc {
+    type Target = [NativeSymbolRef];
+
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            SymbolsStorage::Empty => &[],
+            SymbolsStorage::One(symbol) => std::slice::from_ref(symbol),
+            SymbolsStorage::Many(symbols) => symbols,
+        }
+    }
+}
+
+impl SymbolsRc {
+    #[cfg(test)]
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (SymbolsStorage::Empty, SymbolsStorage::Empty) => true,
+            (SymbolsStorage::One(a), SymbolsStorage::One(b)) => Rc::ptr_eq(a, b),
+            (SymbolsStorage::Many(a), SymbolsStorage::Many(b)) => Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
 
 fn symbols_rc(symbols: Vec<NativeSymbol>) -> SymbolsRc {
-    Rc::from(
-        symbols
-            .into_iter()
-            .map(Rc::new)
-            .collect::<Box<[NativeSymbolRef]>>(),
-    )
+    let mut symbols = symbols;
+    match symbols.len() {
+        0 => SymbolsRc(SymbolsStorage::Empty),
+        1 => SymbolsRc(SymbolsStorage::One(Rc::new(
+            symbols.pop().expect("length checked"),
+        ))),
+        _ => SymbolsRc(SymbolsStorage::Many(
+            symbols.into_iter().map(Rc::new).collect(),
+        )),
+    }
+}
+
+#[derive(Default)]
+struct ResolvedSymbolCache {
+    single: HashMap<u64, NativeSymbolRef>,
+    non_single: HashMap<u64, Option<Rc<[NativeSymbolRef]>>>,
+}
+
+impl ResolvedSymbolCache {
+    fn clear(&mut self) {
+        self.single.clear();
+        self.non_single.clear();
+    }
+
+    fn insert(&mut self, address: u64, symbols: SymbolsRc) {
+        debug_assert!(
+            !self.contains(address),
+            "cache insertion must follow a miss"
+        );
+        match symbols.0 {
+            SymbolsStorage::One(symbol) => {
+                self.single.insert(address, symbol);
+            }
+            SymbolsStorage::Empty => {
+                self.non_single.insert(address, None);
+            }
+            SymbolsStorage::Many(symbols) => {
+                self.non_single.insert(address, Some(symbols));
+            }
+        }
+    }
+
+    fn get(&self, address: u64) -> Option<SymbolsRc> {
+        self.single
+            .get(&address)
+            .map(|symbol| SymbolsRc(SymbolsStorage::One(Rc::clone(symbol))))
+            .or_else(|| {
+                self.non_single.get(&address).map(|symbols| match symbols {
+                    Some(symbols) => SymbolsRc(SymbolsStorage::Many(Rc::clone(symbols))),
+                    None => SymbolsRc(SymbolsStorage::Empty),
+                })
+            })
+    }
+
+    fn remove(&mut self, address: u64) {
+        self.single.remove(&address);
+        self.non_single.remove(&address);
+    }
+
+    fn contains(&self, address: u64) -> bool {
+        self.single.contains_key(&address) || self.non_single.contains_key(&address)
+    }
 }
 
 #[cfg(test)]
 #[path = "symbols_tests.rs"]
 mod tests;
-
-fn empty_symbols_rc(empty: &mut Option<SymbolsRc>) -> SymbolsRc {
-    Rc::clone(empty.get_or_insert_with(|| symbols_rc(Vec::new())))
-}
 
 /// Symbols that indicate the Python eval loop.
 ///
@@ -235,11 +323,11 @@ pub struct SymbolizerWrapper {
 
     /// Sorted by `start`, with prefix maximum ends for overlap-safe lookup.
     module_address_index: Box<[ModuleAddressIndexEntry]>,
-    module_locations: Box<[NativeModuleRef]>,
 
-    /// Per-image state owns the strong symbol entries indexed weakly by address.
+    module_metadata: Box<[ModuleMetadata]>,
+
     image_states: HashMap<PathBuf, ImageState>,
-    resolved_symbols_by_address: HashMap<u64, Weak<[NativeSymbolRef]>>,
+    resolved_symbols: ResolvedSymbolCache,
 
     /// Whether to include inlined frames
     include_inlines: bool,
@@ -316,9 +404,29 @@ impl<T> LoadState<Rc<T>> {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct SourcePathCache(HashMap<SourceFilePathHandle, Rc<NativeSymbolPath>>);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl SourcePathCache {
+    fn intern(
+        &mut self,
+        handle: SourceFilePathHandle,
+        symbol_map: &WholeSymbolMap,
+    ) -> Rc<NativeSymbolPath> {
+        Rc::clone(self.0.entry(handle).or_insert_with(|| {
+            let path = symbol_map.resolve_source_file_path(handle);
+            NativeSymbolPath::shared(Rc::<str>::from(path.display_path().as_ref()))
+        }))
+    }
+}
+
 #[derive(Default)]
 struct ImageState {
-    symbols: HashMap<u64, SymbolsRc>,
+    cached_addresses: Vec<u64>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    source_paths: SourcePathCache,
     /// `Rc` so the loaded map can also live in a [`SharedSymbolMaps`] and be
     /// reused by other processes mapping the same image.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -333,39 +441,49 @@ struct ImageState {
     symbol_table: Option<SymbolTable>,
 }
 
-/// Extract a short module name from a path (file name, or full path as fallback).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn module_name_rc(path: &Path) -> Rc<str> {
-    crate::path_to_name(path).into()
+#[derive(Clone)]
+struct ModuleMetadata {
+    path: Rc<Path>,
+    module: NativeModuleRef,
 }
 
-fn build_module_locations(modules: &[SymModule]) -> Box<[NativeModuleRef]> {
-    let mut interned: HashMap<(&Path, Option<u64>), NativeModuleRef> = HashMap::default();
+fn build_module_metadata(modules: &[SymModule]) -> Box<[ModuleMetadata]> {
+    let mut paths: HashMap<&Path, (Rc<Path>, Rc<NativeSymbolPath>)> = HashMap::default();
+    let mut locations: HashMap<(&Path, Option<u64>), NativeModuleRef> = HashMap::default();
     modules
         .iter()
         .map(|module| {
+            let (path, name) = paths.entry(module.path.as_path()).or_insert_with(|| {
+                (
+                    Rc::from(module.path.as_path()),
+                    NativeSymbolPath::shared(crate::path_to_name(&module.path).into()),
+                )
+            });
             let base_avma = module.image_base.map(|base| base.avma);
-            Rc::clone(
-                interned
+            let location = Rc::clone(
+                locations
                     .entry((module.path.as_path(), base_avma))
-                    .or_insert_with(|| {
-                        Rc::new(NativeModule::new(module_name_rc(&module.path), base_avma))
-                    }),
-            )
+                    .or_insert_with(|| Rc::new(NativeModule::new(Rc::clone(name), base_avma))),
+            );
+            ModuleMetadata {
+                path: Rc::clone(path),
+                module: location,
+            }
         })
         .collect()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn build_native_symbol(
-    name: String,
-    source: SourceLocation,
-    module: &Rc<str>,
+    name: impl Into<Rc<str>>,
+    source: SourceLocation<Rc<NativeSymbolPath>>,
+    module: &Rc<NativeSymbolPath>,
     offset: u64,
     is_python_runtime: bool,
 ) -> NativeSymbol {
+    let name = name.into();
     let is_eval_frame = is_python_runtime && is_eval_frame(&name);
-    NativeSymbol::with_flags(
+    NativeSymbol::with_shared_paths(
         name,
         source,
         Rc::clone(module),
@@ -381,37 +499,26 @@ fn build_native_symbol(
 fn build_native_symbols_from_wholesym(
     addr_info: AddressInfo,
     symbol_map: &WholeSymbolMap,
-    module: &Rc<str>,
+    source_paths: &mut SourcePathCache,
+    module: &Rc<NativeSymbolPath>,
     module_offset: u64,
     is_python_runtime: bool,
     include_inlines: bool,
 ) -> Vec<NativeSymbol> {
-    let fallback_name = symbol_map
-        .resolve_symbol_name(addr_info.symbol.name)
-        .into_owned();
-    let fallback_symbol = move |source: SourceLocation| {
-        build_native_symbol(
-            fallback_name.clone(),
-            source,
-            module,
-            module_offset,
-            is_python_runtime,
-        )
-    };
+    let symbol_name = addr_info.symbol.name;
+    let mut fallback_name: Option<Rc<str>> = None;
 
-    let frame_capacity = addr_info.frames.as_ref().map_or(1, |frames| {
-        if include_inlines {
-            frames.len().max(1)
-        } else {
-            usize::from(!frames.is_empty())
-        }
-    });
+    let frames = addr_info.frames.unwrap_or_default();
+    let frame_capacity = if include_inlines {
+        frames.len().max(1)
+    } else {
+        1
+    };
     let mut symbols = Vec::with_capacity(frame_capacity);
-    let mut push_frame_symbol = |frame: wholesym::FrameDebugInfo| {
+    let mut push_frame_symbol = |frame: FrameDebugInfo| {
         let file = frame
             .file_path
-            .map(|path| symbol_map.resolve_source_file_path(path))
-            .map(|path| Rc::<str>::from(path.display_path().into_owned()));
+            .map(|path| source_paths.intern(path, symbol_map));
         let source = SourceLocation {
             file,
             line: frame.line_number,
@@ -427,37 +534,46 @@ fn build_native_symbols_from_wholesym(
                 module_offset,
                 is_python_runtime,
             ),
-            None => fallback_symbol(source),
+            None => {
+                let name = fallback_name.get_or_insert_with(|| {
+                    symbol_map.resolve_symbol_name(symbol_name).as_ref().into()
+                });
+                build_native_symbol(
+                    Rc::clone(name),
+                    source,
+                    module,
+                    module_offset,
+                    is_python_runtime,
+                )
+            }
         };
         symbols.push(symbol);
     };
 
-    if let Some(frames) = addr_info.frames {
-        let mut frames = frames.into_iter();
-        if include_inlines {
-            for frame in frames {
-                push_frame_symbol(frame);
+    let mut frames = frames.into_iter();
+    match frames.next() {
+        None => push_frame_symbol(FrameDebugInfo::default()),
+        Some(first) => {
+            push_frame_symbol(first);
+            if include_inlines {
+                for frame in frames {
+                    push_frame_symbol(frame);
+                }
             }
-        } else if let Some(frame) = frames.next() {
-            push_frame_symbol(frame);
         }
-    }
-
-    if symbols.is_empty() {
-        symbols.push(fallback_symbol(SourceLocation::default()));
     }
     symbols
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct ResolvedImage {
-    path: PathBuf,
+    path: Rc<Path>,
     #[cfg(target_os = "linux")]
     image_base: ModuleImageBase,
     #[cfg(target_os = "linux")]
     svma: u64,
     module_offset: u64,
-    module_name: Rc<str>,
+    module_name: Rc<NativeSymbolPath>,
     is_python_runtime: bool,
 }
 
@@ -499,9 +615,9 @@ impl SymbolizerWrapper {
         Ok(Self {
             modules: Vec::new(),
             module_address_index: Box::default(),
-            module_locations: Box::default(),
+            module_metadata: Box::default(),
             image_states: HashMap::default(),
-            resolved_symbols_by_address: HashMap::default(),
+            resolved_symbols: ResolvedSymbolCache::default(),
             include_inlines: true,
             symbolization_mode,
             local_debug_dirs,
@@ -543,9 +659,9 @@ impl SymbolizerWrapper {
         Ok(Self {
             modules: Vec::new(),
             module_address_index: Box::default(),
-            module_locations: Box::default(),
+            module_metadata: Box::default(),
             image_states: HashMap::default(),
-            resolved_symbols_by_address: HashMap::default(),
+            resolved_symbols: ResolvedSymbolCache::default(),
             include_inlines: true,
             symbolization_mode,
             dyld_shared_caches: None,
@@ -580,38 +696,44 @@ impl SymbolizerWrapper {
             return;
         }
         self.include_inlines = include;
-        self.resolved_symbols_by_address.clear();
+        self.resolved_symbols.clear();
         for state in self.image_states.values_mut() {
-            state.symbols.clear();
+            state.cached_addresses.clear();
         }
+    }
+
+    fn image_state_mut(&mut self, path: &Path) -> &mut ImageState {
+        if !self.image_states.contains_key(path) {
+            self.image_states
+                .insert(path.to_path_buf(), ImageState::default());
+        }
+        self.image_states
+            .get_mut(path)
+            .expect("inserted when missing")
     }
 
     fn cache_insert(&mut self, addr: u64, path: &Path, value: SymbolsRc) {
-        let weak = Rc::downgrade(&value);
-        self.image_states
-            .entry(path.to_path_buf())
-            .or_default()
-            .symbols
-            .insert(addr, value);
-        self.resolved_symbols_by_address.insert(addr, weak);
+        if let Some(state) = self.image_states.get_mut(path) {
+            state.cached_addresses.push(addr);
+        } else {
+            self.image_state_mut(path).cached_addresses.push(addr);
+        }
+        self.resolved_symbols.insert(addr, value);
     }
 
-    fn cached_symbols_by_address(&mut self, addr: u64) -> Option<SymbolsRc> {
-        let symbols = self
-            .resolved_symbols_by_address
-            .get(&addr)
-            .and_then(Weak::upgrade);
-        if symbols.is_none() {
-            self.resolved_symbols_by_address.remove(&addr);
-        }
-        symbols
+    fn cached_symbols_by_address(&self, addr: u64) -> Option<SymbolsRc> {
+        self.resolved_symbols.get(addr)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    fn contains_cached_address(&self, addr: u64) -> bool {
+        self.resolved_symbols.contains(addr)
     }
 
     fn evict_path_state(&mut self, path: &Path) {
-        let state = self.image_states.remove(path);
-        if let Some(state) = state.as_ref() {
-            for address in state.symbols.keys() {
-                self.resolved_symbols_by_address.remove(address);
+        if let Some(state) = self.image_states.remove(path) {
+            for address in &state.cached_addresses {
+                self.resolved_symbols.remove(*address);
             }
         }
     }
@@ -637,7 +759,7 @@ impl SymbolizerWrapper {
         self.evict_path_states(stale_images.iter().map(PathBuf::as_path));
 
         self.modules = modules;
-        self.rebuild_module_address_index();
+        self.rebuild_module_index();
     }
 
     fn symbol_map_attempted(&self, path: &Path) -> bool {
@@ -712,12 +834,12 @@ impl SymbolizerWrapper {
 
         self.modules.retain(|module| module.path != path);
         self.modules.extend(modules.into_vec());
-        self.rebuild_module_address_index();
+        self.rebuild_module_index();
     }
 
-    fn rebuild_module_address_index(&mut self) {
+    fn rebuild_module_index(&mut self) {
         self.module_address_index = build_module_address_index(&self.modules);
-        self.module_locations = build_module_locations(&self.modules);
+        self.module_metadata = build_module_metadata(&self.modules);
     }
 
     fn find_mapping(&self, addr: u64, executable_only: bool) -> Option<MappingId> {
@@ -731,7 +853,7 @@ impl SymbolizerWrapper {
 
     pub(crate) fn module_for_address(&self, addr: u64) -> Option<NativeModuleRef> {
         let mapping = self.find_mapping(addr, true)?;
-        Some(Rc::clone(&self.module_locations[mapping.0]))
+        Some(Rc::clone(&self.module_metadata[mapping.0].module))
     }
 
     /// Resolve a batch of instruction addresses into a caller-owned buffer.
@@ -752,8 +874,6 @@ impl SymbolizerWrapper {
         }
 
         results.reserve(addrs.len());
-        let mut empty = None;
-
         for &addr in addrs {
             if let Some(cached) = self.cached_symbols_by_address(addr) {
                 results.push(cached);
@@ -761,28 +881,29 @@ impl SymbolizerWrapper {
             }
 
             let Some(mapping) = self.find_mapping(addr, B::EXECUTABLE_ONLY) else {
-                results.push(empty_symbols_rc(&mut empty));
+                results.push(symbols_rc(Vec::new()));
                 continue;
             };
-            let path = self.modules[mapping.0].path.clone();
+            let metadata = &self.module_metadata[mapping.0];
+            let path = Rc::clone(&metadata.path);
             let module = &self.modules[mapping.0];
             let is_python_runtime = module.is_python_runtime;
             let Some(image_base) = module.image_base else {
-                let symbols = empty_symbols_rc(&mut empty);
+                let symbols = symbols_rc(Vec::new());
                 if B::CACHE_MISSING_IMAGE_BASE {
-                    self.cache_insert(addr, &path, Rc::clone(&symbols));
+                    self.cache_insert(addr, &path, symbols.clone());
                 }
                 results.push(symbols);
                 continue;
             };
 
             let Some(module_offset) = image_base.relative_address(addr) else {
-                results.push(empty_symbols_rc(&mut empty));
+                results.push(symbols_rc(Vec::new()));
                 continue;
             };
             #[cfg(target_os = "linux")]
             let Some(svma) = image_base.svma_for_avma(addr) else {
-                results.push(empty_symbols_rc(&mut empty));
+                results.push(symbols_rc(Vec::new()));
                 continue;
             };
 
@@ -793,11 +914,11 @@ impl SymbolizerWrapper {
                 #[cfg(target_os = "linux")]
                 svma,
                 module_offset,
-                module_name: module_name_rc(&module.path),
+                module_name: Rc::clone(metadata.module.symbol_path()),
                 is_python_runtime,
             };
             let symbols_rc = symbols_rc(B::resolve(self, &image));
-            self.cache_insert(addr, &image.path, Rc::clone(&symbols_rc));
+            self.cache_insert(addr, &image.path, symbols_rc.clone());
             results.push(symbols_rc);
         }
     }

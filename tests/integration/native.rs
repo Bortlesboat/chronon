@@ -304,27 +304,26 @@ fn assert_native_frame_metadata(
         symbol.name,
     );
     assert!(
-        !symbol.module.is_empty() && !symbol.module.contains("<unknown>"),
+        !symbol.module().is_empty() && !symbol.module().contains("<unknown>"),
         "Expected native module path, got {}",
-        symbol.module,
+        symbol.module(),
     );
     assert!(
-        symbol.module.ends_with(library_file_name),
+        symbol.module().ends_with(library_file_name),
         "Expected native module path to end with {library_file_name}, got {}",
-        symbol.module,
+        symbol.module(),
     );
     assert!(
         symbol
-            .file
-            .as_deref()
+            .file()
             .is_some_and(|file| !file.is_empty() && file.ends_with(RUST_HYBRID_SOURCE_SUFFIX)),
         "Expected native frame {} to point at {}, got {:?}",
         symbol.name,
         RUST_HYBRID_SOURCE_SUFFIX,
-        symbol.file,
+        symbol.file(),
     );
 
-    let line = symbol.line.unwrap_or_else(|| {
+    let line = symbol.line().unwrap_or_else(|| {
         panic!(
             "Expected native frame {} to have a line number",
             symbol.name

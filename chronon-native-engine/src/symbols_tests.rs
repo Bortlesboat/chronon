@@ -5,6 +5,14 @@ fn module_name_rc(path: &Path) -> Rc<NativeSymbolPath> {
 }
 
 #[test]
+fn symbol_cache_values_stay_compact() {
+    assert_eq!(std::mem::size_of::<SymbolsRc>(), 24);
+    assert_eq!(std::mem::size_of::<NativeSymbolRef>(), 8);
+    assert_eq!(std::mem::size_of::<Option<Rc<[NativeSymbolRef]>>>(), 16);
+    assert_eq!(std::mem::size_of::<ModuleMetadata>(), 24);
+}
+
+#[test]
 fn test_is_eval_frame_tail_call_variants() {
     assert!(is_eval_frame("_TAIL_CALL_BINARY_OP.llvm.1234567890"));
     assert!(is_eval_frame("TAIL_CALL_CALL.llvm.9000656869750701268"));
@@ -15,7 +23,7 @@ fn test_is_eval_frame_tail_call_variants() {
 
 #[test]
 fn eval_frame_flag_is_limited_to_python_runtime_modules() {
-    let module: Rc<str> = "example.so".into();
+    let module = NativeSymbolPath::shared("example.so".into());
     let python_symbol = build_native_symbol(
         "_TAIL_CALL_RESUME".to_owned(),
         SourceLocation::default(),
@@ -208,7 +216,7 @@ fn lookup_without_preparation_loads_only_addressed_image_and_reuses_map() -> cra
     symbolizer.symbolize_batch_into(&[0x1234, 0x1234], &mut first_results);
     assert_eq!(first_results.len(), 2);
     assert!(symbolizer.symbol_map_attempted(&used));
-    assert!(Rc::ptr_eq(&first_results[0], &first_results[1]));
+    assert!(first_results[0].ptr_eq(&first_results[1]));
     let first_map = symbolizer.image_states[&used]
         .symbol_map
         .get()
@@ -352,8 +360,8 @@ fn shared_batch_driver_caches_results_in_image_state() -> crate::Result<()> {
     symbolizer.symbolize_batch_with::<TestBackend>(&[0x1234, 0x1234], &mut results);
 
     assert_eq!(results.len(), 2);
-    assert!(Rc::ptr_eq(&results[0], &results[1]));
-    assert_eq!(symbolizer.image_states[&path].symbols.len(), 1);
+    assert!(results[0].ptr_eq(&results[1]));
+    assert_eq!(symbolizer.image_states[&path].cached_addresses, [0x1234]);
     Ok(())
 }
 
@@ -363,17 +371,58 @@ fn resolved_symbol_cache_bypasses_mapping_and_backend() -> crate::Result<()> {
     let path = PathBuf::from("/tmp/libcached.so");
     let symbols = symbols_rc(Vec::new());
     let mut symbolizer = SymbolizerWrapper::new(0)?;
-    symbolizer.cache_insert(0x1234, &path, Rc::clone(&symbols));
+    symbolizer.cache_insert(0x1234, &path, symbols.clone());
 
     let mut results = Vec::new();
     symbolizer.symbolize_batch_with::<PanicBackend>(&[0x1234], &mut results);
 
     assert_eq!(results.len(), 1);
-    assert!(Rc::ptr_eq(&results[0], &symbols));
+    assert!(results[0].ptr_eq(&symbols));
 
     symbolizer.set_include_inlines(false);
-    assert!(symbolizer.resolved_symbols_by_address.is_empty());
-    assert!(symbolizer.image_states[&path].symbols.is_empty());
+    assert!(symbolizer.resolved_symbols.single.is_empty());
+    assert!(symbolizer.resolved_symbols.non_single.is_empty());
+    assert!(symbolizer.image_states[&path].cached_addresses.is_empty());
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn resolved_symbol_cache_preserves_all_storage_forms() -> crate::Result<()> {
+    let path = PathBuf::from("/tmp/libcached.so");
+    let module = module_name_rc(&path);
+    let make_symbol = |name: &str| {
+        build_native_symbol(
+            name.to_owned(),
+            SourceLocation::default(),
+            &module,
+            0,
+            false,
+        )
+    };
+    let expected = [
+        symbols_rc(Vec::new()),
+        symbols_rc(vec![make_symbol("one")]),
+        symbols_rc(vec![make_symbol("outer"), make_symbol("inline")]),
+    ];
+
+    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    for (addr, symbols) in (1..).zip(&expected) {
+        symbolizer.cache_insert(addr, &path, symbols.clone());
+    }
+
+    assert_eq!(symbolizer.resolved_symbols.single.len(), 1);
+    assert_eq!(symbolizer.resolved_symbols.non_single.len(), 2);
+    for (addr, symbols) in (1..).zip(&expected) {
+        assert!(symbolizer
+            .cached_symbols_by_address(addr)
+            .unwrap()
+            .ptr_eq(symbols));
+    }
+
+    symbolizer.invalidate_paths(std::iter::once(path.as_path()));
+    assert!(symbolizer.resolved_symbols.single.is_empty());
+    assert!(symbolizer.resolved_symbols.non_single.is_empty());
     Ok(())
 }
 
@@ -587,7 +636,7 @@ fn test_missing_image_base_does_not_poison_symbol_cache() -> crate::Result<()> {
     assert_eq!(results.len(), 1);
     assert!(results[0].is_empty());
     assert!(!symbolizer.image_states.contains_key(&path));
-    assert!(!symbolizer.resolved_symbols_by_address.contains_key(&0x1234));
+    assert!(!symbolizer.contains_cached_address(0x1234));
     Ok(())
 }
 
@@ -619,10 +668,10 @@ fn test_set_modules_evicts_changed_image_state_atomically() -> crate::Result<()>
         test_sym_module_with_range(added.to_str().unwrap(), 0x5000..0x6000),
     ]);
 
-    assert!(symbolizer.resolved_symbols_by_address.contains_key(&0x1234));
-    assert!(!symbolizer.resolved_symbols_by_address.contains_key(&0x3456));
+    assert!(symbolizer.contains_cached_address(0x1234));
+    assert!(!symbolizer.contains_cached_address(0x3456));
     let keep_state = symbolizer.image_states.get(&keep).unwrap();
-    assert!(keep_state.symbols.contains_key(&0x1234));
+    assert_eq!(keep_state.cached_addresses, [0x1234]);
     assert!(!keep_state.symbol_map.is_attempted());
     assert!(!keep_state.function_symbols.is_attempted());
     assert!(!symbolizer.image_states.contains_key(&removed));
@@ -631,9 +680,10 @@ fn test_set_modules_evicts_changed_image_state_atomically() -> crate::Result<()>
     let mut results = Vec::new();
     symbolizer.symbolize_batch_with::<PanicBackend>(&[0x1234], &mut results);
     assert_eq!(results.len(), 1);
-    assert!(symbolizer.resolved_symbols_by_address[&0x1234]
-        .upgrade()
-        .is_some());
+    assert!(symbolizer
+        .cached_symbols_by_address(0x1234)
+        .unwrap()
+        .ptr_eq(&results[0]));
     Ok(())
 }
 
@@ -654,8 +704,8 @@ fn test_explicit_stale_path_evicts_entire_image_state() -> crate::Result<()> {
 
     assert!(symbolizer.image_states.contains_key(&keep));
     assert!(!symbolizer.image_states.contains_key(&stale));
-    assert!(symbolizer.resolved_symbols_by_address.contains_key(&0x1234));
-    assert!(!symbolizer.resolved_symbols_by_address.contains_key(&0x3456));
+    assert!(symbolizer.contains_cached_address(0x1234));
+    assert!(!symbolizer.contains_cached_address(0x3456));
     Ok(())
 }
 
@@ -682,7 +732,7 @@ fn test_update_modules_for_path_evicts_only_that_image_state() -> crate::Result<
     );
 
     let keep_state = symbolizer.image_states.get(&keep).unwrap();
-    assert!(keep_state.symbols.contains_key(&0x1234));
+    assert_eq!(keep_state.cached_addresses, [0x1234]);
     assert!(!keep_state.symbol_map.is_attempted());
     assert!(!symbolizer.image_states.contains_key(&changed));
     assert_eq!(

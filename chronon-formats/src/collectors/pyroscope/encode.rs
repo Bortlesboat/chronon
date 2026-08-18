@@ -345,15 +345,15 @@ impl RemoteFrame {
     }
 
     fn from_native_symbol(symbol: &NativeSymbol, full_filenames: bool) -> Self {
-        let (file, basename) = symbol.file.as_ref().map_or_else(
-            || (&symbol.module, symbol.module_basename_start),
-            |file| (file, symbol.file_basename_start),
+        let (file, basename) = symbol.file().map_or_else(
+            || (symbol.module(), symbol.module_basename_start()),
+            |file| (file, symbol.file_basename_start()),
         );
         Self {
             name: arc_from_rc(&symbol.name),
             file: arc_display_path(file, basename, full_filenames),
-            line: symbol.line.map_or(0, i64::from),
-            start_line: symbol.function_start_line.map_or(0, i64::from),
+            line: symbol.line().map_or(0, i64::from),
+            start_line: symbol.function_start_line().map_or(0, i64::from),
         }
     }
 }
@@ -362,9 +362,9 @@ fn arc_from_rc(value: &Rc<str>) -> Arc<str> {
     Arc::from(value.as_ref())
 }
 
-fn arc_display_path(value: &Rc<str>, basename: usize, full: bool) -> Arc<str> {
+fn arc_display_path(value: &str, basename: usize, full: bool) -> Arc<str> {
     if full {
-        Arc::from(value.as_ref())
+        Arc::from(value)
     } else {
         Arc::from(&value[basename..])
     }

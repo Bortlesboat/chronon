@@ -131,30 +131,31 @@ impl GeckoCollector {
         ) = if let Some(ref sym) = frame.symbol {
             let name_idx = self.strings.intern(&sym.name)?;
             let (resource_name_idx, file_idx) = if self.options.full_filenames {
-                let resource_name_idx = self.strings.intern(&sym.module)?;
-                let file_idx = if let Some(ref file) = sym.file {
+                let resource_name_idx = self.strings.intern(sym.module_rc())?;
+                let file_idx = if let Some(file) = sym.file_rc() {
                     self.strings.intern(file)?
                 } else {
                     resource_name_idx
                 };
                 (resource_name_idx, file_idx)
             } else {
-                let module_basename = &sym.module[sym.module_basename_start..];
+                let module_basename = &sym.module()[sym.module_basename_start()..];
                 let resource_name_idx = self.strings.intern_str(module_basename)?;
-                let file_idx = if let Some(ref file) = sym.file {
-                    self.strings.intern_str(&file[sym.file_basename_start..])?
+                let file_idx = if let Some(file) = sym.file() {
+                    self.strings
+                        .intern_str(&file[sym.file_basename_start()..])?
                 } else {
                     resource_name_idx
                 };
                 (resource_name_idx, file_idx)
             };
-            let line = sym.line.and_then(|line| i32::try_from(line).ok());
-            let column = sym.column.and_then(|column| i32::try_from(column).ok());
+            let line = sym.line().and_then(|line| i32::try_from(line).ok());
+            let column = sym.column().and_then(|column| i32::try_from(column).ok());
             let function_start_line = sym
-                .function_start_line
+                .function_start_line()
                 .and_then(|line| i32::try_from(line).ok());
             let function_start_column = sym
-                .function_start_column
+                .function_start_column()
                 .and_then(|column| i32::try_from(column).ok());
             let address = Some(sym.offset);
             (

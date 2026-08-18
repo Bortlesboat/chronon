@@ -212,14 +212,14 @@ impl<'a> FrameKeyRef<'a> {
     pub(super) fn from_native_symbol(sym: &'a NativeSymbol) -> Self {
         Self::NativeSymbol {
             name: InternedString::from_rc(&sym.name),
-            module: InternedString::from_rc(&sym.module),
-            file: sym.file.as_ref().map(InternedString::from_rc),
+            module: InternedString::from_rc(sym.module_rc()),
+            file: sym.file_rc().map(InternedString::from_rc),
             line: sym
-                .line
+                .line()
                 .and_then(|line| i32::try_from(line).ok())
                 .unwrap_or(-1),
             col: sym
-                .column
+                .column()
                 .and_then(|column| i32::try_from(column).ok())
                 .unwrap_or(-1),
         }

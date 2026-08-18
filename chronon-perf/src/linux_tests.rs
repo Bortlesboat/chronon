@@ -285,7 +285,7 @@ fn kernel_frames_follow_replay_option_and_preserve_symbol_name() {
     assert_eq!(converted.kind, ChrononNativeFrameKind::Kernel);
     let symbol = converted.symbol.expect("kernel symbol");
     assert_eq!(symbol.name.as_ref(), "do_syscall_64+0x6d");
-    assert_eq!(symbol.module.as_ref(), "[kernel]");
+    assert_eq!(symbol.module(), "[kernel]");
     assert_eq!(symbol.offset, 0x6d);
 }
 
@@ -305,7 +305,7 @@ fn convert_native_frame_preserves_kernel_fallback_pc() {
 
     let symbol = converted.symbol.expect("kernel fallback symbol");
     assert_eq!(symbol.name.as_ref(), "[kernel]");
-    assert_eq!(symbol.module.as_ref(), "[kernel]");
+    assert_eq!(symbol.module(), "[kernel]");
     assert_eq!(symbol.offset, 0xffff_ffff_8000_1234);
 }
 

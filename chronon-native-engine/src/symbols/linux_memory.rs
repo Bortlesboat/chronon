@@ -432,11 +432,7 @@ impl SymbolizerWrapper {
                 "recovered exported symbols from mapped .dynsym"
             );
         }
-        let state = &mut self
-            .image_states
-            .entry(path.to_path_buf())
-            .or_default()
-            .function_symbols;
+        let state = &mut self.image_state_mut(path).function_symbols;
         match symbols {
             Some(symbols) => state.store(symbols),
             None => state.store_failure(),
@@ -473,10 +469,7 @@ impl SymbolizerWrapper {
         if !should_attempt {
             return;
         }
-        self.image_states
-            .entry(path.to_path_buf())
-            .or_default()
-            .memory_symbol_map_attempted = true;
+        self.image_state_mut(path).memory_symbol_map_attempted = true;
         match self.recover_symbol_map_from_memory(path, recovery_header_avma(image_base)) {
             Ok(Some(map)) => {
                 tracing::debug!(
@@ -486,11 +479,7 @@ impl SymbolizerWrapper {
                 );
                 // Recovered from this process's memory, so it is not shareable
                 // with symbolizers for other processes.
-                self.image_states
-                    .entry(path.to_path_buf())
-                    .or_default()
-                    .symbol_map
-                    .store(Rc::new(map));
+                self.image_state_mut(path).symbol_map.store(Rc::new(map));
             }
             Ok(None) => self.fail_symbol_map(path),
             Err(error) => {
@@ -507,11 +496,7 @@ impl SymbolizerWrapper {
 
     #[cfg(target_os = "linux")]
     pub(super) fn fail_symbol_map(&mut self, path: &Path) {
-        self.image_states
-            .entry(path.to_path_buf())
-            .or_default()
-            .symbol_map
-            .store_failure();
+        self.image_state_mut(path).symbol_map.store_failure();
     }
 
     /// Recover a module's build ID from memory and ask wholesym for the matching

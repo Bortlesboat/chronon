@@ -240,18 +240,18 @@ impl<'a> FrameFormatter<'a> {
             index,
             NativeFrameDisplay {
                 func_name: func_name.as_ref(),
-                file: frame.symbol.as_ref().and_then(|sym| sym.file.as_deref()),
+                file: frame.symbol.as_ref().and_then(|sym| sym.file()),
                 module: frame_ref.module_or_unknown(),
-                line: frame.symbol.as_ref().and_then(|sym| sym.line),
-                column: frame.symbol.as_ref().and_then(|sym| sym.column),
+                line: frame.symbol.as_ref().and_then(|sym| sym.line()),
+                column: frame.symbol.as_ref().and_then(|sym| sym.column()),
                 function_start_line: frame
                     .symbol
                     .as_ref()
-                    .and_then(|sym| sym.function_start_line),
+                    .and_then(|sym| sym.function_start_line()),
                 function_start_column: frame
                     .symbol
                     .as_ref()
-                    .and_then(|sym| sym.function_start_column),
+                    .and_then(|sym| sym.function_start_column()),
                 offset: frame.module_offset(),
             },
         )

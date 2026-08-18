@@ -120,19 +120,21 @@ impl<K: Copy> FrameInternTable<K> {
             || {
                 let metadata = match frame.symbol.as_ref() {
                     Some(symbol) => {
-                        let module = symbol.module.clone();
-                        let (file, file_basename_start) = match symbol.file.as_ref() {
-                            Some(file) => (Some(file.clone()), symbol.file_basename_start),
-                            None => (Some(Rc::clone(&module)), symbol.module_basename_start),
+                        let module = Rc::clone(symbol.module_rc());
+                        let (file, file_basename_start) = match symbol.file_rc() {
+                            Some(file) => (Some(Rc::clone(file)), symbol.file_basename_start()),
+                            None => (Some(Rc::clone(&module)), symbol.module_basename_start()),
                         };
                         FrameMetadata {
                             name: symbol.name.clone(),
                             file,
                             module: Some(module),
                             file_basename_start,
-                            module_basename_start: symbol.module_basename_start,
-                            line: symbol.line.and_then(|line| i32::try_from(line).ok()),
-                            col: symbol.column.and_then(|column| i32::try_from(column).ok()),
+                            module_basename_start: symbol.module_basename_start(),
+                            line: symbol.line().and_then(|line| i32::try_from(line).ok()),
+                            col: symbol
+                                .column()
+                                .and_then(|column| i32::try_from(column).ok()),
                             offset: Some(symbol.offset),
                             kind,
                         }
