@@ -8,7 +8,7 @@ use chronon_unwind::{FrameInfo, FrameRef};
 use chronon_unwind::{NativeFrame, NativeSymbol};
 
 use crate::collectors::frame_key::{
-    intern_frame as intern_frame_key, unknown_pc_name, FrameKeyRef, FrameKeyTable, StringHashCache,
+    intern_frame as intern_frame_key, FrameKeyRef, FrameKeyTable, StringHashCache,
 };
 use crate::collectors::FrameFilters;
 
@@ -336,8 +336,8 @@ impl RemoteFrame {
         match frame.symbol.as_deref() {
             Some(symbol) => Self::from_native_symbol(symbol, full_filenames),
             None => Self {
-                name: Arc::from(unknown_pc_name(frame.pc)),
-                file: Arc::from(""),
+                name: Arc::from(FrameRef::Native(frame).display_name().as_ref()),
+                file: Arc::from(frame.module_name().unwrap_or("")),
                 line: 0,
                 start_line: 0,
             },

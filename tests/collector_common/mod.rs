@@ -182,7 +182,6 @@ pub(crate) fn make_hybrid_native_frame_with_symbol_flags(
 ) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc,
-        sp: 0,
         symbol: Some(
             NativeSymbol::with_flags(
                 name,
@@ -199,6 +198,7 @@ pub(crate) fn make_hybrid_native_frame_with_symbol_flags(
             )
             .into(),
         ),
+        module: None,
         is_python_runtime: false,
         kind: Default::default(),
     })
@@ -223,7 +223,6 @@ pub(crate) fn make_hybrid_native_frame_with_details(
 ) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc: details.pc,
-        sp: 0,
         symbol: Some(
             NativeSymbol::with_flags(
                 details.name,
@@ -240,6 +239,7 @@ pub(crate) fn make_hybrid_native_frame_with_details(
             )
             .into(),
         ),
+        module: None,
         is_python_runtime: false,
         kind: Default::default(),
     })
@@ -249,8 +249,8 @@ pub(crate) fn make_hybrid_native_frame_with_details(
 pub(crate) fn make_hybrid_native_frame_no_symbol(pc: u64) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc,
-        sp: 0,
         symbol: None,
+        module: None,
         is_python_runtime: false,
         kind: Default::default(),
     })

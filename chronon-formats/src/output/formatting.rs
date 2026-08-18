@@ -4,6 +4,7 @@
 //! allocates only the collapsed stack keys retained by its aggregate.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 use std::hash::BuildHasher;
 
 use crate::collectors::binary_format::{FrameKind, ResolvedFrame};
@@ -76,6 +77,26 @@ pub(crate) fn write_native_frame_collapsed(
     write_collapsed_component(module_basename, buf);
     write_optional_line(buf, line);
     buf.push(']');
+}
+
+#[inline]
+pub(crate) fn write_unsymbolized_native_frame_collapsed(
+    pc: u64,
+    module: Option<&str>,
+    offset: Option<u64>,
+    buf: &mut String,
+) {
+    buf.push('<');
+    match (module, offset) {
+        (Some(module), Some(offset)) => {
+            write_collapsed_component(module, buf);
+            let _ = write!(buf, "+0x{offset:x}");
+        }
+        _ => {
+            let _ = write!(buf, "0x{pc:x}");
+        }
+    }
+    buf.push('>');
 }
 
 /// Write a resolved stored frame with caller-selected labels.
@@ -176,6 +197,18 @@ mod tests {
         let mut buf = String::new();
         write_python_frame_collapsed("unknown", "file.py", -1, false, &mut buf);
         assert_eq!(buf, "unknown (file.py)");
+    }
+
+    #[test]
+    fn test_unsymbolized_native_frame_with_module() {
+        let mut buf = String::new();
+        write_unsymbolized_native_frame_collapsed(
+            0x1234,
+            Some("libexample.so"),
+            Some(0x234),
+            &mut buf,
+        );
+        assert_eq!(buf, "<libexample.so+0x234>");
     }
 
     #[test]

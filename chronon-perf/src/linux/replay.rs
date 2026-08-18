@@ -343,8 +343,8 @@ pub(super) fn convert_native_frame(frame: &stackpulse::NativeFrame) -> ChrononNa
 
     ChrononNativeFrame {
         pc: frame.pc,
-        sp: frame.sp,
         symbol,
+        module: None,
         is_python_runtime: frame.is_python_runtime
             || frame.flags.contains(FrameFlags::PYTHON_RUNTIME),
         kind: match frame.kind {

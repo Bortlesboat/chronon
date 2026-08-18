@@ -403,6 +403,7 @@ dependencies = [
  "object 0.37.3",
  "rustc-hash",
  "scroll",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

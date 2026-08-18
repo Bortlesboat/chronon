@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::rc::Rc;
 
-use chronon_unwind::{FrameList, FrameRef, NativeFrameKind};
+use chronon_unwind::{FrameList, FrameRef, NativeFrameKind, NativeModuleRef};
 use lru::LruCache;
 
 use super::binary_format::{
@@ -42,6 +42,7 @@ enum CachedFrameKey {
     },
     NativeAddress {
         pc: u64,
+        module: Option<NativeModuleRef>,
         kind: NativeFrameKind,
     },
 }
@@ -61,6 +62,7 @@ impl CachedFrameKey {
                 },
                 None => Self::NativeAddress {
                     pc: frame.pc,
+                    module: frame.module.clone(),
                     kind: frame.kind,
                 },
             },
@@ -77,8 +79,11 @@ impl CachedFrameKey {
                     name == &symbol.name && file == symbol.file.as_ref().unwrap_or(&symbol.module)
                 }) && kind == &frame.kind
             }
-            (Self::NativeAddress { pc, kind }, FrameRef::Native(frame)) => {
-                frame.symbol.is_none() && *pc == frame.pc && kind == &frame.kind
+            (Self::NativeAddress { pc, module, kind }, FrameRef::Native(frame)) => {
+                frame.symbol.is_none()
+                    && *pc == frame.pc
+                    && module.as_ref() == frame.module.as_ref()
+                    && kind == &frame.kind
             }
             _ => false,
         }
@@ -337,9 +342,10 @@ impl BinaryCollector {
                 frame.opcode,
             )?,
             FrameRef::Native(frame) => {
-                let file_name = frame.symbol.as_ref().map_or("<unknown>", |symbol| {
-                    symbol.file.as_deref().unwrap_or(symbol.module.as_ref())
-                });
+                let file_name = frame.symbol.as_ref().map_or_else(
+                    || frame.module_name().unwrap_or("<unknown>"),
+                    |symbol| symbol.file.as_deref().unwrap_or(symbol.module.as_ref()),
+                );
                 let display_name = FrameRef::Native(frame).display_name();
                 let kind = match frame.kind {
                     NativeFrameKind::Native => FrameKind::Native,
@@ -494,6 +500,7 @@ mod tests {
         frames.push(CachedFrame {
             key: CachedFrameKey::NativeAddress {
                 pc: 1,
+                module: None,
                 kind: NativeFrameKind::Native,
             },
             position: ProfileFramePosition::line_only(-1),

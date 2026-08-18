@@ -27,13 +27,6 @@ impl SymbolizerWrapper {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn ensure_symbol_map_loaded(&mut self, path: &Path) {
-        if self.symbol_map_attempted(path) {
-            return;
-        }
-
-        #[cfg(target_os = "linux")]
-        self.prefetch_linux_debug_redirects([path]);
-
         self.ensure_symbol_map_loaded_after_prefetch(path);
     }
 
@@ -41,6 +34,17 @@ impl SymbolizerWrapper {
         if self.symbol_map_attempted(path) {
             return;
         }
+
+        #[cfg(target_os = "linux")]
+        let load_path = {
+            self.ensure_linux_debug_file(path);
+            self.image_states
+                .get(path)
+                .and_then(|state| state.debug_file.get().cloned())
+                .unwrap_or_else(|| path.to_path_buf())
+        };
+        #[cfg(target_os = "macos")]
+        let load_path = path.to_path_buf();
 
         let shared = self
             .shared_symbol_maps
@@ -65,10 +69,10 @@ impl SymbolizerWrapper {
         let disambiguator = None;
         let loaded = self.runtime.block_on(
             self.symbol_manager
-                .load_symbol_map_for_binary_at_path(path, disambiguator),
+                .load_symbol_map_for_binary_at_path(&load_path, disambiguator),
         );
         if let Err(err) = &loaded {
-            tracing::debug!(name: "wholesym load failed", target: "chronon_native_engine::symbols",
+            tracing::debug!(target: "chronon::native::symbols",
                 module = %path.display(),
                 error = %err,
                 "wholesym failed to load symbols for module"
@@ -76,10 +80,9 @@ impl SymbolizerWrapper {
         }
         let succeeded = loaded.is_ok();
         let state = self.image_states.entry(path.to_path_buf()).or_default();
-        state.symbol_map = match loaded {
-            Ok(symbol_map) => LoadState::Loaded(Rc::new(symbol_map)),
-            Err(_) => LoadState::Failed,
-        };
+        state.symbol_map = loaded
+            .map(Rc::new)
+            .map_or(LoadState::Failed, LoadState::Loaded);
         if let Some((maps, key)) = shared {
             // Do not publish a map under stale metadata if the image was
             // replaced while wholesym was opening it.
@@ -94,55 +97,26 @@ impl SymbolizerWrapper {
             loaded = succeeded,
             "native symbol map load completed"
         );
+        #[cfg(target_os = "linux")]
+        if !succeeded {
+            self.fail_symbol_map(path);
+        }
     }
 
-    /// Discover and cache debug-file redirects for `paths` (skipping ones
-    /// already cached); rebuild the `SymbolManager` once if anything new.
     #[cfg(target_os = "linux")]
-    pub(crate) fn prefetch_linux_debug_redirects<P>(&mut self, paths: impl IntoIterator<Item = P>)
-    where
-        P: AsRef<Path>,
-    {
-        let started_at = Instant::now();
-        let mut attempted = 0usize;
-        let mut discovered = 0usize;
-        for path in paths {
-            let path = path.as_ref();
-            if self
-                .image_states
-                .get(path)
-                .is_some_and(|state| state.debug_redirect.is_some())
-            {
-                continue;
-            }
-            attempted += 1;
-            let module_started_at = Instant::now();
-            let redirect =
-                discover_linux_debug_file_redirect(&self.runtime, path, &self.local_debug_dirs);
-            tracing::debug!(
-                target: "chronon::native::symbols",
-                module = %path.display(),
-                elapsed_ms = module_started_at.elapsed().as_millis(),
-                found = redirect.is_some(),
-                "debug-file redirect discovery completed"
-            );
-            if let Some(redirect) = redirect {
-                self.image_states
-                    .entry(path.to_path_buf())
-                    .or_default()
-                    .debug_redirect = Some(redirect);
-                discovered += 1;
-            }
+    pub(super) fn ensure_linux_debug_file(&mut self, path: &Path) {
+        if self
+            .image_states
+            .get(path)
+            .is_some_and(|state| state.debug_file.is_attempted())
+        {
+            return;
         }
-        if discovered != 0 {
-            self.rebuild_symbol_manager();
+        let debug_file = find_linux_debug_file(path, &self.local_debug_dirs);
+        let state = self.image_states.entry(path.to_path_buf()).or_default();
+        match debug_file {
+            Some(debug_file) => state.debug_file.store(debug_file),
+            None => state.debug_file.store_failure(),
         }
-        tracing::debug!(
-            target: "chronon::native::symbols",
-            attempted,
-            discovered,
-            elapsed_ms = started_at.elapsed().as_millis(),
-            "debug-file redirect discovery phase completed"
-        );
     }
 }

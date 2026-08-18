@@ -136,3 +136,28 @@ pub(super) fn build_module_address_index(modules: &[SymModule]) -> Box<[ModuleAd
     }
     index.into_boxed_slice()
 }
+
+pub(super) fn find_mapping(
+    modules: &[SymModule],
+    index: &[ModuleAddressIndexEntry],
+    addr: u64,
+    executable_only: bool,
+) -> Option<MappingId> {
+    let mut idx = index.partition_point(|entry| entry.start <= addr);
+
+    while idx > 0 {
+        idx -= 1;
+        let entry = &index[idx];
+        if addr < entry.end {
+            let module = &modules[entry.mapping.0];
+            if !executable_only || module.is_executable {
+                return Some(entry.mapping);
+            }
+        }
+        if idx == 0 || index[idx - 1].max_end <= addr {
+            break;
+        }
+    }
+
+    None
+}

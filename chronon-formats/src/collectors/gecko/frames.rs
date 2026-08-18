@@ -6,7 +6,6 @@ use chronon_unwind::{FrameInfo, FrameList, FrameRef, NativeFrame};
 
 use super::thread::{self, ThreadData as InternalThreadData};
 use super::{Category, GeckoCollector, StackIdx, StringIdx};
-use crate::collectors::frame_key::unknown_pc_name;
 
 impl GeckoCollector {
     pub(super) fn build_stack_idx<'a>(
@@ -169,10 +168,22 @@ impl GeckoCollector {
                 address,
             )
         } else {
-            let name = unknown_pc_name(frame.pc);
-            let name_idx = self.strings.intern_str(&name)?;
-            let file_idx = self.strings.intern_str("<unknown>")?;
-            (name_idx, file_idx, file_idx, None, None, None, None, None)
+            let name = FrameRef::Native(frame).display_name();
+            let name_idx = self.strings.intern_str(name.as_ref())?;
+            let module_idx = match frame.module_name() {
+                Some(module) => self.strings.intern_str(module)?,
+                None => self.strings.intern_str("<unknown>")?,
+            };
+            (
+                name_idx,
+                module_idx,
+                module_idx,
+                None,
+                None,
+                None,
+                None,
+                frame.module_offset(),
+            )
         };
 
         Ok(FrameData::Native {

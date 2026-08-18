@@ -169,7 +169,6 @@ mod tests {
     fn native_frame(name: &str) -> NativeFrame {
         NativeFrame {
             pc: 0x1234,
-            sp: 0,
             symbol: Some(
                 NativeSymbol::with_flags(
                     name,
@@ -180,6 +179,7 @@ mod tests {
                 )
                 .into(),
             ),
+            module: None,
             is_python_runtime: false,
             kind: Default::default(),
         }

@@ -285,9 +285,10 @@ pub use chronon_unwind::{
     CodeObjectCacheStats, Error, FrameCacheConfig, FrameCacheStats, FrameInfo, FrameList, FrameRef,
     IncompleteFrameWalkReason, InitializedPythonUnwinder, InterpreterResult, LocalRenderMode,
     LocationInfo, MergeAlignmentCause, NativeFramehopErrorKind, NativeStackSize,
-    NativeStackSizeError, NativeThreadId, NativeUnwindConfig, PhaseTimingStats, ProfilingConfig,
-    ProfilingMode, PythonUnwindConfig, PythonUnwinder, RemoteUnwinder, Result, SampleErrorKind,
-    TLBCCacheStats, ThreadSample, ThreadSelection, ThreadStatus, UnwinderConfig, UnwinderStats,
+    NativeStackSizeError, NativeSymbolizationMode, NativeThreadId, NativeUnwindConfig,
+    PhaseTimingStats, ProfilingConfig, ProfilingMode, PythonUnwindConfig, PythonUnwinder,
+    RemoteUnwinder, Result, SampleErrorKind, TLBCCacheStats, ThreadSample, ThreadSelection,
+    ThreadStatus, UnwinderConfig, UnwinderStats,
 };
 
 #[cfg(target_os = "linux")]

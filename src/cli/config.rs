@@ -207,6 +207,11 @@ impl CaptureOptions {
     }
 
     #[must_use]
+    pub(crate) fn native_symbols(self) -> chronon::NativeSymbolizationMode {
+        self.unwinder.native.symbolization_mode
+    }
+
+    #[must_use]
     pub(super) fn show_python_runtime(self) -> bool {
         (self.native() || self.perf()) && !self.unwinder.native.hide_python_runtime
     }
@@ -305,6 +310,7 @@ impl CaptureOptions {
             include_native_threads: args.native_all_threads,
             ..Default::default()
         };
+        native.symbolization_mode = args.tuning.native_symbols;
         let explicit_native_tuning = ExplicitNativeTuning {
             stack_size: args.tuning.native_stack_size.is_some(),
             max_frames: args.tuning.native_max_frames.is_some(),
@@ -472,6 +478,14 @@ impl CaptureOptions {
         }
         if let Some(max_frames) = self.native_max_frames() {
             cmd.arg("--native-max-frames").arg(max_frames.to_string());
+        }
+        if self.native_enabled() {
+            let mode = match self.native_symbols() {
+                chronon::NativeSymbolizationMode::Dynsym => "dynsym",
+                chronon::NativeSymbolizationMode::Functions => "functions",
+                chronon::NativeSymbolizationMode::Full => "full",
+            };
+            cmd.arg("--native-symbols").arg(mode);
         }
         if self.opcodes() {
             cmd.arg("--opcodes");

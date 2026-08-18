@@ -720,5 +720,5 @@ flowchart TD
 | Initial thread discovery | `/proc/<pid>/task/` directory | `task_threads()` |
 | New thread detection | Bounded `/proc/<pid>/task/` polling | Polling `task_threads()` |
 | Library change detection | `r_debug` / `link_map` chain | `dyld_all_image_infos` timestamp polling |
-| Symbol resolution | wholesym (+ local `.build-id` + debuginfod) | wholesym (Mach-O) |
+| Symbol resolution | wholesym (+ local `.build-id` + debuginfod), ELF symbol tables under `functions`, or `.dynsym` only under `dynsym`; unresolved frames use module+offset | wholesym (Mach-O), with module+offset for unresolved frames |
 | Thread suspension model | Per-thread `PTRACE_INTERRUPT` | Per-thread `thread_suspend()` |

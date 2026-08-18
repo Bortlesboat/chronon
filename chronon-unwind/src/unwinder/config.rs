@@ -85,8 +85,8 @@ pub struct NativeUnwindConfig {
     /// read window, with later reads falling back to task memory. Core-file
     /// unwinding does not use it. Must be at most 16 MiB.
     pub stack_size: NativeStackSize,
-    /// Enable symbol resolution for native frames.
-    pub symbolize: bool,
+    /// Native symbol detail to request.
+    pub symbolization_mode: crate::native::NativeSymbolizationMode,
     /// Expand inline call sites during native symbolization.
     pub inline_frames: bool,
     /// Maximum number of native frames to unwind before truncating.
@@ -112,7 +112,7 @@ impl Default for NativeUnwindConfig {
         Self {
             enabled: false,
             stack_size: NativeStackSize::default(),
-            symbolize: native.symbolize,
+            symbolization_mode: native.symbolization_mode,
             inline_frames: native.inline_frames,
             max_frames: native.max_frames,
             hide_python_runtime: native.hide_python_runtime,
@@ -126,14 +126,14 @@ impl From<NativeUnwindConfig> for NativeConfig {
         let NativeUnwindConfig {
             enabled: _,
             stack_size: _,
-            symbolize,
+            symbolization_mode,
             inline_frames,
             max_frames,
             hide_python_runtime,
             include_native_threads: _,
         } = config;
         NativeConfig {
-            symbolize,
+            symbolization_mode,
             inline_frames,
             max_frames,
             hide_python_runtime,
@@ -325,7 +325,7 @@ mod tests {
         let native = crate::native::NativeConfig::default();
 
         assert_eq!(high_level.stack_size.get().get(), DEFAULT_NATIVE_STACK_SIZE);
-        assert_eq!(high_level.symbolize, native.symbolize);
+        assert_eq!(high_level.symbolization_mode, native.symbolization_mode);
         assert_eq!(high_level.inline_frames, native.inline_frames);
         assert_eq!(high_level.max_frames, native.max_frames);
         assert!(!high_level.enabled);
@@ -356,7 +356,7 @@ mod tests {
             native: NativeUnwindConfig {
                 enabled: false,
                 stack_size: crate::NativeStackSize::default(),
-                symbolize: native_defaults.symbolize,
+                symbolization_mode: native_defaults.symbolization_mode,
                 inline_frames: native_defaults.inline_frames,
                 max_frames: native_defaults.max_frames,
                 hide_python_runtime: native_defaults.hide_python_runtime,
@@ -390,7 +390,7 @@ mod tests {
         let config = NativeUnwindConfig {
             enabled: true,
             stack_size,
-            symbolize: false,
+            symbolization_mode: crate::native::NativeSymbolizationMode::Functions,
             inline_frames: false,
             max_frames,
             hide_python_runtime: true,
@@ -399,7 +399,10 @@ mod tests {
 
         let native = NativeConfig::from(config);
 
-        assert!(!native.symbolize);
+        assert_eq!(
+            native.symbolization_mode,
+            crate::native::NativeSymbolizationMode::Functions
+        );
         assert!(!native.inline_frames);
         assert_eq!(native.max_frames.get(), 2048);
         assert!(native.hide_python_runtime);

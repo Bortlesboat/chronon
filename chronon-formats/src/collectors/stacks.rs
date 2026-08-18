@@ -11,7 +11,7 @@ use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use chronon_unwind::NativeFrame;
-use chronon_unwind::{FrameInfo, FrameList, FrameRef};
+use chronon_unwind::{FrameInfo, FrameList, FrameRef, NativeModuleRef};
 
 use super::frame_key::{RcStrPtrCache, StringHashCache};
 use super::opcode_labels::OpcodeLabels;
@@ -144,6 +144,7 @@ pub(crate) enum FrameData {
     },
     Unsymbolized {
         pc: u64,
+        module: Option<NativeModuleRef>,
     },
 }
 
@@ -180,9 +181,17 @@ impl FrameData {
                 hasher.write_i32(line.unwrap_or(i32::MIN));
                 hasher.write_u8(u8::from(line.is_some()));
             }
-            Self::Unsymbolized { pc } => {
+            Self::Unsymbolized { pc, module } => {
                 hasher.write_u8(2);
                 hasher.write_u64(*pc);
+                match module {
+                    Some(module) => {
+                        hasher.write_u8(1);
+                        hasher.write_u64(string_hashes.hash_str(module.name_rc()));
+                        hasher.write_u64(module.offset(*pc).unwrap_or(u64::MAX));
+                    }
+                    None => hasher.write_u8(0),
+                }
             }
         }
     }
@@ -228,8 +237,13 @@ impl FrameData {
                     func_name, basename, *line, buf,
                 );
             }
-            FrameData::Unsymbolized { pc } => {
-                let _ = crate::collectors::frame_key::write_unknown_pc_name(buf, *pc);
+            FrameData::Unsymbolized { pc, module } => {
+                crate::output::formatting::write_unsymbolized_native_frame_collapsed(
+                    *pc,
+                    module.as_deref().map(|module| module.name()),
+                    module.as_deref().and_then(|module| module.offset(*pc)),
+                    buf,
+                )
             }
         }
     }
@@ -292,7 +306,10 @@ impl StackCounts {
                 basename_start: self.basename_offset(sym.module_basename_start),
                 line: sym.line.and_then(|line| i32::try_from(line).ok()),
             },
-            None => FrameData::Unsymbolized { pc: nf.pc },
+            None => FrameData::Unsymbolized {
+                pc: nf.pc,
+                module: nf.module.clone(),
+            },
         }
     }
 
@@ -450,7 +467,6 @@ mod tests {
     fn make_native_frame_list(line: u32) -> FrameList {
         let frame = NativeFrame {
             pc: 0x1234,
-            sp: 0,
             symbol: Some(
                 NativeSymbol::with_flags(
                     "native",
@@ -464,6 +480,7 @@ mod tests {
                 )
                 .into(),
             ),
+            module: None,
             is_python_runtime: false,
             kind: Default::default(),
         };

@@ -473,7 +473,6 @@ mod tests {
     fn native_stack(name: &str, is_python_runtime: bool) -> FrameList {
         let frame = NativeFrame {
             pc: 0x1234,
-            sp: 0,
             symbol: Some(
                 NativeSymbol::with_flags(
                     name,
@@ -484,6 +483,7 @@ mod tests {
                 )
                 .into(),
             ),
+            module: None,
             is_python_runtime,
             kind: Default::default(),
         };

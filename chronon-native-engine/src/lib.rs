@@ -86,7 +86,6 @@
 //! use std::num::NonZeroUsize;
 //!
 //! let cfg = NativeConfig {
-//!     symbolize: true,
 //!     inline_frames: true,
 //!     max_frames: NonZeroUsize::new(512)?,
 //!     ..NativeConfig::default()
@@ -138,9 +137,9 @@ pub use module_traits::{ModuleInfoRecord, ModuleSource};
 pub use symbols::SharedSymbolMaps;
 pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
 pub use types::{
-    NativeConfig, NativeFrame, NativeFrameKind, NativeFramehopErrorKind, NativeStack, NativeSymbol,
-    NativeSymbolFlags, NativeSymbolRef, NativeUnwindStopReason, NativeUnwinderStats,
-    SourceLocation,
+    NativeConfig, NativeFrame, NativeFrameKind, NativeFramehopErrorKind, NativeModule,
+    NativeModuleRef, NativeStack, NativeSymbol, NativeSymbolFlags, NativeSymbolRef,
+    NativeSymbolizationMode, NativeUnwindStopReason, NativeUnwinderStats, SourceLocation,
 };
 pub use unwinder_core::NativeUnwinderCore;
 #[cfg(target_os = "linux")]

@@ -9,6 +9,11 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+### Added
+
+- `--native-symbols` selects exported names, all function names, or full debug
+  information. Full debug information is the default.
+
 ## 0.11.0 - 2026-08-14
 
 ### Added

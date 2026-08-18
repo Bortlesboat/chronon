@@ -139,7 +139,6 @@ fn perf_run_options(inherit_child_processes: bool) -> PerfRunOptions {
 fn native_frame(name: &str) -> HybridFrame {
     HybridFrame::Native(ChrononNativeFrame {
         pc: 0,
-        sp: 0,
         symbol: Some(
             UnwindNativeSymbol::with_flags(
                 name,
@@ -150,6 +149,7 @@ fn native_frame(name: &str) -> HybridFrame {
             )
             .into(),
         ),
+        module: None,
         is_python_runtime: false,
         kind: Default::default(),
     })

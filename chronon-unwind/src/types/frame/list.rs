@@ -90,7 +90,10 @@ impl<'a> FrameRef<'a> {
         match self {
             FrameRef::Python(f) => Cow::Borrowed(f.func_name.as_ref()),
             FrameRef::Native(f) => f.symbol.as_ref().map_or_else(
-                || Cow::Owned(format!("<0x{:x}>", f.pc)),
+                || match (f.module_name(), f.module_offset()) {
+                    (Some(module), Some(offset)) => Cow::Owned(format!("<{module}+0x{offset:x}>")),
+                    _ => Cow::Owned(format!("<0x{:x}>", f.pc)),
+                },
                 |s| Cow::Borrowed(s.name.as_ref()),
             ),
         }
@@ -101,7 +104,7 @@ impl<'a> FrameRef<'a> {
     pub fn module_or_unknown(&self) -> &'a str {
         match self {
             FrameRef::Python(_) => "<unknown>",
-            FrameRef::Native(f) => f.symbol.as_ref().map_or("<unknown>", |s| s.module.as_ref()),
+            FrameRef::Native(f) => f.module_name().unwrap_or("<unknown>"),
         }
     }
 

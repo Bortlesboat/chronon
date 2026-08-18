@@ -83,6 +83,7 @@ For hybrid Python + native stack behavior and trade-offs, see
 | `--native` | off | Capture hybrid Python + native (C/C++/Rust) stacks |
 | `--native-only` | off | Profile as a native binary, skip Python detection |
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native`) |
+| `--native-symbols <LEVEL>` | `full` | Native symbol detail: `dynsym` reads only exported ELF dynamic symbols without debug files, `functions` resolves all available function names without DWARF, and `full` adds source lines and inline frames; unresolved frames use module+offset |
 | `--native-stack-size <BYTES>` | engine default | Maximum native stack capture size in bytes (requires `--native`, `--native-only`, or `--perf`; perf mode caps the value at 65528) |
 | `--native-max-frames <FRAMES>` | engine default | Maximum native frames to unwind before truncating (requires `--native` or `--native-only`) |
 | `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native and perf modes |
@@ -100,6 +101,10 @@ For hybrid Python + native stack behavior and trade-offs, see
 
     `--native-only` skips Python detection entirely and is not combined with `--native`.
 
+    On Linux, `functions` reads ELF `.symtab` when available and falls back to
+    `.dynsym`. It never loads DWARF, so it keeps available C/C++ function names
+    but omits source lines and inline frames.
+
 !!! note "Perf mode"
 
     `--perf` records through the kernel's perf events instead of reading the
@@ -116,7 +121,8 @@ For hybrid Python + native stack behavior and trade-offs, see
     `--show-python-runtime`; flags that tune Chronon's own sampler are
     rejected, including `--mode`,
     `--blocking`, `--native`, `--native-only`, `--native-all-threads`,
-    `--native-max-frames`, `--no-gc`, `--no-cache`, `--opcodes`,
+    `--native-symbols`, `--native-max-frames`,
+    `--no-gc`, `--no-cache`, `--opcodes`,
     `--show-importlib`, `--control`, `--startup-method`,
     `--startup-timeout`, `--poll-interval`, `--merge`, and
     `--merge-downsample`. Unprivileged runs usually need
@@ -351,6 +357,7 @@ One of these is required:
 | `--native` | off | Include native (C/C++/Rust) frames |
 | `--native-only` | off | Dump native-only stacks, skip Python detection |
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native` or `--native-only`) |
+| `--native-symbols <LEVEL>` | `full` | Native symbol detail: ELF-exported `dynsym`, all available `functions`, or `full` debug information; unresolved frames use module+offset |
 | `--native-stack-size <BYTES>` | engine default | Maximum native stack capture size in bytes (requires `--native` or `--native-only`; max 16 MiB) |
 | `--native-max-frames <FRAMES>` | engine default | Maximum native frames to unwind before truncating (requires `--native` or `--native-only`) |
 | `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |

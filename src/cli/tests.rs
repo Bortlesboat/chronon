@@ -76,12 +76,76 @@ fn append_run_flags_propagates_native_tuning() {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
 
-    assert!(args
-        .windows(2)
-        .any(|pair| pair == ["--native-stack-size", "32768"]));
-    assert!(args
-        .windows(2)
-        .any(|pair| pair == ["--native-max-frames", "4096"]));
+    assert_eq!(
+        args,
+        [
+            "--mode",
+            "wall",
+            "--native",
+            "--native-stack-size",
+            "32768",
+            "--native-max-frames",
+            "4096",
+            "--native-symbols",
+            "full",
+        ]
+    );
+}
+
+fn forwarded_run_args(args: &[&str]) -> (CaptureOptions, Vec<String>) {
+    let cli = Cli::try_parse_from(std::iter::once("chronon").chain(args.iter().copied())).unwrap();
+    let Commands::Run(args) = cli.command else {
+        panic!("expected run command");
+    };
+    let capture = args.resolve().config.opts.capture;
+    let mut cmd = std::process::Command::new("chronon");
+    capture.append_run_flags(&mut cmd);
+    let args = cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    (capture, args)
+}
+
+#[test]
+fn append_run_flags_forwards_symbol_modes() {
+    for (mode, expected) in [
+        ("dynsym", chronon::NativeSymbolizationMode::Dynsym),
+        ("functions", chronon::NativeSymbolizationMode::Functions),
+        ("full", chronon::NativeSymbolizationMode::Full),
+    ] {
+        let (capture, args) =
+            forwarded_run_args(&["run", "--pid", "1234", "--native", "--native-symbols", mode]);
+        assert_eq!(capture.native_symbols(), expected);
+        assert_eq!(
+            args,
+            ["--mode", "wall", "--native", "--native-symbols", mode]
+        );
+    }
+}
+
+#[test]
+fn removed_auto_options_are_rejected() {
+    assert!(Cli::try_parse_from([
+        "chronon",
+        "run",
+        "--pid",
+        "1234",
+        "--native",
+        "--native-symbols",
+        "auto",
+    ])
+    .is_err());
+    assert!(Cli::try_parse_from([
+        "chronon",
+        "run",
+        "--pid",
+        "1234",
+        "--native",
+        "--native-debug-limit",
+        "1MiB",
+    ])
+    .is_err());
 }
 
 #[test]
@@ -253,6 +317,7 @@ fn run_cli_rejects_perf_conflicting_flags() {
         &["--no-gc"],
         &["--no-cache"],
         &["--opcodes"],
+        &["--native-symbols", "full"],
         &["--native-max-frames", "16"],
         &["--syscalls"],
         &["--show-importlib"],
@@ -650,6 +715,8 @@ fn dump_cli_accepts_native_tuning_with_native_mode() {
         "--pid",
         "1234",
         "--native",
+        "--native-symbols",
+        "functions",
         "--native-stack-size",
         "131072",
         "--native-max-frames",
@@ -671,6 +738,10 @@ fn dump_cli_accepts_native_tuning_with_native_mode() {
     assert_eq!(
         opts.capture.native_max_frames().map(NonZeroUsize::get),
         Some(2_048)
+    );
+    assert_eq!(
+        opts.capture.native_symbols(),
+        chronon::NativeSymbolizationMode::Functions
     );
     assert!(opts.capture.native());
 }

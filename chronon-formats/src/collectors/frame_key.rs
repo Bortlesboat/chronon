@@ -1,11 +1,10 @@
 //! Content-based frame keys and interning caches.
 
-use std::fmt::Write as FmtWrite;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use chronon_unwind::FrameInfo;
-use chronon_unwind::{NativeFrame, NativeSymbol};
+use chronon_unwind::{NativeFrame, NativeModuleRef, NativeSymbol};
 use hashbrown::hash_table::Entry;
 use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -80,6 +79,7 @@ pub(super) enum FrameKey {
     },
     NativeAddress {
         pc: u64,
+        module: Option<NativeModuleRef>,
     },
 }
 
@@ -102,6 +102,7 @@ pub(super) enum FrameKeyRef<'a> {
     },
     NativeAddress {
         pc: u64,
+        module: Option<&'a NativeModuleRef>,
     },
 }
 
@@ -147,7 +148,10 @@ impl FrameKeyRef<'_> {
                 },
             ) => line == *kl && col == *kc && name == kn && module == km && file == kfi.as_ref(),
 
-            (Self::NativeAddress { pc }, FrameKey::NativeAddress { pc: kp }) => pc == *kp,
+            (
+                Self::NativeAddress { pc, module },
+                FrameKey::NativeAddress { pc: kp, module: km },
+            ) => pc == *kp && module == km.as_ref(),
 
             _ => false,
         }
@@ -183,7 +187,10 @@ impl FrameKeyRef<'_> {
                 line,
                 col,
             },
-            Self::NativeAddress { pc } => FrameKey::NativeAddress { pc },
+            Self::NativeAddress { pc, module } => FrameKey::NativeAddress {
+                pc,
+                module: module.cloned(),
+            },
         }
     }
 }
@@ -225,25 +232,12 @@ impl<'a> FrameKeyRef<'a> {
     pub(super) fn from_native_frame(frame: &'a NativeFrame) -> Self {
         match frame.symbol.as_ref() {
             Some(sym) => Self::from_native_symbol(sym),
-            None => Self::NativeAddress { pc: frame.pc },
+            None => Self::NativeAddress {
+                pc: frame.pc,
+                module: frame.module.as_ref(),
+            },
         }
     }
-}
-
-/// Display name for an unresolved native frame ("<0x{pc:x}>"). Centralized so
-/// every collector emits the same shape, so Perfetto/speedscope users learn one
-/// pattern.
-#[inline]
-#[must_use]
-pub(super) fn unknown_pc_name(pc: u64) -> String {
-    format!("<0x{pc:x}>")
-}
-
-/// Write the unresolved-PC display name into an existing `fmt::Write` buffer.
-/// Lets hot paths reuse a scratch `String` instead of heap-allocating per call.
-#[inline]
-pub(super) fn write_unknown_pc_name(w: &mut impl FmtWrite, pc: u64) -> std::fmt::Result {
-    write!(w, "<0x{pc:x}>")
 }
 
 /// One slot in a [`FrameKeyTable`]: the owned key, its frame index, and the
@@ -385,9 +379,14 @@ fn frame_key_hash(string_cache: &mut StringHashCache, key: &FrameKeyRef<'_>) -> 
             hasher.write_i32(line);
             hasher.write_i32(col);
         }
-        FrameKeyRef::NativeAddress { pc } => {
+        FrameKeyRef::NativeAddress { pc, module } => {
             hasher.write_u8(TAG_NATIVE_ADDRESS);
             hasher.write_u64(pc);
+            hasher.write_u8(u8::from(module.is_some()));
+            if let Some(module) = module {
+                hasher.write_u64(string_cache.hash_str(module.name_rc()));
+                hasher.write_u64(module.offset(pc).unwrap_or(u64::MAX));
+            }
         }
     }
     hasher.finish()

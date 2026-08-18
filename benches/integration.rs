@@ -247,7 +247,7 @@ struct HybridFixture {
 
 impl HybridFixture {
     /// Spawn a Python subprocess with native unwinding support
-    fn spawn(script: &str, symbolize: bool) -> Self {
+    fn spawn(script: &str, full_symbols: bool) -> Self {
         let python = python_path();
         let child = Command::new(&python)
             .arg("-c")
@@ -265,7 +265,7 @@ impl HybridFixture {
         std::thread::sleep(Duration::from_millis(200));
 
         // Retry loop for HybridUnwinder creation with exponential backoff
-        let unwinder = Self::create_unwinder_with_retry(pid, symbolize)
+        let unwinder = Self::create_unwinder_with_retry(pid, full_symbols)
             .expect("Failed to create HybridUnwinder after retries");
 
         Self {
@@ -277,7 +277,7 @@ impl HybridFixture {
 
     fn create_unwinder_with_retry(
         pid: i32,
-        symbolize: bool,
+        full_symbols: bool,
     ) -> chronon::Result<InitializedHybridUnwinder> {
         let mut delay = Duration::from_millis(50);
         let mut remaining_attempts = 10;
@@ -286,7 +286,11 @@ impl HybridFixture {
             let config = UnwinderConfig {
                 native: NativeUnwindConfig {
                     enabled: true,
-                    symbolize,
+                    symbolization_mode: if full_symbols {
+                        chronon::NativeSymbolizationMode::Full
+                    } else {
+                        chronon::NativeSymbolizationMode::Dynsym
+                    },
                     ..Default::default()
                 },
                 ..Default::default()
@@ -535,17 +539,16 @@ fn many_threads_native(bencher: Bencher) {
         .bench_local(|| black_box(fixture.unwinder().get_stack_trace()));
 }
 
-// Native Mode Benchmarks without Symbolization (raw unwinding performance)
-// These measure pure DWARF unwinding without symbol resolution overhead
+// Native mode benchmarks with lightweight dynamic-symbol resolution.
 
-/// Benchmark: Basic workload with native stack unwinding, no symbolization
+/// Benchmark: Basic workload with native stack unwinding and dynamic symbols.
 #[divan::bench(
     sample_count = 500,
     sample_size = 10,
     min_time = 2,
     skip_ext_time = true
 )]
-fn basic_workload_native_no_symbolize(bencher: Bencher) {
+fn basic_workload_native_dynsym(bencher: Bencher) {
     let mut fixture = HybridFixture::spawn(SCRIPT_BASIC, false);
 
     // Warmup
@@ -558,14 +561,14 @@ fn basic_workload_native_no_symbolize(bencher: Bencher) {
         .bench_local(|| black_box(fixture.unwinder().get_stack_trace()));
 }
 
-/// Benchmark: Deep stack with native stack unwinding, no symbolization
+/// Benchmark: Deep stack with native stack unwinding and dynamic symbols.
 #[divan::bench(
     sample_count = 500,
     sample_size = 10,
     min_time = 2,
     skip_ext_time = true
 )]
-fn deep_stack_native_no_symbolize(bencher: Bencher) {
+fn deep_stack_native_dynsym(bencher: Bencher) {
     let mut fixture = HybridFixture::spawn(SCRIPT_DEEP_STACK, false);
 
     // Warmup
@@ -578,14 +581,14 @@ fn deep_stack_native_no_symbolize(bencher: Bencher) {
         .bench_local(|| black_box(fixture.unwinder().get_stack_trace()));
 }
 
-/// Benchmark: Many threads with native stack unwinding, no symbolization
+/// Benchmark: Many threads with native stack unwinding and dynamic symbols.
 #[divan::bench(
     sample_count = 500,
     sample_size = 10,
     min_time = 2,
     skip_ext_time = true
 )]
-fn many_threads_native_no_symbolize(bencher: Bencher) {
+fn many_threads_native_dynsym(bencher: Bencher) {
     let mut fixture = HybridFixture::spawn(SCRIPT_MANY_THREADS, false);
 
     // Warmup

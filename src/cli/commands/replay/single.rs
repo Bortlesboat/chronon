@@ -432,7 +432,6 @@ pub(super) mod tests {
         };
         let native = NativeFrame {
             pc: 0x1234,
-            sp: 0,
             symbol: Some(
                 NativeSymbol::with_flags(
                     "native_func",
@@ -448,6 +447,7 @@ pub(super) mod tests {
                 )
                 .into(),
             ),
+            module: None,
             is_python_runtime: false,
             kind: Default::default(),
         };

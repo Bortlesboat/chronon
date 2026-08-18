@@ -1,12 +1,13 @@
 //! Linux debug-file discovery and symbol-manager configuration.
 
 use super::{
-    build_native_symbol, PlatformBackend, ResolvedImage, SymbolizationBackend, SymbolizerWrapper,
+    build_native_symbol, ElfSymbolScope, PlatformBackend, ResolvedImage, SymbolizationBackend,
+    SymbolizerWrapper,
 };
 use crate::{ModuleImageBase, NativeSymbol, SourceLocation};
+use object::Object;
 use std::path::{Path, PathBuf};
-use tokio::runtime::Runtime as TokioRuntime;
-use wholesym::{CodeId, LookupAddress, SymbolManager, SymbolManagerConfig};
+use wholesym::{LookupAddress, SymbolManagerConfig};
 
 /// Standard system debug directory on Linux.
 #[cfg(target_os = "linux")]
@@ -114,15 +115,9 @@ fn default_debuginfod_cache_dir() -> PathBuf {
     std::env::temp_dir().join("chronon-debuginfod")
 }
 
-pub(super) fn build_symbol_manager_config(
-    debug_dirs: &[PathBuf],
-    redirect_paths: &[(PathBuf, PathBuf)],
-) -> SymbolManagerConfig {
+pub(super) fn build_symbol_manager_config(debug_dirs: &[PathBuf]) -> SymbolManagerConfig {
     let mut config = SymbolManagerConfig::new();
 
-    for (source, dest) in redirect_paths {
-        config = config.redirect_path_for_testing(source.clone(), dest.clone());
-    }
     for dir in debug_dirs {
         config = config.extra_symbol_directory(dir.clone());
     }
@@ -137,41 +132,36 @@ pub(super) fn build_symbol_manager_config(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn discover_linux_debug_file_redirect(
-    runtime: &TokioRuntime,
-    path: &Path,
-    debug_dirs: &[PathBuf],
-) -> Option<(PathBuf, PathBuf)> {
-    if debug_dirs.is_empty() {
-        return None;
-    }
-
-    let library_info = match runtime
-        .block_on(SymbolManager::library_info_for_binary_at_path(path, None))
-    {
-        Ok(info) => info,
-        Err(err) => {
-            tracing::trace!(name: "wholesym library info failed", target: "chronon_native_engine::symbols",
-                module = %path.display(),
-                error = %err,
-                "Skipping custom debug-dir redirect discovery"
-            );
-            return None;
-        }
-    };
-
-    let build_id = linux_build_id_string(&library_info)?;
-    let standard_path = standard_build_id_debug_path(&build_id)?;
-    let actual_path = lookup_local_debug_file(&build_id, debug_dirs)?;
-    (actual_path != standard_path).then_some((standard_path, actual_path))
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ElfReadError {
+    Open,
+    Mmap,
+    Parse,
 }
 
 #[cfg(target_os = "linux")]
-fn linux_build_id_string(info: &wholesym::LibraryInfo) -> Option<String> {
-    match &info.code_id {
-        Some(CodeId::ElfBuildId(build_id)) => Some(build_id.to_string()),
-        _ => None,
-    }
+pub(super) fn with_elf_object<T>(
+    path: &Path,
+    read: impl FnOnce(&object::File<'_>) -> T,
+) -> Result<T, ElfReadError> {
+    let file = std::fs::File::open(path).map_err(|_| ElfReadError::Open)?;
+    let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.map_err(|_| ElfReadError::Mmap)?;
+    let object = object::File::parse(&mmap[..]).map_err(|_| ElfReadError::Parse)?;
+    Ok(read(&object))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn find_linux_debug_file(path: &Path, debug_dirs: &[PathBuf]) -> Option<PathBuf> {
+    let build_id = with_elf_object(path, |object| {
+        object
+            .build_id()
+            .ok()
+            .flatten()
+            .map(|id| wholesym::ElfBuildId::from_bytes(id).to_string())
+    })
+    .ok()
+    .flatten()?;
+    lookup_local_debug_file(&build_id, debug_dirs)
 }
 
 /// AVMA of a module's ELF header. The header lives at file offset 0,
@@ -189,6 +179,22 @@ impl SymbolizationBackend for PlatformBackend {
     const CACHE_MISSING_IMAGE_BASE: bool = false;
 
     fn resolve(symbolizer: &mut SymbolizerWrapper, image: &ResolvedImage) -> Vec<NativeSymbol> {
+        let mode = symbolizer.symbolization_mode;
+        if let Some(scope) = ElfSymbolScope::for_direct_mode(mode) {
+            return symbolizer
+                .lookup_function_symbol(&image.path, image.image_base, image.svma, scope)
+                .map(|name| {
+                    vec![build_native_symbol(
+                        name,
+                        SourceLocation::default(),
+                        &image.module_name,
+                        image.module_offset,
+                        image.is_python_runtime,
+                    )]
+                })
+                .unwrap_or_default();
+        }
+
         symbolizer.ensure_memory_symbol_map(&image.path, image.image_base);
         let mut symbols = symbolizer
             .symbolize_with_wholesym(
@@ -201,11 +207,14 @@ impl SymbolizationBackend for PlatformBackend {
             .unwrap_or_default();
 
         if symbols.is_empty() {
-            if let Some(name) =
-                symbolizer.lookup_mem_dynsym(&image.path, image.image_base, image.svma)
-            {
+            if let Some(name) = symbolizer.lookup_function_symbol(
+                &image.path,
+                image.image_base,
+                image.svma,
+                ElfSymbolScope::All,
+            ) {
                 symbols.push(build_native_symbol(
-                    name.to_string(),
+                    name,
                     SourceLocation::default(),
                     &image.module_name,
                     image.module_offset,

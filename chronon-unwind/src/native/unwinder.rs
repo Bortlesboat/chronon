@@ -233,10 +233,8 @@ impl NativeUnwinder {
         source: &'static str,
         prepare: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
-        let symbolize = self.core.config().symbolize;
         tracing::info!(
             target: "chronon::unwinder::native",
-            symbolize,
             source,
             "preparing native unwind metadata"
         );
@@ -246,14 +244,12 @@ impl NativeUnwinder {
         match &result {
             Ok(()) => tracing::info!(
                 target: "chronon::unwinder::native",
-                symbolize,
                 source,
                 elapsed_ms,
                 "native unwind metadata prepared"
             ),
             Err(error) => tracing::warn!(
                 target: "chronon::unwinder::native",
-                symbolize,
                 source,
                 elapsed_ms,
                 error = %error,
@@ -329,10 +325,6 @@ impl NativeUnwinder {
     }
 
     fn sync_symbol_modules(&mut self) {
-        if !self.core.config().symbolize {
-            return;
-        }
-
         #[cfg(target_os = "linux")]
         let sym_modules: Vec<SymModule> = if let Some(loader) = &self.core_module_loader {
             loader.modules().iter().map(SymModule::from).collect()
@@ -380,14 +372,11 @@ impl NativeUnwinder {
 
     #[cfg(target_os = "linux")]
     fn sync_symbol_modules_for_paths(&mut self, paths: &HashSet<PathBuf>) {
-        if paths.is_empty() || !self.core.config().symbolize || self.core_module_loader.is_some() {
+        if paths.is_empty() || self.core_module_loader.is_some() {
             return;
         }
         for path in paths {
             self.sync_symbol_modules_for_path(path);
-        }
-        if self.eager_symbol_loading {
-            self.core.prefetch_linux_debug_redirects(paths);
         }
     }
 
@@ -624,7 +613,10 @@ mod tests {
     #[test]
     fn test_native_config_default() {
         let config = NativeConfig::default();
-        assert!(config.symbolize);
+        assert_eq!(
+            config.symbolization_mode,
+            crate::native::NativeSymbolizationMode::Full
+        );
         assert!(config.inline_frames);
         assert_eq!(config.max_frames.get(), 1024);
     }

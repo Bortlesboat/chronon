@@ -23,8 +23,8 @@ pub enum NativeFramehopErrorKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeFrame {
     pub pc: u64,
-    pub sp: u64,
     pub symbol: Option<NativeSymbolRef>,
+    pub module: Option<NativeModuleRef>,
     pub is_python_runtime: bool,
     pub kind: NativeFrameKind,
 }
@@ -37,6 +37,7 @@ pub enum NativeFrameKind {
 }
 
 pub type NativeSymbolRef = Rc<NativeSymbol>;
+pub type NativeModuleRef = Rc<NativeModule>;
 
 /// Bundles source-location fields to reduce function argument counts.
 #[derive(Default)]
@@ -46,6 +47,36 @@ pub struct SourceLocation {
     pub column: Option<u32>,
     pub function_start_line: Option<u32>,
     pub function_start_column: Option<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub struct NativeModule {
+    name: Rc<str>,
+    base_avma: Option<u64>,
+}
+
+impl NativeModule {
+    pub(crate) fn new(name: Rc<str>, base_avma: Option<u64>) -> Self {
+        Self { name, base_avma }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn name_rc(&self) -> &Rc<str> {
+        &self.name
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn offset(&self, pc: u64) -> Option<u64> {
+        pc.checked_sub(self.base_avma?)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +128,35 @@ impl NativeSymbol {
             is_eval_frame: flags.is_eval_frame,
             should_ignore: flags.is_python_runtime,
         }
+    }
+}
+
+impl NativeFrame {
+    #[must_use]
+    #[inline]
+    pub fn module_name(&self) -> Option<&str> {
+        self.symbol
+            .as_deref()
+            .map(|symbol| symbol.module.as_ref())
+            .or_else(|| self.module.as_deref().map(NativeModule::name))
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn module_rc(&self) -> Option<&Rc<str>> {
+        self.symbol
+            .as_ref()
+            .map(|symbol| &symbol.module)
+            .or_else(|| self.module.as_deref().map(NativeModule::name_rc))
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn module_offset(&self) -> Option<u64> {
+        self.symbol
+            .as_deref()
+            .map(|symbol| symbol.offset)
+            .or_else(|| self.module.as_deref()?.offset(self.pc))
     }
 }
 
@@ -214,7 +274,7 @@ impl NativeUnwinderStats {
 }
 
 pub struct NativeConfig {
-    pub symbolize: bool,
+    pub symbolization_mode: NativeSymbolizationMode,
     pub inline_frames: bool,
     pub max_frames: NonZeroUsize,
     pub hide_python_runtime: bool,
@@ -223,7 +283,7 @@ pub struct NativeConfig {
 impl Default for NativeConfig {
     fn default() -> Self {
         Self {
-            symbolize: true,
+            symbolization_mode: NativeSymbolizationMode::Full,
             inline_frames: true,
             max_frames: match NonZeroUsize::new(1024) {
                 Some(value) => value,
@@ -232,6 +292,20 @@ impl Default for NativeConfig {
             hide_python_runtime: false,
         }
     }
+}
+
+/// Amount of native symbol detail requested by the caller.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NativeSymbolizationMode {
+    /// On Linux, resolve exported function names from the ELF `.dynsym` table
+    /// without loading `.symtab` or DWARF. Other platforms use their minimal
+    /// function-symbol lookup.
+    Dynsym,
+    /// Resolve function names without loading DWARF.
+    Functions,
+    /// Load all available debug information, including source lines and inlines.
+    #[default]
+    Full,
 }
 
 #[cfg(test)]

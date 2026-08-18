@@ -47,6 +47,7 @@ assert_surface dump "
 --native-max-frames
 --native-only
 --native-stack-size
+--native-symbols
 --no-cache
 --no-gc
 --no-source
@@ -79,6 +80,7 @@ assert_surface run "
 --native-max-frames
 --native-only
 --native-stack-size
+--native-symbols
 --no-cache
 --no-gc
 --opcodes
@@ -172,7 +174,8 @@ chronon dump --pid "$PID" --source-context 1 --locals=normal --opcodes \
 chronon dump --pid "$PID" --blocking --native --locals=verbose \
   --no-source --no-gc >"$TMPDIR/dump-compact.txt"
 chronon dump --pid "$PID" --native-only --native-stack-size 1048576 \
-  --native-max-frames 128 --native-all-threads >"$TMPDIR/dump-native.txt"
+  --native-max-frames 128 --native-all-threads --native-symbols functions \
+  >"$TMPDIR/dump-native.txt"
 chronon dump --pid "$PID" --subprocesses >"$TMPDIR/dump-subprocesses.txt"
 
 CORE_FILE="$TMPDIR/core.$PID"
@@ -210,6 +213,7 @@ chronon run --pid "$PID" -d 250ms -f binary --binary-compression false \
 
 chronon run --pid "$PID" -d 250ms --native --show-python-runtime \
   --native-stack-size 1048576 --native-max-frames 128 --native-all-threads \
+  --native-symbols dynsym \
   -o "$TMPDIR/profile-native.svg"
 chronon run --pid "$PID" -d 250ms --native-only --native-stack-size 1048576 \
   --native-max-frames 128 -o "$TMPDIR/profile-native-only.svg"

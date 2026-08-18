@@ -13,24 +13,27 @@ mod macos_backend;
 mod model;
 
 #[cfg(target_os = "linux")]
-use linux_backend::{
-    build_symbol_manager_config, discover_linux_debug_file_redirect, parse_debug_dirs,
-};
+use linux_backend::{build_symbol_manager_config, find_linux_debug_file, parse_debug_dirs};
 #[cfg(all(test, target_os = "linux"))]
 use linux_backend::{lookup_local_debug_file, recovery_header_avma};
+#[cfg(all(test, target_os = "linux"))]
+use linux_memory::elf_function_table;
 #[cfg(target_os = "linux")]
-use linux_memory::MemSymTable;
+use linux_memory::{ElfSymbolScope, MemSymTable};
 #[cfg(all(test, target_os = "macos"))]
 use macos_backend::SymbolEntry;
 #[cfg(target_os = "macos")]
 use macos_backend::{is_macos_system_library, DyldSharedCacheData, SymbolTable};
 pub use model::SymModule;
 use model::{
-    build_module_address_index, stale_image_paths, MappingId, MappingLayout,
+    build_module_address_index, find_mapping, stale_image_paths, MappingId, MappingLayout,
     ModuleAddressIndexEntry,
 };
 
-use crate::{ModuleImageBase, NativeSymbol, NativeSymbolFlags, NativeSymbolRef, SourceLocation};
+use crate::{
+    ModuleImageBase, NativeModule, NativeModuleRef, NativeSymbol, NativeSymbolFlags,
+    NativeSymbolRef, NativeSymbolizationMode, SourceLocation,
+};
 
 #[cfg(target_os = "linux")]
 use crate::linux::ModuleInfo as LinuxModuleInfo;
@@ -98,10 +101,7 @@ fn is_eval_frame(func_name: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn build_symbol_manager_config(
-    _debug_dirs: &[PathBuf],
-    _redirect_paths: &[(PathBuf, PathBuf)],
-) -> SymbolManagerConfig {
+fn build_symbol_manager_config(_debug_dirs: &[PathBuf]) -> SymbolManagerConfig {
     SymbolManagerConfig::new().use_spotlight(true)
 }
 
@@ -235,6 +235,7 @@ pub struct SymbolizerWrapper {
 
     /// Sorted by `start`, with prefix maximum ends for overlap-safe lookup.
     module_address_index: Box<[ModuleAddressIndexEntry]>,
+    module_locations: Box<[NativeModuleRef]>,
 
     /// Per-image state owns the strong symbol entries indexed weakly by address.
     image_states: HashMap<PathBuf, ImageState>,
@@ -242,6 +243,8 @@ pub struct SymbolizerWrapper {
 
     /// Whether to include inlined frames
     include_inlines: bool,
+
+    symbolization_mode: NativeSymbolizationMode,
 
     /// Local debug directories for `.build-id` lookup (Linux only).
     #[cfg(target_os = "linux")]
@@ -321,11 +324,11 @@ struct ImageState {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     symbol_map: LoadState<Rc<WholeSymbolMap>>,
     #[cfg(target_os = "linux")]
-    debug_redirect: Option<(PathBuf, PathBuf)>,
-    #[cfg(target_os = "linux")]
-    mem_dynsym: LoadState<MemSymTable>,
+    function_symbols: LoadState<MemSymTable>,
     #[cfg(target_os = "linux")]
     memory_symbol_map_attempted: bool,
+    #[cfg(target_os = "linux")]
+    debug_file: LoadState<PathBuf>,
     #[cfg(target_os = "macos")]
     symbol_table: Option<SymbolTable>,
 }
@@ -334,6 +337,23 @@ struct ImageState {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn module_name_rc(path: &Path) -> Rc<str> {
     crate::path_to_name(path).into()
+}
+
+fn build_module_locations(modules: &[SymModule]) -> Box<[NativeModuleRef]> {
+    let mut interned: HashMap<(&Path, Option<u64>), NativeModuleRef> = HashMap::default();
+    modules
+        .iter()
+        .map(|module| {
+            let base_avma = module.image_base.map(|base| base.avma);
+            Rc::clone(
+                interned
+                    .entry((module.path.as_path(), base_avma))
+                    .or_insert_with(|| {
+                        Rc::new(NativeModule::new(module_name_rc(&module.path), base_avma))
+                    }),
+            )
+        })
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -456,27 +476,34 @@ impl SymbolizerWrapper {
     /// Create a new symbolizer for the given process.
     #[cfg(target_os = "linux")]
     pub fn new(pid: u32) -> crate::Result<Self> {
-        Self::with_process(chronon_process::LinuxProcess::without_liveness_check(
-            pid as i32,
-        ))
+        let config = crate::NativeConfig::default();
+        Self::with_process_config(
+            chronon_process::LinuxProcess::without_liveness_check(pid as i32),
+            config.symbolization_mode,
+        )
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn with_process(process: chronon_process::LinuxProcess) -> crate::Result<Self> {
+    pub(crate) fn with_process_config(
+        process: chronon_process::LinuxProcess,
+        symbolization_mode: NativeSymbolizationMode,
+    ) -> crate::Result<Self> {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
         let local_debug_dirs = parse_debug_dirs();
         let symbol_manager =
-            SymbolManager::with_config(build_symbol_manager_config(&local_debug_dirs, &[]));
+            SymbolManager::with_config(build_symbol_manager_config(&local_debug_dirs));
         let local_debug_dirs = local_debug_dirs.into_boxed_slice();
 
         Ok(Self {
             modules: Vec::new(),
             module_address_index: Box::default(),
+            module_locations: Box::default(),
             image_states: HashMap::default(),
             resolved_symbols_by_address: HashMap::default(),
             include_inlines: true,
+            symbolization_mode,
             local_debug_dirs,
             symbol_manager,
             runtime,
@@ -485,20 +512,42 @@ impl SymbolizerWrapper {
         })
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn new_with_config(
+        pid: u32,
+        symbolization_mode: NativeSymbolizationMode,
+    ) -> crate::Result<Self> {
+        Self::with_process_config(
+            chronon_process::LinuxProcess::without_liveness_check(pid as i32),
+            symbolization_mode,
+        )
+    }
+
     /// Create a new symbolizer for the given process.
     #[cfg(target_os = "macos")]
     pub fn new(_pid: u32) -> crate::Result<Self> {
+        let config = crate::NativeConfig::default();
+        Self::new_with_config(_pid, config.symbolization_mode)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn new_with_config(
+        _pid: u32,
+        symbolization_mode: NativeSymbolizationMode,
+    ) -> crate::Result<Self> {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
-        let symbol_manager = SymbolManager::with_config(build_symbol_manager_config(&[], &[]));
+        let symbol_manager = SymbolManager::with_config(build_symbol_manager_config(&[]));
 
         Ok(Self {
             modules: Vec::new(),
             module_address_index: Box::default(),
+            module_locations: Box::default(),
             image_states: HashMap::default(),
             resolved_symbols_by_address: HashMap::default(),
             include_inlines: true,
+            symbolization_mode,
             dyld_shared_caches: None,
             symbol_manager,
             runtime,
@@ -558,35 +607,19 @@ impl SymbolizerWrapper {
         symbols
     }
 
-    fn evict_path_state(&mut self, path: &Path) -> bool {
+    fn evict_path_state(&mut self, path: &Path) {
         let state = self.image_states.remove(path);
         if let Some(state) = state.as_ref() {
             for address in state.symbols.keys() {
                 self.resolved_symbols_by_address.remove(address);
             }
         }
-        #[cfg(target_os = "linux")]
-        {
-            state.is_some_and(|state| state.debug_redirect.is_some())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = state;
-            false
-        }
     }
 
     fn evict_path_states<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
-        let mut rebuild_symbol_manager = false;
         for path in paths {
-            rebuild_symbol_manager |= self.evict_path_state(path);
+            self.evict_path_state(path);
         }
-        #[cfg(target_os = "linux")]
-        if rebuild_symbol_manager {
-            self.rebuild_symbol_manager();
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = rebuild_symbol_manager;
     }
 
     /// Discard all cached symbolization state for the supplied module paths.
@@ -632,35 +665,27 @@ impl SymbolizerWrapper {
         let image_count = images.len();
 
         #[cfg(target_os = "linux")]
-        {
-            let (file_images, memory_images): (Vec<_>, Vec<_>) =
-                images.into_iter().partition(|(path, _)| path.exists());
-            let unloaded_file_paths: Vec<PathBuf> = file_images
-                .into_iter()
-                .map(|(path, _)| path)
-                .filter(|path| !self.symbol_map_attempted(path))
-                .collect();
-
-            self.prefetch_linux_debug_redirects(&unloaded_file_paths);
-            for path in unloaded_file_paths {
-                self.ensure_symbol_map_loaded_after_prefetch(&path);
-            }
-
-            for (path, image_base) in memory_images {
-                let Some(image_base) = image_base else {
-                    continue;
-                };
+        for (path, image_base) in images {
+            if let Some(scope) = ElfSymbolScope::for_direct_mode(self.symbolization_mode) {
+                if let Some(image_base) = image_base {
+                    self.ensure_function_symbols_loaded(&path, image_base, scope);
+                }
+            } else if path.exists() {
+                self.ensure_symbol_map_loaded(&path);
+            } else if let Some(image_base) = image_base {
                 self.ensure_memory_symbol_map_loaded(&path, image_base);
-                self.ensure_mem_dynsym_loaded_from_memory(&path, image_base);
+                self.ensure_function_symbols_loaded(&path, image_base, ElfSymbolScope::All);
             }
         }
 
         #[cfg(target_os = "macos")]
         for (path, _) in images {
-            if is_macos_system_library(&path) {
-                self.ensure_symbol_table_loaded(&path);
-            } else {
+            if self.symbolization_mode == NativeSymbolizationMode::Full
+                && !is_macos_system_library(&path)
+            {
                 self.ensure_symbol_map_loaded_after_prefetch(&path);
+            } else {
+                self.ensure_symbol_table_loaded(&path);
             }
         }
 
@@ -692,41 +717,21 @@ impl SymbolizerWrapper {
 
     fn rebuild_module_address_index(&mut self) {
         self.module_address_index = build_module_address_index(&self.modules);
+        self.module_locations = build_module_locations(&self.modules);
     }
 
     fn find_mapping(&self, addr: u64, executable_only: bool) -> Option<MappingId> {
-        let mut idx = self
-            .module_address_index
-            .partition_point(|entry| entry.start <= addr);
-
-        while idx > 0 {
-            idx -= 1;
-            let entry = &self.module_address_index[idx];
-            if addr < entry.end {
-                let module = &self.modules[entry.mapping.0];
-                if !executable_only || module.is_executable {
-                    return Some(entry.mapping);
-                }
-            }
-            if idx == 0 || self.module_address_index[idx - 1].max_end <= addr {
-                break;
-            }
-        }
-
-        None
+        find_mapping(
+            &self.modules,
+            &self.module_address_index,
+            addr,
+            executable_only,
+        )
     }
 
-    #[cfg(target_os = "linux")]
-    fn rebuild_symbol_manager(&mut self) {
-        let all_redirects: Vec<(PathBuf, PathBuf)> = self
-            .image_states
-            .values()
-            .filter_map(|state| state.debug_redirect.clone())
-            .collect();
-        self.symbol_manager = SymbolManager::with_config(build_symbol_manager_config(
-            &self.local_debug_dirs,
-            &all_redirects,
-        ));
+    pub(crate) fn module_for_address(&self, addr: u64) -> Option<NativeModuleRef> {
+        let mapping = self.find_mapping(addr, true)?;
+        Some(Rc::clone(&self.module_locations[mapping.0]))
     }
 
     /// Resolve a batch of instruction addresses into a caller-owned buffer.

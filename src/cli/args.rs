@@ -18,6 +18,15 @@ use super::output::{
     fatal_with, internal_subprocess_profiler_active, CliDiagnostic, PYROSCOPE_BASIC_AUTH_ENV,
     PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
 };
+
+fn parse_native_symbols(value: &str) -> Result<chronon::NativeSymbolizationMode, String> {
+    match value {
+        "dynsym" => Ok(chronon::NativeSymbolizationMode::Dynsym),
+        "functions" => Ok(chronon::NativeSymbolizationMode::Functions),
+        "full" => Ok(chronon::NativeSymbolizationMode::Full),
+        _ => Err("expected dynsym, functions, or full".to_owned()),
+    }
+}
 use super::{
     parse_dump_source_context, parse_nonzero_usize, parse_positive_i32, parse_positive_usize,
     parse_stack_size, DEFAULT_DUMP_SOURCE_CONTEXT,
@@ -117,6 +126,16 @@ pub(crate) struct PythonAwareArgs {
 
 #[derive(Args, Default)]
 pub(super) struct NativeTuningArgs {
+    /// Native symbol detail: exported names, all function names, or full debug info
+    #[arg(
+        long,
+        requires = "native_mode",
+        value_parser = parse_native_symbols,
+        default_value = "full",
+        help_heading = "Stack Unwinding"
+    )]
+    pub(super) native_symbols: chronon::NativeSymbolizationMode,
+
     /// Maximum native stack capture size in bytes (requires --native or --native-only)
     #[arg(
         long,
@@ -165,6 +184,7 @@ pub(crate) struct RunCaptureArgs {
             "mode",
             "blocking",
             "native_all_threads",
+            "native_symbols",
             "no_gc",
             "no_cache",
             "opcodes",

@@ -249,19 +249,16 @@ sets, evicts symbol maps for removed modules, and loads maps for newly
 added ones. Maps for modules that haven't changed are kept, so a
 `dlopen` in the target doesn't force re-parsing of every library.
 
-The symbol manager itself is also rebuilt when the set of debug file
-redirects changes, because wholesym's configuration (extra symbol
-directories, debuginfod settings, redirect paths) is immutable after
-construction. This rebuild is lightweight: it only changes the
-configuration, not the cached symbol maps.
-
 ### Finding debug info on Linux
 
 When a binary is stripped, the symbol table alone gives you exported
 function names (`malloc`, `PyObject_Call`) but not internal functions,
 source files, or line numbers. To recover full symbols, Chronon searches
-for separate debug info files through two mechanisms, checked in
+for separate debug info files through the mechanisms below, checked in
 priority order.
+
+`--native-symbols dynsym` reads exported function names from the module's ELF
+`.dynsym` table without opening split debug files or contacting debuginfod.
 
 #### Local `.build-id` directories
 
@@ -289,12 +286,8 @@ configurable through a three-level priority chain:
 3. **`/usr/lib/debug`** (hardcoded default): the standard location used
    by most Linux distributions.
 
-When a debug file is found in a non-standard directory (not at the
-standard `/usr/lib/debug/.build-id/...` path), Chronon registers a
-**path redirect** with wholesym so that the symbol manager can find the
-file when it processes that module. These redirects are computed once
-per module when it first appears and cached for the lifetime of the
-profiling session.
+Chronon loads a matching debug file directly, including files found under a
+custom debug root.
 
 !!! info "How Build ID lookup works"
     For a binary with Build ID `00db9c4d7f584f8f...`, Chronon looks for

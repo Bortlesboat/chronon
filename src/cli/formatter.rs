@@ -252,7 +252,7 @@ impl<'a> FrameFormatter<'a> {
                     .symbol
                     .as_ref()
                     .and_then(|sym| sym.function_start_column),
-                offset: frame.symbol.as_ref().map(|sym| sym.offset),
+                offset: frame.module_offset(),
             },
         )
     }
@@ -319,7 +319,6 @@ mod tests {
     ) -> NativeFrame {
         NativeFrame {
             pc: 0x1234,
-            sp: 0,
             symbol: symbol_is_python_runtime.map(|is_python_runtime| {
                 NativeSymbol::with_flags(
                     "test_symbol",
@@ -336,6 +335,7 @@ mod tests {
                 )
                 .into()
             }),
+            module: None,
             is_python_runtime,
             kind: Default::default(),
         }
@@ -439,7 +439,6 @@ mod tests {
 
         let frame = NativeFrame {
             pc: 0x1234,
-            sp: 0,
             symbol: Some(
                 NativeSymbol::with_flags(
                     "native_func",
@@ -456,6 +455,7 @@ mod tests {
                 )
                 .into(),
             ),
+            module: None,
             is_python_runtime: false,
             kind: Default::default(),
         };

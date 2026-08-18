@@ -4,7 +4,7 @@ use super::{
     build_native_symbol, PlatformBackend, ResolvedImage, SymbolizationBackend, SymbolizerWrapper,
 };
 use crate::macos::map_file_readonly;
-use crate::{NativeSymbol, SourceLocation};
+use crate::{NativeSymbol, NativeSymbolizationMode, SourceLocation};
 use memmap2::Mmap;
 use object::Object;
 use rustc_hash::FxHashSet as HashSet;
@@ -531,7 +531,9 @@ impl SymbolizationBackend for PlatformBackend {
     const CACHE_MISSING_IMAGE_BASE: bool = true;
 
     fn resolve(symbolizer: &mut SymbolizerWrapper, image: &ResolvedImage) -> Vec<NativeSymbol> {
-        if !is_macos_system_library(&image.path) {
+        if symbolizer.symbolization_mode == NativeSymbolizationMode::Full
+            && !is_macos_system_library(&image.path)
+        {
             if let Ok(relative_lookup) = u32::try_from(image.module_offset) {
                 if let Some(symbols) = symbolizer.symbolize_with_wholesym(
                     &image.path,

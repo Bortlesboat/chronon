@@ -28,7 +28,6 @@ fn make_python_frame_with_entry(name: &str, file: &str, line: i32, is_entry: boo
 fn make_native_frame(name: &str, is_eval_frame: bool) -> NativeFrame {
     NativeFrame {
         pc: 0x1000,
-        sp: 0x7fff_0000,
         symbol: Some(
             NativeSymbol::with_flags(
                 name,
@@ -42,6 +41,7 @@ fn make_native_frame(name: &str, is_eval_frame: bool) -> NativeFrame {
             )
             .into(),
         ),
+        module: None,
         is_python_runtime: is_eval_frame,
         kind: Default::default(),
     }

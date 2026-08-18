@@ -88,15 +88,15 @@ fn push_expanded_symbolized_frames(
         return;
     }
 
-    for (i, symbol) in symbols_rc.iter().enumerate() {
+    for symbol in symbols_rc.iter() {
         counts.resolved += 1;
         if should_hide_symbolized_runtime_frame(hide, symbol) {
             continue;
         }
         expanded.push(NativeFrame {
             pc: frame.pc,
-            sp: if i == 0 { frame.sp } else { 0 },
             symbol: Some(symbol.clone()),
+            module: None,
             is_python_runtime: frame.is_python_runtime,
             kind: frame.kind,
         });
@@ -123,7 +123,7 @@ type FramehopUnwindRegs = <FramehopUnwinder as Unwinder>::UnwindRegs;
 
 /// Core native unwinder that operates on captured state and pluggable module metadata.
 pub struct NativeUnwinderCore {
-    symbolizer: Option<SymbolizerWrapper>,
+    symbolizer: Box<SymbolizerWrapper>,
 
     unwinder: FramehopUnwinder,
     caches: Box<[FramehopCache]>,
@@ -142,17 +142,18 @@ impl NativeUnwinderCore {
     #[cfg(target_os = "linux")]
     fn try_make_symbolizer(
         process: &chronon_process::LinuxProcess,
-        include_inlines: bool,
+        config: &NativeConfig,
     ) -> crate::Result<SymbolizerWrapper> {
-        let mut symbolizer = SymbolizerWrapper::with_process(process.clone())?;
-        symbolizer.set_include_inlines(include_inlines);
+        let mut symbolizer =
+            SymbolizerWrapper::with_process_config(process.clone(), config.symbolization_mode)?;
+        symbolizer.set_include_inlines(config.inline_frames);
         Ok(symbolizer)
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn try_make_symbolizer(pid: i32, include_inlines: bool) -> crate::Result<SymbolizerWrapper> {
-        let mut sym = SymbolizerWrapper::new(pid as u32)?;
-        sym.set_include_inlines(include_inlines);
+    fn try_make_symbolizer(pid: i32, config: &NativeConfig) -> crate::Result<SymbolizerWrapper> {
+        let mut sym = SymbolizerWrapper::new_with_config(pid as u32, config.symbolization_mode)?;
+        sym.set_include_inlines(config.inline_frames);
         Ok(sym)
     }
 
@@ -169,11 +170,7 @@ impl NativeUnwinderCore {
         process: chronon_process::LinuxProcess,
         config: NativeConfig,
     ) -> crate::Result<Self> {
-        let symbolizer = if config.symbolize {
-            Some(Self::try_make_symbolizer(&process, config.inline_frames)?)
-        } else {
-            None
-        };
+        let symbolizer = Box::new(Self::try_make_symbolizer(&process, &config)?);
 
         Ok(Self {
             symbolizer,
@@ -189,11 +186,7 @@ impl NativeUnwinderCore {
 
     #[cfg(not(target_os = "linux"))]
     pub fn new(pid: i32, config: NativeConfig) -> crate::Result<Self> {
-        let symbolizer = if config.symbolize {
-            Some(Self::try_make_symbolizer(pid, config.inline_frames)?)
-        } else {
-            None
-        };
+        let symbolizer = Box::new(Self::try_make_symbolizer(pid, &config)?);
 
         Ok(Self {
             symbolizer,
@@ -223,39 +216,21 @@ impl NativeUnwinderCore {
     }
 
     pub fn set_symbol_modules(&mut self, sym_modules: Vec<SymModule>) {
-        if let Some(ref mut sym) = self.symbolizer {
-            sym.set_modules(sym_modules);
-        }
+        self.symbolizer.set_modules(sym_modules);
     }
 
     /// Eagerly load symbol data for the current module map.
     pub fn prepare_symbolization(&mut self) {
-        if let Some(ref mut symbolizer) = self.symbolizer {
-            symbolizer.prepare();
-        }
+        self.symbolizer.prepare();
     }
 
     pub fn update_symbol_modules_for_path(&mut self, path: &Path, sym_modules: Box<[SymModule]>) {
-        if let Some(ref mut sym) = self.symbolizer {
-            sym.update_modules_for_path(path, sym_modules);
-        }
+        self.symbolizer.update_modules_for_path(path, sym_modules);
     }
 
     /// Discard all cached symbolization state for the supplied module paths.
     pub fn invalidate_symbol_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
-        if let Some(ref mut sym) = self.symbolizer {
-            sym.invalidate_paths(paths);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    pub fn prefetch_linux_debug_redirects<P>(&mut self, paths: impl IntoIterator<Item = P>)
-    where
-        P: AsRef<Path>,
-    {
-        if let Some(ref mut sym) = self.symbolizer {
-            sym.prefetch_linux_debug_redirects(paths);
-        }
+        self.symbolizer.invalidate_paths(paths);
     }
 
     /// Clear all framehop modules then add `modules`. Used by macOS and
@@ -402,8 +377,8 @@ impl NativeUnwinderCore {
             }
             frames.push(NativeFrame {
                 pc: addr,
-                sp: 0,
                 symbol: None,
+                module: None,
                 is_python_runtime: is_python_runtime(addr),
                 kind: Default::default(),
             });
@@ -483,9 +458,7 @@ impl NativeUnwinderCore {
     }
 
     fn symbolize_frames(&mut self, mut frames: Vec<NativeFrame>) -> Vec<NativeFrame> {
-        let Some(ref mut symbolizer) = self.symbolizer else {
-            return frames;
-        };
+        let symbolizer = &mut self.symbolizer;
         let hide_python_runtime = self.config.hide_python_runtime;
 
         self.addr_buf.clear();
@@ -493,6 +466,12 @@ impl NativeUnwinderCore {
 
         symbolizer.symbolize_batch_into(&self.addr_buf, &mut self.symbols_buf);
         debug_assert_eq!(self.symbols_buf.len(), frames.len());
+
+        for (frame, symbols) in frames.iter_mut().zip(self.symbols_buf.iter()) {
+            if symbols.is_empty() {
+                frame.module = symbolizer.module_for_address(frame.pc);
+            }
+        }
 
         let mut counts = SymbolizeCounts::default();
         let result = if self
@@ -581,4 +560,40 @@ fn make_framehop_caches() -> Box<[FramehopCache]> {
     std::iter::repeat_with(FramehopCache::new)
         .take(FRAMEHOP_CACHE_SHARDS)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unresolved_symbol_attaches_module_fallback() -> crate::Result<()> {
+        assert_eq!(std::mem::size_of::<NativeFrame>(), 32);
+        let config = NativeConfig {
+            symbolization_mode: crate::NativeSymbolizationMode::Dynsym,
+            ..NativeConfig::default()
+        };
+        let mut unwinder = NativeUnwinderCore::new(std::process::id() as i32, config)?;
+        unwinder.set_symbol_modules(vec![SymModule::new(
+            PathBuf::from("/tmp/libexample.so"),
+            0x1000..0x2000,
+            Some((0x1000, 0)),
+            true,
+            false,
+        )]);
+
+        let frames = unwinder.symbolize_frames(vec![NativeFrame {
+            pc: 0x1234,
+            symbol: None,
+            module: None,
+            is_python_runtime: false,
+            kind: Default::default(),
+        }]);
+
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].symbol.is_none());
+        assert_eq!(frames[0].module_name(), Some("libexample.so"));
+        assert_eq!(frames[0].module_offset(), Some(0x234));
+        Ok(())
+    }
 }

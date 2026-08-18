@@ -10,9 +10,7 @@ use std::rc::Rc;
 use chronon_unwind::NativeFrame;
 use chronon_unwind::{FrameInfo, FrameRef};
 
-use super::frame_key::{
-    intern_frame, unknown_pc_name, FrameKeyRef, FrameKeyTable, StringHashCache,
-};
+use super::frame_key::{intern_frame, FrameKeyRef, FrameKeyTable, StringHashCache};
 
 #[derive(Clone, Copy)]
 pub(super) struct PythonFramePolicy {
@@ -139,17 +137,20 @@ impl<K: Copy> FrameInternTable<K> {
                             kind,
                         }
                     }
-                    None => FrameMetadata {
-                        name: Rc::from(unknown_pc_name(frame.pc)),
-                        file: None,
-                        module: None,
-                        file_basename_start: 0,
-                        module_basename_start: 0,
-                        line: None,
-                        col: None,
-                        offset: None,
-                        kind,
-                    },
+                    None => {
+                        let module = frame.module_rc().cloned();
+                        FrameMetadata {
+                            name: Rc::from(FrameRef::Native(frame).display_name().as_ref()),
+                            file: module.clone(),
+                            module,
+                            file_basename_start: 0,
+                            module_basename_start: 0,
+                            line: None,
+                            col: None,
+                            offset: frame.module_offset(),
+                            kind,
+                        }
+                    }
                 };
                 frames.push(metadata);
                 next_idx

@@ -255,8 +255,8 @@ fn leaf_frame_preserves_hybrid_native_frames() {
     // GIVEN
     let native = NativeFrame {
         pc: 0x1234,
-        sp: 0x5678,
         symbol: None,
+        module: None,
         is_python_runtime: false,
         kind: crate::native::NativeFrameKind::Native,
     };
@@ -317,7 +317,6 @@ fn test_python_frame_ref_methods() {
 fn test_symbolized_native_frame_ref_methods() {
     let frame = NativeFrame {
         pc: 0x1234,
-        sp: 0x5678,
         symbol: Some(
             NativeSymbol::with_flags(
                 "native_func",
@@ -332,6 +331,7 @@ fn test_symbolized_native_frame_ref_methods() {
             )
             .into(),
         ),
+        module: None,
         is_python_runtime: false,
         kind: Default::default(),
     };
@@ -346,8 +346,8 @@ fn test_symbolized_native_frame_ref_methods() {
 fn test_unsymbolized_native_frame_ref_fallbacks() {
     let frame = NativeFrame {
         pc: 0x1234,
-        sp: 0x5678,
         symbol: None,
+        module: None,
         is_python_runtime: false,
         kind: Default::default(),
     };

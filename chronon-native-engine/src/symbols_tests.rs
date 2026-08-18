@@ -51,7 +51,7 @@ fn recovery_header_avma_returns_image_base_avma_for_pie_and_non_pie() {
 fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
     let path = PathBuf::from("/chronon-test/deleted-native-image.so");
     assert!(!path.exists());
-    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full)?;
     symbolizer.set_modules(vec![SymModule {
         path: path.clone(),
         avma_range: 0x1000..0x2000,
@@ -64,7 +64,7 @@ fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
 
     let state = symbolizer.image_states.get(&path).expect("prepared image");
     assert!(state.symbol_map.is_attempted());
-    assert!(state.mem_dynsym.is_attempted());
+    assert!(state.function_symbols.is_attempted());
     Ok(())
 }
 
@@ -73,7 +73,7 @@ fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
 fn lookup_without_preparation_keeps_memory_backed_recovery() -> crate::Result<()> {
     let path = PathBuf::from("/chronon-test/deleted-native-image.so");
     assert!(!path.exists());
-    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full)?;
     symbolizer.set_modules(vec![SymModule {
         path: path.clone(),
         avma_range: 0x1000..0x2000,
@@ -91,7 +91,7 @@ fn lookup_without_preparation_keeps_memory_backed_recovery() -> crate::Result<()
         .get(&path)
         .expect("address lookup should attempt memory-backed recovery");
     assert!(state.symbol_map.is_attempted());
-    assert!(state.mem_dynsym.is_attempted());
+    assert!(state.function_symbols.is_attempted());
     Ok(())
 }
 
@@ -113,13 +113,13 @@ fn test_mem_sym_table_lookup_covers_ranges() {
     ])
     .expect("non-empty table");
 
-    assert_eq!(table.lookup(0x1000).map(|n| &**n), Some("one"));
-    assert_eq!(table.lookup(0x107f).map(|n| &**n), Some("one"));
+    assert_eq!(table.lookup(0x1000), Some("one"));
+    assert_eq!(table.lookup(0x107f), Some("one"));
     assert_eq!(table.lookup(0x1080), None); // past `one`, before `gap`
-    assert_eq!(table.lookup(0x1500).map(|n| &**n), Some("gap"));
+    assert_eq!(table.lookup(0x1500), Some("gap"));
     // zero-size `gap` is extended up to the next symbol's start (0x2000).
-    assert_eq!(table.lookup(0x1fff).map(|n| &**n), Some("gap"));
-    assert_eq!(table.lookup(0x2010).map(|n| &**n), Some("two"));
+    assert_eq!(table.lookup(0x1fff), Some("gap"));
+    assert_eq!(table.lookup(0x2010), Some("two"));
     assert_eq!(table.lookup(0x3000), None); // above everything
     assert!(MemSymTable::build(vec![]).is_none());
 }
@@ -144,7 +144,7 @@ fn lookup_without_preparation_loads_only_addressed_image_and_reuses_map() -> cra
     let unused = PathBuf::from("/bin/sh");
     assert!(unused.exists(), "test requires /bin/sh");
 
-    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full)?;
     // Keep this regression test independent of DEBUGINFOD_URLS and macOS
     // Spotlight state. The test executable contains its own symbol data.
     symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
@@ -409,12 +409,8 @@ fn test_build_id_path_construction() {
 #[cfg(target_os = "linux")]
 #[test]
 fn test_lookup_local_debug_file_uses_configured_root() {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("chronon-symbols-{unique}"));
-    let debug_root = root.join("custom-debug-root");
+    let root = tempfile::tempdir().unwrap();
+    let debug_root = root.path().join("custom-debug-root");
     let build_id = "00db9c4d7f584f8f622578265ba9abd86723710f";
     let debug_file = debug_root
         .join(".build-id")
@@ -426,8 +422,98 @@ fn test_lookup_local_debug_file_uses_configured_root() {
 
     let found = lookup_local_debug_file(build_id, std::slice::from_ref(&debug_root));
     assert_eq!(found, Some(debug_file));
+}
 
-    std::fs::remove_dir_all(root).unwrap();
+#[cfg(target_os = "linux")]
+fn run_tool(command: &mut std::process::Command) -> bool {
+    command.status().is_ok_and(|status| status.success())
+}
+
+#[cfg(target_os = "linux")]
+fn tool_available(program: &str) -> bool {
+    std::process::Command::new(program)
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_elf_function_table_loads_current_test_binary() {
+    let executable = std::env::current_exe().unwrap();
+    let symbols = elf_function_table(&executable, ElfSymbolScope::All).unwrap();
+    let entry = symbols
+        .funcs
+        .iter()
+        .find(|entry| {
+            symbols.names[entry.name.start as usize..entry.name.end as usize]
+                .contains("test_elf_function_table_loads_current_test_binary")
+        })
+        .unwrap();
+    let expected = &symbols.names[entry.name.start as usize..entry.name.end as usize];
+
+    assert_eq!(symbols.lookup(entry.start), Some(expected));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn elf_function_table_can_read_only_dynsym() {
+    if !tool_available("cc") {
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("fixture.c");
+    let module = root.path().join("libfixture.so");
+    std::fs::write(
+        &source,
+        br#"
+            static __attribute__((noinline)) int internal_function(void) { return 1; }
+            __attribute__((visibility("default"), noinline))
+            int exported_function(void) { return internal_function(); }
+        "#,
+    )
+    .unwrap();
+    assert!(run_tool(
+        std::process::Command::new("cc")
+            .arg("-shared")
+            .arg("-fPIC")
+            .arg("-o")
+            .arg(&module)
+            .arg(&source)
+    ));
+
+    let all = elf_function_table(&module, ElfSymbolScope::All).unwrap();
+    let dynamic = elf_function_table(&module, ElfSymbolScope::Dynamic).unwrap();
+    let contains = |table: &MemSymTable, expected: &str| {
+        table.funcs.iter().any(|entry| {
+            &table.names[entry.name.start as usize..entry.name.end as usize] == expected
+        })
+    };
+
+    assert!(contains(&all, "exported_function"));
+    assert!(contains(&all, "internal_function"));
+    assert!(contains(&dynamic, "exported_function"));
+    assert!(!contains(&dynamic, "internal_function"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dynsym_mode_does_not_attempt_debug_files() -> crate::Result<()> {
+    let path = std::env::current_exe().unwrap();
+    let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Dynsym)?;
+    symbolizer.set_modules(vec![test_sym_module_with_range(
+        path.to_str().unwrap(),
+        0x1000..0x2000,
+    )]);
+
+    symbolizer.prepare();
+
+    let state = &symbolizer.image_states[&path];
+    assert!(state.function_symbols.is_attempted());
+    assert!(!state.debug_file.is_attempted());
+    assert!(!state.symbol_map.is_attempted());
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -476,16 +562,6 @@ fn test_set_modules_evicts_changed_image_state_atomically() -> crate::Result<()>
     )]);
     symbolizer.cache_insert(0x1234, &keep, keep_symbol);
     symbolizer.cache_insert(0x3456, &removed, symbols_rc(Vec::new()));
-    let keep_state = symbolizer.image_states.get_mut(&keep).unwrap();
-    keep_state.debug_redirect = Some((
-        PathBuf::from("/usr/lib/debug/.build-id/aa/keep.debug"),
-        PathBuf::from("/tmp/debug/keep.debug"),
-    ));
-    let removed_state = symbolizer.image_states.get_mut(&removed).unwrap();
-    removed_state.debug_redirect = Some((
-        PathBuf::from("/usr/lib/debug/.build-id/bb/removed.debug"),
-        PathBuf::from("/tmp/debug/removed.debug"),
-    ));
 
     symbolizer.set_modules(vec![
         test_sym_module_with_range(keep.to_str().unwrap(), 0x1000..0x2000),
@@ -497,8 +573,7 @@ fn test_set_modules_evicts_changed_image_state_atomically() -> crate::Result<()>
     let keep_state = symbolizer.image_states.get(&keep).unwrap();
     assert!(keep_state.symbols.contains_key(&0x1234));
     assert!(!keep_state.symbol_map.is_attempted());
-    assert!(!keep_state.mem_dynsym.is_attempted());
-    assert!(keep_state.debug_redirect.is_some());
+    assert!(!keep_state.function_symbols.is_attempted());
     assert!(!symbolizer.image_states.contains_key(&removed));
     assert!(!symbolizer.image_states.contains_key(&added));
 
@@ -524,12 +599,6 @@ fn test_explicit_stale_path_evicts_entire_image_state() -> crate::Result<()> {
     ]);
     symbolizer.cache_insert(0x1234, &keep, symbols_rc(Vec::new()));
     symbolizer.cache_insert(0x3456, &stale, symbols_rc(Vec::new()));
-    let stale_state = symbolizer.image_states.get_mut(&stale).unwrap();
-    stale_state.debug_redirect = Some((
-        PathBuf::from("/usr/lib/debug/.build-id/aa/stale.debug"),
-        PathBuf::from("/tmp/debug/stale.debug"),
-    ));
-
     symbolizer.invalidate_paths(std::iter::once(stale.as_path()));
 
     assert!(symbolizer.image_states.contains_key(&keep));
