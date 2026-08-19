@@ -39,11 +39,62 @@ use self::rows::{
     count_samples, cumulative_counts_by_frame, edge_rows, frame_info_json, frame_infos_json,
     query_threads, stack_rows, top_rows, EdgeDirection, ThreadSummary,
 };
-use crate::index::{open_index_and_report, open_index_for_query};
+use crate::index::{ensure_index, open_index_and_report, open_index_for_query};
 use crate::json::{
     collect_handles, frame_handle, percent, range_json, scope_json, sql_value_to_json,
 };
 use crate::types::{FrameId, QueryScope, StackFilter, ThreadScope, TimeRange, TopSort};
+
+pub fn manifest(profile: Option<&Path>) -> Result<serde_json::Value> {
+    let index = if let Some(profile) = profile {
+        let report = ensure_index(profile)?;
+        Some(json!({
+            "profile": report.profile,
+            "index": report.index,
+            "rebuilt": report.state.was_rebuilt(),
+            "samples": report.samples,
+            "runs": report.runs,
+            "unique_stacks": report.unique_stacks,
+            "frames": report.frames
+        }))
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "summary": "LLM-oriented Chronon profile query surface. Commands are bounded and return handles for follow-up queries.",
+        "index": index,
+        "time_semantics": {
+            "axis": "relative microseconds from profile start",
+            "range": "half-open: from <= sample.rel_us < to",
+            "syntax": ["123us", "10ms", "1.5s", "2s..4s"]
+        },
+        "frame_semantics": {
+            "order": "root_to_leaf",
+            "self_frame": "leaf/final frame in a stack",
+            "cumulative_frame": "frame appears anywhere in a unique stack"
+        },
+        "commands": [
+            "index <profile>",
+            "summary <profile>",
+            "top <profile> --sort self-time|cumulative --from 1s --to 2s --process <pid> --thread <tid> --limit 20",
+            "callers <profile> --frame f123 --from 1s --to 2s",
+            "callees <profile> --frame f123 --from 1s --to 2s",
+            "stacks <profile> --contains f123 --limit 10",
+            "stacks <profile> --stack s456 --limit 1",
+            "timeline <profile> --bucket 100ms",
+            "windows <profile> --bucket 10s --sort self-time|cumulative --top 3",
+            "diff <profile> --a 0s..5s --b 5s..10s",
+            "sql <profile> '<SELECT ...>' --max-rows 50 --max-bytes 20000"
+        ],
+        "response_contract": {
+            "rows": "bounded result rows",
+            "handles": "stable ids such as f123 and s456 for follow-up queries",
+            "next_actions": "suggested bounded commands",
+            "truncated": "true when output caps apply"
+        }
+    }))
+}
 
 pub fn summary(profile: &Path, budget_bytes: usize) -> Result<serde_json::Value> {
     let opened = open_index_and_report(profile)?;
@@ -393,6 +444,7 @@ pub fn sql_query(
             "max_bytes": max_bytes
         },
         "next_actions": [
+            "chronon-query manifest <profile>",
             "chronon-query top <profile> --sort cumulative --limit 20"
         ]
     }))
