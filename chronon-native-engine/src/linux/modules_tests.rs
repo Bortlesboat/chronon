@@ -2,6 +2,11 @@ use super::*;
 use crate::linux::test_fixtures::{fake_exec_section_info, fake_hard_case_section_info};
 use crate::linux::MappingBacking;
 
+fn elf_section_source(path: &str, maps: &str) -> Result<ElfSectionSource> {
+    let manager = ModuleManager::with_modules(ModuleManager::parse_maps(maps)?)?;
+    manager.elf_section_source(Path::new(path))
+}
+
 #[test]
 fn test_parse_maps_line() {
     // Test executable mapping
@@ -55,7 +60,7 @@ fn test_parse_maps_line_strips_deleted_suffix() {
     let module = ModuleManager::parse_maps_line(line).unwrap();
     assert_eq!(module.path, PathBuf::from("/tmp/libstale.so"));
     assert_eq!(module.name, "libstale.so");
-    assert!(module.backing == MappingBacking::Deleted);
+    assert_eq!(module.backing, MappingBacking::Deleted);
 }
 
 #[test]
@@ -97,6 +102,58 @@ fn test_parse_maps_multiple_segments() {
     for module in &modules {
         assert_eq!(module.path, path);
     }
+}
+
+#[test]
+fn deleted_image_source_uses_the_zero_offset_mapping() {
+    let maps = concat!(
+        "7f0000000000-7f0000080000 r--p 00000000 08:01 1 /tmp/libpython.so (deleted)\n",
+        "7f0000080000-7f0000311000 r-xp 00080000 08:01 1 /tmp/libpython.so (deleted)\n",
+        "7f0000480000-7f00004cd000 r--p 0047f000 08:01 1 /tmp/libpython.so (deleted)\n",
+    );
+    assert_eq!(
+        elf_section_source("/tmp/libpython.so", maps).unwrap(),
+        ElfSectionSource::MappedMemory {
+            header_avma: 0x7f00_0000_0000,
+        }
+    );
+}
+
+#[test]
+fn deleted_image_source_rejects_two_zero_offset_mappings() {
+    let maps = concat!(
+        "7f0000000000-7f0000010000 r--p 00000000 08:01 1 /tmp/libsame.so (deleted)\n",
+        "7f0000100000-7f0000110000 r--p 00000000 08:01 2 /tmp/libsame.so (deleted)\n",
+    );
+    let error = elf_section_source("/tmp/libsame.so", maps).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "module ELF unwind metadata loading: multiple mapped images share /tmp/libsame.so"
+    );
+}
+
+#[test]
+fn linked_image_source_allows_two_loads_of_one_file() {
+    let maps = concat!(
+        "7f0000000000-7f0000010000 r--p 00000000 08:01 1 /tmp/libsame.so\n",
+        "7f0000100000-7f0000110000 r--p 00000000 08:01 1 /tmp/libsame.so\n",
+    );
+    assert_eq!(
+        elf_section_source("/tmp/libsame.so", maps).unwrap(),
+        ElfSectionSource::File {
+            header_avma: Some(0x7f00_0000_0000),
+        }
+    );
+}
+
+#[test]
+fn linked_image_source_allows_missing_header_mapping() {
+    let maps = "7f0000010000-7f0000020000 r-xp 00010000 08:01 1 /tmp/libpartial.so\n";
+
+    assert_eq!(
+        elf_section_source("/tmp/libpartial.so", maps).unwrap(),
+        ElfSectionSource::File { header_avma: None }
+    );
 }
 
 #[test]

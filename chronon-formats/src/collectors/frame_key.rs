@@ -144,20 +144,7 @@ impl FrameKeyRef<'_> {
             ) => line == *kl && col == *kc && name == kn && module == km && file == kfi.as_ref(),
 
             (Self::NativeUnresolved(identity), FrameKey::NativeUnresolved(key_identity)) => {
-                match (identity, key_identity) {
-                    (
-                        UnresolvedFrameIdentity::Address(address),
-                        UnresolvedFrameIdentity::Address(key_address),
-                    ) => address == *key_address,
-                    (
-                        UnresolvedFrameIdentity::ModuleOffset { module, offset },
-                        UnresolvedFrameIdentity::ModuleOffset {
-                            module: key_module,
-                            offset: key_offset,
-                        },
-                    ) => module == key_module && offset == *key_offset,
-                    _ => false,
-                }
+                identity == key_identity.as_ref()
             }
 
             _ => false,
@@ -194,9 +181,7 @@ impl FrameKeyRef<'_> {
                 line,
                 col,
             },
-            Self::NativeUnresolved(identity) => {
-                FrameKey::NativeUnresolved(identity.map_module(Clone::clone))
-            }
+            Self::NativeUnresolved(identity) => FrameKey::NativeUnresolved(identity.cloned()),
         }
     }
 }
@@ -231,7 +216,6 @@ impl<'a> FrameKeyRef<'a> {
         }
     }
 
-    /// Returns a symbol key, module-relative fallback, or raw-address fallback.
     #[inline]
     #[must_use]
     pub(super) fn from_native_frame(frame: &'a NativeFrame) -> Self {

@@ -45,7 +45,7 @@
 //!
 //! // Step 4 — unwind.
 //! // The is_python_runtime callback marks CPython eval-loop frames so
-//! // chronon-unwind can splice in Python frames later.  Pass |_| false
+//! // chronon-unwind can splice in Python frames later. Pass |_| false
 //! // if you don't care about Python.
 //! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default())?;
 //! let raw = unwinder.unwind_captured_raw(&mut captured, |_pc| false)?;
@@ -59,10 +59,10 @@
 //!     native_stack.stop_reason
 //! );
 //! for frame in &native_stack.frames {
-//!     if let Some(sym) = &frame.symbol {
+//!     if let Some(sym) = frame.symbol() {
 //!         // sym.name:   function name (e.g. "PyEval_EvalFrameDefault")
 //!         // sym.module(): shared library (e.g. "libpython3.13.so")
-//!         // sym.file():   source path (if debug info is available)
+//!         // sym.file(): source path (if debug info is available)
 //!         // sym.line(): source line number
 //!         println!("  0x{:016x}  {} [{}:{}]",
 //!             frame.pc, sym.name, sym.module(), sym.line().unwrap_or(0));
@@ -137,10 +137,10 @@ pub use module_traits::{ModuleInfoRecord, ModuleSource};
 pub use symbols::SharedSymbolMaps;
 pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
 pub use types::{
-    NativeConfig, NativeFrame, NativeFrameKind, NativeFrameResolution, NativeFramehopErrorKind,
-    NativeModule, NativeModuleRef, NativeStack, NativeSymbol, NativeSymbolFlags, NativeSymbolRef,
-    NativeSymbolizationMode, NativeUnwindStopReason, NativeUnwinderStats, SourceLocation,
-    UnresolvedFrameIdentity,
+    unresolved_module_display_name, NativeConfig, NativeFrame, NativeFrameKind,
+    NativeFrameResolution, NativeFramehopErrorKind, NativeModule, NativeModuleRef, NativeStack,
+    NativeSymbol, NativeSymbolFlags, NativeSymbolRef, NativeSymbolizationMode,
+    NativeUnwindStopReason, NativeUnwinderStats, SourceLocation, UnresolvedFrameIdentity,
 };
 pub use unwinder_core::NativeUnwinderCore;
 #[cfg(target_os = "linux")]

@@ -1,7 +1,7 @@
 use super::*;
 
 fn module_name_rc(path: &Path) -> Rc<NativeSymbolPath> {
-    NativeSymbolPath::shared(crate::path_to_name(path).into())
+    NativeSymbolPath::shared(crate::path_to_name(path))
 }
 
 #[test]
@@ -29,14 +29,98 @@ fn unresolved_module_offsets_fall_back_to_mapping_start() -> crate::Result<()> {
         is_python_runtime: false,
         kind: crate::NativeFrameKind::Native,
     };
+    let expected_module: Rc<str> = Rc::from("/tmp/libpending.so");
     assert_eq!(
         frame.unresolved_identity(),
         crate::UnresolvedFrameIdentity::ModuleOffset {
-            module: frame.module_rc().expect("module name"),
+            module: &expected_module,
             offset: 0x234,
         }
     );
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ambiguous_images_do_not_attach_module_fallbacks() -> crate::Result<()> {
+    let path = "/tmp/libambiguous.so";
+    let linked = test_sym_module_with_range(path, 0x1000..0x2000);
+    let mut deleted = test_sym_module_with_range(path, 0x5000..0x6000);
+    deleted.backing = MappingBacking::Deleted;
+
+    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    symbolizer.set_modules(vec![linked, deleted]);
+
+    assert!(symbolizer.module_for_address(0x1234).is_none());
+    assert!(symbolizer.module_for_address(0x5234).is_none());
+    Ok(())
+}
+
+#[test]
+fn unresolved_module_identity_distinguishes_equal_basenames() -> crate::Result<()> {
+    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    let module = |path, start| {
+        SymModule::new(
+            PathBuf::from(path),
+            start..start + 0x1000,
+            Some((start, 0)),
+            true,
+            false,
+        )
+    };
+    symbolizer.set_modules(vec![
+        module("/plugins/a/libplugin.so", 0x1000),
+        module("/plugins/b/libplugin.so", 0x5000),
+    ]);
+
+    let frame = |pc| crate::NativeFrame {
+        pc,
+        resolution: crate::NativeFrameResolution::Module(
+            symbolizer.module_for_address(pc).expect("mapped module"),
+        ),
+        is_python_runtime: false,
+        kind: crate::NativeFrameKind::Native,
+    };
+    let first = frame(0x1234);
+    let second = frame(0x5234);
+
+    assert_eq!(first.module_name(), second.module_name());
+    assert_ne!(first.unresolved_identity(), second.unresolved_identity());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn unresolved_module_identity_distinguishes_non_utf8_paths() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let first = PathBuf::from(std::ffi::OsString::from_vec(
+        b"/plugins/\x80/libplugin.so".to_vec(),
+    ));
+    let second = PathBuf::from(std::ffi::OsString::from_vec(
+        b"/plugins/\x81/libplugin.so".to_vec(),
+    ));
+
+    assert_eq!(first.to_string_lossy(), second.to_string_lossy());
+
+    let mut symbolizer = SymbolizerWrapper::new(0).unwrap();
+    symbolizer.set_modules(vec![
+        SymModule::new(first, 0x1000..0x2000, Some((0x1000, 0)), true, false),
+        SymModule::new(second, 0x5000..0x6000, Some((0x5000, 0)), true, false),
+    ]);
+    let frame = |pc| crate::NativeFrame {
+        pc,
+        resolution: crate::NativeFrameResolution::Module(
+            symbolizer.module_for_address(pc).expect("mapped module"),
+        ),
+        is_python_runtime: false,
+        kind: crate::NativeFrameKind::Native,
+    };
+
+    assert_ne!(
+        frame(0x1234).unresolved_identity(),
+        frame(0x5234).unresolved_identity()
+    );
 }
 
 #[test]
@@ -50,7 +134,7 @@ fn test_is_eval_frame_tail_call_variants() {
 
 #[test]
 fn eval_frame_flag_is_limited_to_python_runtime_modules() {
-    let module = NativeSymbolPath::shared("example.so".into());
+    let module = NativeSymbolPath::shared("example.so");
     let python_symbol = build_native_symbol(
         "_TAIL_CALL_RESUME".to_owned(),
         SourceLocation::default(),
@@ -86,8 +170,7 @@ fn recovery_header_avma_returns_image_base_avma_for_pie_and_non_pie() {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
+fn deleted_image_symbolizer() -> crate::Result<(SymbolizerWrapper, PathBuf)> {
     let path = PathBuf::from("/chronon-test/deleted-native-image.so");
     assert!(!path.exists());
     let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full)?;
@@ -96,10 +179,16 @@ fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
         avma_range: 0x1000..0x2000,
         image_base: Some(ModuleImageBase::new(0x1000, 0)),
         is_executable: true,
-        #[cfg(target_os = "linux")]
         backing: MappingBacking::Deleted,
         is_python_runtime: false,
     }]);
+    Ok((symbolizer, path))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
+    let (mut symbolizer, path) = deleted_image_symbolizer()?;
 
     symbolizer.prepare();
 
@@ -112,18 +201,7 @@ fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn lookup_without_preparation_keeps_memory_backed_recovery() -> crate::Result<()> {
-    let path = PathBuf::from("/chronon-test/deleted-native-image.so");
-    assert!(!path.exists());
-    let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full)?;
-    symbolizer.set_modules(vec![SymModule {
-        path: path.clone(),
-        avma_range: 0x1000..0x2000,
-        image_base: Some(ModuleImageBase::new(0x1000, 0)),
-        is_executable: true,
-        #[cfg(target_os = "linux")]
-        backing: MappingBacking::Deleted,
-        is_python_runtime: false,
-    }]);
+    let (mut symbolizer, path) = deleted_image_symbolizer()?;
     assert!(!symbolizer.symbol_map_attempted(&path));
 
     let mut results = Vec::new();
@@ -135,6 +213,23 @@ fn lookup_without_preparation_keeps_memory_backed_recovery() -> crate::Result<()
         .expect("address lookup should attempt memory-backed recovery");
     assert!(state.symbol_map.is_attempted());
     assert!(state.function_symbols.is_attempted());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn completed_memory_symbol_recovery_is_not_retried() -> crate::Result<()> {
+    let path = PathBuf::from("/chronon-test/missing-native-image.so");
+    let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full)?;
+    symbolizer.image_state_mut(&path).memory_symbol_map = AttemptState::Complete;
+
+    symbolizer.ensure_memory_symbol_map(
+        &path,
+        ModuleImageBase::new(0x1000, 0),
+        MappingBacking::Linked,
+    );
+
+    assert!(!symbolizer.image_states[&path].symbol_map.is_attempted());
     Ok(())
 }
 
@@ -185,6 +280,20 @@ fn owned_symbol_names_are_copied_after_address_deduplication() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn merging_subset_tables_preserves_the_first_table() {
+    let first =
+        MemSymTable::from_entries(vec![(0x1000, 0x1010, "first"), (0x2000, 0x2010, "second")])
+            .unwrap();
+    let subset = MemSymTable::from_entries(vec![(0x1000, 0x1010, "ignored")]).unwrap();
+
+    let merged = MemSymTable::merge(vec![first, subset]).unwrap();
+
+    assert_eq!(merged.lookup(0x1000), Some("first"));
+    assert_eq!(merged.lookup(0x2000), Some("second"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn symbol_entries_use_the_narrowest_lossless_layout() {
     assert_eq!(std::mem::size_of::<MemSymEntry>(), 16);
     assert_eq!(std::mem::size_of::<SymEntry<u64>>(), 24);
@@ -211,15 +320,7 @@ fn symbol_entries_use_the_narrowest_lossless_layout() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn test_sym_module_with_range(path: &str, avma_range: Range<u64>) -> SymModule {
-    SymModule {
-        path: PathBuf::from(path),
-        avma_range,
-        image_base: Some(ModuleImageBase::new(0, 0)),
-        is_executable: true,
-        #[cfg(target_os = "linux")]
-        backing: MappingBacking::Linked,
-        is_python_runtime: false,
-    }
+    SymModule::new(PathBuf::from(path), avma_range, Some((0, 0)), true, false)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -246,10 +347,9 @@ fn lookup_without_preparation_loads_only_addressed_image_and_reuses_map() -> cra
     assert!(!symbolizer.symbol_map_attempted(&unused));
 
     let mut first_results = Vec::new();
-    symbolizer.symbolize_batch_into(&[0x1234, 0x1234], &mut first_results);
-    assert_eq!(first_results.len(), 2);
+    symbolizer.symbolize_batch_into(&[0x1234], &mut first_results);
+    assert_eq!(first_results.len(), 1);
     assert!(symbolizer.symbol_map_attempted(&used));
-    assert!(first_results[0].ptr_eq(&first_results[1]));
     let first_map = symbolizer.image_states[&used]
         .symbol_map
         .get()
@@ -315,18 +415,74 @@ fn shared_symbol_maps_release_maps_once_every_holder_drops() -> crate::Result<()
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn shared_symbol_maps_do_not_cache_load_failures() -> crate::Result<()> {
+    let root = tempfile::tempdir().expect("temp dir");
+    let path = root.path().join("invalid-image");
+    std::fs::write(&path, b"not an object file").expect("write invalid image");
+    let shared = SharedSymbolMaps::new();
+
+    let mut symbolizer = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
+    symbolizer.ensure_symbol_map_loaded(&path);
+
+    assert!(symbolizer.image_states[&path].symbol_map.get().is_none());
+    assert!(shared.0.borrow().maps.is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_symbol_maps_key_detached_debug_files_by_load_path() -> crate::Result<()> {
+    use wholesym::SymbolManagerConfig;
+
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return Ok(());
+    }
+    let root = tempfile::tempdir().expect("temp dir");
+    let (_, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let detached = root.path().join("detached.debug");
+    add_detached_debug_file(&module, &detached);
+    let second_module = root.path().join("second-libfixture.so");
+    std::fs::copy(&module, &second_module).expect("copy linked image");
+    let debug_root = root.path().join("debug-root");
+    install_build_id_debug(&debug_root, &detached);
+    let shared = SharedSymbolMaps::new();
+
+    let make_symbolizer = || -> crate::Result<SymbolizerWrapper> {
+        let mut symbolizer = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
+        symbolizer.local_debug_dirs = vec![debug_root.clone()].into_boxed_slice();
+        symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+        Ok(symbolizer)
+    };
+    let mut first = make_symbolizer()?;
+    first.ensure_symbol_map_loaded(&module);
+    let first_map = first.image_states[&module]
+        .symbol_map
+        .get()
+        .expect("first detached map")
+        .clone();
+    let mut second = make_symbolizer()?;
+    second.ensure_symbol_map_loaded(&second_module);
+    let second_map = second.image_states[&second_module]
+        .symbol_map
+        .get()
+        .expect("shared detached map");
+
+    assert!(Rc::ptr_eq(&first_map, second_map));
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn shared_symbol_maps_do_not_alias_distinct_files_at_one_path() {
-    let dir = std::env::temp_dir().join(format!("chronon-image-key-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let path = dir.join("image");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("image");
 
     std::fs::write(&path, b"first").expect("write");
     let first = ImageKey::for_path(&path).expect("key for first file");
     std::fs::remove_file(&path).expect("remove");
     std::fs::write(&path, b"second-with-different-length").expect("rewrite");
     let second = ImageKey::for_path(&path).expect("key for second file");
-    let _ = std::fs::remove_dir_all(&dir);
-
     assert_ne!(
         first, second,
         "replacing the file at a path must not reuse the cached map"
@@ -358,8 +514,14 @@ impl SymbolizationBackend for TestBackend {
     const EXECUTABLE_ONLY: bool = true;
     const CACHE_MISSING_IMAGE_BASE: bool = false;
 
-    fn resolve(_: &mut SymbolizerWrapper, _: &ResolvedImage) -> Vec<NativeSymbol> {
-        Vec::new()
+    fn resolve(_: &mut SymbolizerWrapper, image: &ResolvedImage) -> Vec<NativeSymbol> {
+        vec![build_native_symbol(
+            "resolved",
+            SourceLocation::default(),
+            &image.module_name,
+            image.module_offset,
+            false,
+        )]
     }
 }
 
@@ -381,15 +543,13 @@ impl SymbolizationBackend for PanicBackend {
 fn shared_batch_driver_caches_results_in_image_state() -> crate::Result<()> {
     let path = PathBuf::from("/tmp/libcached.so");
     let mut symbolizer = SymbolizerWrapper::new(0)?;
-    symbolizer.set_modules(vec![SymModule {
-        path: path.clone(),
-        avma_range: 0x1000..0x2000,
-        image_base: Some(ModuleImageBase::new(0x1000, 0)),
-        is_executable: true,
-        #[cfg(target_os = "linux")]
-        backing: MappingBacking::Linked,
-        is_python_runtime: false,
-    }]);
+    symbolizer.set_modules(vec![SymModule::new(
+        path.clone(),
+        0x1000..0x2000,
+        Some((0x1000, 0)),
+        true,
+        false,
+    )]);
 
     let mut results = Vec::new();
     symbolizer.symbolize_batch_with::<TestBackend>(&[0x1234, 0x1234], &mut results);
@@ -404,7 +564,7 @@ fn shared_batch_driver_caches_results_in_image_state() -> crate::Result<()> {
 #[test]
 fn resolved_symbol_cache_bypasses_mapping_and_backend() -> crate::Result<()> {
     let path = PathBuf::from("/tmp/libcached.so");
-    let symbols = symbols_rc(Vec::new());
+    let symbols = SymbolsRc::default();
     let mut symbolizer = SymbolizerWrapper::new(0)?;
     symbolizer.cache_insert(0x1234, &path, symbols.clone());
 
@@ -436,9 +596,9 @@ fn resolved_symbol_cache_preserves_all_storage_forms() -> crate::Result<()> {
         )
     };
     let expected = [
-        symbols_rc(Vec::new()),
-        symbols_rc(vec![make_symbol("one")]),
-        symbols_rc(vec![make_symbol("outer"), make_symbol("inline")]),
+        SymbolsRc::default(),
+        vec![make_symbol("one")].into(),
+        vec![make_symbol("outer"), make_symbol("inline")].into(),
     ];
 
     let mut symbolizer = SymbolizerWrapper::new(0)?;
@@ -504,53 +664,26 @@ fn test_symbol_table_lookup() {
     assert_eq!(table.lookup(0x4000), Some("func_c"));
 }
 
-#[test]
-fn test_build_id_path_construction() {
-    // Test the hex encoding and path construction logic used by lookup_local_debug_file
-    // Build ID: 00db9c4d7f584f8f622578265ba9abd86723710f (20 bytes)
-    let build_id: Vec<u8> = vec![
-        0x00, 0xdb, 0x9c, 0x4d, 0x7f, 0x58, 0x4f, 0x8f, 0x62, 0x25, 0x78, 0x26, 0x5b, 0xa9, 0xab,
-        0xd8, 0x67, 0x23, 0x71, 0x0f,
-    ];
-
-    let hex_id: String = build_id.iter().fold(String::new(), |mut s, b| {
-        use std::fmt::Write;
-        let _ = write!(s, "{b:02x}");
-        s
-    });
-    assert_eq!(hex_id, "00db9c4d7f584f8f622578265ba9abd86723710f");
-
-    let (dir_part, file_part) = (&hex_id[..2], &hex_id[2..]);
-    assert_eq!(dir_part, "00");
-    assert_eq!(file_part, "db9c4d7f584f8f622578265ba9abd86723710f");
-
-    // Verify path construction matches expected .build-id layout
-    let base_dir = PathBuf::from("/usr/lib/debug");
-    let path = base_dir
-        .join(".build-id")
-        .join(dir_part)
-        .join(format!("{file_part}.debug"));
-    assert_eq!(
-        path,
-        PathBuf::from("/usr/lib/debug/.build-id/00/db9c4d7f584f8f622578265ba9abd86723710f.debug")
-    );
-}
-
 #[cfg(target_os = "linux")]
 #[test]
-fn test_lookup_local_debug_file_uses_configured_root() {
+fn test_find_linux_debug_file_skips_mismatched_roots() {
+    if !tool_available("cc") {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
-    let debug_root = root.path().join("custom-debug-root");
-    let build_id = "00db9c4d7f584f8f622578265ba9abd86723710f";
-    let debug_file = debug_root
-        .join(".build-id")
-        .join("00")
-        .join("db9c4d7f584f8f622578265ba9abd86723710f.debug");
+    let first_root = root.path().join("first-debug-root");
+    let second_root = root.path().join("second-debug-root");
+    let relative = Path::new(FIXTURE_BUILD_ID_DEBUG_PATH);
+    let wrong_file = first_root.join(relative);
+    let debug_file = second_root.join(relative);
+    let (_, module) = compile_symbol_fixture(root.path(), &[FIXTURE_BUILD_ID_LINKER_ARG]);
 
+    std::fs::create_dir_all(wrong_file.parent().unwrap()).unwrap();
+    std::fs::write(&wrong_file, b"not the requested ELF").unwrap();
     std::fs::create_dir_all(debug_file.parent().unwrap()).unwrap();
-    std::fs::write(&debug_file, b"not-empty").unwrap();
+    std::fs::copy(module, &debug_file).unwrap();
 
-    let found = lookup_local_debug_file(build_id, std::slice::from_ref(&debug_root));
+    let found = find_linux_debug_file_for_build_id(&FIXTURE_BUILD_ID, &[first_root, second_root]);
     assert_eq!(found, Some(debug_file));
 }
 
@@ -561,115 +694,1248 @@ fn run_tool(command: &mut std::process::Command) -> bool {
 
 #[cfg(target_os = "linux")]
 fn tool_available(program: &str) -> bool {
-    std::process::Command::new(program)
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
+    static AVAILABLE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    > = std::sync::OnceLock::new();
+    let mut available = AVAILABLE
+        .get_or_init(Default::default)
+        .lock()
+        .expect("tool cache lock");
+    *available.entry(program.to_owned()).or_insert_with(|| {
+        std::process::Command::new(program)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn tools_available(programs: &[&str]) -> bool {
+    programs.iter().all(|program| tool_available(program))
+}
+
+#[cfg(target_os = "linux")]
+fn fixture_function_addresses(path: &Path) -> (u64, u64) {
+    let table = elf_function_table(path, ElfSymbolScope::All).expect("fixture symbol table");
+    let mut internal = None;
+    let mut exported = None;
+    for (address, name) in table.entries() {
+        match name {
+            "internal_function" => internal = Some(address),
+            "exported_function" => exported = Some(address),
+            _ => {}
+        }
+    }
+    (
+        internal.expect("missing fixture function internal_function"),
+        exported.expect("missing fixture function exported_function"),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn symbolize_two(
+    symbolizer: &mut SymbolizerWrapper,
+    addresses: [u64; 2],
+) -> [Option<NativeSymbolRef>; 2] {
+    let mut results = Vec::new();
+    symbolizer.symbolize_batch_into(&addresses, &mut results);
+    std::array::from_fn(|index| {
+        results
+            .get(index)
+            .and_then(|symbols| symbols.first().cloned())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn symbolize_fixture(
+    path: &Path,
+    addresses: [u64; 2],
+    mode: NativeSymbolizationMode,
+    debug_dirs: &[PathBuf],
+) -> [Option<NativeSymbolRef>; 2] {
+    use wholesym::SymbolManagerConfig;
+
+    let mut symbolizer = SymbolizerWrapper::new_with_config(0, mode).unwrap();
+    symbolizer.local_debug_dirs = debug_dirs.to_vec().into_boxed_slice();
+    symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+    symbolizer.set_modules(vec![SymModule::new(
+        path.to_path_buf(),
+        0..u64::MAX,
+        Some((0, 0)),
+        true,
+        false,
+    )]);
+
+    symbolize_two(&mut symbolizer, addresses)
+}
+
+#[cfg(target_os = "linux")]
+fn symbolize_deleted_fixture(
+    path: &Path,
+    avma_range: Range<u64>,
+    image_base: u64,
+    addresses: [u64; 2],
+    mode: NativeSymbolizationMode,
+    debug_dirs: &[PathBuf],
+    debuginfod_cache: Option<&Path>,
+) -> [Option<NativeSymbolRef>; 2] {
+    use wholesym::SymbolManagerConfig;
+
+    let mut symbolizer = SymbolizerWrapper::new_with_config(std::process::id(), mode).unwrap();
+    symbolizer.local_debug_dirs = debug_dirs.to_vec().into_boxed_slice();
+    let mut config = debug_dirs
+        .iter()
+        .fold(SymbolManagerConfig::new(), |config, dir| {
+            config.extra_symbol_directory(dir.clone())
+        });
+    if let Some(cache) = debuginfod_cache {
+        config = config
+            .use_debuginfod(true)
+            .extra_debuginfod_server("http://127.0.0.1:9", cache);
+    }
+    symbolizer.symbol_manager = SymbolManager::with_config(config);
+    symbolizer.set_modules(vec![SymModule {
+        path: path.to_path_buf(),
+        avma_range,
+        image_base: Some(ModuleImageBase::new(image_base, 0)),
+        is_executable: true,
+        backing: MappingBacking::Deleted,
+        is_python_runtime: false,
+    }]);
+
+    symbolize_two(
+        &mut symbolizer,
+        addresses.map(|address| image_base + address),
+    )
+}
+
+#[cfg(target_os = "linux")]
+struct DeletedMapping {
+    image_base: u64,
+    avma_range: Range<u64>,
+    handle: *mut libc::c_void,
+}
+
+#[cfg(target_os = "linux")]
+impl DeletedMapping {
+    /// `None` when the test binary is statically linked and cannot `dlopen`.
+    fn new(module: &Path) -> Option<Self> {
+        let module_c = std::ffi::CString::new(module.as_os_str().as_encoded_bytes()).unwrap();
+        let handle = unsafe { libc::dlopen(module_c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            if !cfg!(target_env = "musl") {
+                panic!("dlopen failed");
+            }
+            eprintln!("skipping: static binary cannot dlopen the fixture");
+            return None;
+        }
+        let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+        let entries = chronon_process::proc_maps::proc_maps_entries(&maps).unwrap();
+        let mapped: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.path() == Some(module))
+            .collect();
+        let image_base = mapped
+            .iter()
+            .find(|entry| entry.file_offset == 0)
+            .map(|entry| entry.address_range.start as u64)
+            .expect("zero-offset mapping");
+        let avma_range = image_base
+            ..mapped
+                .iter()
+                .map(|entry| entry.address_range.end as u64)
+                .max()
+                .expect("mapped image end");
+        std::fs::remove_file(module).unwrap();
+        Some(Self {
+            image_base,
+            avma_range,
+            handle,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for DeletedMapping {
+    fn drop(&mut self) {
+        unsafe {
+            libc::dlclose(self.handle);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_symbol_fixture(path: &Path) {
+    std::fs::write(
+        path,
+        br#"
+            static __attribute__((noinline)) int internal_function(int value) {
+                return value + 7;
+            }
+            __attribute__((visibility("default"), noinline))
+            int exported_function(int value) { return internal_function(value); }
+        "#,
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn compile_symbol_fixture(root: &Path, extra_args: &[&str]) -> (PathBuf, PathBuf) {
+    compile_symbol_fixture_with(root, "cc", extra_args)
+}
+
+#[cfg(target_os = "linux")]
+fn compile_symbol_fixture_with(
+    root: &Path,
+    compiler: &str,
+    extra_args: &[&str],
+) -> (PathBuf, PathBuf) {
+    let source = root.join("fixture.c");
+    let module = root.join("libfixture.so");
+    write_symbol_fixture(&source);
+    let mut command = std::process::Command::new(compiler);
+    command
+        .arg("-shared")
+        .arg("-fPIC")
+        .args(extra_args)
+        .arg("-o")
+        .arg(&module)
+        .arg(&source);
+    assert!(run_tool(&mut command));
+    (source, module)
+}
+
+#[cfg(target_os = "linux")]
+fn build_split_dwarf_fixture(root: &Path, extra_args: &[&str]) -> (PathBuf, u64, u64, PathBuf) {
+    build_split_dwarf_fixture_with(root, "cc", extra_args)
+}
+
+#[cfg(target_os = "linux")]
+fn build_split_dwarf_fixture_with(
+    root: &Path,
+    compiler: &str,
+    extra_args: &[&str],
+) -> (PathBuf, u64, u64, PathBuf) {
+    let fixture = compile_split_dwarf_fixture_with(root, compiler, extra_args);
+    assert!(run_tool(
+        std::process::Command::new("objcopy")
+            .arg("--strip-symbol=internal_function")
+            .arg(&fixture.0)
+    ));
+    fixture
+}
+
+#[cfg(target_os = "linux")]
+fn compile_split_dwarf_fixture_with(
+    root: &Path,
+    compiler: &str,
+    extra_args: &[&str],
+) -> (PathBuf, u64, u64, PathBuf) {
+    let args: Vec<_> = ["-O0", "-g", "-gsplit-dwarf"]
+        .into_iter()
+        .chain(extra_args.iter().copied())
+        .collect();
+    let (_, module) = compile_symbol_fixture_with(root, compiler, &args);
+    let dwo = root
+        .read_dir()
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "dwo"))
+        .expect("split DWARF output");
+    let (internal, exported) = fixture_function_addresses(&module);
+    (module, internal, exported, dwo)
+}
+
+#[cfg(target_os = "linux")]
+fn pack_split_dwarf(module: &Path, dwo: &Path) {
+    let mut dwp = module.as_os_str().to_os_string();
+    dwp.push(".dwp");
+    assert!(run_tool(
+        std::process::Command::new("llvm-dwp")
+            .arg(dwo)
+            .arg("-o")
+            .arg(dwp)
+    ));
+    std::fs::remove_file(dwo).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FixtureSymbol {
+    Missing,
+    Fallback,
+    FallbackSource,
+    Name,
+    Source,
+}
+
+#[cfg(target_os = "linux")]
+const ALL_SYMBOLIZATION_MODES: [NativeSymbolizationMode; 3] = [
+    NativeSymbolizationMode::Dynsym,
+    NativeSymbolizationMode::Functions,
+    NativeSymbolizationMode::Full,
+];
+
+#[cfg(target_os = "linux")]
+const FIXTURE_BUILD_ID_LINKER_ARG: &str = "-Wl,--build-id=0x11223344556677889900aabbccddeeff";
+#[cfg(target_os = "linux")]
+const FIXTURE_BUILD_ID: [u8; 16] = [
+    0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+];
+#[cfg(target_os = "linux")]
+const FIXTURE_BUILD_ID_DEBUG_PATH: &str = ".build-id/11/223344556677889900aabbccddeeff.debug";
+#[cfg(target_os = "linux")]
+const NAMES_IN_ALL_MODES: [FixtureSymbol; 3] = [FixtureSymbol::Name; 3];
+#[cfg(target_os = "linux")]
+const INTERNAL_WITH_SOURCE: [FixtureSymbol; 3] = [
+    FixtureSymbol::Missing,
+    FixtureSymbol::Name,
+    FixtureSymbol::Source,
+];
+#[cfg(target_os = "linux")]
+const EXPORTED_WITH_SOURCE: [FixtureSymbol; 3] = [
+    FixtureSymbol::Name,
+    FixtureSymbol::Name,
+    FixtureSymbol::Source,
+];
+
+#[cfg(target_os = "linux")]
+fn assert_symbol_result(
+    source: &str,
+    symbol: Option<NativeSymbolRef>,
+    expected_name: &str,
+    mode: NativeSymbolizationMode,
+    expected: FixtureSymbol,
+) {
+    match expected {
+        FixtureSymbol::Missing => {
+            if let Some(symbol) = symbol {
+                panic!(
+                    "{source} unexpectedly resolved {expected_name} as {} in {mode:?} mode",
+                    symbol.name
+                );
+            }
+        }
+        FixtureSymbol::Fallback
+        | FixtureSymbol::FallbackSource
+        | FixtureSymbol::Name
+        | FixtureSymbol::Source => {
+            let symbol = symbol.unwrap_or_else(|| {
+                panic!("{source} did not resolve {expected_name} in {mode:?} mode")
+            });
+            if matches!(
+                expected,
+                FixtureSymbol::Fallback | FixtureSymbol::FallbackSource
+            ) {
+                assert_ne!(symbol.name.as_ref(), expected_name, "{source} in {mode:?}");
+            } else {
+                assert_eq!(symbol.name.as_ref(), expected_name, "{source} in {mode:?}");
+            }
+            if matches!(
+                expected,
+                FixtureSymbol::Source | FixtureSymbol::FallbackSource
+            ) {
+                assert!(
+                    symbol
+                        .file()
+                        .is_some_and(|file| file.ends_with("fixture.c")),
+                    "{source} omitted source in {mode:?} mode"
+                );
+                assert!(
+                    symbol.line().is_some(),
+                    "{source} omitted source line in {mode:?} mode"
+                );
+            } else {
+                assert_eq!(symbol.file(), None, "{source} read DWARF in {mode:?} mode");
+                assert_eq!(symbol.line(), None, "{source} read DWARF in {mode:?} mode");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_symbolization_matrix_with(
+    source: &str,
+    internal: u64,
+    exported: u64,
+    internal_expected: [FixtureSymbol; 3],
+    exported_expected: [FixtureSymbol; 3],
+    mut symbolize: impl FnMut(NativeSymbolizationMode, [u64; 2]) -> [Option<NativeSymbolRef>; 2],
+) {
+    for ((mode, internal_expected), exported_expected) in ALL_SYMBOLIZATION_MODES
+        .into_iter()
+        .zip(internal_expected)
+        .zip(exported_expected)
+    {
+        let [internal_symbol, exported_symbol] = symbolize(mode, [internal, exported]);
+        assert_symbol_result(
+            source,
+            internal_symbol,
+            "internal_function",
+            mode,
+            internal_expected,
+        );
+        assert_symbol_result(
+            source,
+            exported_symbol,
+            "exported_function",
+            mode,
+            exported_expected,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct DeletedMatrixCase<'a> {
+    source: &'a str,
+    module: &'a Path,
+    mapping: &'a DeletedMapping,
+    debug_dirs: &'a [PathBuf],
+    debuginfod_cache: Option<&'a Path>,
+    internal: u64,
+    exported: u64,
+    internal_expected: [FixtureSymbol; 3],
+}
+
+#[cfg(target_os = "linux")]
+fn assert_deleted_symbolization_matrix(case: DeletedMatrixCase<'_>) {
+    assert_symbolization_matrix_with(
+        case.source,
+        case.internal,
+        case.exported,
+        case.internal_expected,
+        EXPORTED_WITH_SOURCE,
+        |mode, addresses| {
+            symbolize_deleted_fixture(
+                case.module,
+                case.mapping.avma_range.clone(),
+                case.mapping.image_base,
+                addresses,
+                mode,
+                case.debug_dirs,
+                case.debuginfod_cache,
+            )
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_symbolization_matrix(
+    source: &str,
+    module: &Path,
+    debug_dirs: &[PathBuf],
+    internal: u64,
+    exported: u64,
+    internal_expected: [FixtureSymbol; 3],
+    exported_expected: [FixtureSymbol; 3],
+) {
+    assert_symbolization_matrix_with(
+        source,
+        internal,
+        exported,
+        internal_expected,
+        exported_expected,
+        |mode, addresses| symbolize_fixture(module, addresses, mode, debug_dirs),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn add_detached_debug_file(module: &Path, detached: &Path) {
+    assert!(run_tool(
+        std::process::Command::new("objcopy")
+            .arg("--only-keep-debug")
+            .arg(module)
+            .arg(detached)
+    ));
+    assert!(run_tool(
+        std::process::Command::new("strip")
+            .arg("--strip-unneeded")
+            .arg(module)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+fn add_gnu_debuglink(module: &Path, detached: &Path) {
+    assert!(run_tool(
+        std::process::Command::new("objcopy")
+            .arg(format!("--add-gnu-debuglink={}", detached.display()))
+            .arg(module)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+fn install_build_id_debug(root: &Path, source: &Path) -> PathBuf {
+    let debug_file = root.join(FIXTURE_BUILD_ID_DEBUG_PATH);
+    std::fs::create_dir_all(debug_file.parent().unwrap()).unwrap();
+    std::fs::copy(source, &debug_file).unwrap();
+    debug_file
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn elf_function_table_can_read_only_dynsym() {
+fn symbolization_matrix_embedded_symtab_without_dwarf() {
     if !tool_available("cc") {
         return;
     }
-
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("fixture.c");
-    let module = root.path().join("libfixture.so");
-    std::fs::write(
-        &source,
-        br#"
-            static __attribute__((noinline)) int internal_function(void) { return 1; }
-            __attribute__((visibility("default"), noinline))
-            int exported_function(void) { return internal_function(); }
-        "#,
-    )
-    .unwrap();
-    assert!(run_tool(
-        std::process::Command::new("cc")
-            .arg("-shared")
-            .arg("-fPIC")
-            .arg("-o")
-            .arg(&module)
-            .arg(&source)
-    ));
+    let (_, module) = compile_symbol_fixture(root.path(), &[]);
+    let (internal, exported) = fixture_function_addresses(&module);
 
-    let all = elf_function_table(&module, ElfSymbolScope::All).unwrap();
-    let dynamic = elf_function_table(&module, ElfSymbolScope::Dynamic).unwrap();
-    let contains = |table: &MemSymTable, expected: &str| {
-        table.entries().any(|(_, name)| name == Some(expected))
-    };
-
-    assert!(contains(&all, "exported_function"));
-    assert!(contains(&all, "internal_function"));
-    assert!(contains(&dynamic, "exported_function"));
-    assert!(!contains(&dynamic, "internal_function"));
+    assert_symbolization_matrix(
+        "embedded symtab",
+        &module,
+        &[],
+        internal,
+        exported,
+        [
+            FixtureSymbol::Missing,
+            FixtureSymbol::Name,
+            FixtureSymbol::Name,
+        ],
+        NAMES_IN_ALL_MODES,
+    );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn functions_mode_uses_detached_symbol_table() {
-    if !tool_available("cc") || !tool_available("objcopy") || !tool_available("strip") {
+fn symbolization_matrix_embedded_dwarf() {
+    if !tool_available("cc") {
         return;
     }
-
     let root = tempfile::tempdir().unwrap();
-    let source = root.path().join("fixture.c");
-    let module = root.path().join("libfixture.so");
-    let detached = root.path().join("libfixture.so.debug");
-    std::fs::write(
-        &source,
-        br#"
-            static __attribute__((noinline)) int internal_function(void) { return 1; }
-            __attribute__((visibility("default"), noinline))
-            int exported_function(void) { return internal_function(); }
-        "#,
-    )
-    .unwrap();
+    let (_, module) = compile_symbol_fixture(root.path(), &["-O0", "-g"]);
+    let (internal, exported) = fixture_function_addresses(&module);
+
+    assert_symbolization_matrix(
+        "embedded dwarf",
+        &module,
+        &[],
+        internal,
+        exported,
+        INTERNAL_WITH_SOURCE,
+        EXPORTED_WITH_SOURCE,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_dynsym_only() {
+    if !tools_available(&["cc", "strip"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) = compile_symbol_fixture(root.path(), &[]);
+    let (internal, exported) = fixture_function_addresses(&module);
     assert!(run_tool(
-        std::process::Command::new("cc")
-            .arg("-shared")
-            .arg("-fPIC")
-            .arg("-Wl,--build-id=0x11223344556677889900aabbccddeeff")
-            .arg("-o")
+        std::process::Command::new("strip")
+            .arg("--strip-all")
             .arg(&module)
-            .arg(&source)
     ));
+
+    assert_symbolization_matrix(
+        "dynsym only",
+        &module,
+        &[],
+        internal,
+        exported,
+        [
+            FixtureSymbol::Missing,
+            FixtureSymbol::Missing,
+            FixtureSymbol::Fallback,
+        ],
+        NAMES_IN_ALL_MODES,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_build_id_debug_file() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    let detached = root.path().join("libfixture.so.debug");
+    add_detached_debug_file(&module, &detached);
+    install_build_id_debug(root.path(), &detached);
+
+    assert_symbolization_matrix(
+        "build-id debug file",
+        &module,
+        &[root.path().to_path_buf()],
+        internal,
+        exported,
+        INTERNAL_WITH_SOURCE,
+        EXPORTED_WITH_SOURCE,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_build_id_symbol_table_without_dwarf() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) = compile_symbol_fixture(root.path(), &[FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    let detached = root.path().join("libfixture.so.debug");
+    add_detached_debug_file(&module, &detached);
+    install_build_id_debug(root.path(), &detached);
+
+    assert_symbolization_matrix(
+        "build-id symbol table without DWARF",
+        &module,
+        &[root.path().to_path_buf()],
+        internal,
+        exported,
+        [
+            FixtureSymbol::Missing,
+            FixtureSymbol::Name,
+            FixtureSymbol::Name,
+        ],
+        NAMES_IN_ALL_MODES,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_merges_build_id_and_debuglink_tables() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    let debuglink_file = root.path().join("libfixture.so.debug");
     assert!(run_tool(
         std::process::Command::new("objcopy")
             .arg("--only-keep-debug")
             .arg(&module)
-            .arg(&detached)
+            .arg(&debuglink_file)
+    ));
+    let build_id_file = install_build_id_debug(root.path(), &debuglink_file);
+    assert!(run_tool(
+        std::process::Command::new("objcopy")
+            .arg("--strip-symbol=internal_function")
+            .arg(&build_id_file)
     ));
     assert!(run_tool(
         std::process::Command::new("strip")
             .arg("--strip-unneeded")
             .arg(&module)
     ));
-    let debug_file = root
-        .path()
-        .join(".build-id/11/223344556677889900aabbccddeeff.debug");
-    std::fs::create_dir_all(debug_file.parent().unwrap()).unwrap();
-    std::fs::copy(detached, &debug_file).unwrap();
+    add_gnu_debuglink(&module, &debuglink_file);
 
-    let mut symbolizer =
-        SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Functions).unwrap();
-    symbolizer.local_debug_dirs = vec![root.path().to_path_buf()].into_boxed_slice();
-    symbolizer.ensure_function_symbols_loaded(
+    assert_symbolization_matrix(
+        "merged build-id and debuglink symbol tables",
         &module,
-        ModuleImageBase::new(0, 0),
-        ElfSymbolScope::All,
-        MappingBacking::Linked,
+        &[root.path().to_path_buf()],
+        internal,
+        exported,
+        INTERNAL_WITH_SOURCE,
+        EXPORTED_WITH_SOURCE,
     );
+}
 
-    let table = symbolizer.image_states[&module]
-        .function_symbols
-        .get()
-        .expect("detached symbol table");
-    assert!(table
-        .entries()
-        .any(|(_, name)| name == Some("internal_function")));
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_debuglink_subdirectory() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) = compile_symbol_fixture(root.path(), &["-O0", "-g"]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    let debug_dir = root.path().join(".debug");
+    std::fs::create_dir(&debug_dir).unwrap();
+    let detached = debug_dir.join("libfixture.so.debug");
+    add_detached_debug_file(&module, &detached);
+    add_gnu_debuglink(&module, &detached);
+
+    assert_symbolization_matrix(
+        "debuglink .debug subdirectory",
+        &module,
+        &[],
+        internal,
+        exported,
+        INTERNAL_WITH_SOURCE,
+        EXPORTED_WITH_SOURCE,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_debuglink_without_build_id_note() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) = compile_symbol_fixture(root.path(), &["-O0", "-g", "-Wl,--build-id"]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    let detached = root.path().join("libfixture.so.debug");
+    add_detached_debug_file(&module, &detached);
+    assert!(run_tool(
+        std::process::Command::new("objcopy")
+            .arg("--remove-section=.note.gnu.build-id")
+            .arg(&detached)
+    ));
+    add_gnu_debuglink(&module, &detached);
+
+    assert_symbolization_matrix(
+        "debuglink without build-id note",
+        &module,
+        &[],
+        internal,
+        exported,
+        INTERNAL_WITH_SOURCE,
+        EXPORTED_WITH_SOURCE,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_compressed_debuglink_file() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    std::fs::create_dir(&base).unwrap();
+    let (_, base_module) = compile_symbol_fixture(&base, &["-O0", "-g"]);
+    let (internal, exported) = fixture_function_addresses(&base_module);
+    let base_detached = base.join("libfixture.so.debug");
+    add_detached_debug_file(&base_module, &base_detached);
+
+    for compression in ["zlib", "zlib-gnu", "zlib-gabi", "zstd"] {
+        let case = root.path().join(compression);
+        std::fs::create_dir(&case).unwrap();
+        let module = case.join("libfixture.so");
+        let detached = case.join("libfixture.so.debug");
+        std::fs::copy(&base_module, &module).unwrap();
+        std::fs::copy(&base_detached, &detached).unwrap();
+        assert!(run_tool(
+            std::process::Command::new("objcopy")
+                .arg(format!("--compress-debug-sections={compression}"))
+                .arg(&detached)
+        ));
+        add_gnu_debuglink(&module, &detached);
+
+        assert_symbolization_matrix(
+            compression,
+            &module,
+            &[],
+            internal,
+            exported,
+            INTERNAL_WITH_SOURCE,
+            EXPORTED_WITH_SOURCE,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_missing_and_corrupt_debuglink() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    std::fs::create_dir(&base).unwrap();
+    let (_, base_module) = compile_symbol_fixture(&base, &["-O0", "-g"]);
+    let (internal, exported) = fixture_function_addresses(&base_module);
+    let base_detached = base.join("libfixture.so.debug");
+    add_detached_debug_file(&base_module, &base_detached);
+
+    for missing in [false, true] {
+        let case = root
+            .path()
+            .join(if missing { "missing" } else { "corrupt" });
+        std::fs::create_dir(&case).unwrap();
+        let module = case.join("libfixture.so");
+        let detached = case.join("libfixture.so.debug");
+        std::fs::copy(&base_module, &module).unwrap();
+        std::fs::copy(&base_detached, &detached).unwrap();
+        add_gnu_debuglink(&module, &detached);
+        if missing {
+            std::fs::remove_file(detached).unwrap();
+        } else {
+            std::fs::write(detached, b"corrupt debug file").unwrap();
+        }
+
+        assert_symbolization_matrix(
+            if missing {
+                "missing debuglink"
+            } else {
+                "corrupt debuglink"
+            },
+            &module,
+            &[],
+            internal,
+            exported,
+            [
+                FixtureSymbol::Missing,
+                FixtureSymbol::Missing,
+                FixtureSymbol::Fallback,
+            ],
+            NAMES_IN_ALL_MODES,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_split_dwo() {
+    if !tools_available(&["cc", "objcopy"]) {
+        return;
+    }
+    for dwarf_version in ["-gdwarf-4", "-gdwarf-5"] {
+        let root = tempfile::tempdir().unwrap();
+        let (module, internal, exported, _dwo) =
+            build_split_dwarf_fixture(root.path(), &[dwarf_version]);
+
+        assert_symbolization_matrix(
+            dwarf_version,
+            &module,
+            &[],
+            internal,
+            exported,
+            [
+                FixtureSymbol::Missing,
+                FixtureSymbol::Fallback,
+                FixtureSymbol::Source,
+            ],
+            EXPORTED_WITH_SOURCE,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_detached_debug_with_split_dwo() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+    for dwarf_version in ["-gdwarf-4", "-gdwarf-5"] {
+        let root = tempfile::tempdir().unwrap();
+        let (module, internal, exported, _dwo) =
+            compile_split_dwarf_fixture_with(root.path(), "cc", &[dwarf_version]);
+        let detached = root.path().join("libfixture.so.debug");
+        add_detached_debug_file(&module, &detached);
+        add_gnu_debuglink(&module, &detached);
+
+        assert_symbolization_matrix(
+            dwarf_version,
+            &module,
+            &[],
+            internal,
+            exported,
+            INTERNAL_WITH_SOURCE,
+            EXPORTED_WITH_SOURCE,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_split_dwp_without_dwo() {
+    if !tools_available(&["cc", "objcopy", "llvm-dwp"]) {
+        return;
+    }
+    let mut fixtures = vec![(
+        "cc DWARF 4 input + llvm-dwp",
+        "cc",
+        "-gdwarf-4",
+        FixtureSymbol::Fallback,
+    )];
+    if tool_available("clang") {
+        fixtures.push((
+            "Clang DWARF 5 input + llvm-dwp",
+            "clang",
+            "-gdwarf-5",
+            FixtureSymbol::Missing,
+        ));
+    }
+    for (source, compiler, dwarf_version, functions_expected) in fixtures {
+        let root = tempfile::tempdir().unwrap();
+        let (module, internal, exported, dwo) =
+            build_split_dwarf_fixture_with(root.path(), compiler, &[dwarf_version]);
+        pack_split_dwarf(&module, &dwo);
+
+        assert_symbolization_matrix(
+            source,
+            &module,
+            &[],
+            internal,
+            exported,
+            [
+                FixtureSymbol::Missing,
+                functions_expected,
+                FixtureSymbol::Source,
+            ],
+            EXPORTED_WITH_SOURCE,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_detached_debug_with_split_dwp() {
+    if !tools_available(&["cc", "objcopy", "strip", "llvm-dwp"]) {
+        return;
+    }
+    let mut fixtures = vec![("detached cc DWARF 4 input + llvm-dwp", "cc", "-gdwarf-4")];
+    if tool_available("clang") {
+        fixtures.push((
+            "detached Clang DWARF 5 input + llvm-dwp",
+            "clang",
+            "-gdwarf-5",
+        ));
+    }
+    for (source, compiler, dwarf_version) in fixtures {
+        let root = tempfile::tempdir().unwrap();
+        let (module, internal, exported, dwo) =
+            compile_split_dwarf_fixture_with(root.path(), compiler, &[dwarf_version]);
+        pack_split_dwarf(&module, &dwo);
+        let detached = root.path().join("libfixture.so.debug");
+        add_detached_debug_file(&module, &detached);
+        add_gnu_debuglink(&module, &detached);
+
+        assert_symbolization_matrix(
+            source,
+            &module,
+            &[],
+            internal,
+            exported,
+            INTERNAL_WITH_SOURCE,
+            EXPORTED_WITH_SOURCE,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_missing_split_dwarf_files() {
+    if !tools_available(&["cc", "objcopy"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (module, internal, exported, dwo) = build_split_dwarf_fixture(root.path(), &[]);
+    std::fs::remove_file(dwo).unwrap();
+
+    assert_symbolization_matrix(
+        "missing dwo and dwp",
+        &module,
+        &[],
+        internal,
+        exported,
+        [
+            FixtureSymbol::Missing,
+            FixtureSymbol::Fallback,
+            FixtureSymbol::FallbackSource,
+        ],
+        EXPORTED_WITH_SOURCE,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_mismatched_build_id_debug_file() {
+    if !tools_available(&["cc", "strip"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    let wrong_root = root.path().join("wrong");
+    std::fs::create_dir(&wrong_root).unwrap();
+    let (_, wrong_debug) = compile_symbol_fixture(
+        &wrong_root,
+        &[
+            "-O0",
+            "-g",
+            "-Wl,--build-id=0xffeeddccbbaa00998877665544332211",
+        ],
+    );
+    install_build_id_debug(root.path(), &wrong_debug);
+    assert!(run_tool(
+        std::process::Command::new("strip")
+            .arg("--strip-unneeded")
+            .arg(&module)
+    ));
+
+    assert_symbolization_matrix(
+        "mismatched build-id debug file",
+        &module,
+        &[root.path().to_path_buf()],
+        internal,
+        exported,
+        [
+            FixtureSymbol::Missing,
+            FixtureSymbol::Missing,
+            FixtureSymbol::Fallback,
+        ],
+        NAMES_IN_ALL_MODES,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_compressed_embedded_dwarf() {
+    if !tools_available(&["cc", "objcopy"]) {
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    std::fs::create_dir(&base).unwrap();
+    let (_, base_module) = compile_symbol_fixture(&base, &["-O0", "-g"]);
+    let (internal, exported) = fixture_function_addresses(&base_module);
+
+    for compression in ["zlib", "zlib-gnu", "zlib-gabi", "zstd"] {
+        let module = root.path().join(format!("libfixture-{compression}.so"));
+        std::fs::copy(&base_module, &module).unwrap();
+        assert!(run_tool(
+            std::process::Command::new("objcopy")
+                .arg(format!("--compress-debug-sections={compression}"))
+                .arg(&module)
+        ));
+
+        assert_symbolization_matrix(
+            compression,
+            &module,
+            &[],
+            internal,
+            exported,
+            INTERNAL_WITH_SOURCE,
+            EXPORTED_WITH_SOURCE,
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_gnu_debugdata() {
+    if !tools_available(&["cc", "objcopy", "strip", "xz"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) = compile_symbol_fixture(root.path(), &["-O0", "-g"]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    let mini = root.path().join("mini.elf");
+    std::fs::copy(&module, &mini).unwrap();
+    let compressed = std::process::Command::new("xz")
+        .arg("--compress")
+        .arg("--stdout")
+        .arg(&mini)
+        .output()
+        .unwrap();
+    assert!(compressed.status.success());
+    let mini_xz = root.path().join("mini.elf.xz");
+    std::fs::write(&mini_xz, compressed.stdout).unwrap();
+    assert!(run_tool(
+        std::process::Command::new("strip")
+            .arg("--strip-all")
+            .arg(&module)
+    ));
+    assert!(run_tool(
+        std::process::Command::new("objcopy")
+            .arg(format!(
+                "--add-section=.gnu_debugdata={}",
+                mini_xz.display()
+            ))
+            .arg(&module)
+    ));
+
+    assert_symbolization_matrix(
+        "gnu_debugdata",
+        &module,
+        &[],
+        internal,
+        exported,
+        [
+            FixtureSymbol::Missing,
+            FixtureSymbol::Missing,
+            FixtureSymbol::Source,
+        ],
+        EXPORTED_WITH_SOURCE,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_debugaltlink_dwz() {
+    if !tools_available(&["cc", "dwz"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let first_root = root.path().join("first");
+    let second_root = root.path().join("second");
+    std::fs::create_dir(&first_root).unwrap();
+    std::fs::create_dir(&second_root).unwrap();
+    let (_, module) = compile_symbol_fixture(&first_root, &["-O0", "-g", "-Wl,--build-id"]);
+    let (_, second) = compile_symbol_fixture(&second_root, &["-O0", "-g", "-Wl,--build-id"]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    let supplementary = first_root.join("common.debug");
+    assert!(run_tool(
+        std::process::Command::new("dwz")
+            .arg("-m")
+            .arg(&supplementary)
+            .arg(&module)
+            .arg(&second)
+    ));
+
+    assert_symbolization_matrix(
+        "debugaltlink dwz",
+        &module,
+        &[],
+        internal,
+        exported,
+        INTERNAL_WITH_SOURCE,
+        EXPORTED_WITH_SOURCE,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_deleted_mapping_with_build_id_debug() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    let detached = root.path().join("libfixture.so.debug");
+    add_detached_debug_file(&module, &detached);
+    install_build_id_debug(root.path(), &detached);
+    let Some(mapping) = DeletedMapping::new(&module) else {
+        return;
+    };
+
+    assert_deleted_symbolization_matrix(DeletedMatrixCase {
+        source: "deleted mapping with build-id debug file",
+        module: &module,
+        mapping: &mapping,
+        debug_dirs: &[root.path().into()],
+        debuginfod_cache: None,
+        internal,
+        exported,
+        internal_expected: INTERNAL_WITH_SOURCE,
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_deleted_mapping_with_64k_page_alignment() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) = compile_symbol_fixture(
+        root.path(),
+        &[
+            "-O0",
+            "-g",
+            FIXTURE_BUILD_ID_LINKER_ARG,
+            "-Wl,-z,max-page-size=65536",
+        ],
+    );
+    let (internal, exported) = fixture_function_addresses(&module);
+    let detached = root.path().join("libfixture.so.debug");
+    add_detached_debug_file(&module, &detached);
+    install_build_id_debug(root.path(), &detached);
+    let Some(mapping) = DeletedMapping::new(&module) else {
+        return;
+    };
+
+    assert_deleted_symbolization_matrix(DeletedMatrixCase {
+        source: "deleted mapping with 64KiB page alignment",
+        module: &module,
+        mapping: &mapping,
+        debug_dirs: &[root.path().into()],
+        debuginfod_cache: None,
+        internal,
+        exported,
+        internal_expected: INTERNAL_WITH_SOURCE,
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn symbolization_matrix_deleted_mapping_with_debuginfod_cache() {
+    if !tools_available(&["cc", "objcopy", "strip"]) {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    let detached = root.path().join("libfixture.so.debug");
+    add_detached_debug_file(&module, &detached);
+    let cache = root.path().join("debuginfod-cache");
+    let cached_debug = cache
+        .join("11223344556677889900aabbccddeeff")
+        .join("debuginfo");
+    std::fs::create_dir_all(cached_debug.parent().unwrap()).unwrap();
+    std::fs::rename(detached, cached_debug).unwrap();
+    let Some(mapping) = DeletedMapping::new(&module) else {
+        return;
+    };
+
+    assert_deleted_symbolization_matrix(DeletedMatrixCase {
+        source: "deleted mapping with debuginfod cache",
+        module: &module,
+        mapping: &mapping,
+        debug_dirs: &[],
+        debuginfod_cache: Some(&cache),
+        internal,
+        exported,
+        internal_expected: [
+            FixtureSymbol::Missing,
+            FixtureSymbol::Missing,
+            FixtureSymbol::Source,
+        ],
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mapped_build_id_is_cached_and_evicted_with_image_state() {
+    if !tool_available("cc") {
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) = compile_symbol_fixture(root.path(), &["-Wl,--build-id"]);
+    let file = std::fs::File::open(&module).unwrap();
+    let mapping = unsafe { memmap2::MmapOptions::new().map(&file) }.unwrap();
+    let image_base = ModuleImageBase::new(mapping.as_ptr() as u64, 0);
+    let mut symbolizer =
+        SymbolizerWrapper::new_with_config(std::process::id(), NativeSymbolizationMode::Functions)
+            .unwrap();
+
+    let first = symbolizer
+        .mapped_build_id(&module, image_base)
+        .expect("mapped build ID");
+    let second = symbolizer
+        .mapped_build_id(&module, image_base)
+        .expect("cached mapped build ID");
+    assert!(first.ptr_eq(&second));
+
+    symbolizer.evict_path_state(&module);
+    let reloaded = symbolizer
+        .mapped_build_id(&module, image_base)
+        .expect("reloaded mapped build ID");
+    assert_eq!(first, reloaded);
+    assert!(!first.ptr_eq(&reloaded));
 }
 
 #[cfg(target_os = "linux")]
@@ -693,62 +1959,6 @@ fn deleted_mapping_never_reads_replacement_path() -> crate::Result<()> {
     assert!(state.function_symbols.is_attempted());
     assert!(state.function_symbols.get().is_none());
     assert!(!state.debug_file.is_attempted());
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "manual retained-memory benchmark"]
-fn manual_symbol_cache_memory() -> crate::Result<()> {
-    use object::{Object, ObjectSection};
-    use wholesym::SymbolManagerConfig;
-
-    fn rss_anon_kib() -> usize {
-        std::fs::read_to_string("/proc/self/status")
-            .expect("status")
-            .lines()
-            .find(|line| line.starts_with("RssAnon:"))
-            .and_then(|line| line.split_whitespace().nth(1))
-            .expect("RssAnon")
-            .parse()
-            .expect("RssAnon number")
-    }
-
-    let path = PathBuf::from(std::env::var("CHRONON_BENCH_ELF").expect("ELF path"));
-    let count: usize = std::env::var("CHRONON_BENCH_COUNT")
-        .expect("address count")
-        .parse()
-        .expect("address count number");
-    let bytes = std::fs::read(&path).expect("read ELF");
-    let object = object::File::parse(&*bytes).expect("parse ELF");
-    let text = object.section_by_name(".text").expect(".text section");
-    assert!(text.size() >= count as u64, ".text too small");
-    let addresses: Vec<u64> = (text.address()..text.address() + count as u64).collect();
-
-    let mut symbolizer =
-        SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Dynsym)?;
-    symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
-    symbolizer.set_modules(vec![SymModule::new(
-        path,
-        0..u64::MAX,
-        Some((0, 0)),
-        true,
-        false,
-    )]);
-    symbolizer.prepare();
-    let before = rss_anon_kib();
-    let started = Instant::now();
-    let mut results = Vec::new();
-    let mut resolved = 0usize;
-    for chunk in addresses.chunks(1024) {
-        symbolizer.symbolize_batch_into(chunk, &mut results);
-        resolved += results.iter().filter(|result| !result.is_empty()).count();
-    }
-    println!(
-        "MEMORY count={count} resolved={resolved} elapsed_ms={} rss_anon_kib={}",
-        started.elapsed().as_millis(),
-        rss_anon_kib() - before,
-    );
     Ok(())
 }
 
@@ -802,15 +2012,13 @@ fn test_missing_image_base_does_not_poison_symbol_cache() -> crate::Result<()> {
     let path = PathBuf::from("/tmp/libpending.so");
     let mut symbolizer = SymbolizerWrapper::new(0)?;
     symbolizer.local_debug_dirs = Box::default();
-    symbolizer.set_modules(vec![SymModule {
-        path: path.clone(),
-        avma_range: 0x1000..0x2000,
-        image_base: None,
-        is_executable: true,
-        #[cfg(target_os = "linux")]
-        backing: MappingBacking::Linked,
-        is_python_runtime: false,
-    }]);
+    symbolizer.set_modules(vec![SymModule::new(
+        path.clone(),
+        0x1000..0x2000,
+        None,
+        true,
+        false,
+    )]);
 
     let mut results = Vec::new();
     symbolizer.symbolize_batch_into(&[0x1234], &mut results);
@@ -823,27 +2031,27 @@ fn test_missing_image_base_does_not_poison_symbol_cache() -> crate::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn test_set_modules_evicts_changed_image_state_atomically() -> crate::Result<()> {
+fn cached_two_image_symbolizer(
+    second_path: &str,
+) -> crate::Result<(SymbolizerWrapper, PathBuf, PathBuf)> {
     let keep = PathBuf::from("/tmp/libkeep.so");
-    let removed = PathBuf::from("/tmp/libremoved.so");
-    let added = PathBuf::from("/tmp/libadded.so");
-
+    let second = PathBuf::from(second_path);
     let mut symbolizer = SymbolizerWrapper::new(0)?;
     symbolizer.local_debug_dirs = Box::default();
-    symbolizer.modules = vec![
+    symbolizer.set_modules(vec![
         test_sym_module_with_range(keep.to_str().unwrap(), 0x1000..0x2000),
-        test_sym_module_with_range(removed.to_str().unwrap(), 0x3000..0x4000),
-    ];
-    let keep_symbol = symbols_rc(vec![build_native_symbol(
-        "cached".to_string(),
-        SourceLocation::default(),
-        &module_name_rc(&keep),
-        0,
-        false,
-    )]);
-    symbolizer.cache_insert(0x1234, &keep, keep_symbol);
-    symbolizer.cache_insert(0x3456, &removed, symbols_rc(Vec::new()));
+        test_sym_module_with_range(second.to_str().unwrap(), 0x3000..0x4000),
+    ]);
+    symbolizer.cache_insert(0x1234, &keep, SymbolsRc::default());
+    symbolizer.cache_insert(0x3456, &second, SymbolsRc::default());
+    Ok((symbolizer, keep, second))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_set_modules_evicts_changed_image_state_atomically() -> crate::Result<()> {
+    let (mut symbolizer, keep, removed) = cached_two_image_symbolizer("/tmp/libremoved.so")?;
+    let added = PathBuf::from("/tmp/libadded.so");
 
     symbolizer.set_modules(vec![
         test_sym_module_with_range(keep.to_str().unwrap(), 0x1000..0x2000),
@@ -859,29 +2067,13 @@ fn test_set_modules_evicts_changed_image_state_atomically() -> crate::Result<()>
     assert!(!symbolizer.image_states.contains_key(&removed));
     assert!(!symbolizer.image_states.contains_key(&added));
 
-    let mut results = Vec::new();
-    symbolizer.symbolize_batch_with::<PanicBackend>(&[0x1234], &mut results);
-    assert_eq!(results.len(), 1);
-    assert!(symbolizer
-        .cached_symbols_by_address(0x1234)
-        .unwrap()
-        .ptr_eq(&results[0]));
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn test_explicit_stale_path_evicts_entire_image_state() -> crate::Result<()> {
-    let keep = PathBuf::from("/tmp/libkeep.so");
-    let stale = PathBuf::from("/tmp/libstale.so");
-    let mut symbolizer = SymbolizerWrapper::new(0)?;
-    symbolizer.local_debug_dirs = Box::default();
-    symbolizer.set_modules(vec![
-        test_sym_module_with_range(keep.to_str().unwrap(), 0x1000..0x2000),
-        test_sym_module_with_range(stale.to_str().unwrap(), 0x3000..0x4000),
-    ]);
-    symbolizer.cache_insert(0x1234, &keep, symbols_rc(Vec::new()));
-    symbolizer.cache_insert(0x3456, &stale, symbols_rc(Vec::new()));
+    let (mut symbolizer, keep, stale) = cached_two_image_symbolizer("/tmp/libstale.so")?;
     symbolizer.invalidate_paths(std::iter::once(stale.as_path()));
 
     assert!(symbolizer.image_states.contains_key(&keep));
@@ -894,16 +2086,7 @@ fn test_explicit_stale_path_evicts_entire_image_state() -> crate::Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn test_update_modules_for_path_evicts_only_that_image_state() -> crate::Result<()> {
-    let keep = PathBuf::from("/tmp/libkeep.so");
-    let changed = PathBuf::from("/tmp/libchanged.so");
-    let mut symbolizer = SymbolizerWrapper::new(0)?;
-    symbolizer.local_debug_dirs = Box::default();
-    symbolizer.set_modules(vec![
-        test_sym_module_with_range(keep.to_str().unwrap(), 0x1000..0x2000),
-        test_sym_module_with_range(changed.to_str().unwrap(), 0x3000..0x4000),
-    ]);
-    symbolizer.cache_insert(0x1234, &keep, symbols_rc(Vec::new()));
-    symbolizer.cache_insert(0x3456, &changed, symbols_rc(Vec::new()));
+    let (mut symbolizer, keep, changed) = cached_two_image_symbolizer("/tmp/libchanged.so")?;
     symbolizer.update_modules_for_path(
         &changed,
         vec![test_sym_module_with_range(

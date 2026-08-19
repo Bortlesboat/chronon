@@ -21,6 +21,9 @@ page](https://hudson-trading.github.io/chronon/changelog/).
   entries.
 - `NativeSymbol` source positions and paths are now accessors. Its packed
   layout is 64 bytes, down from 112 bytes.
+- `NativeFrame` now stores symbol and module data in its `resolution` field.
+- `SymbolsRc` is now an opaque slice-like wrapper instead of an
+  `Rc<[NativeSymbolRef]>` alias.
 
 ## 0.11.0 - 2026-08-14
 

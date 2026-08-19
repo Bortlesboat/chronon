@@ -60,7 +60,7 @@ impl CachedFrameKey {
                     kind: frame.kind,
                 },
                 None => Self::NativeUnresolved {
-                    identity: frame.unresolved_identity().map_module(Rc::clone),
+                    identity: frame.unresolved_identity().cloned(),
                     kind: frame.kind,
                 },
             },
@@ -78,27 +78,9 @@ impl CachedFrameKey {
                 }) && kind == &frame.kind
             }
             (Self::NativeUnresolved { identity, kind }, FrameRef::Native(frame)) => {
-                let same_identity = match (identity, frame.unresolved_identity()) {
-                    (
-                        UnresolvedFrameIdentity::Address(expected),
-                        UnresolvedFrameIdentity::Address(actual),
-                    ) => *expected == actual,
-                    (
-                        UnresolvedFrameIdentity::ModuleOffset {
-                            module: expected_module,
-                            offset: expected_offset,
-                        },
-                        UnresolvedFrameIdentity::ModuleOffset {
-                            module: actual_module,
-                            offset: actual_offset,
-                        },
-                    ) => {
-                        expected_module.as_ref() == actual_module.as_ref()
-                            && *expected_offset == actual_offset
-                    }
-                    _ => false,
-                };
-                frame.symbol().is_none() && same_identity && kind == &frame.kind
+                frame.symbol().is_none()
+                    && identity.as_ref() == frame.unresolved_identity()
+                    && kind == &frame.kind
             }
             _ => false,
         }

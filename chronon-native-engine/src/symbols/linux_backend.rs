@@ -7,6 +7,7 @@ use super::{
 use crate::{ModuleImageBase, NativeSymbol, SourceLocation};
 use object::Object;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use wholesym::{LookupAddress, SymbolManagerConfig};
 
 /// Standard system debug directory on Linux.
@@ -17,25 +18,14 @@ const DEFAULT_DEBUG_DIR: &str = "/usr/lib/debug";
 /// Priority: `CHRONON_DEBUG_DIRS` (runtime) > `CHRONON_DEFAULT_DEBUG_DIRS` (build-time) > /usr/lib/debug
 #[cfg(target_os = "linux")]
 pub(super) fn parse_debug_dirs() -> Vec<PathBuf> {
-    let dirs_str = std::env::var("CHRONON_DEBUG_DIRS")
-        .ok()
-        .or_else(|| option_env!("CHRONON_DEFAULT_DEBUG_DIRS").map(String::from));
+    let dirs = std::env::var_os("CHRONON_DEBUG_DIRS")
+        .or_else(|| option_env!("CHRONON_DEFAULT_DEBUG_DIRS").map(std::ffi::OsString::from));
 
-    let dirs: Vec<PathBuf> = match dirs_str {
-        Some(s) if !s.is_empty() => s
-            .split(':')
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
+    let dirs: Vec<PathBuf> = match dirs {
+        Some(paths) if !paths.is_empty() => std::env::split_paths(&paths)
+            .filter(|path| !path.as_os_str().is_empty())
             .collect(),
-        _ => {
-            // Use default system debug directory
-            let default_dir = PathBuf::from(DEFAULT_DEBUG_DIR);
-            if default_dir.exists() {
-                vec![default_dir]
-            } else {
-                Vec::new()
-            }
-        }
+        _ => vec![PathBuf::from(DEFAULT_DEBUG_DIR)],
     };
 
     if !dirs.is_empty() {
@@ -49,12 +39,16 @@ pub(super) fn parse_debug_dirs() -> Vec<PathBuf> {
 /// Returns a concrete debug file path if one of the configured roots contains
 /// a `.build-id/<xx>/<rest>.debug` entry for the build ID.
 #[cfg(target_os = "linux")]
-pub(super) fn lookup_local_debug_file(build_id: &str, search_dirs: &[PathBuf]) -> Option<PathBuf> {
-    let expected_relative_path = standard_build_id_debug_path(build_id)?;
+pub(super) fn find_linux_debug_file_for_build_id(
+    build_id: &[u8],
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let encoded = wholesym::ElfBuildId::from_bytes(build_id).to_string();
+    let expected_relative_path = standard_build_id_debug_path(&encoded)?;
 
     tracing::trace!(name: "Debug file search", target: "chronon_native_engine::symbols",
         "Looking up build-id {} in {} local directories",
-        build_id,
+        encoded,
         search_dirs.len()
     );
 
@@ -66,26 +60,17 @@ pub(super) fn lookup_local_debug_file(build_id: &str, search_dirs: &[PathBuf]) -
         );
         tracing::trace!(name: "Local debug path", target: "chronon_native_engine::symbols", "Trying local debug path: {}", path.display());
 
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() > 0 => {
-                tracing::trace!(name: "Local debug found", target: "chronon_native_engine::symbols", "Found local debug file: {}", path.display());
-                return Some(path);
-            }
-            Ok(meta) if meta.len() == 0 => {
-                tracing::trace!(name: "Local debug empty", target: "chronon_native_engine::symbols",
-                    "Skipping empty debug file: {} (likely stale cache entry)",
-                    path.display()
-                );
-            }
-            _ => {}
+        if read_linux_build_id(&path).as_deref() == Some(build_id) {
+            tracing::trace!(name: "Local debug found", target: "chronon_native_engine::symbols", "Found local debug file: {}", path.display());
+            return Some(path);
         }
     }
-    tracing::trace!(name: "Local debug not found", target: "chronon_native_engine::symbols", "No local debug file found for build-id {}", build_id);
+    tracing::trace!(name: "Local debug not found", target: "chronon_native_engine::symbols", "No local debug file found for build-id {}", encoded);
     None
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn standard_build_id_debug_path(build_id: &str) -> Option<PathBuf> {
+fn standard_build_id_debug_path(build_id: &str) -> Option<PathBuf> {
     if build_id.len() <= 2 {
         return None;
     }
@@ -132,22 +117,11 @@ pub(super) fn build_symbol_manager_config(debug_dirs: &[PathBuf]) -> SymbolManag
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug)]
-pub(super) enum ElfReadError {
-    Open,
-    Mmap,
-    Parse,
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn with_elf_object<T>(
-    path: &Path,
-    read: impl FnOnce(&object::File<'_>) -> T,
-) -> Result<T, ElfReadError> {
-    let file = std::fs::File::open(path).map_err(|_| ElfReadError::Open)?;
-    let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.map_err(|_| ElfReadError::Mmap)?;
-    let object = object::File::parse(&mmap[..]).map_err(|_| ElfReadError::Parse)?;
-    Ok(read(&object))
+fn with_elf_object<T>(path: &Path, read: impl FnOnce(&object::File<'_>) -> Option<T>) -> Option<T> {
+    let file = std::fs::File::open(path).ok()?;
+    let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.ok()?;
+    let object = object::File::parse(&mmap[..]).ok()?;
+    read(&object)
 }
 
 #[cfg(target_os = "linux")]
@@ -157,21 +131,56 @@ pub(super) fn find_linux_debug_file(path: &Path, debug_dirs: &[PathBuf]) -> Opti
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn read_linux_build_id(path: &Path) -> Option<Vec<u8>> {
+pub(super) fn read_linux_build_id(path: &Path) -> Option<Rc<[u8]>> {
     with_elf_object(path, |object| {
-        object.build_id().ok().flatten().map(ToOwned::to_owned)
+        object.build_id().ok().flatten().map(Rc::from)
     })
-    .ok()
-    .flatten()
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn find_linux_debug_file_for_build_id(
-    build_id: &[u8],
-    debug_dirs: &[PathBuf],
-) -> Option<PathBuf> {
-    let build_id = wholesym::ElfBuildId::from_bytes(build_id).to_string();
-    lookup_local_debug_file(&build_id, debug_dirs)
+pub(super) struct GnuDebugLinkFile {
+    pub(super) path: PathBuf,
+    pub(super) has_build_id: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn gnu_debuglink_file(path: &Path) -> Option<GnuDebugLinkFile> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let (name, expected_crc) = with_elf_object(path, |object| {
+        object
+            .gnu_debuglink()
+            .ok()
+            .flatten()
+            .map(|(name, crc)| (name.to_vec(), crc))
+    })?;
+    let name = std::ffi::OsStr::from_bytes(&name);
+    if Path::new(name).file_name() != Some(name) {
+        return None;
+    }
+    let parent = path.parent()?;
+    let system = parent
+        .strip_prefix("/")
+        .ok()
+        .map(|parent| Path::new(DEFAULT_DEBUG_DIR).join(parent).join(name));
+    [parent.join(name), parent.join(".debug").join(name)]
+        .into_iter()
+        .chain(system)
+        .find_map(|candidate| {
+            let file = std::fs::File::open(&candidate).ok()?;
+            let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.ok()?;
+            if crc32fast::hash(&mmap) != expected_crc {
+                return None;
+            }
+            let has_build_id = object::File::parse(&mmap[..])
+                .ok()
+                .and_then(|object| object.build_id().ok().flatten())
+                .is_some();
+            Some(GnuDebugLinkFile {
+                path: candidate,
+                has_build_id,
+            })
+        })
 }
 
 /// AVMA of a module's ELF header. The header lives at file offset 0,
@@ -192,13 +201,7 @@ impl SymbolizationBackend for PlatformBackend {
         let mode = symbolizer.symbolization_mode;
         if let Some(scope) = ElfSymbolScope::for_direct_mode(mode) {
             return symbolizer
-                .lookup_function_symbol(
-                    &image.path,
-                    image.image_base,
-                    image.svma,
-                    scope,
-                    image.backing,
-                )
+                .lookup_function_symbol(image, scope)
                 .map(|name| {
                     vec![build_native_symbol(
                         name,
@@ -213,23 +216,11 @@ impl SymbolizationBackend for PlatformBackend {
 
         symbolizer.ensure_memory_symbol_map(&image.path, image.image_base, image.backing);
         let mut symbols = symbolizer
-            .symbolize_with_wholesym(
-                &image.path,
-                LookupAddress::Svma(image.svma),
-                image.module_offset,
-                &image.module_name,
-                image.is_python_runtime,
-            )
+            .symbolize_with_wholesym(image, LookupAddress::Svma(image.svma))
             .unwrap_or_default();
 
         if symbols.is_empty() {
-            if let Some(name) = symbolizer.lookup_function_symbol(
-                &image.path,
-                image.image_base,
-                image.svma,
-                ElfSymbolScope::All,
-                image.backing,
-            ) {
+            if let Some(name) = symbolizer.lookup_function_symbol(image, ElfSymbolScope::All) {
                 symbols.push(build_native_symbol(
                     name,
                     SourceLocation::default(),

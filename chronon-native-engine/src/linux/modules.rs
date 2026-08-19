@@ -24,9 +24,9 @@ use std::time::Instant;
 /// lookups; the oldest is dropped on overflow.
 const FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP: usize = 8;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ElfSectionSource {
-    File { header_avma: u64 },
+    File { header_avma: Option<u64> },
     MappedMemory { header_avma: u64 },
 }
 
@@ -402,24 +402,35 @@ impl ModuleManager {
     /// Load ELF sections for DWARF unwinding. Falls back to reading them out of
     /// the target's mapped memory when the backing file is gone.
     fn load_elf_sections(&mut self, path: &Path) -> Result<Arc<ElfSectionInfo>> {
-        let source = self.elf_section_source(path)?;
         if let Some(cached) = self.elf_cache.get(path) {
             return Ok(Arc::clone(cached));
         }
+        let source = self.elf_section_source(path)?;
 
         let info = match source {
-            ElfSectionSource::MappedMemory { header_avma } => self
-                .load_elf_sections_from_memory(path, header_avma)
-                .map_err(|_| Error::ModuleState {
-                    operation: "ELF unwind metadata recovery",
-                    detail: format!("could not recover deleted mapping {}", path.display()),
-                })?,
+            ElfSectionSource::MappedMemory { header_avma } => {
+                self.load_elf_sections_from_memory(path, header_avma)?
+            }
             ElfSectionSource::File { header_avma } => {
                 match super::elf_loader::load_elf_sections_from_path(path) {
                     Ok(info) => info,
-                    Err(file_err) => self
-                        .load_elf_sections_from_memory(path, header_avma)
-                        .map_err(|()| file_err)?,
+                    Err(file_err) => match header_avma {
+                        Some(header_avma) => {
+                            match self.load_elf_sections_from_memory(path, header_avma) {
+                                Ok(info) => info,
+                                Err(memory_err) => {
+                                    tracing::debug!(
+                                        target: "chronon::native::modules",
+                                        module = %path.display(),
+                                        error = %memory_err,
+                                        "mapped-memory unwind recovery failed"
+                                    );
+                                    return Err(file_err);
+                                }
+                            }
+                        }
+                        None => return Err(file_err),
+                    },
                 }
             }
         };
@@ -430,66 +441,57 @@ impl ModuleManager {
     }
 
     fn elf_section_source(&self, path: &Path) -> Result<ElfSectionSource> {
-        let mut source = None;
+        let mut backing = None;
+        let mut header_avma = None;
+        let multiple_images = || Error::ModuleState {
+            operation: "ELF unwind metadata loading",
+            detail: format!("multiple mapped images share {}", path.display()),
+        };
         for module in self.modules.iter().filter(|module| module.path == path) {
-            let Some(header_avma) = module.avma_range.start.checked_sub(module.file_off_start)
-            else {
-                return Err(Error::ModuleState {
-                    operation: "ELF unwind metadata loading",
-                    detail: format!("invalid mapped image layout for {}", path.display()),
-                });
-            };
-            let current = if module.backing == super::MappingBacking::Deleted {
-                ElfSectionSource::MappedMemory { header_avma }
-            } else {
-                ElfSectionSource::File { header_avma }
-            };
-            source = match (source, current) {
-                (None, current) => Some(current),
-                (Some(ElfSectionSource::File { header_avma }), ElfSectionSource::File { .. }) => {
-                    Some(ElfSectionSource::File { header_avma })
+            if backing
+                .replace(module.backing)
+                .is_some_and(|previous| previous != module.backing)
+            {
+                return Err(multiple_images());
+            }
+            if module.file_off_start == 0 {
+                if module.backing == super::MappingBacking::Deleted
+                    && header_avma.is_some_and(|previous| previous != module.avma_range.start)
+                {
+                    return Err(multiple_images());
                 }
-                (
-                    Some(ElfSectionSource::MappedMemory {
-                        header_avma: previous,
-                    }),
-                    ElfSectionSource::MappedMemory { header_avma },
-                ) if previous == header_avma => {
-                    Some(ElfSectionSource::MappedMemory { header_avma })
-                }
-                _ => {
-                    return Err(Error::ModuleState {
-                        operation: "ELF unwind metadata loading",
-                        detail: format!("multiple mapped images share {}", path.display()),
-                    });
-                }
-            };
+                header_avma.get_or_insert(module.avma_range.start);
+            }
         }
-        source.ok_or_else(|| Error::ModuleState {
+
+        let backing = backing.ok_or_else(|| Error::ModuleState {
             operation: "ELF unwind metadata loading",
             detail: format!("no mapped image for {}", path.display()),
-        })
+        })?;
+        match backing {
+            super::MappingBacking::Linked => Ok(ElfSectionSource::File { header_avma }),
+            super::MappingBacking::Deleted => {
+                let header_avma = header_avma.ok_or_else(|| Error::ModuleState {
+                    operation: "ELF unwind metadata loading",
+                    detail: format!("no ELF header mapping for {}", path.display()),
+                })?;
+                Ok(ElfSectionSource::MappedMemory { header_avma })
+            }
+        }
     }
 
     fn load_elf_sections_from_memory(
         &self,
         path: &Path,
         header_avma: u64,
-    ) -> std::result::Result<ElfSectionInfo, ()> {
-        (self.process.pid().as_raw() > 0)
-            .then_some(())
-            .ok_or(())
-            .and_then(|()| {
-                super::elf_loader::load_elf_sections_from_memory(&self.process, header_avma)
-                    .map_err(|_| ())
-            })
-            .inspect(|_| {
-                tracing::debug!(
-                    target: "chronon::native::modules",
-                    module = %path.display(),
-                    "recovered unwind sections from mapped memory"
-                );
-            })
+    ) -> Result<ElfSectionInfo> {
+        let info = super::elf_loader::load_elf_sections_from_memory(&self.process, header_avma)?;
+        tracing::debug!(
+            target: "chronon::native::modules",
+            module = %path.display(),
+            "recovered unwind sections from mapped memory"
+        );
+        Ok(info)
     }
 
     fn retain_elf_cache_for_modules(&mut self, modules: &[ModuleInfo]) {

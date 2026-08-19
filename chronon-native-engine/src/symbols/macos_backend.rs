@@ -532,13 +532,9 @@ impl SymbolizationBackend for PlatformBackend {
             && !is_macos_system_library(&image.path)
         {
             if let Ok(relative_lookup) = u32::try_from(image.module_offset) {
-                if let Some(symbols) = symbolizer.symbolize_with_wholesym(
-                    &image.path,
-                    LookupAddress::Relative(relative_lookup),
-                    image.module_offset,
-                    &image.module_name,
-                    image.is_python_runtime,
-                ) {
+                if let Some(symbols) = symbolizer
+                    .symbolize_with_wholesym(image, LookupAddress::Relative(relative_lookup))
+                {
                     return symbols;
                 }
             }
@@ -554,7 +550,7 @@ impl SymbolizationBackend for PlatformBackend {
             .and_then(|table| table.lookup(image.module_offset));
         if let Some(name) = name {
             symbols.push(build_native_symbol(
-                name.to_string(),
+                name,
                 SourceLocation::default(),
                 &image.module_name,
                 image.module_offset,

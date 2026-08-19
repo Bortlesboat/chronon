@@ -91,7 +91,8 @@ impl<'a> FrameRef<'a> {
             FrameRef::Python(f) => Cow::Borrowed(f.func_name.as_ref()),
             FrameRef::Native(f) => f.symbol().map_or_else(
                 || match f.unresolved_identity() {
-                    UnresolvedFrameIdentity::ModuleOffset { module, offset } => {
+                    UnresolvedFrameIdentity::ModuleOffset { offset, .. } => {
+                        let module = f.module_name().unwrap_or("<unknown>");
                         Cow::Owned(format!("<{module}+0x{offset:x}>"))
                     }
                     UnresolvedFrameIdentity::Address(pc) => Cow::Owned(format!("<0x{pc:x}>")),

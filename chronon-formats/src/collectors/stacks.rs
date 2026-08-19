@@ -231,22 +231,12 @@ impl FrameData {
                     func_name, basename, *line, buf,
                 );
             }
-            FrameData::NativeUnresolved(UnresolvedFrameIdentity::Address(pc)) => {
+            FrameData::NativeUnresolved(identity) => {
                 crate::output::formatting::write_unsymbolized_native_frame_collapsed(
-                    UnresolvedFrameIdentity::Address(*pc),
+                    identity.as_ref().map_module(Rc::as_ref),
                     buf,
                 )
             }
-            FrameData::NativeUnresolved(UnresolvedFrameIdentity::ModuleOffset {
-                module,
-                offset,
-            }) => crate::output::formatting::write_unsymbolized_native_frame_collapsed(
-                UnresolvedFrameIdentity::ModuleOffset {
-                    module: module.as_ref(),
-                    offset: *offset,
-                },
-                buf,
-            ),
         }
     }
 }
@@ -308,7 +298,7 @@ impl StackCounts {
                 basename_start: self.basename_offset(sym.module_basename_start()),
                 line: sym.line().and_then(|line| i32::try_from(line).ok()),
             },
-            None => FrameData::NativeUnresolved(nf.unresolved_identity().map_module(Rc::clone)),
+            None => FrameData::NativeUnresolved(nf.unresolved_identity().cloned()),
         }
     }
 

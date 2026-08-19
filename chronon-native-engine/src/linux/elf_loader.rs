@@ -683,11 +683,28 @@ fn gnu_hash_symbol_count(img: &MappedImage, gnu_hash_avma: u64, pid: i32) -> Res
     }
 
     // Walk the chain for the highest-indexed bucket until the terminator bit.
+    // Reads are clamped to the enclosing PT_LOAD: over-reading into the
+    // PROT_NONE hole after a short segment (64KiB-aligned objects) fails.
     let chains_avma = buckets_avma + nbuckets * 4;
+    let chains_svma = chains_avma.wrapping_sub(img.load_bias);
+    let chain_bytes_available = img
+        .elf
+        .program_headers
+        .iter()
+        .filter(|ph| ph.p_type == goblin::elf::program_header::PT_LOAD)
+        .find(|ph| (ph.p_vaddr..ph.p_vaddr + ph.p_filesz).contains(&chains_svma))
+        .map(|ph| ph.p_vaddr + ph.p_filesz - chains_svma);
     let mut idx = last;
     let mut word_pos = u64::from(last - symoffset);
     loop {
-        let block = img.read(chains_avma + word_pos * 4, 4096)?;
+        let len = match chain_bytes_available {
+            Some(available) => available.saturating_sub(word_pos * 4).min(4096) & !3,
+            None => 4096,
+        };
+        if len == 0 {
+            return Err(oops("GNU hash: chain ran past its segment".into()));
+        }
+        let block = img.read(chains_avma + word_pos * 4, len)?;
         let n = block.len() / 4;
         if n == 0 {
             return Err(oops("GNU hash: empty chain read".into()));

@@ -25,6 +25,7 @@ bytemuck.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+crc32fast = "1"
 nix = { version = "0.31.2", features = ["ptrace", "uio"] }
 gimli = "0.32"
 

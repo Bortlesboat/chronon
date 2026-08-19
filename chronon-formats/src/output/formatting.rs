@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::hash::BuildHasher;
 
-use chronon_unwind::UnresolvedFrameIdentity;
+use chronon_unwind::{unresolved_module_display_name, UnresolvedFrameIdentity};
 
 use crate::collectors::binary_format::{FrameKind, ResolvedFrame};
 
@@ -89,7 +89,7 @@ pub(crate) fn write_unsymbolized_native_frame_collapsed(
     buf.push('<');
     match identity {
         UnresolvedFrameIdentity::ModuleOffset { module, offset } => {
-            write_collapsed_component(module, buf);
+            write_collapsed_component(unresolved_module_display_name(module), buf);
             let _ = write!(buf, "+0x{offset:x}");
         }
         UnresolvedFrameIdentity::Address(pc) => {

@@ -15,13 +15,15 @@ mod model;
 #[cfg(target_os = "linux")]
 use crate::linux::MappingBacking;
 #[cfg(target_os = "linux")]
-use linux_backend::{build_symbol_manager_config, find_linux_debug_file, parse_debug_dirs};
+use linux_backend::{
+    build_symbol_manager_config, find_linux_debug_file, gnu_debuglink_file, parse_debug_dirs,
+};
 #[cfg(all(test, target_os = "linux"))]
-use linux_backend::{lookup_local_debug_file, recovery_header_avma};
+use linux_backend::{find_linux_debug_file_for_build_id, recovery_header_avma};
 #[cfg(all(test, target_os = "linux"))]
 use linux_memory::{elf_function_table, symbol_name_offset, MemSymEntry, SymEntry, SymbolNames};
 #[cfg(target_os = "linux")]
-use linux_memory::{ElfSymbolScope, MemSymTable};
+use linux_memory::{ElfSymbolScope, MappedBuildId, MemSymTable};
 #[cfg(all(test, target_os = "macos"))]
 use macos_backend::SymbolEntry;
 #[cfg(target_os = "macos")]
@@ -54,7 +56,9 @@ use wholesym::{
     SymbolMap as WholeSymbolMap,
 };
 
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use rustc_hash::FxHashMap as HashMap;
+#[cfg(target_os = "linux")]
+use rustc_hash::FxHashSet as HashSet;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -64,11 +68,12 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::Instant;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SymbolsRc(SymbolsStorage);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 enum SymbolsStorage {
+    #[default]
     Empty,
     One(NativeSymbolRef),
     Many(Rc<[NativeSymbolRef]>),
@@ -98,16 +103,18 @@ impl SymbolsRc {
     }
 }
 
-fn symbols_rc(symbols: Vec<NativeSymbol>) -> SymbolsRc {
-    let mut symbols = symbols;
-    match symbols.len() {
-        0 => SymbolsRc(SymbolsStorage::Empty),
-        1 => SymbolsRc(SymbolsStorage::One(Rc::new(
-            symbols.pop().expect("length checked"),
-        ))),
-        _ => SymbolsRc(SymbolsStorage::Many(
-            symbols.into_iter().map(Rc::new).collect(),
-        )),
+impl From<Vec<NativeSymbol>> for SymbolsRc {
+    fn from(symbols: Vec<NativeSymbol>) -> Self {
+        let mut symbols = symbols;
+        match symbols.len() {
+            0 => Self::default(),
+            1 => Self(SymbolsStorage::One(Rc::new(
+                symbols.pop().expect("length checked"),
+            ))),
+            _ => Self(SymbolsStorage::Many(
+                symbols.into_iter().map(Rc::new).collect(),
+            )),
+        }
     }
 }
 
@@ -251,7 +258,7 @@ impl ImageKey {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Default)]
 struct SharedSymbolMapCache {
-    maps: HashMap<ImageKey, LoadState<Weak<WholeSymbolMap>>>,
+    maps: HashMap<ImageKey, Weak<WholeSymbolMap>>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -260,29 +267,28 @@ impl SharedSymbolMapCache {
     fn live_len(&self) -> usize {
         self.maps
             .values()
-            .filter(|state| match state {
-                LoadState::Loaded(weak) => weak.strong_count() > 0,
-                LoadState::Unloaded | LoadState::Failed => false,
-            })
+            .filter(|weak| weak.strong_count() > 0)
             .count()
     }
 
-    fn take_cached(&mut self, key: &ImageKey) -> LoadState<Rc<WholeSymbolMap>> {
+    fn take_cached(&mut self, key: &ImageKey) -> Option<Rc<WholeSymbolMap>> {
         match self.maps.get(key) {
-            Some(LoadState::Loaded(weak)) => match weak.upgrade() {
-                Some(map) => LoadState::Loaded(map),
+            Some(weak) => match weak.upgrade() {
+                Some(map) => Some(map),
                 None => {
                     self.maps.remove(key);
-                    LoadState::Unloaded
+                    None
                 }
             },
-            Some(LoadState::Failed) => LoadState::Failed,
-            Some(LoadState::Unloaded) | None => LoadState::Unloaded,
+            None => None,
         }
     }
 
-    fn store(&mut self, key: ImageKey, state: &LoadState<Rc<WholeSymbolMap>>) {
-        self.maps.insert(key, state.downgrade());
+    fn store(&mut self, key: ImageKey, map: &Rc<WholeSymbolMap>) {
+        if self.maps.len() == self.maps.capacity() {
+            self.maps.retain(|_, weak| weak.strong_count() != 0);
+        }
+        self.maps.insert(key, Rc::downgrade(map));
     }
 }
 
@@ -304,15 +310,12 @@ impl SharedSymbolMaps {
         self.0.borrow().live_len()
     }
 
-    /// Cached outcome for `key`, dropping entries whose map has already been
-    /// released by every symbolizer that held it. `Unloaded` means "not
-    /// cached", so the caller can hand the result straight to `ImageState`.
-    fn take_cached(&self, key: &ImageKey) -> LoadState<Rc<WholeSymbolMap>> {
+    fn take_cached(&self, key: &ImageKey) -> Option<Rc<WholeSymbolMap>> {
         self.0.borrow_mut().take_cached(key)
     }
 
-    fn store(&self, key: ImageKey, state: &LoadState<Rc<WholeSymbolMap>>) {
-        self.0.borrow_mut().store(key, state);
+    fn store(&self, key: ImageKey, map: &Rc<WholeSymbolMap>) {
+        self.0.borrow_mut().store(key, map);
     }
 }
 
@@ -382,6 +385,12 @@ enum AttemptState {
     Complete,
 }
 
+#[cfg(target_os = "linux")]
+enum LinuxDebugFile {
+    BuildId(PathBuf),
+    DebugLink,
+}
+
 impl<T> LoadState<T> {
     fn is_attempted(&self) -> bool {
         !matches!(self, Self::Unloaded)
@@ -403,16 +412,12 @@ impl<T> LoadState<T> {
     fn store_failure(&mut self) {
         *self = Self::Failed;
     }
-}
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-impl<T> LoadState<Rc<T>> {
-    /// Same outcome, holding the loaded value weakly.
-    fn downgrade(&self) -> LoadState<Weak<T>> {
-        match self {
-            Self::Loaded(value) => LoadState::Loaded(Rc::downgrade(value)),
-            Self::Failed => LoadState::Failed,
-            Self::Unloaded => LoadState::Unloaded,
+    #[cfg(target_os = "linux")]
+    fn store_option(&mut self, value: Option<T>) {
+        match value {
+            Some(value) => self.store(value),
+            None => self.store_failure(),
         }
     }
 }
@@ -447,31 +452,60 @@ struct ImageState {
     #[cfg(target_os = "linux")]
     function_symbols: LoadState<MemSymTable>,
     #[cfg(target_os = "linux")]
+    mapped_build_id: LoadState<MappedBuildId>,
+    #[cfg(target_os = "linux")]
     memory_symbol_map: AttemptState,
     #[cfg(target_os = "linux")]
-    debug_file: LoadState<PathBuf>,
+    debug_file: LoadState<LinuxDebugFile>,
     #[cfg(target_os = "macos")]
     symbol_table: Option<SymbolTable>,
 }
 
-#[derive(Clone)]
 struct ModuleMetadata {
     path: Rc<Path>,
     module: NativeModuleRef,
 }
 
+struct ModulePathMetadata {
+    path: Rc<Path>,
+    name: Rc<NativeSymbolPath>,
+    identity: Rc<str>,
+}
+
+fn module_identity(path: &Path) -> Rc<str> {
+    let Some(path) = path.to_str() else {
+        use std::fmt::Write;
+
+        let basename = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let path_bytes = path.as_os_str().as_encoded_bytes();
+        let mut identity = String::with_capacity(2 + basename.len() + path_bytes.len() * 2);
+        identity.push('\0');
+        identity.push_str(&basename);
+        identity.push('\0');
+        for byte in path_bytes {
+            write!(identity, "{byte:02x}").expect("writing to String cannot fail");
+        }
+        return identity.into();
+    };
+    path.into()
+}
+
 fn build_module_metadata(modules: &[SymModule]) -> Box<[ModuleMetadata]> {
-    let mut paths: HashMap<&Path, (Rc<Path>, Rc<NativeSymbolPath>)> = HashMap::default();
+    let mut paths: HashMap<&Path, ModulePathMetadata> = HashMap::default();
     let mut locations: HashMap<(&Path, NativeModuleBase), NativeModuleRef> = HashMap::default();
     modules
         .iter()
         .map(|module| {
-            let (path, name) = paths.entry(module.path.as_path()).or_insert_with(|| {
-                (
-                    Rc::from(module.path.as_path()),
-                    NativeSymbolPath::shared(crate::path_to_name(&module.path).into()),
-                )
-            });
+            let path = paths
+                .entry(module.path.as_path())
+                .or_insert_with(|| ModulePathMetadata {
+                    path: Rc::from(module.path.as_path()),
+                    name: NativeSymbolPath::shared(crate::path_to_name(&module.path)),
+                    identity: module_identity(&module.path),
+                });
             let base = module
                 .image_base
                 .map_or(NativeModuleBase::Mapping(module.avma_range.start), |base| {
@@ -480,10 +514,16 @@ fn build_module_metadata(modules: &[SymModule]) -> Box<[ModuleMetadata]> {
             let location = Rc::clone(
                 locations
                     .entry((module.path.as_path(), base))
-                    .or_insert_with(|| Rc::new(NativeModule::new(Rc::clone(name), base))),
+                    .or_insert_with(|| {
+                        Rc::new(NativeModule::new(
+                            Rc::clone(&path.name),
+                            Rc::clone(&path.identity),
+                            base,
+                        ))
+                    }),
             );
             ModuleMetadata {
-                path: Rc::clone(path),
+                path: Rc::clone(&path.path),
                 module: location,
             }
         })
@@ -517,9 +557,7 @@ fn build_native_symbols_from_wholesym(
     addr_info: AddressInfo,
     symbol_map: &WholeSymbolMap,
     source_paths: &mut SourcePathCache,
-    module: &Rc<NativeSymbolPath>,
-    module_offset: u64,
-    is_python_runtime: bool,
+    image: &ResolvedImage,
     include_inlines: bool,
 ) -> Vec<NativeSymbol> {
     let symbol_name = addr_info.symbol.name;
@@ -545,11 +583,11 @@ fn build_native_symbols_from_wholesym(
         };
         let symbol = match frame.function {
             Some(function) => build_native_symbol(
-                symbol_map.resolve_function_name(function).into_owned(),
+                symbol_map.resolve_function_name(function),
                 source,
-                module,
-                module_offset,
-                is_python_runtime,
+                &image.module_name,
+                image.module_offset,
+                image.is_python_runtime,
             ),
             None => {
                 let name = fallback_name.get_or_insert_with(|| {
@@ -558,9 +596,9 @@ fn build_native_symbols_from_wholesym(
                 build_native_symbol(
                     Rc::clone(name),
                     source,
-                    module,
-                    module_offset,
-                    is_python_runtime,
+                    &image.module_name,
+                    image.module_offset,
+                    image.is_python_runtime,
                 )
             }
         };
@@ -624,9 +662,8 @@ fn linux_executable_images(modules: &[SymModule]) -> BTreeMap<PathBuf, LinuxExec
             }
             (MappingBacking::Deleted, None) => LinuxExecutableImage::UnresolvedDeleted,
         };
-        images
-            .entry(module.path.clone())
-            .and_modify(|image| {
+        match images.get_mut(module.path.as_path()) {
+            Some(image) => {
                 *image = match (*image, current) {
                     (LinuxExecutableImage::Ambiguous, _) | (_, LinuxExecutableImage::Ambiguous) => {
                         LinuxExecutableImage::Ambiguous
@@ -656,9 +693,12 @@ fn linux_executable_images(modules: &[SymModule]) -> BTreeMap<PathBuf, LinuxExec
                         LinuxExecutableImage::UnresolvedDeleted,
                     ) => LinuxExecutableImage::UnresolvedDeleted,
                     _ => LinuxExecutableImage::Ambiguous,
-                }
-            })
-            .or_insert(current);
+                };
+            }
+            None => {
+                images.insert(module.path.clone(), current);
+            }
+        }
     }
     images
 }
@@ -790,6 +830,9 @@ impl SymbolizerWrapper {
     }
 
     fn image_state_mut(&mut self, path: &Path) -> &mut ImageState {
+        if self.image_states.contains_key(path) {
+            return self.image_states.get_mut(path).expect("entry exists");
+        }
         self.image_states.entry(path.to_path_buf()).or_default()
     }
 
@@ -908,7 +951,7 @@ impl SymbolizerWrapper {
             if self.symbolization_mode == NativeSymbolizationMode::Full
                 && !is_macos_system_library(&path)
             {
-                self.ensure_symbol_map_loaded_after_prefetch(&path);
+                self.ensure_symbol_map_loaded(&path);
             } else {
                 self.ensure_symbol_table_loaded(&path);
             }
@@ -965,7 +1008,12 @@ impl SymbolizerWrapper {
 
     pub(crate) fn module_for_address(&self, addr: u64) -> Option<NativeModuleRef> {
         let mapping = self.find_mapping(addr, true)?;
-        Some(Rc::clone(&self.module_metadata[mapping.0].module))
+        let metadata = &self.module_metadata[mapping.0];
+        #[cfg(target_os = "linux")]
+        if self.ambiguous_images.contains(metadata.path.as_ref()) {
+            return None;
+        }
+        Some(Rc::clone(&metadata.module))
     }
 
     /// Resolve a batch of instruction addresses into a caller-owned buffer.
@@ -993,7 +1041,7 @@ impl SymbolizerWrapper {
             }
 
             let Some(mapping) = self.find_mapping(addr, B::EXECUTABLE_ONLY) else {
-                results.push(symbols_rc(Vec::new()));
+                results.push(SymbolsRc::default());
                 continue;
             };
             let metadata = &self.module_metadata[mapping.0];
@@ -1001,12 +1049,12 @@ impl SymbolizerWrapper {
             let module = &self.modules[mapping.0];
             #[cfg(target_os = "linux")]
             if self.ambiguous_images.contains(path.as_ref()) {
-                results.push(symbols_rc(Vec::new()));
+                results.push(SymbolsRc::default());
                 continue;
             }
             let is_python_runtime = module.is_python_runtime;
             let Some(image_base) = module.image_base else {
-                let symbols = symbols_rc(Vec::new());
+                let symbols = SymbolsRc::default();
                 if B::CACHE_MISSING_IMAGE_BASE {
                     self.cache_insert(addr, &path, symbols.clone());
                 }
@@ -1015,12 +1063,12 @@ impl SymbolizerWrapper {
             };
 
             let Some(module_offset) = image_base.relative_address(addr) else {
-                results.push(symbols_rc(Vec::new()));
+                results.push(SymbolsRc::default());
                 continue;
             };
             #[cfg(target_os = "linux")]
             let Some(svma) = image_base.svma_for_avma(addr) else {
-                results.push(symbols_rc(Vec::new()));
+                results.push(SymbolsRc::default());
                 continue;
             };
 
@@ -1036,7 +1084,7 @@ impl SymbolizerWrapper {
                 module_name: Rc::clone(metadata.module.symbol_path()),
                 is_python_runtime,
             };
-            let symbols_rc = symbols_rc(B::resolve(self, &image));
+            let symbols_rc: SymbolsRc = B::resolve(self, &image).into();
             self.cache_insert(addr, &image.path, symbols_rc.clone());
             results.push(symbols_rc);
         }

@@ -71,24 +71,68 @@ impl<P> Default for SourceLocation<P> {
 struct PackedOptionalU32(u32);
 
 impl PackedOptionalU32 {
-    const ABSENT: u32 = u32::MAX;
-
     #[inline]
-    /// The all-ones value is reserved for `None`; impossible-scale source
-    /// coordinates are normalized to the largest representable value.
-    fn new_lossy(value: Option<u32>) -> Self {
-        Self(value.map_or(Self::ABSENT, |value| value.min(Self::ABSENT - 1)))
+    fn new(value: Option<u32>) -> Self {
+        Self(value.unwrap_or_default())
     }
 
     #[inline]
-    fn get(self) -> Option<u32> {
-        (self.0 != Self::ABSENT).then_some(self.0)
+    fn get(self, present: bool) -> Option<u32> {
+        present.then_some(self.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PackedSourceLocation {
+    line: PackedOptionalU32,
+    column: PackedOptionalU32,
+    function_start_line: PackedOptionalU32,
+    function_start_column: PackedOptionalU32,
+    presence: u8,
+}
+
+impl PackedSourceLocation {
+    const LINE: u8 = 1 << 0;
+    const COLUMN: u8 = 1 << 1;
+    const FUNCTION_LINE: u8 = 1 << 2;
+    const FUNCTION_COLUMN: u8 = 1 << 3;
+
+    fn new<P>(source: &SourceLocation<P>) -> Self {
+        let presence = (u8::from(source.line.is_some()) * Self::LINE)
+            | (u8::from(source.column.is_some()) * Self::COLUMN)
+            | (u8::from(source.function_start_line.is_some()) * Self::FUNCTION_LINE)
+            | (u8::from(source.function_start_column.is_some()) * Self::FUNCTION_COLUMN);
+        Self {
+            line: PackedOptionalU32::new(source.line),
+            column: PackedOptionalU32::new(source.column),
+            function_start_line: PackedOptionalU32::new(source.function_start_line),
+            function_start_column: PackedOptionalU32::new(source.function_start_column),
+            presence,
+        }
+    }
+
+    fn line(self) -> Option<u32> {
+        self.line.get(self.presence & Self::LINE != 0)
+    }
+
+    fn column(self) -> Option<u32> {
+        self.column.get(self.presence & Self::COLUMN != 0)
+    }
+
+    fn function_start_line(self) -> Option<u32> {
+        self.function_start_line
+            .get(self.presence & Self::FUNCTION_LINE != 0)
+    }
+
+    fn function_start_column(self) -> Option<u32> {
+        self.function_start_column
+            .get(self.presence & Self::FUNCTION_COLUMN != 0)
     }
 }
 
 #[inline]
 fn pack_basename_start(value: usize) -> u32 {
-    u32::try_from(value).expect("symbol path exceeds 4 GiB")
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -99,7 +143,8 @@ pub(crate) struct NativeSymbolPath {
 
 impl NativeSymbolPath {
     #[inline]
-    pub(crate) fn shared(path: Rc<str>) -> Rc<Self> {
+    pub(crate) fn shared(path: impl Into<Rc<str>>) -> Rc<Self> {
+        let path = path.into();
         let basename_start = pack_basename_start(basename_start(&path));
         Rc::new(Self {
             path,
@@ -109,7 +154,11 @@ impl NativeSymbolPath {
 
     #[inline]
     fn basename_start(&self) -> usize {
-        self.basename_start as usize
+        if self.basename_start == u32::MAX {
+            basename_start(&self.path)
+        } else {
+            self.basename_start as usize
+        }
     }
 
     fn as_rc(&self) -> &Rc<str> {
@@ -120,6 +169,7 @@ impl NativeSymbolPath {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub struct NativeModule {
     path: Rc<NativeSymbolPath>,
+    identity: Rc<str>,
     base: NativeModuleBase,
 }
 
@@ -135,7 +185,27 @@ pub enum UnresolvedFrameIdentity<M> {
     ModuleOffset { module: M, offset: u64 },
 }
 
+/// Return the basename stored in an unresolved module identity.
+#[must_use]
+pub fn unresolved_module_display_name(identity: &str) -> &str {
+    identity.strip_prefix('\0').map_or_else(
+        || &identity[basename_start(identity)..],
+        |encoded| encoded.split_once('\0').map_or(encoded, |(name, _)| name),
+    )
+}
+
 impl<M> UnresolvedFrameIdentity<M> {
+    #[must_use]
+    pub fn as_ref(&self) -> UnresolvedFrameIdentity<&M> {
+        match self {
+            Self::Address(pc) => UnresolvedFrameIdentity::Address(*pc),
+            Self::ModuleOffset { module, offset } => UnresolvedFrameIdentity::ModuleOffset {
+                module,
+                offset: *offset,
+            },
+        }
+    }
+
     #[must_use]
     pub fn map_module<N>(self, map: impl FnOnce(M) -> N) -> UnresolvedFrameIdentity<N> {
         match self {
@@ -148,21 +218,30 @@ impl<M> UnresolvedFrameIdentity<M> {
     }
 }
 
+impl<T: Clone> UnresolvedFrameIdentity<&T> {
+    #[must_use]
+    pub fn cloned(self) -> UnresolvedFrameIdentity<T> {
+        self.map_module(Clone::clone)
+    }
+}
+
 impl NativeModule {
-    pub(crate) fn new(path: Rc<NativeSymbolPath>, base: NativeModuleBase) -> Self {
-        Self { path, base }
+    pub(crate) fn new(
+        path: Rc<NativeSymbolPath>,
+        identity: Rc<str>,
+        base: NativeModuleBase,
+    ) -> Self {
+        Self {
+            path,
+            identity,
+            base,
+        }
     }
 
     #[must_use]
     #[inline]
     pub fn name(&self) -> &str {
         &self.path.path
-    }
-
-    #[must_use]
-    #[inline]
-    pub fn name_rc(&self) -> &Rc<str> {
-        self.path.as_rc()
     }
 
     #[inline]
@@ -194,10 +273,7 @@ pub struct NativeSymbol {
     file: Option<Rc<NativeSymbolPath>>,
     module: Rc<NativeSymbolPath>,
     pub offset: u64,
-    line: PackedOptionalU32,
-    column: PackedOptionalU32,
-    function_start_line: PackedOptionalU32,
-    function_start_column: PackedOptionalU32,
+    source: PackedSourceLocation,
     pub is_eval_frame: bool,
     pub should_ignore: bool,
 }
@@ -251,7 +327,7 @@ impl NativeSymbol {
                 function_start_line,
                 function_start_column,
             },
-            NativeSymbolPath::shared(module.into()),
+            NativeSymbolPath::shared(module),
             offset,
             flags,
         )
@@ -264,15 +340,13 @@ impl NativeSymbol {
         offset: u64,
         flags: NativeSymbolFlags,
     ) -> Self {
+        let packed_source = PackedSourceLocation::new(&source);
         Self {
             name: name.into(),
             file: source.file,
             module,
             offset,
-            line: PackedOptionalU32::new_lossy(source.line),
-            column: PackedOptionalU32::new_lossy(source.column),
-            function_start_line: PackedOptionalU32::new_lossy(source.function_start_line),
-            function_start_column: PackedOptionalU32::new_lossy(source.function_start_column),
+            source: packed_source,
             is_eval_frame: flags.is_eval_frame,
             should_ignore: flags.is_python_runtime,
         }
@@ -317,25 +391,25 @@ impl NativeSymbol {
     #[must_use]
     #[inline]
     pub fn line(&self) -> Option<u32> {
-        self.line.get()
+        self.source.line()
     }
 
     #[must_use]
     #[inline]
     pub fn column(&self) -> Option<u32> {
-        self.column.get()
+        self.source.column()
     }
 
     #[must_use]
     #[inline]
     pub fn function_start_line(&self) -> Option<u32> {
-        self.function_start_line.get()
+        self.source.function_start_line()
     }
 
     #[must_use]
     #[inline]
     pub fn function_start_column(&self) -> Option<u32> {
-        self.function_start_column.get()
+        self.source.function_start_column()
     }
 
     #[must_use]
@@ -385,7 +459,7 @@ impl NativeFrame {
     pub fn module_rc(&self) -> Option<&Rc<str>> {
         self.symbol()
             .map(NativeSymbol::module_rc)
-            .or_else(|| self.module().map(NativeModule::name_rc))
+            .or_else(|| self.module().map(|module| module.path.as_rc()))
     }
 
     #[must_use]
@@ -404,7 +478,7 @@ impl NativeFrame {
         match self.module().and_then(|module| {
             module
                 .fallback_offset(self.pc)
-                .map(|offset| (module.name_rc(), offset))
+                .map(|offset| (&module.identity, offset))
         }) {
             Some((module, offset)) => UnresolvedFrameIdentity::ModuleOffset { module, offset },
             None => UnresolvedFrameIdentity::Address(self.pc),
@@ -595,11 +669,12 @@ mod tests {
 
     #[test]
     fn unresolved_identity_uses_module_offset_across_load_addresses() {
-        let path = NativeSymbolPath::shared("libfixture.so".into());
+        let path = NativeSymbolPath::shared("libfixture.so");
         let frame = |base, pc| NativeFrame {
             pc,
             resolution: NativeFrameResolution::Module(Rc::new(NativeModule::new(
                 Rc::clone(&path),
+                Rc::clone(path.as_rc()),
                 NativeModuleBase::Image(base),
             ))),
             is_python_runtime: false,
@@ -637,8 +712,7 @@ mod tests {
         assert_eq!(symbol.line(), Some(12));
         assert_eq!(symbol.column(), None);
         assert_eq!(symbol.function_start_line(), Some(0));
-        // An implausible u32::MAX clamps rather than reading back as absent.
-        assert_eq!(symbol.function_start_column(), Some(u32::MAX - 1));
+        assert_eq!(symbol.function_start_column(), Some(u32::MAX));
         assert_eq!(
             &symbol.module()[symbol.module_basename_start()..],
             "module.so"
@@ -654,6 +728,18 @@ mod tests {
         let path = format!("{}/module.so", "a".repeat(70_000));
 
         assert_eq!(basename_start(&path), 70_001);
+    }
+
+    #[test]
+    fn unresolved_module_display_name_hides_identity_encoding() {
+        assert_eq!(
+            unresolved_module_display_name("/plugins/a/libplugin.so"),
+            "libplugin.so"
+        );
+        assert_eq!(
+            unresolved_module_display_name(concat!("\0libplugin.so", "\0", "2f706c7567696e73")),
+            "libplugin.so"
+        );
     }
 
     #[test]

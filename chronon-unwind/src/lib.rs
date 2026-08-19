@@ -307,10 +307,10 @@ pub use unwinder::{HybridUnwinder, InitializedHybridUnwinder, MACOS_EAGER_MODULE
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use native::{
-    HybridFrame, NativeFrame, NativeFrameKind, NativeFrameResolution, NativeFramehopErrorKind,
-    NativeModule, NativeModuleRef, NativeOnlyUnwinder, NativeStack, NativeSymbol,
-    NativeSymbolFlags, NativeSymbolizationMode, NativeUnwinder, NativeUnwinderStats,
-    SourceLocation, UnresolvedFrameIdentity,
+    unresolved_module_display_name, HybridFrame, NativeFrame, NativeFrameKind,
+    NativeFrameResolution, NativeFramehopErrorKind, NativeModule, NativeModuleRef,
+    NativeOnlyUnwinder, NativeStack, NativeSymbol, NativeSymbolFlags, NativeSymbolizationMode,
+    NativeUnwinder, NativeUnwinderStats, SourceLocation, UnresolvedFrameIdentity,
 };
 
 #[cfg(target_os = "macos")]

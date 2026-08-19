@@ -392,6 +392,7 @@ dependencies = [
  "bytemuck",
  "chronon-process",
  "chronon-python-engine",
+ "crc32fast",
  "flate2",
  "framehop 0.16.0 (git+https://github.com/pablogsal/framehop?rev=127c1322bc8e07acb065e6a0bd341d118b6f1e9d)",
  "gimli 0.32.3",
