@@ -1,3 +1,4 @@
+use std::num::NonZeroU64;
 use std::str::FromStr;
 
 use anyhow::{Context, Result};
@@ -32,6 +33,14 @@ pub enum QueryInputError {
     InvalidRange { from_us: u64, to_us: u64 },
     #[error("invalid range {input:?}; expected <start>..<end>")]
     InvalidRangeSyntax { input: String },
+    #[error("bucket width must be greater than zero")]
+    ZeroBucketWidth,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct QueryBounds {
+    pub(crate) from_us: i64,
+    pub(crate) to_us: i64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -150,6 +159,31 @@ impl std::fmt::Display for StackId {
 pub enum StackFilter {
     Contains(FrameId),
     Stack(StackId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BucketWidth(NonZeroU64);
+
+impl BucketWidth {
+    pub(crate) fn new(value: u64) -> std::result::Result<Self, QueryInputError> {
+        let value = NonZeroU64::new(value).ok_or(QueryInputError::ZeroBucketWidth)?;
+        checked_sql_u64(value.get(), "bucket width")?;
+        Ok(Self(value))
+    }
+
+    pub(crate) fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    pub(crate) fn sql(self) -> i64 {
+        i64::try_from(self.get()).expect("BucketWidth validates SQLite range")
+    }
+
+    pub(crate) fn checked_end(self, start: i64) -> Result<i64> {
+        start
+            .checked_add(self.sql())
+            .with_context(|| "bucket end does not fit in SQLite INTEGER")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

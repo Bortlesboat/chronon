@@ -1,4 +1,5 @@
 mod rows;
+mod temporal;
 
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -6,6 +7,8 @@ use std::path::Path;
 use anyhow::{bail, Result};
 use rustc_hash::FxHashMap;
 use serde_json::{json, Map};
+
+pub use temporal::{timeline, windows};
 
 #[derive(Clone, Copy, Debug, Default)]
 struct ComparisonCounts {

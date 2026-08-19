@@ -5,7 +5,9 @@ use serde_json::json;
 
 use crate::db::{meta_i64, FRAME_BUCKET_US};
 use crate::json::{frame_handle, percent, stack_handle};
-use crate::types::{u64_to_i64, usize_to_i64, QueryScope, SqlScope, StackFilter, TopSort};
+use crate::types::{
+    u64_to_i64, usize_to_i64, BucketWidth, QueryBounds, QueryScope, SqlScope, StackFilter, TopSort,
+};
 
 const SQLITE_SAFE_VARIABLE_COUNT: usize = 900;
 const STACK_PREVIEW_END_FRAMES: usize = 24;
@@ -730,6 +732,57 @@ fn can_use_frame_buckets(scope: &QueryScope) -> bool {
         .all(|value| value % FRAME_BUCKET_US == 0)
 }
 
+pub(crate) fn can_use_frame_bucket_windows(scope: &QueryScope, bucket: BucketWidth) -> bool {
+    bucket.get() >= FRAME_BUCKET_US
+        && bucket.get().is_multiple_of(FRAME_BUCKET_US)
+        && can_use_frame_buckets(scope)
+}
+
+pub(crate) fn time_bounds(conn: &Connection, scope: &QueryScope) -> Result<QueryBounds> {
+    let SqlScope {
+        thread_id: thread,
+        process_id: process,
+        ..
+    } = scope.sql_bounds()?;
+    if let (Some(from_us), Some(to_us)) = (scope.from_us(), scope.to_us()) {
+        return Ok(QueryBounds {
+            from_us: u64_to_i64(from_us, "from_us")?,
+            to_us: u64_to_i64(to_us, "to_us")?,
+        });
+    }
+
+    let (indexed_from, indexed_to): (Option<i64>, Option<i64>) = match (thread, process) {
+        (Some(thread), process) => conn.query_row(
+            "SELECT MIN(first_rel_us), MAX(end_rel_us)
+             FROM thread
+             WHERE thread_id = ?1
+               AND (?2 IS NULL OR process_id = ?2)",
+            params![thread, process],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?,
+        (None, None) => conn.query_row(
+            "SELECT MIN(first_rel_us), MAX(end_rel_us)
+             FROM thread",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?,
+        (None, Some(_)) => unreachable!("QueryScope requires a thread with a process"),
+    };
+    let from_us = scope
+        .from_us()
+        .map(|value| u64_to_i64(value, "from_us"))
+        .transpose()?
+        .or(indexed_from)
+        .unwrap_or(0);
+    let to_us = scope
+        .to_us()
+        .map(|value| u64_to_i64(value, "to_us"))
+        .transpose()?
+        .or(indexed_to)
+        .unwrap_or(from_us);
+    Ok(QueryBounds { from_us, to_us })
+}
+
 pub(crate) fn frame_info_json(conn: &Connection, frame_id: i64) -> Result<serde_json::Value> {
     conn.query_row(
         "SELECT frame_id, kind, file, function, line, label FROM frame WHERE frame_id = ?1",
@@ -855,7 +908,7 @@ mod tests {
 
     use crate::db::{index_path, open_index_readonly};
     use crate::index::{ensure_index, rebuild_index, IndexState, RebuildReason};
-    use crate::query::{diff, stacks, summary, top};
+    use crate::query::{diff, stacks, summary, timeline, top, windows};
     use crate::types::{FrameId, StackId, ThreadScope, TimeRange};
 
     fn limit(value: usize) -> NonZeroUsize {
@@ -1038,6 +1091,19 @@ mod tests {
                 assert_eq!(rows[0]["frame"]["function"], expected);
                 assert_eq!(rows[0]["samples"], 95);
             }
+            let response = windows(
+                &profile,
+                bucket_us,
+                TopSort::SelfTime,
+                &scope,
+                limit(5),
+                limit(5),
+            )?;
+            assert_eq!(
+                response["rows"][0]["top"][0]["frame"]["function"],
+                "_internal_syscall_cancel"
+            );
+            assert_eq!(response["rows"][0]["top"][0]["samples"], 95);
         }
 
         let rows = stack_rows(&conn, None, &QueryScope::default(), 5)?;
@@ -1278,6 +1344,10 @@ mod tests {
         rebuild_index(&profile)?;
 
         let conn = open_index_readonly(&profile)?;
+        let late_bounds = time_bounds(&conn, &query_scope(None, None, Some(22)))?;
+        assert_eq!(late_bounds.from_us, 500_000_000);
+        assert_eq!(late_bounds.to_us, 500_001_000);
+
         let rows = stack_rows(
             &conn,
             None,
@@ -1286,6 +1356,116 @@ mod tests {
         )?;
         assert_eq!(rows[0]["first_rel_us"], 1_000);
         assert_eq!(rows[0]["last_rel_us"], 1_000);
+        Ok(())
+    }
+
+    #[test]
+    fn temporal_queries_clamp_scope_and_use_sample_totals() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let profile = temp.path().join("temporal.bin");
+        write_test_profile(&profile)?;
+        rebuild_index(&profile)?;
+
+        let scope = query_scope(Some(500), Some(2_500), Some(11));
+        let timeline_response = timeline(&profile, 1_000, &scope, limit(10))?;
+        assert_eq!(timeline_response["rows"][0]["bucket_start_us"], 500);
+        assert_eq!(timeline_response["rows"][0]["bucket_end_us"], 1_000);
+        assert_eq!(timeline_response["rows"][0]["samples"], 0);
+        assert_eq!(timeline_response["rows"][1]["samples"], 1);
+        assert_eq!(timeline_response["rows"][2]["bucket_end_us"], 2_500);
+        assert_eq!(timeline_response["rows"][2]["samples"], 1);
+
+        let windows_response = windows(
+            &profile,
+            1_000_000,
+            TopSort::Cumulative,
+            &QueryScope::default(),
+            limit(3),
+            limit(5),
+        )?;
+        assert_eq!(windows_response["rows"][0]["top"][0]["samples"], 4);
+        assert_eq!(windows_response["rows"][0]["top"][0]["percent"], 100.0);
+        let aligned_scope = query_scope(Some(0), Some(FRAME_BUCKET_US), Some(11));
+        let bucket_timeline = timeline(&profile, FRAME_BUCKET_US, &aligned_scope, limit(5))?;
+        let raw_timeline = timeline(&profile, FRAME_BUCKET_US - 1, &aligned_scope, limit(5))?;
+        assert_eq!(bucket_timeline["rows"][0]["samples"], 3);
+        assert_eq!(
+            bucket_timeline["rows"][0]["samples"],
+            raw_timeline["rows"][0]["samples"]
+        );
+        let dynamic_windows = windows(
+            &profile,
+            1_000,
+            TopSort::Cumulative,
+            &scope,
+            limit(2),
+            limit(5),
+        )?;
+        assert_eq!(dynamic_windows["rows"].as_array().map(Vec::len), Some(2));
+        assert_eq!(dynamic_windows["rows"][0]["bucket_start_us"], 1_000);
+        assert_eq!(dynamic_windows["rows"][0]["top"][0]["samples"], 1);
+        assert_eq!(dynamic_windows["rows"][0]["top"][0]["percent"], 100.0);
+        let error = timeline(&profile, 0, &scope, limit(10)).unwrap_err();
+        assert_eq!(error.to_string(), "bucket width must be greater than zero");
+        Ok(())
+    }
+
+    #[test]
+    fn bucket_temporal_queries_keep_partial_and_sparse_windows() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let profile = temp.path().join("sparse-temporal.bin");
+        let mut writer = new_test_writer(&profile)?;
+        writer.set_sample_interval(NonZeroU64::new(10_000_000));
+        for timestamp_us in [1_000_500, 11_000_500] {
+            write_sample(
+                &mut writer,
+                11,
+                timestamp_us,
+                ThreadStatus::ON_CPU,
+                &[("app.py", "work", 1)],
+            )?;
+        }
+        finish_test_writer(writer)?;
+
+        let timeline_response =
+            timeline(&profile, FRAME_BUCKET_US, &QueryScope::default(), limit(20))?;
+        assert_eq!(timeline_response["rows"][0]["bucket_start_us"], 500);
+        assert_eq!(timeline_response["rows"][0]["samples"], 1);
+
+        let windows_response = windows(
+            &profile,
+            FRAME_BUCKET_US,
+            TopSort::Cumulative,
+            &QueryScope::default(),
+            limit(1),
+            limit(2),
+        )?;
+        assert_eq!(windows_response["rows"].as_array().map(Vec::len), Some(2));
+        assert_eq!(windows_response["rows"][1]["bucket_start_us"], 10_000_000);
+        assert_eq!(windows_response["truncated"], false);
+
+        let raw_windows = windows(
+            &profile,
+            FRAME_BUCKET_US - 1,
+            TopSort::Cumulative,
+            &QueryScope::default(),
+            limit(1),
+            limit(2),
+        )?;
+        assert_eq!(raw_windows["rows"].as_array().map(Vec::len), Some(2));
+        assert_eq!(raw_windows["rows"][1]["bucket_start_us"], 9_999_990);
+        assert_eq!(raw_windows["truncated"], false);
+
+        let capped_raw_windows = windows(
+            &profile,
+            FRAME_BUCKET_US - 1,
+            TopSort::Cumulative,
+            &QueryScope::default(),
+            limit(1),
+            limit(1),
+        )?;
+        assert_eq!(capped_raw_windows["rows"].as_array().map(Vec::len), Some(1));
+        assert_eq!(capped_raw_windows["truncated"], true);
         Ok(())
     }
 
@@ -1303,6 +1483,15 @@ mod tests {
         )?;
         assert_eq!(top_response["truncated"], true);
 
+        let exact_timeline = timeline(
+            &profile,
+            1_000,
+            &query_scope(Some(0), Some(1_000), Some(11)),
+            limit(1),
+        )?;
+        assert_eq!(exact_timeline["truncated"], false);
+        let capped_timeline = timeline(&profile, 1_000, &QueryScope::default(), limit(1))?;
+        assert_eq!(capped_timeline["truncated"], true);
         Ok(())
     }
 
@@ -1425,6 +1614,8 @@ mod tests {
             bucket_response["rows"][0]["frame"]["function"],
             "first_process"
         );
+        let timeline_response = timeline(&profile, FRAME_BUCKET_US, &bucket_scope, limit(2))?;
+        assert_eq!(timeline_response["rows"][0]["samples"], 1);
         Ok(())
     }
 
