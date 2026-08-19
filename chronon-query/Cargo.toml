@@ -1,0 +1,18 @@
+[package]
+name = "chronon-query"
+version = "0.1.0"
+edition = "2021"
+description = "LLM-oriented query sidecar prototype for Chronon binary profiles"
+license = "MIT"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0"
+chronon-formats = { path = "../chronon-formats" }
+chronon-unwind = { path = "../chronon-unwind" }
+rusqlite = { version = "0.40.1", features = ["bundled", "functions"] }
+rustc-hash = "2.1"
+serde = { version = "1.0", features = ["derive"] }
+tempfile = "3.10"

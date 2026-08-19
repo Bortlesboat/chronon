@@ -67,9 +67,9 @@ pub(super) enum StackEncoding {
     Repeat = 0x00,
     /// Complete stack listing (first sample or no match).
     Full = 0x01,
-    /// Shares N frames from bottom of previous stack.
+    /// Shares N frames from the end of the previous stack.
     Suffix = 0x02,
-    /// Remove M frames from top, add N new frames.
+    /// Remove M frames from the front, then prepend N new frames.
     PopPush = 0x03,
 }
 
@@ -282,7 +282,7 @@ pub struct ProfileSample {
     pub timestamp_us: u64,
     /// Thread status flags.
     pub status: ThreadStatus,
-    /// Frame indices in innermost-first order.
+    /// Frame indices in root-to-leaf order.
     pub frames: Arc<[u32]>,
 }
 
@@ -302,7 +302,7 @@ pub struct SampleRef<'a> {
     pub timestamp_us: u64,
     /// Thread status flags.
     pub status: ThreadStatus,
-    /// Frame indices in innermost-first order, borrowed from decoder state.
+    /// Frame indices in root-to-leaf order, borrowed from decoder state.
     pub frames: &'a [u32],
 }
 
@@ -313,7 +313,7 @@ pub struct RepeatRunRef<'a> {
     pub thread_id: NativeThreadId,
     /// Process identity (OS process ID as u32).
     pub process_id: ProfileProcessId,
-    /// Shared frame indices in innermost-first order, borrowed from decoder state.
+    /// Shared frame indices in root-to-leaf order, borrowed from decoder state.
     pub frames: &'a [u32],
     /// Logical samples contained in this chunk of the REPEAT run.
     pub entries: &'a [DecodedSample],

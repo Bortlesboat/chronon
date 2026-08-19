@@ -373,7 +373,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
 
     /// Write a sample with pre-interned frame indices.
     ///
-    /// `frame_indices` should be innermost-first (leaf function at index 0).
+    /// `frame_indices` must be root-to-leaf (leaf function at the final index).
     pub fn write_sample_raw(
         &mut self,
         thread_id: NativeThreadId,

@@ -2,6 +2,7 @@
 members = [
     ".",
     "chronon-formats",
+    "chronon-query",
     "chronon-native-engine",
     "chronon-perf",
     "chronon-py",

@@ -94,8 +94,8 @@ fn test_choose_encoding_no_shared() {
 
 #[test]
 fn test_choose_encoding_suffix() {
-    // Previous: [1, 2, 3] (innermost-first)
-    // Current:  [4, 5, 2, 3] (adds 4, 5 at top, keeps 2, 3 at bottom)
+    // Previous: [1, 2, 3] (root-to-leaf)
+    // Current:  [4, 5, 2, 3] (prepends 4, 5, keeps the suffix 2, 3)
     assert_eq!(
         choose_encoding_choice(&[1, 2, 3], &[4, 5, 2, 3]),
         EncodingChoice::PopPush { pop: 1, shared: 2 }
@@ -104,8 +104,8 @@ fn test_choose_encoding_suffix() {
 
 #[test]
 fn test_choose_encoding_pure_suffix() {
-    // Previous: [1, 2] (innermost-first)
-    // Current:  [3, 1, 2] (adds 3 at top, keeps 1, 2)
+    // Previous: [1, 2] (root-to-leaf)
+    // Current:  [3, 1, 2] (prepends 3, keeps 1, 2)
     assert_eq!(
         choose_encoding_choice(&[1, 2], &[3, 1, 2]),
         EncodingChoice::Suffix { shared: 2 }
@@ -298,13 +298,13 @@ fn test_suffix_roundtrip() {
 
 #[test]
 fn test_pop_push_roundtrip() {
-    // Test POP_PUSH encoding: remove frames from top, add new frames
+    // Test POP_PUSH encoding: remove frames from the front, prepend new frames
     let mut buf = Vec::new();
 
-    // First sample: [1, 2, 3, 4] (innermost-first)
+    // First sample: [1, 2, 3, 4] (root-to-leaf)
     encode_full(&mut buf, 200, 1, 2000, ThreadStatus::empty(), &[1, 2, 3, 4]).unwrap();
 
-    // Second sample: [5, 6, 3, 4] - pops 1,2 from top, pushes 5,6
+    // Second sample: [5, 6, 3, 4] - removes 1,2 from the front, prepends 5,6
     // pop_count=2, new_frames=[5, 6], shared via bottom
     encode_pop_push(&mut buf, 200, 1, 300, ThreadStatus::ON_CPU, 2, &[5, 6]).unwrap();
 

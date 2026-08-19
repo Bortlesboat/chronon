@@ -316,10 +316,7 @@ fn decode_suffix(
     let shared_count = validate_stack_count(varint::decode_u32(cursor)?)?;
     let new_count = validate_stack_count(varint::decode_u32(cursor)?)?;
 
-    // Reconstruct stack: new frames at top, shared frames from bottom of previous
-    // Stacks are innermost-first, so:
-    // Previous: [leaf, ..., shared_frames]
-    // New: [new_leaf, ..., shared_frames from prev]
+    // Prepend the new frames to the shared suffix of the previous stack.
     let prev_len = state.current_stack.len();
     if shared_count > prev_len {
         return Err(Error::SharedFramesExceedStack {
@@ -419,8 +416,7 @@ fn choose_encoding_choice(prev: &[u32], curr: &[u32]) -> EncodingChoice {
         return EncodingChoice::Repeat;
     }
 
-    // Find suffix match (shared frames from bottom)
-    // Stacks are innermost-first, so bottom frames are at the end
+    // Find the matching suffix of the two stacks.
     let mut shared = 0;
     let prev_len = prev.len();
     let curr_len = curr.len();
