@@ -7,23 +7,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file is the single source of truth for the [docs site changelog
 page](https://hudson-trading.github.io/chronon/changelog/).
 
-## [Unreleased]
+## 0.12.0 - 2026-08-19
 
 ### Added
 
-- `--native-symbols` selects exported names, all function names, or full debug
-  information. Full debug information is the default.
+- New `--native-symbols` option for `run` and `dump`. `dynsym` reads only
+  exported dynamic symbols and skips debug files, `functions` resolves all
+  available function names without DWARF, and `full` (the default) adds source
+  files, lines, and inline frames. Lower levels use less memory. Unresolved
+  frames show the module name and offset.
 
 ### Changed
 
-- Linux function symbols borrow names from the module mapping and use compact
-  address entries. Resolved symbols also intern paths and use smaller cache
-  entries.
-- `NativeSymbol` source positions and paths are now accessors. Its packed
-  layout is 64 bytes, down from 112 bytes.
-- `NativeFrame` now stores symbol and module data in its `resolution` field.
-- `SymbolsRc` is now an opaque slice-like wrapper instead of an
-  `Rc<[NativeSymbolRef]>` alias.
+- Native profiling uses less memory for symbol tables and resolved-symbol
+  caches.
+
+- Dumps load native symbols only for the images that captured stacks
+  reference, so dumping large processes starts faster.
+
+### Fixed
+
+- Native frames from different libraries with the same file name are no
+  longer combined into one profile entry.
 
 ## 0.11.0 - 2026-08-14
 

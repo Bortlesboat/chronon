@@ -254,8 +254,8 @@ with a recent GitHub CLI that supports release verification can additionally
 verify the release and asset attestations:
 
 ```bash
-gh release verify v0.11.0 --repo hudson-trading/chronon
-gh release verify-asset v0.11.0 chronon-aarch64-apple-darwin.tar.gz \
+gh release verify v0.12.0 --repo hudson-trading/chronon
+gh release verify-asset v0.12.0 chronon-aarch64-apple-darwin.tar.gz \
   --repo hudson-trading/chronon
 ```
 
