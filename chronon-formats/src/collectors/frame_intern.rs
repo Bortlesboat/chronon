@@ -118,7 +118,7 @@ impl<K: Copy> FrameInternTable<K> {
             &mut self.string_hashes,
             &key,
             || {
-                let metadata = match frame.symbol.as_ref() {
+                let metadata = match frame.symbol() {
                     Some(symbol) => {
                         let module = Rc::clone(symbol.module_rc());
                         let (file, file_basename_start) = match symbol.file_rc() {

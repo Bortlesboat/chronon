@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::hash::BuildHasher;
 
+use chronon_unwind::UnresolvedFrameIdentity;
+
 use crate::collectors::binary_format::{FrameKind, ResolvedFrame};
 
 #[inline]
@@ -81,18 +83,16 @@ pub(crate) fn write_native_frame_collapsed(
 
 #[inline]
 pub(crate) fn write_unsymbolized_native_frame_collapsed(
-    pc: u64,
-    module: Option<&str>,
-    offset: Option<u64>,
+    identity: UnresolvedFrameIdentity<&str>,
     buf: &mut String,
 ) {
     buf.push('<');
-    match (module, offset) {
-        (Some(module), Some(offset)) => {
+    match identity {
+        UnresolvedFrameIdentity::ModuleOffset { module, offset } => {
             write_collapsed_component(module, buf);
             let _ = write!(buf, "+0x{offset:x}");
         }
-        _ => {
+        UnresolvedFrameIdentity::Address(pc) => {
             let _ = write!(buf, "0x{pc:x}");
         }
     }
@@ -203,9 +203,10 @@ mod tests {
     fn test_unsymbolized_native_frame_with_module() {
         let mut buf = String::new();
         write_unsymbolized_native_frame_collapsed(
-            0x1234,
-            Some("libexample.so"),
-            Some(0x234),
+            UnresolvedFrameIdentity::ModuleOffset {
+                module: "libexample.so",
+                offset: 0x234,
+            },
             &mut buf,
         );
         assert_eq!(buf, "<libexample.so+0x234>");

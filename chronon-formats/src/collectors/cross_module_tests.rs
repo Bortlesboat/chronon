@@ -286,6 +286,36 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_module_offsets_share_one_frame_key() {
+        let first_module: Rc<str> = Rc::from("libfixture.so");
+        let second_module: Rc<str> = Rc::from("libfixture.so");
+        let mut table = FrameKeyTable::new();
+        let mut cache = StringHashCache::default();
+        let mut next = 0;
+
+        let mut intern = |module: &Rc<str>| {
+            intern_frame(
+                &mut table,
+                &mut cache,
+                &FrameKeyRef::NativeUnresolved(
+                    chronon_unwind::UnresolvedFrameIdentity::ModuleOffset {
+                        module: InternedString::from_rc(module),
+                        offset: 0x234,
+                    },
+                ),
+                || {
+                    let idx = next;
+                    next += 1;
+                    idx
+                },
+            )
+        };
+
+        assert_eq!(intern(&first_module), intern(&second_module));
+        assert_eq!(next, 1);
+    }
+
+    #[test]
     fn intern_frame_dedupes_distinct_rcs_with_equal_contents() {
         let func1: Rc<str> = Rc::from("worker");
         let file1: Rc<str> = Rc::from("app.py");

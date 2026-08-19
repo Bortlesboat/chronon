@@ -1,7 +1,10 @@
 //! Symbol recovery for deleted Linux mappings.
 
-use super::linux_backend::recovery_header_avma;
-use super::SymbolizerWrapper;
+use super::linux_backend::{
+    find_linux_debug_file_for_build_id, read_linux_build_id, recovery_header_avma,
+};
+use super::{AttemptState, LoadState, SymbolizerWrapper};
+use crate::linux::MappingBacking;
 use crate::{ModuleImageBase, NativeSymbolizationMode};
 use memmap2::Mmap;
 use object::Object;
@@ -24,56 +27,47 @@ pub(super) enum SymEntries {
 
 #[cfg(target_os = "linux")]
 pub(super) struct SymEntry<A> {
-    pub(super) start: A,
-    pub(super) end: A,
-    pub(super) name_start: u32,
-    pub(super) name_len: u32,
+    pub(super) address: Range<A>,
+    pub(super) name: Range<u32>,
+}
+
+pub(super) struct ElfFunction<'a> {
+    address: Range<u64>,
+    name: &'a str,
 }
 
 #[cfg(target_os = "linux")]
 pub(super) type MemSymEntry = SymEntry<u32>;
 
 #[cfg(target_os = "linux")]
-pub(super) trait SymAddr: Copy + Ord + Into<u64> {
-    fn next(self) -> Self;
-}
+pub(super) trait SymAddr: Copy + Ord + Into<u64> {}
 
 #[cfg(target_os = "linux")]
-impl SymAddr for u32 {
-    fn next(self) -> Self {
-        self.saturating_add(1)
-    }
-}
+impl SymAddr for u32 {}
 
 #[cfg(target_os = "linux")]
-impl SymAddr for u64 {
-    fn next(self) -> Self {
-        self.saturating_add(1)
-    }
-}
+impl SymAddr for u64 {}
 
 #[cfg(target_os = "linux")]
 impl<A> SymEntry<A>
 where
     A: SymAddr + TryFrom<u64>,
 {
-    fn new(start: u64, end: u64, name: Range<u32>) -> Option<Self> {
-        let compact_start = A::try_from(start).ok()?;
-        A::try_from(start.saturating_add(1)).ok()?;
+    fn new(address: Range<u64>, name: Range<u32>) -> Option<Self> {
+        let start = A::try_from(address.start).ok()?;
+        A::try_from(address.start.saturating_add(1)).ok()?;
         Some(Self {
-            start: compact_start,
-            end: A::try_from(end).ok()?,
-            name_start: name.start,
-            name_len: name.end.checked_sub(name.start)?,
+            address: start..A::try_from(address.end).ok()?,
+            name,
         })
     }
 }
 
 #[cfg(target_os = "linux")]
-fn addresses_fit_compact(funcs: &[(u64, u64, &str)]) -> bool {
+fn addresses_fit_compact(funcs: &[ElfFunction<'_>]) -> bool {
     funcs
         .iter()
-        .all(|&(start, end, _)| SymEntry::<u32>::new(start, end, 0..0).is_some())
+        .all(|function| SymEntry::<u32>::new(function.address.clone(), 0..0).is_some())
 }
 
 #[cfg(target_os = "linux")]
@@ -91,15 +85,14 @@ impl SymbolNames {
         }
     }
 
-    pub(super) fn get(&self, name_start: u32, name_len: u32) -> Option<&str> {
-        std::str::from_utf8(name_bytes(self.store(), name_start, name_len)?).ok()
+    pub(super) fn get(&self, name: &Range<u32>) -> Option<&str> {
+        std::str::from_utf8(name_bytes(self.store(), name)?).ok()
     }
 }
 
 #[cfg(target_os = "linux")]
-fn name_bytes(store: &[u8], name_start: u32, name_len: u32) -> Option<&[u8]> {
-    let start = name_start as usize;
-    store.get(start..start.checked_add(name_len as usize)?)
+fn name_bytes<'a>(store: &'a [u8], name: &Range<u32>) -> Option<&'a [u8]> {
+    store.get(name.start as usize..name.end as usize)
 }
 
 #[cfg(target_os = "linux")]
@@ -116,24 +109,25 @@ pub(super) fn symbol_name_offset(data: &[u8], name: &str) -> Option<Range<u32>> 
 #[cfg(target_os = "linux")]
 impl MemSymTable {
     pub(super) fn build(syms: Vec<crate::linux::elf_loader::MemFuncSym>) -> Option<Self> {
-        Self::from_entries(
+        Self::from_functions(
             syms.iter()
-                .map(|symbol| {
-                    (
-                        symbol.svma_start,
-                        symbol.svma_start.saturating_add(symbol.size),
-                        symbol.name.as_str(),
-                    )
+                .map(|symbol| ElfFunction {
+                    address: symbol.svma_start..symbol.svma_start.saturating_add(symbol.size),
+                    name: symbol.name.as_str(),
                 })
                 .collect(),
         )
     }
 
-    pub(super) fn from_entries(mut funcs: Vec<(u64, u64, &str)>) -> Option<Self> {
+    fn from_functions(mut funcs: Vec<ElfFunction<'_>>) -> Option<Self> {
         canonicalize_functions(&mut funcs)?;
+        Self::from_canonical_functions(funcs)
+    }
+
+    fn from_canonical_functions(funcs: Vec<ElfFunction<'_>>) -> Option<Self> {
         let name_bytes = funcs
             .iter()
-            .try_fold(0usize, |total, entry| total.checked_add(entry.2.len()))?;
+            .try_fold(0usize, |total, entry| total.checked_add(entry.name.len()))?;
         let mut names = String::with_capacity(name_bytes);
         let entries = if addresses_fit_compact(&funcs) {
             let entries = copied_entries::<u32>(&funcs, &mut names)?;
@@ -146,6 +140,19 @@ impl MemSymTable {
             funcs: entries,
             names: SymbolNames::Owned(names.into_boxed_str()),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_entries(funcs: Vec<(u64, u64, &str)>) -> Option<Self> {
+        Self::from_functions(
+            funcs
+                .into_iter()
+                .map(|(start, end, name)| ElfFunction {
+                    address: start..end,
+                    name,
+                })
+                .collect(),
+        )
     }
 
     pub(super) fn lookup(&self, svma: u64) -> Option<&str> {
@@ -162,13 +169,11 @@ impl MemSymTable {
             SymEntries::Compact(funcs) => Box::new(
                 funcs
                     .iter()
-                    .map(|e| (e.start.into(), names.get(e.name_start, e.name_len))),
+                    .map(|e| (e.address.start.into(), names.get(&e.name))),
             ),
-            SymEntries::Wide(funcs) => Box::new(
-                funcs
-                    .iter()
-                    .map(|e| (e.start, names.get(e.name_start, e.name_len))),
-            ),
+            SymEntries::Wide(funcs) => {
+                Box::new(funcs.iter().map(|e| (e.address.start, names.get(&e.name))))
+            }
         }
     }
 
@@ -179,56 +184,43 @@ impl MemSymTable {
 }
 
 #[cfg(target_os = "linux")]
-fn canonicalize_functions(funcs: &mut Vec<(u64, u64, &str)>) -> Option<()> {
+fn canonicalize_functions(funcs: &mut Vec<ElfFunction<'_>>) -> Option<()> {
     if funcs.is_empty() {
         return None;
     }
-    funcs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(b.2)));
-    funcs.dedup_by_key(|entry| entry.0);
+    funcs.sort_unstable_by(|a, b| {
+        a.address
+            .start
+            .cmp(&b.address.start)
+            .then_with(|| a.name.cmp(b.name))
+    });
+    funcs.dedup_by_key(|entry| entry.address.start);
     for i in 0..funcs.len() {
-        if funcs[i].1 <= funcs[i].0 {
-            let floor = funcs[i].0.saturating_add(1);
-            let next = funcs.get(i + 1).map_or(floor, |entry| entry.0);
-            funcs[i].1 = next.max(floor);
+        if funcs[i].address.end <= funcs[i].address.start {
+            let floor = funcs[i].address.start.saturating_add(1);
+            let next = funcs.get(i + 1).map_or(floor, |entry| entry.address.start);
+            funcs[i].address.end = next.max(floor);
         }
     }
     Some(())
 }
 
 #[cfg(target_os = "linux")]
-fn copied_entries<A>(funcs: &[(u64, u64, &str)], names: &mut String) -> Option<Vec<SymEntry<A>>>
+fn copied_entries<A>(funcs: &[ElfFunction<'_>], names: &mut String) -> Option<Vec<SymEntry<A>>>
 where
     A: SymAddr + TryFrom<u64>,
 {
     let mut entries = Vec::with_capacity(funcs.len());
-    for &(start, end, name) in funcs {
+    for function in funcs {
         let name_start = u32::try_from(names.len()).ok()?;
-        names.push_str(name);
+        names.push_str(function.name);
         let name_end = u32::try_from(names.len()).ok()?;
-        entries.push(SymEntry::new(start, end, name_start..name_end)?);
+        entries.push(SymEntry::new(
+            function.address.clone(),
+            name_start..name_end,
+        )?);
     }
     Some(entries)
-}
-
-#[cfg(target_os = "linux")]
-fn sorted_entries<A: SymAddr>(
-    names: &[u8],
-    mut funcs: Vec<SymEntry<A>>,
-) -> Option<Box<[SymEntry<A>]>> {
-    if funcs.is_empty() {
-        return None;
-    }
-    let name = |entry: &SymEntry<A>| name_bytes(names, entry.name_start, entry.name_len);
-    funcs.sort_unstable_by(|a, b| a.start.cmp(&b.start).then_with(|| name(a).cmp(&name(b))));
-    funcs.dedup_by_key(|entry| entry.start);
-    for i in 0..funcs.len() {
-        if funcs[i].end <= funcs[i].start {
-            let floor = funcs[i].start.next();
-            let next = funcs.get(i + 1).map_or(floor, |e| e.start);
-            funcs[i].end = next.max(floor);
-        }
-    }
-    Some(funcs.into_boxed_slice())
 }
 
 #[cfg(target_os = "linux")]
@@ -238,19 +230,17 @@ fn lookup_entry<'names, A: SymAddr>(
     svma: u64,
 ) -> Option<&'names str> {
     let idx = funcs
-        .partition_point(|entry| entry.start.into() <= svma)
+        .partition_point(|entry| entry.address.start.into() <= svma)
         .checked_sub(1)?;
     let entry = &funcs[idx];
-    if svma < entry.start.into() || svma >= entry.end.into() {
+    if svma < entry.address.start.into() || svma >= entry.address.end.into() {
         return None;
     }
-    names.get(entry.name_start, entry.name_len)
+    names.get(&entry.name)
 }
 
 #[cfg(target_os = "linux")]
-fn elf_symbol_entry<'data>(
-    symbol: impl object::ObjectSymbol<'data>,
-) -> Option<(u64, u64, &'data str)> {
+fn elf_symbol_entry<'data>(symbol: impl object::ObjectSymbol<'data>) -> Option<ElfFunction<'data>> {
     use object::{SymbolKind, SymbolSection};
 
     // Do not use is_definition(): it excludes ELF IFUNC resolvers such as memcpy.
@@ -265,7 +255,10 @@ fn elf_symbol_entry<'data>(
         return None;
     }
     let start = symbol.address();
-    Some((start, start.saturating_add(symbol.size()), name))
+    Some(ElfFunction {
+        address: start..start.saturating_add(symbol.size()),
+        name,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -290,7 +283,7 @@ impl ElfSymbolScope {
 fn visit_elf_functions<'data>(
     object: &object::File<'data>,
     scope: ElfSymbolScope,
-    mut visit: impl FnMut((u64, u64, &'data str)) -> Option<()>,
+    mut visit: impl FnMut(ElfFunction<'data>) -> Option<()>,
 ) -> Option<()> {
     if matches!(scope, ElfSymbolScope::All) {
         let mut found = false;
@@ -309,21 +302,18 @@ fn visit_elf_functions<'data>(
 }
 
 #[cfg(target_os = "linux")]
-fn collect_borrowed_elf_entries<'data, A>(
-    object: &object::File<'data>,
-    scope: ElfSymbolScope,
-    data: &[u8],
-    capacity: usize,
-) -> Option<Vec<SymEntry<A>>>
+fn borrowed_elf_entries<A>(functions: &[ElfFunction<'_>], data: &[u8]) -> Option<Box<[SymEntry<A>]>>
 where
     A: SymAddr + TryFrom<u64>,
 {
-    let mut entries = Vec::with_capacity(capacity);
-    visit_elf_functions(object, scope, |(start, end, name)| {
-        entries.push(SymEntry::new(start, end, symbol_name_offset(data, name)?)?);
-        Some(())
-    })?;
-    Some(entries)
+    let mut entries = Vec::with_capacity(functions.len());
+    for function in functions {
+        entries.push(SymEntry::new(
+            function.address.clone(),
+            symbol_name_offset(data, function.name)?,
+        )?);
+    }
+    Some(entries.into_boxed_slice())
 }
 
 #[cfg(target_os = "linux")]
@@ -331,7 +321,7 @@ fn collect_elf_functions<'data>(
     object: &object::File<'data>,
     scope: ElfSymbolScope,
     capacity: usize,
-) -> Option<Vec<(u64, u64, &'data str)>> {
+) -> Option<Vec<ElfFunction<'data>>> {
     let mut funcs = Vec::with_capacity(capacity);
     visit_elf_functions(object, scope, |entry| {
         funcs.push(entry);
@@ -341,25 +331,38 @@ fn collect_elf_functions<'data>(
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(test)]
 pub(super) fn elf_function_table(path: &Path, scope: ElfSymbolScope) -> Option<MemSymTable> {
+    elf_function_table_for_image(path, scope, None)
+}
+
+#[cfg(target_os = "linux")]
+fn elf_function_table_for_image(
+    path: &Path,
+    scope: ElfSymbolScope,
+    expected_build_id: Option<&[u8]>,
+) -> Option<MemSymTable> {
     let file = std::fs::File::open(path).ok()?;
     // SAFETY: same contract as `with_elf_object`: module files are mapped
     // read-only and are not expected to be truncated while profiling.
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.ok()?;
     let object = object::File::parse(&mmap[..]).ok()?;
+    if expected_build_id.is_some_and(|expected| object.build_id().ok().flatten() != Some(expected))
+    {
+        return None;
+    }
     let dynamic_capacity = object.dynamic_symbols().size_hint().0;
     let capacity = match scope {
         ElfSymbolScope::Dynamic => dynamic_capacity,
         ElfSymbolScope::All => object.symbols().size_hint().0.max(dynamic_capacity),
     };
-    let entries = collect_borrowed_elf_entries::<u32>(&object, scope, &mmap, capacity)
-        .and_then(|entries| sorted_entries(&mmap, entries))
-        .map(SymEntries::Compact)
-        .or_else(|| {
-            collect_borrowed_elf_entries::<u64>(&object, scope, &mmap, capacity)
-                .and_then(|entries| sorted_entries(&mmap, entries))
-                .map(SymEntries::Wide)
-        });
+    let mut functions = collect_elf_functions(&object, scope, capacity)?;
+    canonicalize_functions(&mut functions)?;
+    let entries = if addresses_fit_compact(&functions) {
+        borrowed_elf_entries::<u32>(&functions, &mmap).map(SymEntries::Compact)
+    } else {
+        borrowed_elf_entries::<u64>(&functions, &mmap).map(SymEntries::Wide)
+    };
     match entries {
         Some(entries) => {
             drop(object);
@@ -368,7 +371,7 @@ pub(super) fn elf_function_table(path: &Path, scope: ElfSymbolScope) -> Option<M
                 names: SymbolNames::Mapped(mmap),
             })
         }
-        None => MemSymTable::from_entries(collect_elf_functions(&object, scope, capacity)?),
+        None => MemSymTable::from_canonical_functions(functions),
     }
 }
 
@@ -380,8 +383,9 @@ impl SymbolizerWrapper {
         image_base: ModuleImageBase,
         svma: u64,
         scope: ElfSymbolScope,
+        backing: MappingBacking,
     ) -> Option<String> {
-        self.ensure_function_symbols_loaded(path, image_base, scope);
+        self.ensure_function_symbols_loaded(path, image_base, scope, backing);
         self.image_states
             .get(path)?
             .function_symbols
@@ -396,6 +400,7 @@ impl SymbolizerWrapper {
         path: &Path,
         image_base: ModuleImageBase,
         scope: ElfSymbolScope,
+        backing: MappingBacking,
     ) {
         if self
             .image_states
@@ -405,27 +410,58 @@ impl SymbolizerWrapper {
             return;
         }
 
-        let on_disk = path.exists();
-        let symbols = if on_disk {
-            elf_function_table(path, scope)
-        } else {
-            match crate::linux::elf_loader::load_dynamic_symbols_from_memory(
-                &self.process,
-                recovery_header_avma(image_base),
-            ) {
-                Ok(symbols) => MemSymTable::build(symbols),
-                Err(error) => {
-                    tracing::debug!(
-                        target: "chronon::native::symbols",
-                        module = %path.display(),
-                        error = %error,
-                        "failed to recover dynamic symbols from mapped memory"
-                    );
-                    None
-                }
+        let mapped_build_id = crate::linux::elf_loader::load_build_id_from_memory(
+            &self.process,
+            recovery_header_avma(image_base),
+        )
+        .ok()
+        .map(|build_id| build_id.bytes);
+        let use_mapped_image = backing == MappingBacking::Deleted
+            || mapped_build_id.as_ref().is_some_and(|expected| {
+                read_linux_build_id(path).as_deref() != Some(expected.as_slice())
+            });
+        let detached_debug_file = if matches!(scope, ElfSymbolScope::All) {
+            if let Some(build_id) = &mapped_build_id {
+                find_linux_debug_file_for_build_id(build_id, &self.local_debug_dirs)
+            } else if use_mapped_image {
+                None
+            } else {
+                self.ensure_linux_debug_file(path);
+                self.image_states
+                    .get(path)
+                    .and_then(|state| state.debug_file.get().cloned())
             }
+        } else {
+            None
         };
-        if !on_disk && symbols.is_some() {
+        let symbols = detached_debug_file
+            .as_deref()
+            .and_then(|debug_file| {
+                elf_function_table_for_image(debug_file, scope, mapped_build_id.as_deref())
+            })
+            .or_else(|| {
+                (!use_mapped_image)
+                    .then(|| elf_function_table_for_image(path, scope, mapped_build_id.as_deref()))
+                    .flatten()
+            })
+            .or_else(|| {
+                match crate::linux::elf_loader::load_dynamic_symbols_from_memory(
+                    &self.process,
+                    recovery_header_avma(image_base),
+                ) {
+                    Ok(symbols) => MemSymTable::build(symbols),
+                    Err(error) => {
+                        tracing::debug!(
+                            target: "chronon::native::symbols",
+                            module = %path.display(),
+                            error = %error,
+                            "failed to recover dynamic symbols from mapped memory"
+                        );
+                        None
+                    }
+                }
+            });
+        if use_mapped_image && symbols.is_some() && detached_debug_file.is_none() {
             tracing::debug!(
                 target: "chronon::native::symbols",
                 module = %path.display(),
@@ -443,16 +479,44 @@ impl SymbolizerWrapper {
     /// matching debug file into the wholesym map cache. Caches None outcomes
     /// too so we don't retry every sample.
     #[cfg(target_os = "linux")]
-    pub(super) fn ensure_memory_symbol_map(&mut self, path: &Path, image_base: ModuleImageBase) {
-        let loaded = self
+    pub(super) fn ensure_memory_symbol_map(
+        &mut self,
+        path: &Path,
+        image_base: ModuleImageBase,
+        backing: MappingBacking,
+    ) {
+        if self
             .image_states
             .get(path)
-            .is_some_and(|state| state.symbol_map.is_attempted());
-        if loaded {
+            .is_some_and(|state| state.symbol_map.get().is_some())
+        {
             return;
         }
-        if path.exists() {
-            return;
+        if backing == MappingBacking::Linked {
+            let mapped_build_id = crate::linux::elf_loader::load_build_id_from_memory(
+                &self.process,
+                recovery_header_avma(image_base),
+            )
+            .ok()
+            .map(|build_id| build_id.bytes);
+            let path_matches = || {
+                mapped_build_id.as_ref().is_none_or(|expected| {
+                    read_linux_build_id(path).as_deref() == Some(expected.as_slice())
+                })
+            };
+            if path_matches() {
+                self.ensure_symbol_map_loaded(path);
+            }
+            let loaded = self
+                .image_states
+                .get(path)
+                .is_some_and(|state| state.symbol_map.get().is_some());
+            if loaded && path_matches() {
+                return;
+            }
+            if loaded {
+                self.image_state_mut(path).symbol_map = LoadState::Unloaded;
+            }
         }
         self.ensure_memory_symbol_map_loaded(path, image_base);
     }
@@ -464,12 +528,13 @@ impl SymbolizerWrapper {
         image_base: ModuleImageBase,
     ) {
         let should_attempt = self.image_states.get(path).is_none_or(|state| {
-            state.symbol_map.get().is_none() && !state.memory_symbol_map_attempted
+            state.symbol_map.get().is_none()
+                && matches!(state.memory_symbol_map, AttemptState::Pending)
         });
         if !should_attempt {
             return;
         }
-        self.image_state_mut(path).memory_symbol_map_attempted = true;
+        self.image_state_mut(path).memory_symbol_map = AttemptState::Complete;
         match self.recover_symbol_map_from_memory(path, recovery_header_avma(image_base)) {
             Ok(Some(map)) => {
                 tracing::debug!(

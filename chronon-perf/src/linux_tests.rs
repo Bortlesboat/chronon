@@ -139,7 +139,7 @@ fn perf_run_options(inherit_child_processes: bool) -> PerfRunOptions {
 fn native_frame(name: &str) -> HybridFrame {
     HybridFrame::Native(ChrononNativeFrame {
         pc: 0,
-        symbol: Some(
+        resolution: chronon_unwind::NativeFrameResolution::Symbol(
             UnwindNativeSymbol::with_flags(
                 name,
                 UnwindSourceLocation::default(),
@@ -149,7 +149,6 @@ fn native_frame(name: &str) -> HybridFrame {
             )
             .into(),
         ),
-        module: None,
         is_python_runtime: false,
         kind: Default::default(),
     })
@@ -215,7 +214,7 @@ fn converts_truncation_marker_to_visible_frame() {
 
     assert_eq!(
         converted
-            .symbol
+            .symbol()
             .expect("truncation marker symbol")
             .name
             .as_ref(),
@@ -283,7 +282,7 @@ fn kernel_frames_follow_replay_option_and_preserve_symbol_name() {
     let converted = convert_native_frame(&frame);
 
     assert_eq!(converted.kind, ChrononNativeFrameKind::Kernel);
-    let symbol = converted.symbol.expect("kernel symbol");
+    let symbol = converted.symbol().expect("kernel symbol");
     assert_eq!(symbol.name.as_ref(), "do_syscall_64+0x6d");
     assert_eq!(symbol.module(), "[kernel]");
     assert_eq!(symbol.offset, 0x6d);
@@ -303,7 +302,7 @@ fn convert_native_frame_preserves_kernel_fallback_pc() {
 
     let converted = convert_native_frame(&frame);
 
-    let symbol = converted.symbol.expect("kernel fallback symbol");
+    let symbol = converted.symbol().expect("kernel fallback symbol");
     assert_eq!(symbol.name.as_ref(), "[kernel]");
     assert_eq!(symbol.module(), "[kernel]");
     assert_eq!(symbol.offset, 0xffff_ffff_8000_1234);

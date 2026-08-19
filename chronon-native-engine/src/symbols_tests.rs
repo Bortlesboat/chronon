@@ -13,6 +13,33 @@ fn symbol_cache_values_stay_compact() {
 }
 
 #[test]
+fn unresolved_module_offsets_fall_back_to_mapping_start() -> crate::Result<()> {
+    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    let mut module = test_sym_module_with_range("/tmp/libpending.so", 0x5000..0x6000);
+    module.image_base = None;
+    symbolizer.set_modules(vec![module]);
+
+    let module = symbolizer
+        .module_for_address(0x5234)
+        .expect("mapped module");
+    assert_eq!(module.offset(0x5234), None);
+    let frame = crate::NativeFrame {
+        pc: 0x5234,
+        resolution: crate::NativeFrameResolution::Module(module),
+        is_python_runtime: false,
+        kind: crate::NativeFrameKind::Native,
+    };
+    assert_eq!(
+        frame.unresolved_identity(),
+        crate::UnresolvedFrameIdentity::ModuleOffset {
+            module: frame.module_rc().expect("module name"),
+            offset: 0x234,
+        }
+    );
+    Ok(())
+}
+
+#[test]
 fn test_is_eval_frame_tail_call_variants() {
     assert!(is_eval_frame("_TAIL_CALL_BINARY_OP.llvm.1234567890"));
     assert!(is_eval_frame("TAIL_CALL_CALL.llvm.9000656869750701268"));
@@ -69,6 +96,8 @@ fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
         avma_range: 0x1000..0x2000,
         image_base: Some(ModuleImageBase::new(0x1000, 0)),
         is_executable: true,
+        #[cfg(target_os = "linux")]
+        backing: MappingBacking::Deleted,
         is_python_runtime: false,
     }]);
 
@@ -91,6 +120,8 @@ fn lookup_without_preparation_keeps_memory_backed_recovery() -> crate::Result<()
         avma_range: 0x1000..0x2000,
         image_base: Some(ModuleImageBase::new(0x1000, 0)),
         is_executable: true,
+        #[cfg(target_os = "linux")]
+        backing: MappingBacking::Deleted,
         is_python_runtime: false,
     }]);
     assert!(!symbolizer.symbol_map_attempted(&path));
@@ -185,6 +216,8 @@ fn test_sym_module_with_range(path: &str, avma_range: Range<u64>) -> SymModule {
         avma_range,
         image_base: Some(ModuleImageBase::new(0, 0)),
         is_executable: true,
+        #[cfg(target_os = "linux")]
+        backing: MappingBacking::Linked,
         is_python_runtime: false,
     }
 }
@@ -353,6 +386,8 @@ fn shared_batch_driver_caches_results_in_image_state() -> crate::Result<()> {
         avma_range: 0x1000..0x2000,
         image_base: Some(ModuleImageBase::new(0x1000, 0)),
         is_executable: true,
+        #[cfg(target_os = "linux")]
+        backing: MappingBacking::Linked,
         is_python_runtime: false,
     }]);
 
@@ -574,6 +609,151 @@ fn elf_function_table_can_read_only_dynsym() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn functions_mode_uses_detached_symbol_table() {
+    if !tool_available("cc") || !tool_available("objcopy") || !tool_available("strip") {
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("fixture.c");
+    let module = root.path().join("libfixture.so");
+    let detached = root.path().join("libfixture.so.debug");
+    std::fs::write(
+        &source,
+        br#"
+            static __attribute__((noinline)) int internal_function(void) { return 1; }
+            __attribute__((visibility("default"), noinline))
+            int exported_function(void) { return internal_function(); }
+        "#,
+    )
+    .unwrap();
+    assert!(run_tool(
+        std::process::Command::new("cc")
+            .arg("-shared")
+            .arg("-fPIC")
+            .arg("-Wl,--build-id=0x11223344556677889900aabbccddeeff")
+            .arg("-o")
+            .arg(&module)
+            .arg(&source)
+    ));
+    assert!(run_tool(
+        std::process::Command::new("objcopy")
+            .arg("--only-keep-debug")
+            .arg(&module)
+            .arg(&detached)
+    ));
+    assert!(run_tool(
+        std::process::Command::new("strip")
+            .arg("--strip-unneeded")
+            .arg(&module)
+    ));
+    let debug_file = root
+        .path()
+        .join(".build-id/11/223344556677889900aabbccddeeff.debug");
+    std::fs::create_dir_all(debug_file.parent().unwrap()).unwrap();
+    std::fs::copy(detached, &debug_file).unwrap();
+
+    let mut symbolizer =
+        SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Functions).unwrap();
+    symbolizer.local_debug_dirs = vec![root.path().to_path_buf()].into_boxed_slice();
+    symbolizer.ensure_function_symbols_loaded(
+        &module,
+        ModuleImageBase::new(0, 0),
+        ElfSymbolScope::All,
+        MappingBacking::Linked,
+    );
+
+    let table = symbolizer.image_states[&module]
+        .function_symbols
+        .get()
+        .expect("detached symbol table");
+    assert!(table
+        .entries()
+        .any(|(_, name)| name == Some("internal_function")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn deleted_mapping_never_reads_replacement_path() -> crate::Result<()> {
+    let path = std::env::current_exe().unwrap();
+    let mut symbolizer =
+        SymbolizerWrapper::new_with_config(i32::MAX as u32, NativeSymbolizationMode::Functions)?;
+    symbolizer.set_modules(vec![SymModule {
+        path: path.clone(),
+        avma_range: 1..0x1000,
+        image_base: Some(ModuleImageBase::new(1, 0)),
+        is_executable: true,
+        backing: MappingBacking::Deleted,
+        is_python_runtime: false,
+    }]);
+
+    symbolizer.prepare();
+
+    let state = &symbolizer.image_states[&path];
+    assert!(state.function_symbols.is_attempted());
+    assert!(state.function_symbols.get().is_none());
+    assert!(!state.debug_file.is_attempted());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "manual retained-memory benchmark"]
+fn manual_symbol_cache_memory() -> crate::Result<()> {
+    use object::{Object, ObjectSection};
+    use wholesym::SymbolManagerConfig;
+
+    fn rss_anon_kib() -> usize {
+        std::fs::read_to_string("/proc/self/status")
+            .expect("status")
+            .lines()
+            .find(|line| line.starts_with("RssAnon:"))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .expect("RssAnon")
+            .parse()
+            .expect("RssAnon number")
+    }
+
+    let path = PathBuf::from(std::env::var("CHRONON_BENCH_ELF").expect("ELF path"));
+    let count: usize = std::env::var("CHRONON_BENCH_COUNT")
+        .expect("address count")
+        .parse()
+        .expect("address count number");
+    let bytes = std::fs::read(&path).expect("read ELF");
+    let object = object::File::parse(&*bytes).expect("parse ELF");
+    let text = object.section_by_name(".text").expect(".text section");
+    assert!(text.size() >= count as u64, ".text too small");
+    let addresses: Vec<u64> = (text.address()..text.address() + count as u64).collect();
+
+    let mut symbolizer =
+        SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Dynsym)?;
+    symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+    symbolizer.set_modules(vec![SymModule::new(
+        path,
+        0..u64::MAX,
+        Some((0, 0)),
+        true,
+        false,
+    )]);
+    symbolizer.prepare();
+    let before = rss_anon_kib();
+    let started = Instant::now();
+    let mut results = Vec::new();
+    let mut resolved = 0usize;
+    for chunk in addresses.chunks(1024) {
+        symbolizer.symbolize_batch_into(chunk, &mut results);
+        resolved += results.iter().filter(|result| !result.is_empty()).count();
+    }
+    println!(
+        "MEMORY count={count} resolved={resolved} elapsed_ms={} rss_anon_kib={}",
+        started.elapsed().as_millis(),
+        rss_anon_kib() - before,
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn symbol_name_offset_boundary_conditions() {
     let data = b"symbols";
     let inside = std::str::from_utf8(&data[1..4]).unwrap();
@@ -592,9 +772,9 @@ fn mapped_names_validate_bounds_and_utf8() {
     let file = std::fs::File::open(&path).unwrap();
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.unwrap();
     let names = SymbolNames::Mapped(mmap);
-    assert_eq!(names.get(0, 2), Some("fn"));
-    assert_eq!(names.get(2, 2), None);
-    assert_eq!(names.get(2, 398), None);
+    assert_eq!(names.get(&(0..2)), Some("fn"));
+    assert_eq!(names.get(&(2..4)), None);
+    assert_eq!(names.get(&(2..400)), None);
 }
 
 #[cfg(target_os = "linux")]
@@ -627,6 +807,8 @@ fn test_missing_image_base_does_not_poison_symbol_cache() -> crate::Result<()> {
         avma_range: 0x1000..0x2000,
         image_base: None,
         is_executable: true,
+        #[cfg(target_os = "linux")]
+        backing: MappingBacking::Linked,
         is_python_runtime: false,
     }]);
 

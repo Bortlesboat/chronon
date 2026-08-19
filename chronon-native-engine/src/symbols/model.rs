@@ -1,6 +1,8 @@
 //! Loaded-module identity and address indexing.
 
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::linux::MappingBacking;
 
 /// Module information for symbolization.
 ///
@@ -17,6 +19,8 @@ pub struct SymModule {
     /// Whether this mapping has executable permissions.
     /// Non-executable mappings (data sections) should not be symbolized.
     pub(super) is_executable: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) backing: MappingBacking,
     /// Whether this module is the Python runtime binary/shared library.
     pub(super) is_python_runtime: bool,
 }
@@ -35,6 +39,8 @@ impl SymModule {
             avma_range,
             image_base: image_base.map(|(avma, svma)| ModuleImageBase::new(avma, svma)),
             is_executable,
+            #[cfg(target_os = "linux")]
+            backing: MappingBacking::Linked,
             is_python_runtime,
         }
     }
@@ -48,6 +54,7 @@ impl From<&LinuxModuleInfo> for SymModule {
             avma_range: module.avma_range.clone(),
             image_base: module.image_base,
             is_executable: module.is_executable,
+            backing: module.backing,
             is_python_runtime: module.is_python,
         }
     }
@@ -71,6 +78,8 @@ pub(super) struct MappingLayout {
     avma_range: Range<u64>,
     image_base: Option<ModuleImageBase>,
     is_executable: bool,
+    #[cfg(target_os = "linux")]
+    backing: MappingBacking,
     is_python_runtime: bool,
 }
 
@@ -80,6 +89,8 @@ impl From<&SymModule> for MappingLayout {
             avma_range: module.avma_range.clone(),
             image_base: module.image_base,
             is_executable: module.is_executable,
+            #[cfg(target_os = "linux")]
+            backing: module.backing,
             is_python_runtime: module.is_python_runtime,
         }
     }

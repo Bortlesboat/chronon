@@ -253,7 +253,7 @@ fn native_frame(frame: ReplayNativeFrame) -> HybridFrame {
     let module = frame.file_or_module.clone();
     HybridFrame::Native(NativeFrame {
         pc: 0,
-        symbol: Some(
+        resolution: chronon_unwind::NativeFrameResolution::Symbol(
             NativeSymbol::with_flags(
                 frame.func_name,
                 SourceLocation {
@@ -268,7 +268,6 @@ fn native_frame(frame: ReplayNativeFrame) -> HybridFrame {
             )
             .into(),
         ),
-        module: None,
         is_python_runtime: false,
         kind: frame.kind,
     })

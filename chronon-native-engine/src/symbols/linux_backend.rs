@@ -152,15 +152,25 @@ pub(super) fn with_elf_object<T>(
 
 #[cfg(target_os = "linux")]
 pub(super) fn find_linux_debug_file(path: &Path, debug_dirs: &[PathBuf]) -> Option<PathBuf> {
-    let build_id = with_elf_object(path, |object| {
-        object
-            .build_id()
-            .ok()
-            .flatten()
-            .map(|id| wholesym::ElfBuildId::from_bytes(id).to_string())
+    let build_id = read_linux_build_id(path)?;
+    find_linux_debug_file_for_build_id(&build_id, debug_dirs)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn read_linux_build_id(path: &Path) -> Option<Vec<u8>> {
+    with_elf_object(path, |object| {
+        object.build_id().ok().flatten().map(ToOwned::to_owned)
     })
     .ok()
-    .flatten()?;
+    .flatten()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn find_linux_debug_file_for_build_id(
+    build_id: &[u8],
+    debug_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let build_id = wholesym::ElfBuildId::from_bytes(build_id).to_string();
     lookup_local_debug_file(&build_id, debug_dirs)
 }
 
@@ -182,7 +192,13 @@ impl SymbolizationBackend for PlatformBackend {
         let mode = symbolizer.symbolization_mode;
         if let Some(scope) = ElfSymbolScope::for_direct_mode(mode) {
             return symbolizer
-                .lookup_function_symbol(&image.path, image.image_base, image.svma, scope)
+                .lookup_function_symbol(
+                    &image.path,
+                    image.image_base,
+                    image.svma,
+                    scope,
+                    image.backing,
+                )
                 .map(|name| {
                     vec![build_native_symbol(
                         name,
@@ -195,7 +211,7 @@ impl SymbolizationBackend for PlatformBackend {
                 .unwrap_or_default();
         }
 
-        symbolizer.ensure_memory_symbol_map(&image.path, image.image_base);
+        symbolizer.ensure_memory_symbol_map(&image.path, image.image_base, image.backing);
         let mut symbols = symbolizer
             .symbolize_with_wholesym(
                 &image.path,
@@ -212,6 +228,7 @@ impl SymbolizationBackend for PlatformBackend {
                 image.image_base,
                 image.svma,
                 ElfSymbolScope::All,
+                image.backing,
             ) {
                 symbols.push(build_native_symbol(
                     name,

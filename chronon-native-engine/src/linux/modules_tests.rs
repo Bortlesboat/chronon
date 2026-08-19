@@ -1,5 +1,6 @@
 use super::*;
 use crate::linux::test_fixtures::{fake_exec_section_info, fake_hard_case_section_info};
+use crate::linux::MappingBacking;
 
 #[test]
 fn test_parse_maps_line() {
@@ -15,6 +16,7 @@ fn test_parse_maps_line() {
         file_off_start: 0x1000,
         is_python: false,
         is_executable: true,
+        backing: MappingBacking::Linked,
         section_info: None,
     };
     assert_eq!(module, expected);
@@ -29,6 +31,7 @@ fn test_parse_maps_line() {
         file_off_start: 0,
         is_python: false,
         is_executable: true,
+        backing: MappingBacking::Linked,
         section_info: None,
     };
     assert_eq!(module, expected);
@@ -52,6 +55,7 @@ fn test_parse_maps_line_strips_deleted_suffix() {
     let module = ModuleManager::parse_maps_line(line).unwrap();
     assert_eq!(module.path, PathBuf::from("/tmp/libstale.so"));
     assert_eq!(module.name, "libstale.so");
+    assert!(module.backing == MappingBacking::Deleted);
 }
 
 #[test]
@@ -108,6 +112,7 @@ fn runtime_image_base_selects_one_of_two_loads_of_the_same_image() {
         file_off_start: 0,
         is_python: false,
         is_executable: true,
+        backing: MappingBacking::Linked,
         section_info: None,
     };
     let mut manager = ModuleManager::with_modules(vec![
@@ -191,6 +196,7 @@ fn test_cached_elf_sections_survive_for_live_paths() {
         file_off_start: 0,
         is_python: false,
         is_executable: true,
+        backing: MappingBacking::Linked,
         section_info: None,
     }];
 
@@ -221,6 +227,7 @@ fn test_lazy_framehop_loads_only_matching_path() {
             file_off_start: 0,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
         ModuleInfo {
@@ -231,6 +238,7 @@ fn test_lazy_framehop_loads_only_matching_path() {
             file_off_start: 0x1000,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
         ModuleInfo {
@@ -241,6 +249,7 @@ fn test_lazy_framehop_loads_only_matching_path() {
             file_off_start: 0x3000,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
         ModuleInfo {
@@ -251,6 +260,7 @@ fn test_lazy_framehop_loads_only_matching_path() {
             file_off_start: 0,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
     ];
@@ -301,6 +311,7 @@ fn test_lazy_framehop_uses_resolved_image_base() {
         file_off_start: 0x14bd000,
         is_python: false,
         is_executable: true,
+        backing: MappingBacking::Linked,
         section_info: None,
     }];
     let mut manager = ModuleManager::with_modules(modules).unwrap();
@@ -327,6 +338,7 @@ fn test_lazy_framehop_load_failure_leaves_metadata_unset_and_memoizes_path() {
             file_off_start: 0,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
         ModuleInfo {
@@ -337,6 +349,7 @@ fn test_lazy_framehop_load_failure_leaves_metadata_unset_and_memoizes_path() {
             file_off_start: 0x2000,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
     ];
@@ -371,6 +384,7 @@ fn test_lazy_framehop_address_in_gap_does_not_load() {
             file_off_start: 0,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
         ModuleInfo {
@@ -381,6 +395,7 @@ fn test_lazy_framehop_address_in_gap_does_not_load() {
             file_off_start: 0x3000,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
     ];
@@ -406,6 +421,7 @@ fn test_lazy_framehop_skips_non_executable_mapping() {
         file_off_start: 0,
         is_python: false,
         is_executable: false,
+        backing: MappingBacking::Linked,
         section_info: Some(fake_exec_section_info()),
     }];
     let mut mgr = ModuleManager::with_modules(modules).unwrap();
@@ -430,6 +446,7 @@ fn prepare_unwind_modules_loads_each_executable_image_once() {
             file_off_start: 0,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
         ModuleInfo {
@@ -440,6 +457,7 @@ fn prepare_unwind_modules_loads_each_executable_image_once() {
             file_off_start: 0x1000,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
         ModuleInfo {
@@ -450,6 +468,7 @@ fn prepare_unwind_modules_loads_each_executable_image_once() {
             file_off_start: 0,
             is_python: false,
             is_executable: false,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
     ];
@@ -479,6 +498,7 @@ fn test_find_module_uses_sorted_address_lookup() {
             file_off_start: 0,
             is_python: false,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
         ModuleInfo {
@@ -489,6 +509,7 @@ fn test_find_module_uses_sorted_address_lookup() {
             file_off_start: 0,
             is_python: true,
             is_executable: true,
+            backing: MappingBacking::Linked,
             section_info: None,
         },
     ];

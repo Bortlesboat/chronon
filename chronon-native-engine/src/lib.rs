@@ -137,9 +137,10 @@ pub use module_traits::{ModuleInfoRecord, ModuleSource};
 pub use symbols::SharedSymbolMaps;
 pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
 pub use types::{
-    NativeConfig, NativeFrame, NativeFrameKind, NativeFramehopErrorKind, NativeModule,
-    NativeModuleRef, NativeStack, NativeSymbol, NativeSymbolFlags, NativeSymbolRef,
+    NativeConfig, NativeFrame, NativeFrameKind, NativeFrameResolution, NativeFramehopErrorKind,
+    NativeModule, NativeModuleRef, NativeStack, NativeSymbol, NativeSymbolFlags, NativeSymbolRef,
     NativeSymbolizationMode, NativeUnwindStopReason, NativeUnwinderStats, SourceLocation,
+    UnresolvedFrameIdentity,
 };
 pub use unwinder_core::NativeUnwinderCore;
 #[cfg(target_os = "linux")]

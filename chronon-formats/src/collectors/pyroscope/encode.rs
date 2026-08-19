@@ -333,7 +333,7 @@ impl RemoteFrame {
     }
 
     fn from_native(frame: &NativeFrame, full_filenames: bool) -> Self {
-        match frame.symbol.as_deref() {
+        match frame.symbol() {
             Some(symbol) => Self::from_native_symbol(symbol, full_filenames),
             None => Self {
                 name: Arc::from(FrameRef::Native(frame).display_name().as_ref()),

@@ -295,7 +295,7 @@ fn assert_native_frame_metadata(
     let FrameRef::Native(native) = frame else {
         panic!("native frame");
     };
-    let symbol = native.symbol.as_ref().expect("symbolized native frame");
+    let symbol = native.symbol().expect("symbolized native frame");
     assert_eq!(symbol.name.as_ref(), frame.func_name());
     assert!(native.pc > 0, "Expected native PC to be non-zero");
     assert!(

@@ -450,8 +450,8 @@ mod tests {
     use super::*;
     use crate::collectors::{PreparedReplay, PreparedSampleBatch};
     use chronon_unwind::{
-        FrameInfo, HybridFrame, LocationInfo, NativeFrame, NativeSymbol, NativeSymbolFlags,
-        SourceLocation,
+        FrameInfo, HybridFrame, LocationInfo, NativeFrame, NativeFrameResolution, NativeSymbol,
+        NativeSymbolFlags, SourceLocation,
     };
     use perfetto_protos::trace::Trace;
     use perfetto_protos::trace_packet::trace_packet;
@@ -473,7 +473,7 @@ mod tests {
     fn native_stack(name: &str, is_python_runtime: bool) -> FrameList {
         let frame = NativeFrame {
             pc: 0x1234,
-            symbol: Some(
+            resolution: NativeFrameResolution::Symbol(
                 NativeSymbol::with_flags(
                     name,
                     SourceLocation::default(),
@@ -483,7 +483,6 @@ mod tests {
                 )
                 .into(),
             ),
-            module: None,
             is_python_runtime,
             kind: Default::default(),
         };

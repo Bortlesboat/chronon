@@ -155,7 +155,7 @@ where
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon::{HybridFrame, NativeFrame};
-use chronon_unwind::{NativeSymbol, NativeSymbolFlags, SourceLocation};
+use chronon_unwind::{NativeFrameResolution, NativeSymbol, NativeSymbolFlags, SourceLocation};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn make_hybrid_python_frame(func: &str, file: &str, lineno: i32) -> HybridFrame {
@@ -182,7 +182,7 @@ pub(crate) fn make_hybrid_native_frame_with_symbol_flags(
 ) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc,
-        symbol: Some(
+        resolution: NativeFrameResolution::Symbol(
             NativeSymbol::with_flags(
                 name,
                 SourceLocation {
@@ -198,7 +198,6 @@ pub(crate) fn make_hybrid_native_frame_with_symbol_flags(
             )
             .into(),
         ),
-        module: None,
         is_python_runtime: false,
         kind: Default::default(),
     })
@@ -223,7 +222,7 @@ pub(crate) fn make_hybrid_native_frame_with_details(
 ) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc: details.pc,
-        symbol: Some(
+        resolution: NativeFrameResolution::Symbol(
             NativeSymbol::with_flags(
                 details.name,
                 SourceLocation {
@@ -239,7 +238,6 @@ pub(crate) fn make_hybrid_native_frame_with_details(
             )
             .into(),
         ),
-        module: None,
         is_python_runtime: false,
         kind: Default::default(),
     })
@@ -249,8 +247,7 @@ pub(crate) fn make_hybrid_native_frame_with_details(
 pub(crate) fn make_hybrid_native_frame_no_symbol(pc: u64) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc,
-        symbol: None,
-        module: None,
+        resolution: NativeFrameResolution::Unknown,
         is_python_runtime: false,
         kind: Default::default(),
     })

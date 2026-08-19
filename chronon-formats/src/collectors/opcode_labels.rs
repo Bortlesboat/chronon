@@ -139,7 +139,8 @@ mod tests {
     use super::*;
     use chronon_unwind::FrameList;
     use chronon_unwind::{
-        HybridFrame, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation,
+        HybridFrame, NativeFrame, NativeFrameResolution, NativeSymbol, NativeSymbolFlags,
+        SourceLocation,
     };
 
     fn name_table() -> OpcodeNameTable {
@@ -169,7 +170,7 @@ mod tests {
     fn native_frame(name: &str) -> NativeFrame {
         NativeFrame {
             pc: 0x1234,
-            symbol: Some(
+            resolution: NativeFrameResolution::Symbol(
                 NativeSymbol::with_flags(
                     name,
                     SourceLocation::default(),
@@ -179,7 +180,6 @@ mod tests {
                 )
                 .into(),
             ),
-            module: None,
             is_python_runtime: false,
             kind: Default::default(),
         }

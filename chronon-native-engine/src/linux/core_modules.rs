@@ -7,7 +7,7 @@
 //! mapping-specific ranges and image-wide bases.
 
 use super::elf_loader;
-use super::types::{ElfSectionInfo, ModuleInfo};
+use super::types::{ElfSectionInfo, MappingBacking, ModuleInfo};
 use crate::error::Result;
 use crate::module_traits::SortedModules;
 use crate::FramehopSectionData;
@@ -124,6 +124,7 @@ impl CoreModuleLoader {
             file_off_start: lib.file_off_start,
             is_python,
             is_executable,
+            backing: MappingBacking::Linked,
             section_info: Some(section_info),
         });
 
@@ -163,6 +164,7 @@ impl CoreModuleLoader {
                 file_off_start,
                 is_python,
                 is_executable,
+                backing: MappingBacking::Linked,
                 section_info: Some(Arc::clone(&section_info)),
             });
         }
@@ -358,6 +360,7 @@ mod tests {
                     file_off_start: 0x11b000,
                     is_python: false,
                     is_executable: false,
+                    backing: MappingBacking::Linked,
                     section_info: Some(fake_underflow_section_info()),
                 },
                 ModuleInfo {
@@ -368,6 +371,7 @@ mod tests {
                     file_off_start: 0,
                     is_python: true,
                     is_executable: true,
+                    backing: MappingBacking::Linked,
                     section_info: Some(fake_exec_section_info()),
                 },
             ])
@@ -391,6 +395,7 @@ mod tests {
                 file_off_start: 0,
                 is_python: false,
                 is_executable: true,
+                backing: MappingBacking::Linked,
                 section_info: Some(fake_exec_section_info()),
             },
             ModuleInfo {
@@ -401,6 +406,7 @@ mod tests {
                 file_off_start: 0,
                 is_python: true,
                 is_executable: true,
+                backing: MappingBacking::Linked,
                 section_info: Some(fake_exec_section_info()),
             },
         ];

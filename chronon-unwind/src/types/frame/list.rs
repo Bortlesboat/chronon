@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::iter::FusedIterator;
 use std::rc::Rc;
 
-use crate::native::{HybridFrame, NativeFrame};
+use crate::native::{HybridFrame, NativeFrame, UnresolvedFrameIdentity};
 use chronon_python_engine::FrameInfo;
 
 #[inline]
@@ -77,7 +77,7 @@ impl<'a> FrameRef<'a> {
     pub fn func_name(&self) -> &'a str {
         match self {
             FrameRef::Python(f) => f.func_name.as_ref(),
-            FrameRef::Native(f) => f.symbol.as_ref().map_or("<unknown>", |s| s.name.as_ref()),
+            FrameRef::Native(f) => f.symbol().map_or("<unknown>", |s| s.name.as_ref()),
         }
     }
 
@@ -89,10 +89,12 @@ impl<'a> FrameRef<'a> {
     pub fn display_name(&self) -> Cow<'a, str> {
         match self {
             FrameRef::Python(f) => Cow::Borrowed(f.func_name.as_ref()),
-            FrameRef::Native(f) => f.symbol.as_ref().map_or_else(
-                || match (f.module_name(), f.module_offset()) {
-                    (Some(module), Some(offset)) => Cow::Owned(format!("<{module}+0x{offset:x}>")),
-                    _ => Cow::Owned(format!("<0x{:x}>", f.pc)),
+            FrameRef::Native(f) => f.symbol().map_or_else(
+                || match f.unresolved_identity() {
+                    UnresolvedFrameIdentity::ModuleOffset { module, offset } => {
+                        Cow::Owned(format!("<{module}+0x{offset:x}>"))
+                    }
+                    UnresolvedFrameIdentity::Address(pc) => Cow::Owned(format!("<0x{pc:x}>")),
                 },
                 |s| Cow::Borrowed(s.name.as_ref()),
             ),

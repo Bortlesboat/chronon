@@ -1,5 +1,5 @@
 use super::*;
-use crate::native::{NativeSymbol, NativeSymbolFlags, SourceLocation};
+use crate::native::{NativeFrameResolution, NativeSymbol, NativeSymbolFlags, SourceLocation};
 use chronon_python_engine::LocationInfo;
 
 /// Helper to create a test `FrameInfo`.
@@ -255,8 +255,7 @@ fn leaf_frame_preserves_hybrid_native_frames() {
     // GIVEN
     let native = NativeFrame {
         pc: 0x1234,
-        symbol: None,
-        module: None,
+        resolution: NativeFrameResolution::Unknown,
         is_python_runtime: false,
         kind: crate::native::NativeFrameKind::Native,
     };
@@ -317,7 +316,7 @@ fn test_python_frame_ref_methods() {
 fn test_symbolized_native_frame_ref_methods() {
     let frame = NativeFrame {
         pc: 0x1234,
-        symbol: Some(
+        resolution: NativeFrameResolution::Symbol(
             NativeSymbol::with_flags(
                 "native_func",
                 SourceLocation {
@@ -331,7 +330,6 @@ fn test_symbolized_native_frame_ref_methods() {
             )
             .into(),
         ),
-        module: None,
         is_python_runtime: false,
         kind: Default::default(),
     };
@@ -346,8 +344,7 @@ fn test_symbolized_native_frame_ref_methods() {
 fn test_unsymbolized_native_frame_ref_fallbacks() {
     let frame = NativeFrame {
         pc: 0x1234,
-        symbol: None,
-        module: None,
+        resolution: NativeFrameResolution::Unknown,
         is_python_runtime: false,
         kind: Default::default(),
     };

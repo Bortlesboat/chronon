@@ -76,6 +76,12 @@ impl PartialEq for ElfSectionData {
 /// Each `ModuleInfo` represents a single memory mapping, not a whole library.
 /// Multiple entries may share the same path but have different `avma_range`
 /// values while sharing the same image-wide base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MappingBacking {
+    Linked,
+    Deleted,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct ModuleInfo {
     /// Module name (e.g., "libpython3.12.so.1.0")
@@ -102,6 +108,9 @@ pub struct ModuleInfo {
 
     /// Whether this mapping has executable permissions.
     pub(crate) is_executable: bool,
+
+    /// Whether the mapped inode remains linked at its reported pathname.
+    pub(crate) backing: MappingBacking,
 
     /// ELF section information for framehop. Wrapped in `Arc` so multiple
     /// mappings of the same library and the elf-section cache share storage

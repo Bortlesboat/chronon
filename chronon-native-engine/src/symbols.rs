@@ -13,6 +13,8 @@ mod macos_backend;
 mod model;
 
 #[cfg(target_os = "linux")]
+use crate::linux::MappingBacking;
+#[cfg(target_os = "linux")]
 use linux_backend::{build_symbol_manager_config, find_linux_debug_file, parse_debug_dirs};
 #[cfg(all(test, target_os = "linux"))]
 use linux_backend::{lookup_local_debug_file, recovery_header_avma};
@@ -30,7 +32,7 @@ use model::{
     ModuleAddressIndexEntry,
 };
 
-use crate::types::NativeSymbolPath;
+use crate::types::{NativeModuleBase, NativeSymbolPath};
 use crate::{
     ModuleImageBase, NativeModule, NativeModuleRef, NativeSymbol, NativeSymbolFlags,
     NativeSymbolRef, NativeSymbolizationMode, SourceLocation,
@@ -52,7 +54,7 @@ use wholesym::{
     SymbolMap as WholeSymbolMap,
 };
 
-use rustc_hash::FxHashMap as HashMap;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -326,6 +328,9 @@ pub struct SymbolizerWrapper {
 
     module_metadata: Box<[ModuleMetadata]>,
 
+    #[cfg(target_os = "linux")]
+    ambiguous_images: HashSet<PathBuf>,
+
     image_states: HashMap<PathBuf, ImageState>,
     resolved_symbols: ResolvedSymbolCache,
 
@@ -367,6 +372,14 @@ enum LoadState<T> {
     Unloaded,
     Loaded(T),
     Failed,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+enum AttemptState {
+    #[default]
+    Pending,
+    Complete,
 }
 
 impl<T> LoadState<T> {
@@ -434,7 +447,7 @@ struct ImageState {
     #[cfg(target_os = "linux")]
     function_symbols: LoadState<MemSymTable>,
     #[cfg(target_os = "linux")]
-    memory_symbol_map_attempted: bool,
+    memory_symbol_map: AttemptState,
     #[cfg(target_os = "linux")]
     debug_file: LoadState<PathBuf>,
     #[cfg(target_os = "macos")]
@@ -449,7 +462,7 @@ struct ModuleMetadata {
 
 fn build_module_metadata(modules: &[SymModule]) -> Box<[ModuleMetadata]> {
     let mut paths: HashMap<&Path, (Rc<Path>, Rc<NativeSymbolPath>)> = HashMap::default();
-    let mut locations: HashMap<(&Path, Option<u64>), NativeModuleRef> = HashMap::default();
+    let mut locations: HashMap<(&Path, NativeModuleBase), NativeModuleRef> = HashMap::default();
     modules
         .iter()
         .map(|module| {
@@ -459,11 +472,15 @@ fn build_module_metadata(modules: &[SymModule]) -> Box<[ModuleMetadata]> {
                     NativeSymbolPath::shared(crate::path_to_name(&module.path).into()),
                 )
             });
-            let base_avma = module.image_base.map(|base| base.avma);
+            let base = module
+                .image_base
+                .map_or(NativeModuleBase::Mapping(module.avma_range.start), |base| {
+                    NativeModuleBase::Image(base.avma)
+                });
             let location = Rc::clone(
                 locations
-                    .entry((module.path.as_path(), base_avma))
-                    .or_insert_with(|| Rc::new(NativeModule::new(Rc::clone(name), base_avma))),
+                    .entry((module.path.as_path(), base))
+                    .or_insert_with(|| Rc::new(NativeModule::new(Rc::clone(name), base))),
             );
             ModuleMetadata {
                 path: Rc::clone(path),
@@ -572,9 +589,78 @@ struct ResolvedImage {
     image_base: ModuleImageBase,
     #[cfg(target_os = "linux")]
     svma: u64,
+    #[cfg(target_os = "linux")]
+    backing: MappingBacking,
     module_offset: u64,
     module_name: Rc<NativeSymbolPath>,
     is_python_runtime: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum LinuxExecutableImage {
+    Linked {
+        representative_base: Option<ModuleImageBase>,
+    },
+    Deleted {
+        image_base: ModuleImageBase,
+    },
+    UnresolvedDeleted,
+    /// For example, a deleted image and its replacement share a pathname, or
+    /// two deleted images with different load bases share that pathname.
+    Ambiguous,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_executable_images(modules: &[SymModule]) -> BTreeMap<PathBuf, LinuxExecutableImage> {
+    let mut images = BTreeMap::new();
+    for module in modules.iter().filter(|module| module.is_executable) {
+        let current = match (module.backing, module.image_base) {
+            (MappingBacking::Linked, representative_base) => LinuxExecutableImage::Linked {
+                representative_base,
+            },
+            (MappingBacking::Deleted, Some(image_base)) => {
+                LinuxExecutableImage::Deleted { image_base }
+            }
+            (MappingBacking::Deleted, None) => LinuxExecutableImage::UnresolvedDeleted,
+        };
+        images
+            .entry(module.path.clone())
+            .and_modify(|image| {
+                *image = match (*image, current) {
+                    (LinuxExecutableImage::Ambiguous, _) | (_, LinuxExecutableImage::Ambiguous) => {
+                        LinuxExecutableImage::Ambiguous
+                    }
+                    (
+                        LinuxExecutableImage::Linked {
+                            representative_base: previous_base,
+                        },
+                        LinuxExecutableImage::Linked {
+                            representative_base: current_base,
+                        },
+                    ) => LinuxExecutableImage::Linked {
+                        representative_base: previous_base.or(current_base),
+                    },
+                    (
+                        LinuxExecutableImage::Deleted {
+                            image_base: previous_base,
+                        },
+                        LinuxExecutableImage::Deleted {
+                            image_base: current_base,
+                        },
+                    ) if previous_base == current_base => LinuxExecutableImage::Deleted {
+                        image_base: previous_base,
+                    },
+                    (
+                        LinuxExecutableImage::UnresolvedDeleted,
+                        LinuxExecutableImage::UnresolvedDeleted,
+                    ) => LinuxExecutableImage::UnresolvedDeleted,
+                    _ => LinuxExecutableImage::Ambiguous,
+                }
+            })
+            .or_insert(current);
+    }
+    images
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -616,6 +702,7 @@ impl SymbolizerWrapper {
             modules: Vec::new(),
             module_address_index: Box::default(),
             module_metadata: Box::default(),
+            ambiguous_images: HashSet::default(),
             image_states: HashMap::default(),
             resolved_symbols: ResolvedSymbolCache::default(),
             include_inlines: true,
@@ -703,21 +790,11 @@ impl SymbolizerWrapper {
     }
 
     fn image_state_mut(&mut self, path: &Path) -> &mut ImageState {
-        if !self.image_states.contains_key(path) {
-            self.image_states
-                .insert(path.to_path_buf(), ImageState::default());
-        }
-        self.image_states
-            .get_mut(path)
-            .expect("inserted when missing")
+        self.image_states.entry(path.to_path_buf()).or_default()
     }
 
     fn cache_insert(&mut self, addr: u64, path: &Path, value: SymbolsRc) {
-        if let Some(state) = self.image_states.get_mut(path) {
-            state.cached_addresses.push(addr);
-        } else {
-            self.image_state_mut(path).cached_addresses.push(addr);
-        }
+        self.image_state_mut(path).cached_addresses.push(addr);
         self.resolved_symbols.insert(addr, value);
     }
 
@@ -768,6 +845,7 @@ impl SymbolizerWrapper {
             .is_some_and(|state| state.symbol_map.is_attempted())
     }
 
+    #[cfg(target_os = "macos")]
     fn executable_images(&self) -> BTreeMap<PathBuf, Option<ModuleImageBase>> {
         let mut images = BTreeMap::<PathBuf, Option<ModuleImageBase>>::new();
         for module in self.modules.iter().filter(|module| module.is_executable) {
@@ -782,21 +860,46 @@ impl SymbolizerWrapper {
     /// Load symbol data for every mapped executable image. Address lookup stays
     /// lazy; only the expensive per-image parsing is done up front.
     pub(crate) fn prepare(&mut self) {
+        #[cfg(target_os = "linux")]
+        let images = linux_executable_images(&self.modules);
+        #[cfg(target_os = "macos")]
         let images = self.executable_images();
         let started_at = Instant::now();
         let image_count = images.len();
 
         #[cfg(target_os = "linux")]
-        for (path, image_base) in images {
+        for (path, image) in images {
+            let (image_base, backing) = match image {
+                LinuxExecutableImage::Linked {
+                    representative_base,
+                } => (representative_base, MappingBacking::Linked),
+                LinuxExecutableImage::Deleted { image_base } => {
+                    (Some(image_base), MappingBacking::Deleted)
+                }
+                LinuxExecutableImage::UnresolvedDeleted | LinuxExecutableImage::Ambiguous => {
+                    continue;
+                }
+            };
             if let Some(scope) = ElfSymbolScope::for_direct_mode(self.symbolization_mode) {
                 if let Some(image_base) = image_base {
-                    self.ensure_function_symbols_loaded(&path, image_base, scope);
+                    self.ensure_function_symbols_loaded(&path, image_base, scope, backing);
                 }
-            } else if path.exists() {
-                self.ensure_symbol_map_loaded(&path);
             } else if let Some(image_base) = image_base {
-                self.ensure_memory_symbol_map_loaded(&path, image_base);
-                self.ensure_function_symbols_loaded(&path, image_base, ElfSymbolScope::All);
+                self.ensure_memory_symbol_map(&path, image_base, backing);
+                if self
+                    .image_states
+                    .get(&path)
+                    .is_none_or(|state| state.symbol_map.get().is_none())
+                {
+                    self.ensure_function_symbols_loaded(
+                        &path,
+                        image_base,
+                        ElfSymbolScope::All,
+                        backing,
+                    );
+                }
+            } else if backing == MappingBacking::Linked {
+                self.ensure_symbol_map_loaded(&path);
             }
         }
 
@@ -840,6 +943,15 @@ impl SymbolizerWrapper {
     fn rebuild_module_index(&mut self) {
         self.module_address_index = build_module_address_index(&self.modules);
         self.module_metadata = build_module_metadata(&self.modules);
+        #[cfg(target_os = "linux")]
+        {
+            self.ambiguous_images = linux_executable_images(&self.modules)
+                .into_iter()
+                .filter_map(|(path, image)| {
+                    matches!(image, LinuxExecutableImage::Ambiguous).then_some(path)
+                })
+                .collect();
+        }
     }
 
     fn find_mapping(&self, addr: u64, executable_only: bool) -> Option<MappingId> {
@@ -887,6 +999,11 @@ impl SymbolizerWrapper {
             let metadata = &self.module_metadata[mapping.0];
             let path = Rc::clone(&metadata.path);
             let module = &self.modules[mapping.0];
+            #[cfg(target_os = "linux")]
+            if self.ambiguous_images.contains(path.as_ref()) {
+                results.push(symbols_rc(Vec::new()));
+                continue;
+            }
             let is_python_runtime = module.is_python_runtime;
             let Some(image_base) = module.image_base else {
                 let symbols = symbols_rc(Vec::new());
@@ -913,6 +1030,8 @@ impl SymbolizerWrapper {
                 image_base,
                 #[cfg(target_os = "linux")]
                 svma,
+                #[cfg(target_os = "linux")]
+                backing: module.backing,
                 module_offset,
                 module_name: Rc::clone(metadata.module.symbol_path()),
                 is_python_runtime,

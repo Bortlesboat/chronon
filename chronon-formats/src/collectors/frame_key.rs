@@ -4,7 +4,7 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use chronon_unwind::FrameInfo;
-use chronon_unwind::{NativeFrame, NativeModuleRef, NativeSymbol};
+use chronon_unwind::{NativeFrame, NativeSymbol, UnresolvedFrameIdentity};
 use hashbrown::hash_table::Entry;
 use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -77,10 +77,7 @@ pub(super) enum FrameKey {
         line: i32,
         col: i32,
     },
-    NativeAddress {
-        pc: u64,
-        module: Option<NativeModuleRef>,
-    },
+    NativeUnresolved(UnresolvedFrameIdentity<InternedString>),
 }
 
 /// Borrowed counterpart to [`FrameKey`] for cache lookups that don't want to
@@ -100,15 +97,13 @@ pub(super) enum FrameKeyRef<'a> {
         line: i32,
         col: i32,
     },
-    NativeAddress {
-        pc: u64,
-        module: Option<&'a NativeModuleRef>,
-    },
+    NativeUnresolved(UnresolvedFrameIdentity<&'a InternedString>),
 }
 
 const TAG_PYTHON: u8 = 0;
 const TAG_NATIVE_SYMBOL: u8 = 1;
 const TAG_NATIVE_ADDRESS: u8 = 2;
+const TAG_NATIVE_MODULE_OFFSET: u8 = 3;
 
 impl FrameKeyRef<'_> {
     /// True when `self` and `key` would compare equal as owned [`FrameKey`]s.
@@ -148,10 +143,22 @@ impl FrameKeyRef<'_> {
                 },
             ) => line == *kl && col == *kc && name == kn && module == km && file == kfi.as_ref(),
 
-            (
-                Self::NativeAddress { pc, module },
-                FrameKey::NativeAddress { pc: kp, module: km },
-            ) => pc == *kp && module == km.as_ref(),
+            (Self::NativeUnresolved(identity), FrameKey::NativeUnresolved(key_identity)) => {
+                match (identity, key_identity) {
+                    (
+                        UnresolvedFrameIdentity::Address(address),
+                        UnresolvedFrameIdentity::Address(key_address),
+                    ) => address == *key_address,
+                    (
+                        UnresolvedFrameIdentity::ModuleOffset { module, offset },
+                        UnresolvedFrameIdentity::ModuleOffset {
+                            module: key_module,
+                            offset: key_offset,
+                        },
+                    ) => module == key_module && offset == *key_offset,
+                    _ => false,
+                }
+            }
 
             _ => false,
         }
@@ -187,10 +194,9 @@ impl FrameKeyRef<'_> {
                 line,
                 col,
             },
-            Self::NativeAddress { pc, module } => FrameKey::NativeAddress {
-                pc,
-                module: module.cloned(),
-            },
+            Self::NativeUnresolved(identity) => {
+                FrameKey::NativeUnresolved(identity.map_module(Clone::clone))
+            }
         }
     }
 }
@@ -225,17 +231,17 @@ impl<'a> FrameKeyRef<'a> {
         }
     }
 
-    /// Returns either [`Self::NativeSymbol`] (when the symbol is resolved) or
-    /// [`Self::NativeAddress`] (raw PC fallback).
+    /// Returns a symbol key, module-relative fallback, or raw-address fallback.
     #[inline]
     #[must_use]
     pub(super) fn from_native_frame(frame: &'a NativeFrame) -> Self {
-        match frame.symbol.as_ref() {
+        match frame.symbol() {
             Some(sym) => Self::from_native_symbol(sym),
-            None => Self::NativeAddress {
-                pc: frame.pc,
-                module: frame.module.as_ref(),
-            },
+            None => Self::NativeUnresolved(
+                frame
+                    .unresolved_identity()
+                    .map_module(InternedString::from_rc),
+            ),
         }
     }
 }
@@ -379,14 +385,14 @@ fn frame_key_hash(string_cache: &mut StringHashCache, key: &FrameKeyRef<'_>) -> 
             hasher.write_i32(line);
             hasher.write_i32(col);
         }
-        FrameKeyRef::NativeAddress { pc, module } => {
+        FrameKeyRef::NativeUnresolved(UnresolvedFrameIdentity::Address(pc)) => {
             hasher.write_u8(TAG_NATIVE_ADDRESS);
             hasher.write_u64(pc);
-            hasher.write_u8(u8::from(module.is_some()));
-            if let Some(module) = module {
-                hasher.write_u64(string_cache.hash_str(module.name_rc()));
-                hasher.write_u64(module.offset(pc).unwrap_or(u64::MAX));
-            }
+        }
+        FrameKeyRef::NativeUnresolved(UnresolvedFrameIdentity::ModuleOffset { module, offset }) => {
+            hasher.write_u8(TAG_NATIVE_MODULE_OFFSET);
+            write_str(&mut hasher, string_cache, module);
+            hasher.write_u64(offset);
         }
     }
     hasher.finish()

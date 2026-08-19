@@ -10,8 +10,8 @@ use std::rc::Rc;
 use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use chronon_unwind::NativeFrame;
-use chronon_unwind::{FrameInfo, FrameList, FrameRef, NativeModuleRef};
+use chronon_unwind::{FrameInfo, FrameList, FrameRef};
+use chronon_unwind::{NativeFrame, UnresolvedFrameIdentity};
 
 use super::frame_key::{RcStrPtrCache, StringHashCache};
 use super::opcode_labels::OpcodeLabels;
@@ -84,7 +84,7 @@ fn skip_frame_with_importlib(
             filters.importlib && !pf.is_synthetic() && is_importlib(&pf.file_name)
         }
         FrameRef::Native(nf) => {
-            filters.python_runtime && matches!(nf.symbol.as_ref(), Some(s) if s.should_ignore)
+            filters.python_runtime && matches!(nf.symbol(), Some(s) if s.should_ignore)
         }
     }
 }
@@ -142,10 +142,7 @@ pub(crate) enum FrameData {
         basename_start: usize,
         line: Option<i32>,
     },
-    Unsymbolized {
-        pc: u64,
-        module: Option<NativeModuleRef>,
-    },
+    NativeUnresolved(UnresolvedFrameIdentity<Rc<str>>),
 }
 
 impl FrameData {
@@ -181,17 +178,14 @@ impl FrameData {
                 hasher.write_i32(line.unwrap_or(i32::MIN));
                 hasher.write_u8(u8::from(line.is_some()));
             }
-            Self::Unsymbolized { pc, module } => {
+            Self::NativeUnresolved(UnresolvedFrameIdentity::Address(pc)) => {
                 hasher.write_u8(2);
                 hasher.write_u64(*pc);
-                match module {
-                    Some(module) => {
-                        hasher.write_u8(1);
-                        hasher.write_u64(string_hashes.hash_str(module.name_rc()));
-                        hasher.write_u64(module.offset(*pc).unwrap_or(u64::MAX));
-                    }
-                    None => hasher.write_u8(0),
-                }
+            }
+            Self::NativeUnresolved(UnresolvedFrameIdentity::ModuleOffset { module, offset }) => {
+                hasher.write_u8(3);
+                hasher.write_u64(string_hashes.hash_str(module));
+                hasher.write_u64(*offset);
             }
         }
     }
@@ -237,14 +231,22 @@ impl FrameData {
                     func_name, basename, *line, buf,
                 );
             }
-            FrameData::Unsymbolized { pc, module } => {
+            FrameData::NativeUnresolved(UnresolvedFrameIdentity::Address(pc)) => {
                 crate::output::formatting::write_unsymbolized_native_frame_collapsed(
-                    *pc,
-                    module.as_deref().map(|module| module.name()),
-                    module.as_deref().and_then(|module| module.offset(*pc)),
+                    UnresolvedFrameIdentity::Address(*pc),
                     buf,
                 )
             }
+            FrameData::NativeUnresolved(UnresolvedFrameIdentity::ModuleOffset {
+                module,
+                offset,
+            }) => crate::output::formatting::write_unsymbolized_native_frame_collapsed(
+                UnresolvedFrameIdentity::ModuleOffset {
+                    module: module.as_ref(),
+                    offset: *offset,
+                },
+                buf,
+            ),
         }
     }
 }
@@ -299,17 +301,14 @@ impl StackCounts {
 
     #[inline]
     fn native_frame(&self, nf: &NativeFrame) -> FrameData {
-        match nf.symbol {
-            Some(ref sym) => FrameData::Native {
+        match nf.symbol() {
+            Some(sym) => FrameData::Native {
                 func_name: sym.name.clone(),
                 module: Rc::clone(sym.module_rc()),
                 basename_start: self.basename_offset(sym.module_basename_start()),
                 line: sym.line().and_then(|line| i32::try_from(line).ok()),
             },
-            None => FrameData::Unsymbolized {
-                pc: nf.pc,
-                module: nf.module.clone(),
-            },
+            None => FrameData::NativeUnresolved(nf.unresolved_identity().map_module(Rc::clone)),
         }
     }
 
@@ -442,7 +441,9 @@ impl StackCounts {
 mod tests {
     use super::*;
     use chronon_unwind::{FrameInfo, LocationInfo};
-    use chronon_unwind::{HybridFrame, NativeSymbol, NativeSymbolFlags, SourceLocation};
+    use chronon_unwind::{
+        HybridFrame, NativeFrameResolution, NativeSymbol, NativeSymbolFlags, SourceLocation,
+    };
 
     fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
         FrameInfo {
@@ -467,7 +468,7 @@ mod tests {
     fn make_native_frame_list(line: u32) -> FrameList {
         let frame = NativeFrame {
             pc: 0x1234,
-            symbol: Some(
+            resolution: NativeFrameResolution::Symbol(
                 NativeSymbol::with_flags(
                     "native",
                     SourceLocation {
@@ -480,7 +481,6 @@ mod tests {
                 )
                 .into(),
             ),
-            module: None,
             is_python_runtime: false,
             kind: Default::default(),
         };

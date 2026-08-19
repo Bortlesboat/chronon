@@ -306,8 +306,7 @@ pub(super) fn should_filter_stack_sample(frames: &[HybridFrame]) -> bool {
 fn is_evaluator_trampoline_frame(frame: &HybridFrame) -> bool {
     match frame {
         HybridFrame::Native(frame) => frame
-            .symbol
-            .as_ref()
+            .symbol()
             .is_some_and(|symbol| symbol.name.contains("trampoline_evaluator")),
         HybridFrame::Python(_) => false,
     }
@@ -333,18 +332,21 @@ fn convert_frame(frame: &ResolvedFrame) -> HybridFrame {
 }
 
 pub(super) fn convert_native_frame(frame: &stackpulse::NativeFrame) -> ChrononNativeFrame {
-    let symbol = frame
+    let resolution = frame
         .symbol
         .as_ref()
         .map(|symbol| convert_native_symbol(symbol).into())
         .or_else(|| {
             (frame.kind == FrameKind::Kernel).then(|| kernel_fallback_symbol(frame.pc).into())
-        });
+        })
+        .map_or(
+            chronon_unwind::NativeFrameResolution::Unknown,
+            chronon_unwind::NativeFrameResolution::Symbol,
+        );
 
     ChrononNativeFrame {
         pc: frame.pc,
-        symbol,
-        module: None,
+        resolution,
         is_python_runtime: frame.is_python_runtime
             || frame.flags.contains(FrameFlags::PYTHON_RUNTIME),
         kind: match frame.kind {

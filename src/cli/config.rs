@@ -480,12 +480,8 @@ impl CaptureOptions {
             cmd.arg("--native-max-frames").arg(max_frames.to_string());
         }
         if self.native_enabled() {
-            let mode = match self.native_symbols() {
-                chronon::NativeSymbolizationMode::Dynsym => "dynsym",
-                chronon::NativeSymbolizationMode::Functions => "functions",
-                chronon::NativeSymbolizationMode::Full => "full",
-            };
-            cmd.arg("--native-symbols").arg(mode);
+            cmd.arg("--native-symbols")
+                .arg(self.native_symbols().as_str());
         }
         if self.opcodes() {
             cmd.arg("--opcodes");

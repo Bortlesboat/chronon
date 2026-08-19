@@ -206,8 +206,7 @@ impl<'a> FrameFormatter<'a> {
         match frame {
             FrameRef::Native(nf) => {
                 filters.runtime
-                    && (nf.is_python_runtime
-                        || nf.symbol.as_ref().is_some_and(|sym| sym.should_ignore))
+                    && (nf.is_python_runtime || nf.symbol().is_some_and(|sym| sym.should_ignore))
             }
             FrameRef::Python(pf) => {
                 filters.importlib && !pf.is_synthetic() && is_importlib_frame(pf.file_name.as_ref())
@@ -240,18 +239,12 @@ impl<'a> FrameFormatter<'a> {
             index,
             NativeFrameDisplay {
                 func_name: func_name.as_ref(),
-                file: frame.symbol.as_ref().and_then(|sym| sym.file()),
+                file: frame.symbol().and_then(|sym| sym.file()),
                 module: frame_ref.module_or_unknown(),
-                line: frame.symbol.as_ref().and_then(|sym| sym.line()),
-                column: frame.symbol.as_ref().and_then(|sym| sym.column()),
-                function_start_line: frame
-                    .symbol
-                    .as_ref()
-                    .and_then(|sym| sym.function_start_line()),
-                function_start_column: frame
-                    .symbol
-                    .as_ref()
-                    .and_then(|sym| sym.function_start_column()),
+                line: frame.symbol().and_then(|sym| sym.line()),
+                column: frame.symbol().and_then(|sym| sym.column()),
+                function_start_line: frame.symbol().and_then(|sym| sym.function_start_line()),
+                function_start_column: frame.symbol().and_then(|sym| sym.function_start_column()),
                 offset: frame.module_offset(),
             },
         )
@@ -311,7 +304,7 @@ impl<'a> FrameFormatter<'a> {
 mod tests {
     use super::*;
     use chronon::LocationInfo;
-    use chronon_unwind::{NativeSymbol, NativeSymbolFlags, SourceLocation};
+    use chronon_unwind::{NativeFrameResolution, NativeSymbol, NativeSymbolFlags, SourceLocation};
 
     fn make_native_frame(
         is_python_runtime: bool,
@@ -319,23 +312,27 @@ mod tests {
     ) -> NativeFrame {
         NativeFrame {
             pc: 0x1234,
-            symbol: symbol_is_python_runtime.map(|is_python_runtime| {
-                NativeSymbol::with_flags(
-                    "test_symbol",
-                    SourceLocation {
-                        line: Some(42),
-                        ..Default::default()
-                    },
-                    "libtest.dylib",
-                    0x10,
-                    NativeSymbolFlags {
-                        is_python_runtime,
-                        ..Default::default()
-                    },
-                )
-                .into()
-            }),
-            module: None,
+            resolution: symbol_is_python_runtime.map_or(
+                NativeFrameResolution::Unknown,
+                |is_python_runtime| {
+                    NativeFrameResolution::Symbol(
+                        NativeSymbol::with_flags(
+                            "test_symbol",
+                            SourceLocation {
+                                line: Some(42),
+                                ..Default::default()
+                            },
+                            "libtest.dylib",
+                            0x10,
+                            NativeSymbolFlags {
+                                is_python_runtime,
+                                ..Default::default()
+                            },
+                        )
+                        .into(),
+                    )
+                },
+            ),
             is_python_runtime,
             kind: Default::default(),
         }
@@ -439,7 +436,7 @@ mod tests {
 
         let frame = NativeFrame {
             pc: 0x1234,
-            symbol: Some(
+            resolution: NativeFrameResolution::Symbol(
                 NativeSymbol::with_flags(
                     "native_func",
                     SourceLocation {
@@ -455,7 +452,6 @@ mod tests {
                 )
                 .into(),
             ),
-            module: None,
             is_python_runtime: false,
             kind: Default::default(),
         };

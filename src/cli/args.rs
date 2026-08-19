@@ -19,14 +19,6 @@ use super::output::{
     PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
 };
 
-fn parse_native_symbols(value: &str) -> Result<chronon::NativeSymbolizationMode, String> {
-    match value {
-        "dynsym" => Ok(chronon::NativeSymbolizationMode::Dynsym),
-        "functions" => Ok(chronon::NativeSymbolizationMode::Functions),
-        "full" => Ok(chronon::NativeSymbolizationMode::Full),
-        _ => Err("expected dynsym, functions, or full".to_owned()),
-    }
-}
 use super::{
     parse_dump_source_context, parse_nonzero_usize, parse_positive_i32, parse_positive_usize,
     parse_stack_size, DEFAULT_DUMP_SOURCE_CONTEXT,
@@ -130,7 +122,6 @@ pub(super) struct NativeTuningArgs {
     #[arg(
         long,
         requires = "native_mode",
-        value_parser = parse_native_symbols,
         default_value = "full",
         help_heading = "Stack Unwinding"
     )]

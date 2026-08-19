@@ -432,7 +432,7 @@ pub(super) mod tests {
         };
         let native = NativeFrame {
             pc: 0x1234,
-            symbol: Some(
+            resolution: chronon_unwind::NativeFrameResolution::Symbol(
                 NativeSymbol::with_flags(
                     "native_func",
                     SourceLocation {
@@ -447,7 +447,6 @@ pub(super) mod tests {
                 )
                 .into(),
             ),
-            module: None,
             is_python_runtime: false,
             kind: Default::default(),
         };

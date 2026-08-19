@@ -128,7 +128,7 @@ impl GeckoCollector {
             function_start_line,
             function_start_column,
             address,
-        ) = if let Some(ref sym) = frame.symbol {
+        ) = if let Some(sym) = frame.symbol() {
             let name_idx = self.strings.intern(&sym.name)?;
             let (resource_name_idx, file_idx) = if self.options.full_filenames {
                 let resource_name_idx = self.strings.intern(sym.module_rc())?;

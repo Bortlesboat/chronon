@@ -13,4 +13,5 @@ pub use core_modules::CoreModuleLoader;
 pub use modules::ModuleManager;
 pub use r_debug::RDebugReader;
 pub(crate) use types::ElfSectionData;
+pub(crate) use types::MappingBacking;
 pub(crate) use types::ModuleInfo;

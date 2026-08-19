@@ -56,7 +56,7 @@ fn attach_first_symbol(
     if should_hide_symbolized_runtime_frame(hide, symbol) {
         return false;
     }
-    frame.symbol = Some(symbol.clone());
+    frame.resolution = crate::NativeFrameResolution::Symbol(symbol.clone());
     true
 }
 
@@ -95,8 +95,7 @@ fn push_expanded_symbolized_frames(
         }
         expanded.push(NativeFrame {
             pc: frame.pc,
-            symbol: Some(symbol.clone()),
-            module: None,
+            resolution: crate::NativeFrameResolution::Symbol(symbol.clone()),
             is_python_runtime: frame.is_python_runtime,
             kind: frame.kind,
         });
@@ -377,8 +376,7 @@ impl NativeUnwinderCore {
             }
             frames.push(NativeFrame {
                 pc: addr,
-                symbol: None,
-                module: None,
+                resolution: crate::NativeFrameResolution::Unknown,
                 is_python_runtime: is_python_runtime(addr),
                 kind: Default::default(),
             });
@@ -469,7 +467,11 @@ impl NativeUnwinderCore {
 
         for (frame, symbols) in frames.iter_mut().zip(self.symbols_buf.iter()) {
             if symbols.is_empty() {
-                frame.module = symbolizer.module_for_address(frame.pc);
+                frame.resolution = symbolizer
+                    .module_for_address(frame.pc)
+                    .map_or(crate::NativeFrameResolution::Unknown, |module| {
+                        crate::NativeFrameResolution::Module(module)
+                    });
             }
         }
 
@@ -584,14 +586,13 @@ mod tests {
 
         let frames = unwinder.symbolize_frames(vec![NativeFrame {
             pc: 0x1234,
-            symbol: None,
-            module: None,
+            resolution: crate::NativeFrameResolution::Unknown,
             is_python_runtime: false,
             kind: Default::default(),
         }]);
 
         assert_eq!(frames.len(), 1);
-        assert!(frames[0].symbol.is_none());
+        assert!(frames[0].symbol().is_none());
         assert_eq!(frames[0].module_name(), Some("libexample.so"));
         assert_eq!(frames[0].module_offset(), Some(0x234));
         Ok(())

@@ -109,7 +109,7 @@ fn count_eval_frames(native_stack: &NativeStack) -> usize {
     native_stack
         .frames
         .iter()
-        .filter(|f| f.symbol.as_ref().is_some_and(|s| s.is_eval_frame))
+        .filter(|f| f.symbol().is_some_and(|s| s.is_eval_frame))
         .count()
 }
 
@@ -215,10 +215,7 @@ pub(crate) fn merge_stacks(
     let mut python_drain = real_python_frames(python_frames).peekable();
 
     for native_frame in native_stack.frames {
-        let is_eval = native_frame
-            .symbol
-            .as_ref()
-            .is_some_and(|s| s.is_eval_frame);
+        let is_eval = native_frame.symbol().is_some_and(|s| s.is_eval_frame);
 
         if is_eval {
             // Insert Python frames until we hit the next is_entry=true frame

@@ -12,9 +12,9 @@ mod unwinder;
 
 pub(crate) use chronon_native_engine::{NativeConfig, NativeUnwindStopReason};
 pub use chronon_native_engine::{
-    NativeFrame, NativeFrameKind, NativeFramehopErrorKind, NativeModule, NativeModuleRef,
-    NativeStack, NativeSymbol, NativeSymbolFlags, NativeSymbolizationMode, NativeUnwinderStats,
-    SourceLocation,
+    NativeFrame, NativeFrameKind, NativeFrameResolution, NativeFramehopErrorKind, NativeModule,
+    NativeModuleRef, NativeStack, NativeSymbol, NativeSymbolFlags, NativeSymbolizationMode,
+    NativeUnwinderStats, SourceLocation, UnresolvedFrameIdentity,
 };
 pub use hybrid::HybridFrame;
 #[cfg(target_os = "linux")]

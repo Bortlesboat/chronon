@@ -223,17 +223,16 @@ impl Sampler {
                 crate::FrameRef::Native(nf) => {
                     let native_ref = crate::FrameRef::Native(nf);
                     Frame::Native {
-                        function: nf.symbol.as_ref().map_or_else(
+                        function: nf.symbol().map_or_else(
                             || native_ref.display_name().into_owned().into(),
                             |symbol| Rc::clone(&symbol.name),
                         ),
-                        module: nf.symbol.as_ref().map_or_else(
+                        module: nf.symbol().map_or_else(
                             || native_ref.module_or_unknown().into(),
                             |symbol| Rc::clone(symbol.module_rc()),
                         ),
                         line: nf
-                            .symbol
-                            .as_ref()
+                            .symbol()
                             .and_then(|symbol| symbol.line())
                             .and_then(|line| i32::try_from(line).ok()),
                     }

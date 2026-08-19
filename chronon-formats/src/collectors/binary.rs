@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::rc::Rc;
 
-use chronon_unwind::{FrameList, FrameRef, NativeFrameKind, NativeModuleRef};
+use chronon_unwind::{FrameList, FrameRef, NativeFrameKind, UnresolvedFrameIdentity};
 use lru::LruCache;
 
 use super::binary_format::{
@@ -40,9 +40,8 @@ enum CachedFrameKey {
         file: Rc<str>,
         kind: NativeFrameKind,
     },
-    NativeAddress {
-        pc: u64,
-        module: Option<NativeModuleRef>,
+    NativeUnresolved {
+        identity: UnresolvedFrameIdentity<Rc<str>>,
         kind: NativeFrameKind,
     },
 }
@@ -54,15 +53,14 @@ impl CachedFrameKey {
                 func: Rc::clone(&frame.func_name),
                 file: Rc::clone(&frame.file_name),
             },
-            FrameRef::Native(frame) => match frame.symbol.as_ref() {
+            FrameRef::Native(frame) => match frame.symbol() {
                 Some(symbol) => Self::NativeSymbol {
                     name: Rc::clone(&symbol.name),
                     file: Rc::clone(symbol.file_or_module_rc()),
                     kind: frame.kind,
                 },
-                None => Self::NativeAddress {
-                    pc: frame.pc,
-                    module: frame.module.clone(),
+                None => Self::NativeUnresolved {
+                    identity: frame.unresolved_identity().map_module(Rc::clone),
                     kind: frame.kind,
                 },
             },
@@ -75,15 +73,32 @@ impl CachedFrameKey {
                 func == &frame.func_name && file == &frame.file_name
             }
             (Self::NativeSymbol { name, file, kind }, FrameRef::Native(frame)) => {
-                frame.symbol.as_ref().is_some_and(|symbol| {
+                frame.symbol().is_some_and(|symbol| {
                     name == &symbol.name && file.as_ref() == symbol.file_or_module()
                 }) && kind == &frame.kind
             }
-            (Self::NativeAddress { pc, module, kind }, FrameRef::Native(frame)) => {
-                frame.symbol.is_none()
-                    && *pc == frame.pc
-                    && module.as_ref() == frame.module.as_ref()
-                    && kind == &frame.kind
+            (Self::NativeUnresolved { identity, kind }, FrameRef::Native(frame)) => {
+                let same_identity = match (identity, frame.unresolved_identity()) {
+                    (
+                        UnresolvedFrameIdentity::Address(expected),
+                        UnresolvedFrameIdentity::Address(actual),
+                    ) => *expected == actual,
+                    (
+                        UnresolvedFrameIdentity::ModuleOffset {
+                            module: expected_module,
+                            offset: expected_offset,
+                        },
+                        UnresolvedFrameIdentity::ModuleOffset {
+                            module: actual_module,
+                            offset: actual_offset,
+                        },
+                    ) => {
+                        expected_module.as_ref() == actual_module.as_ref()
+                            && *expected_offset == actual_offset
+                    }
+                    _ => false,
+                };
+                frame.symbol().is_none() && same_identity && kind == &frame.kind
             }
             _ => false,
         }
@@ -102,7 +117,7 @@ fn frame_position(frame: &FrameRef<'_>) -> BinaryResult<ProfileFramePosition> {
             opcode: frame.opcode,
             ..ProfileFramePosition::line_only(frame.location.lineno)
         }),
-        FrameRef::Native(frame) => match frame.symbol.as_ref() {
+        FrameRef::Native(frame) => match frame.symbol() {
             Some(symbol) => Ok(ProfileFramePosition {
                 column: symbol
                     .column()
@@ -342,7 +357,7 @@ impl BinaryCollector {
                 frame.opcode,
             )?,
             FrameRef::Native(frame) => {
-                let file_name = frame.symbol.as_ref().map_or_else(
+                let file_name = frame.symbol().map_or_else(
                     || frame.module_name().unwrap_or("<unknown>"),
                     |symbol| symbol.file_or_module(),
                 );
@@ -498,9 +513,8 @@ mod tests {
     fn stack_with_capacity(frame_slots: usize) -> CachedStack {
         let mut frames = Vec::with_capacity(frame_slots);
         frames.push(CachedFrame {
-            key: CachedFrameKey::NativeAddress {
-                pc: 1,
-                module: None,
+            key: CachedFrameKey::NativeUnresolved {
+                identity: UnresolvedFrameIdentity::Address(1),
                 kind: NativeFrameKind::Native,
             },
             position: ProfileFramePosition::line_only(-1),

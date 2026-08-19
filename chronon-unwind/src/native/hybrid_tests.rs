@@ -1,5 +1,7 @@
 use super::*;
-use crate::native::{NativeSymbol, NativeSymbolFlags, NativeUnwindStopReason, SourceLocation};
+use crate::native::{
+    NativeFrameResolution, NativeSymbol, NativeSymbolFlags, NativeUnwindStopReason, SourceLocation,
+};
 use crate::types::LocationInfo;
 use std::rc::Rc;
 
@@ -28,7 +30,7 @@ fn make_python_frame_with_entry(name: &str, file: &str, line: i32, is_entry: boo
 fn make_native_frame(name: &str, is_eval_frame: bool) -> NativeFrame {
     NativeFrame {
         pc: 0x1000,
-        symbol: Some(
+        resolution: NativeFrameResolution::Symbol(
             NativeSymbol::with_flags(
                 name,
                 SourceLocation::default(),
@@ -41,7 +43,6 @@ fn make_native_frame(name: &str, is_eval_frame: bool) -> NativeFrame {
             )
             .into(),
         ),
-        module: None,
         is_python_runtime: is_eval_frame,
         kind: Default::default(),
     }
@@ -57,7 +58,7 @@ fn complete_native_stack(frames: Vec<NativeFrame>) -> NativeStack {
 fn frame_name(frame: &HybridFrame) -> String {
     match frame {
         HybridFrame::Python(frame) => frame.func_name.to_string(),
-        HybridFrame::Native(frame) => frame.symbol.as_ref().map_or_else(
+        HybridFrame::Native(frame) => frame.symbol().map_or_else(
             || format!("<0x{:x}>", frame.pc),
             |symbol| symbol.name.to_string(),
         ),
