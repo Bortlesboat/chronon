@@ -3089,9 +3089,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stackpulse"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24bf98420c81977578e3ad160f1346a4aa23448cf79cfbbffa491066b65dd7f7"
+checksum = "cd7109b7b370ee9ae03559eb81a14252ea2f935dcff30df719953b80af50ec6a"
 dependencies = [
  "bitflags",
  "framehop 0.16.0 (registry+https://github.com/rust-lang/crates.io-index)",
