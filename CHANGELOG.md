@@ -7,7 +7,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file is the single source of truth for the [docs site changelog
 page](https://hudson-trading.github.io/chronon/changelog/).
 
-## Unreleased
+## 0.13.1 - 2026-08-21
 
 ### Added
 
@@ -17,6 +17,13 @@ page](https://hudson-trading.github.io/chronon/changelog/).
   generate missing cache entries in a resource-limited background child.
   Chronon continues to use DWARF during conversion and picks up the GSYM file
   when it is ready.
+
+### Fixed
+
+- **Native profiling no longer preloads unwind and symbol metadata before
+  sampling.** Live profiling and `dump --native` load metadata only for modules
+  reached by sampled stacks or dump tracebacks. Output formats no longer charge
+  profiler-side symbol-loading gaps to a sampled stack.
 
 ## 0.12.0 - 2026-08-19
 
@@ -111,11 +118,6 @@ page](https://hudson-trading.github.io/chronon/changelog/).
   by 7.8–29.1%.
 
 ### Fixed
-
-- **Native profiling no longer preloads unwind and symbol metadata before
-  sampling.** Live profiling and `dump --native` load metadata only for modules
-  reached by sampled stacks or dump tracebacks. Output formats no longer charge
-  profiler-side symbol-loading gaps to a sampled stack.
 
 - **Unknown source locations no longer appear as line `-1`.** Flamegraphs and
   collapsed stacks omit the nonexistent line, Gecko records `null`, Speedscope
