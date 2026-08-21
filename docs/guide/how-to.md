@@ -353,7 +353,28 @@ instead, which are not useful for analysis.
 Chronon resolves native symbols using multiple sources, checked in
 priority order:
 
-**1. Local `.build-id` directories.** If debug info packages are
+**1. GSYM sidecars.** In `full` mode, Chronon memory-maps a prebuilt GSYM file
+when one is available. Put `app.gsym` beside `app`, or install it under a debug
+root at `.build-id/ab/cdef....gsym` or `<root>/<absolute/path/to/app>.gsym`.
+Chronon checks the GSYM Build ID against the loaded ELF. Create sidecars with
+[`gsymtool`](https://github.com/pablogsal/gsym-rs):
+
+```bash
+gsymtool convert ./app -o ./app.gsym
+```
+
+When the file is missing, Chronon continues with DWARF. Pass `--with-gsym` (which
+implies `--native-symbols full`) or set `CHRONON_WITH_GSYM=true` to build missing files in the background. A child at
+niceness 19 converts one file at a time, verifies it, and publishes it to the
+per-user cache. Running symbolizers check for new files between batches.
+
+`CHRONON_GSYM_CACHE_DIR` selects the cache at runtime. The standard build bakes
+in `/usr/lib/debug`; custom builds can replace it with
+`CHRONON_DEFAULT_GSYM_CACHE_DIR`. If no build-time default is present, Chronon
+uses `$XDG_CACHE_HOME/chronon/gsym` (or `~/.cache/chronon/gsym`). Existing cache
+entries are read even when generation is disabled.
+
+**2. Local `.build-id` directories.** If debug info packages are
 installed, Chronon finds them automatically by matching the Build ID
 embedded in each binary. The default search path is `/usr/lib/debug`.
 You can override it with the `CHRONON_DEBUG_DIRS` environment variable
@@ -363,7 +384,7 @@ You can override it with the `CHRONON_DEBUG_DIRS` environment variable
 export CHRONON_DEBUG_DIRS="/opt/debug:/usr/lib/debug"
 ```
 
-**2. Debuginfod servers.** If the `DEBUGINFOD_URLS` environment variable
+**3. Debuginfod servers.** If the `DEBUGINFOD_URLS` environment variable
 is set, Chronon queries remote servers to fetch debug info for system
 libraries that lack local debug files:
 
@@ -378,7 +399,7 @@ export DEBUGINFOD_URLS="https://debuginfod.fedoraproject.org/"
 export DEBUGINFOD_URLS="https://debuginfod.archlinux.org"
 ```
 
-**3. Embedded symbols.** Chronon falls back to whatever symbols remain
+**4. Embedded symbols.** Chronon falls back to whatever symbols remain
 in the binary itself (typically `.dynsym` for exported functions).
 
 For your own binaries, compile with debug information (`-g` in

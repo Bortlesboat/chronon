@@ -7,6 +7,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file is the single source of truth for the [docs site changelog
 page](https://hudson-trading.github.io/chronon/changelog/).
 
+## Unreleased
+
+### Added
+
+- **Chronon now uses GSYM files for full native symbolization on Linux.** It
+  checks installed sidecars and a Build ID cache before DWARF. Existing GSYM
+  files need no flag. Pass `--with-gsym` or set `CHRONON_WITH_GSYM=true` to
+  generate missing cache entries in a resource-limited background child.
+  Chronon continues to use DWARF during conversion and picks up the GSYM file
+  when it is ready.
+
 ## 0.12.0 - 2026-08-19
 
 ### Added

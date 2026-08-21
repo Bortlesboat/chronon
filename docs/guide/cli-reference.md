@@ -84,6 +84,7 @@ For hybrid Python + native stack behavior and trade-offs, see
 | `--native-only` | off | Profile as a native binary, skip Python detection |
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native`) |
 | `--native-symbols <LEVEL>` | `full` | Native symbol detail: `dynsym` reads only exported ELF dynamic symbols without debug files, `functions` resolves all available function names without DWARF, and `full` adds source lines and inline frames; unresolved frames use module+offset |
+| `--with-gsym` | off | Linux only. Generate missing GSYM files in the background and imply `--native-symbols full`; existing GSYM files are read without this option |
 | `--native-stack-size <BYTES>` | engine default | Maximum native stack capture size in bytes (requires `--native`, `--native-only`, or `--perf`; perf mode caps the value at 65528) |
 | `--native-max-frames <FRAMES>` | engine default | Maximum native frames to unwind before truncating (requires `--native` or `--native-only`) |
 | `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native and perf modes |
@@ -358,6 +359,7 @@ One of these is required:
 | `--native-only` | off | Dump native-only stacks, skip Python detection |
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native` or `--native-only`) |
 | `--native-symbols <LEVEL>` | `full` | Native symbol detail: ELF-exported `dynsym`, all available `functions`, or `full` debug information; unresolved frames use module+offset |
+| `--with-gsym` | off | Linux only. Generate missing GSYM files in the background and imply `--native-symbols full`; existing GSYM files are read without this option |
 | `--native-stack-size <BYTES>` | engine default | Maximum native stack capture size in bytes (requires `--native` or `--native-only`; max 16 MiB) |
 | `--native-max-frames <FRAMES>` | engine default | Maximum native frames to unwind before truncating (requires `--native` or `--native-only`) |
 | `--show-python-runtime` | off | Show Python runtime frames (libpython internals) in native mode |
@@ -609,8 +611,10 @@ chronon replay profile.bin --format stackcollapse --opcodes -o profile.folded
 |----------|-------------|
 | `RUST_LOG` | Log level: `error`, `warn`, `info`, `debug`, `trace` |
 | `DEBUGINFOD_URLS` | Space-separated list of debuginfod server URLs for symbol resolution |
-| `CHRONON_DEBUG_DIRS` | Colon-separated list of directories to search for `.build-id` debug files |
+| `CHRONON_DEBUG_DIRS` | Colon-separated roots to search for GSYM sidecars and `.build-id` debug files |
 | `CHRONON_DEBUGINFOD_CACHE_DIR` | Directory for caching downloaded debuginfod files |
+| `CHRONON_GSYM_CACHE_DIR` | Override the generated GSYM cache root (built-in default: `/usr/lib/debug`) |
+| `CHRONON_WITH_GSYM` | Set to `true` to generate missing GSYM files in the background; existing files are read regardless |
 | `CHRONON_MEMORY_READER` | Linux process-memory reader: `process-vm-readv` (default) or `proc-mem`. See [below](#memory-reader) |
 | `CHRONON_PYROSCOPE_BASIC_AUTH` | Pyroscope credentials as `USER:PASSWORD` |
 | `CHRONON_PYROSCOPE_BEARER_TOKEN` | Pyroscope bearer token |

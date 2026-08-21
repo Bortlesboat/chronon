@@ -220,15 +220,36 @@ return address before looking it up in the symbol table. The one exception
 is the topmost frame (the instruction pointer from the registers), which
 points to the currently executing instruction and doesn't need adjustment.
 
-### The symbolization backend: wholesym
+### Symbolization backends
 
-Chronon uses the **wholesym** crate for symbol resolution on both Linux
-and macOS. wholesym provides a unified symbol manager that handles
-binary parsing, DWARF debug info, debuginfod integration, and inline
-frame expansion through a single async API. Chronon wraps it in a
-dedicated single-threaded async runtime so that lookups can be called
-from synchronous profiler code without infecting the rest of the
-pipeline with async.
+On Linux, full symbolization first looks for a prebuilt **GSYM** sidecar. The
+reader memory-maps the file and uses caller-owned lookup scratch space. Chronon
+interns mapped names and paths, and shares the reader between subprocess
+symbolizers. Weak cache entries release it with the last image state.
+
+After installed sidecars, Chronon checks a per-user GSYM cache keyed by Build ID.
+This lookup is always enabled in full symbolization mode. On a miss, Chronon
+keeps using DWARF. `--with-gsym` or `CHRONON_WITH_GSYM=true` also queues the
+image for background conversion. The scheduler runs one converter child at
+niceness 19 with CPU, memory, output-size, and core-dump limits. The child
+streams into `gsym-cache`, which checks the file and Build ID before publishing
+it. Conversion and cache pruning stay outside the profiler process.
+
+Publication increments a process-wide generation. A symbolizer checks that
+integer at the start of each batch and evicts matching DWARF results after it
+changes. The next lookup maps an open cache file, which remains valid if pruning
+unlinks it.
+
+The cache root follows this priority chain: `CHRONON_GSYM_CACHE_DIR` at runtime,
+`CHRONON_DEFAULT_GSYM_CACHE_DIR` baked in at build time, then the XDG cache
+location. The standard build sets the build-time default to
+`/usr/lib/debug`, matching the organization-specific debug root.
+
+If no usable GSYM file exists, Chronon uses the **wholesym** crate. wholesym is
+also the symbolization backend on macOS. Its symbol manager handles binary
+parsing, DWARF debug info, debuginfod, and inline frames through one async API.
+Chronon wraps it in a dedicated single-threaded runtime so synchronous profiler
+code can call it without requiring async elsewhere.
 
 The basic resolution flow is the same on both platforms: translate the
 address to the form the backend expects (SVMA on Linux, relative offset
