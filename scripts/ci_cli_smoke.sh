@@ -58,7 +58,8 @@ assert_surface dump "
 --source-context
 --subprocesses
 --syscalls
---version"
+--version
+--with-gsym"
 
 assert_surface run "
 --binary-compression
@@ -110,7 +111,8 @@ assert_surface run "
 --stats-format
 --subprocesses
 --syscalls
---version"
+--version
+--with-gsym"
 
 assert_surface replay "
 --format

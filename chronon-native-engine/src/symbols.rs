@@ -7,6 +7,10 @@ mod disk_symbols;
 #[cfg(target_os = "linux")]
 mod linux_backend;
 #[cfg(target_os = "linux")]
+mod linux_gsym;
+#[cfg(target_os = "linux")]
+mod linux_gsym_cache;
+#[cfg(target_os = "linux")]
 mod linux_memory;
 #[cfg(target_os = "macos")]
 mod macos_backend;
@@ -15,11 +19,19 @@ mod model;
 #[cfg(target_os = "linux")]
 use crate::linux::MappingBacking;
 #[cfg(target_os = "linux")]
-use linux_backend::{
-    build_symbol_manager_config, find_linux_debug_file, gnu_debuglink_file, parse_debug_dirs,
-};
+use linux_backend::{build_symbol_manager_config, find_linux_debug_file, gnu_debuglink_file};
+#[cfg(target_os = "linux")]
+pub use linux_backend::{debug_directories_from_environment, debuginfod_cache_directory};
 #[cfg(all(test, target_os = "linux"))]
 use linux_backend::{find_linux_debug_file_for_build_id, recovery_header_avma};
+#[cfg(target_os = "linux")]
+use linux_gsym::GsymMap;
+#[cfg(target_os = "linux")]
+use linux_gsym_cache::PublishedBuilds;
+#[cfg(target_os = "linux")]
+pub use linux_gsym_cache::{
+    GsymBuildOutcome, GsymBuildQueue, GsymBuildRequest, GsymCacheRequest, GsymCacheSession,
+};
 #[cfg(all(test, target_os = "linux"))]
 use linux_memory::{elf_function_table, symbol_name_offset, MemSymEntry, SymEntry, SymbolNames};
 #[cfg(target_os = "linux")]
@@ -62,11 +74,25 @@ use rustc_hash::FxHashSet as HashSet;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::VecDeque;
 use std::ops::Deref;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::time::Instant;
+
+#[cfg(target_os = "linux")]
+const GSYM_CACHE_RECHECK_BATCHES: u16 = 4096;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn with_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut value = path.as_os_str().to_owned();
+    value.push(suffix);
+    PathBuf::from(value)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct SymbolsRc(SymbolsStorage);
@@ -114,6 +140,31 @@ impl From<Vec<NativeSymbol>> for SymbolsRc {
             _ => Self(SymbolsStorage::Many(
                 symbols.into_iter().map(Rc::new).collect(),
             )),
+        }
+    }
+}
+
+impl From<NativeSymbol> for SymbolsRc {
+    fn from(symbol: NativeSymbol) -> Self {
+        Self(SymbolsStorage::One(Rc::new(symbol)))
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct SymbolsBuilder(smallvec::SmallVec<[NativeSymbolRef; 4]>);
+
+#[cfg(target_os = "linux")]
+impl SymbolsBuilder {
+    fn push(&mut self, symbol: NativeSymbol) {
+        self.0.push(Rc::new(symbol));
+    }
+
+    fn finish(mut self) -> SymbolsRc {
+        match self.0.len() {
+            0 => SymbolsRc::default(),
+            1 => SymbolsRc(SymbolsStorage::One(self.0.pop().expect("length checked"))),
+            _ => SymbolsRc(SymbolsStorage::Many(Rc::from(self.0.as_slice()))),
         }
     }
 }
@@ -259,36 +310,83 @@ impl ImageKey {
 #[derive(Default)]
 struct SharedSymbolMapCache {
     maps: HashMap<ImageKey, Weak<WholeSymbolMap>>,
+    #[cfg(target_os = "linux")]
+    gsym_maps: HashMap<ImageKey, Weak<GsymMap>>,
+    #[cfg(target_os = "linux")]
+    gsym_build_id_maps: HashMap<Arc<gsym_cache::BuildId>, Weak<GsymMap>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn take_cached_map<K, Q, T>(maps: &mut HashMap<K, Weak<T>>, key: &Q) -> Option<Rc<T>>
+where
+    K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+    Q: Eq + std::hash::Hash + ?Sized,
+{
+    let map = maps.get(key)?.upgrade();
+    if map.is_none() {
+        maps.remove(key);
+    }
+    map
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn store_cached_map<K: Eq + std::hash::Hash, T>(
+    maps: &mut HashMap<K, Weak<T>>,
+    key: K,
+    map: &Rc<T>,
+) {
+    if maps.len() == maps.capacity() {
+        maps.retain(|_, weak| weak.strong_count() != 0);
+    }
+    maps.insert(key, Rc::downgrade(map));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl SharedSymbolMapCache {
     #[cfg(test)]
-    fn live_len(&self) -> usize {
-        self.maps
+    fn live_map_count(&self) -> usize {
+        let wholesym = self
+            .maps
+            .values()
+            .filter(|weak| weak.strong_count() > 0)
+            .count();
+        #[cfg(target_os = "linux")]
+        let gsym = self
+            .gsym_maps
             .values()
             .filter(|weak| weak.strong_count() > 0)
             .count()
+            + self
+                .gsym_build_id_maps
+                .values()
+                .filter(|weak| weak.strong_count() > 0)
+                .count();
+        #[cfg(not(target_os = "linux"))]
+        let gsym = 0;
+        wholesym + gsym
     }
 
     fn take_cached(&mut self, key: &ImageKey) -> Option<Rc<WholeSymbolMap>> {
-        match self.maps.get(key) {
-            Some(weak) => match weak.upgrade() {
-                Some(map) => Some(map),
-                None => {
-                    self.maps.remove(key);
-                    None
-                }
-            },
-            None => None,
-        }
+        take_cached_map(&mut self.maps, key)
     }
 
     fn store(&mut self, key: ImageKey, map: &Rc<WholeSymbolMap>) {
-        if self.maps.len() == self.maps.capacity() {
-            self.maps.retain(|_, weak| weak.strong_count() != 0);
-        }
-        self.maps.insert(key, Rc::downgrade(map));
+        store_cached_map(&mut self.maps, key, map);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn take_usable_gsym_map<K, Q>(maps: &mut HashMap<K, Weak<GsymMap>>, key: &Q) -> Option<Rc<GsymMap>>
+where
+    K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+    Q: Eq + std::hash::Hash + ?Sized,
+{
+    let map = take_cached_map(maps, key)?;
+    if map.is_usable() {
+        Some(map)
+    } else {
+        maps.remove(key);
+        None
     }
 }
 
@@ -304,10 +402,9 @@ impl SharedSymbolMaps {
         Self::default()
     }
 
-    /// Number of images still held by at least one symbolizer.
     #[cfg(test)]
-    fn live_len(&self) -> usize {
-        self.0.borrow().live_len()
+    fn live_map_count(&self) -> usize {
+        self.0.borrow().live_map_count()
     }
 
     fn take_cached(&self, key: &ImageKey) -> Option<Rc<WholeSymbolMap>> {
@@ -316,6 +413,26 @@ impl SharedSymbolMaps {
 
     fn store(&self, key: ImageKey, map: &Rc<WholeSymbolMap>) {
         self.0.borrow_mut().store(key, map);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_cached_gsym(&self, key: &ImageKey) -> Option<Rc<GsymMap>> {
+        take_usable_gsym_map(&mut self.0.borrow_mut().gsym_maps, key)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn store_gsym(&self, key: ImageKey, map: &Rc<GsymMap>) {
+        store_cached_map(&mut self.0.borrow_mut().gsym_maps, key, map);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_cached_gsym_by_build_id(&self, build_id: &gsym_cache::BuildId) -> Option<Rc<GsymMap>> {
+        take_usable_gsym_map(&mut self.0.borrow_mut().gsym_build_id_maps, build_id)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn store_gsym_by_build_id(&self, build_id: Arc<gsym_cache::BuildId>, map: &Rc<GsymMap>) {
+        store_cached_map(&mut self.0.borrow_mut().gsym_build_id_maps, build_id, map);
     }
 }
 
@@ -342,9 +459,24 @@ pub struct SymbolizerWrapper {
 
     symbolization_mode: NativeSymbolizationMode,
 
-    /// Local debug directories for `.build-id` lookup (Linux only).
+    /// Roots searched for Linux GSYM sidecars and `.build-id` debug files.
     #[cfg(target_os = "linux")]
     local_debug_dirs: Box<[PathBuf]>,
+
+    #[cfg(target_os = "linux")]
+    gsym_scratch: gsym::LookupScratch,
+
+    #[cfg(target_os = "linux")]
+    gsym_cache: Option<GsymCacheSession>,
+
+    #[cfg(target_os = "linux")]
+    gsym_cache_generation: u64,
+    #[cfg(target_os = "linux")]
+    gsym_cache_recheck_batches: u16,
+    #[cfg(target_os = "linux")]
+    pending_gsym_builds: VecDeque<GsymBuildRequest>,
+    #[cfg(target_os = "linux")]
+    gsym_build_retry_at: Option<Instant>,
 
     /// Loaded dyld shared cache mmaps reused across system-library lookups.
     #[cfg(target_os = "macos")]
@@ -404,6 +536,11 @@ impl<T> LoadState<T> {
     }
 
     #[cfg(target_os = "linux")]
+    fn is_failed(&self) -> bool {
+        matches!(self, Self::Failed)
+    }
+
+    #[cfg(target_os = "linux")]
     fn store(&mut self, value: T) {
         *self = Self::Loaded(value);
     }
@@ -443,6 +580,10 @@ impl SourcePathCache {
 #[derive(Default)]
 struct ImageState {
     cached_addresses: Vec<u64>,
+    #[cfg(target_os = "linux")]
+    gsym_map: LoadState<Rc<GsymMap>>,
+    #[cfg(target_os = "linux")]
+    gsym_build_id: Option<Arc<gsym_cache::BuildId>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     source_paths: SourcePathCache,
     /// `Rc` so the loaded map can also live in a [`SharedSymbolMaps`] and be
@@ -708,7 +849,7 @@ trait SymbolizationBackend {
     const EXECUTABLE_ONLY: bool;
     const CACHE_MISSING_IMAGE_BASE: bool;
 
-    fn resolve(symbolizer: &mut SymbolizerWrapper, image: &ResolvedImage) -> Vec<NativeSymbol>;
+    fn resolve(symbolizer: &mut SymbolizerWrapper, image: &ResolvedImage) -> SymbolsRc;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -733,10 +874,14 @@ impl SymbolizerWrapper {
         let runtime = TokioRuntimeBuilder::new_current_thread()
             .enable_all()
             .build()?;
-        let local_debug_dirs = parse_debug_dirs();
+        let local_debug_dirs = debug_directories_from_environment();
         let symbol_manager =
             SymbolManager::with_config(build_symbol_manager_config(&local_debug_dirs));
         let local_debug_dirs = local_debug_dirs.into_boxed_slice();
+        let gsym_cache = (symbolization_mode == NativeSymbolizationMode::Full)
+            .then(GsymCacheSession::installed)
+            .flatten();
+        let gsym_cache_generation = gsym_cache.as_ref().map_or(0, GsymCacheSession::generation);
 
         Ok(Self {
             modules: Vec::new(),
@@ -748,6 +893,12 @@ impl SymbolizerWrapper {
             include_inlines: true,
             symbolization_mode,
             local_debug_dirs,
+            gsym_scratch: gsym::LookupScratch::default(),
+            gsym_cache,
+            gsym_cache_generation,
+            gsym_cache_recheck_batches: GSYM_CACHE_RECHECK_BATCHES,
+            pending_gsym_builds: VecDeque::new(),
+            gsym_build_retry_at: None,
             symbol_manager,
             runtime,
             process,
@@ -817,6 +968,25 @@ impl SymbolizerWrapper {
         Ok(symbolizer)
     }
 
+    /// Sets the GSYM cache used for lookup and background build requests.
+    #[cfg(target_os = "linux")]
+    pub fn set_gsym_cache_session(&mut self, session: GsymCacheSession) {
+        let failed = self
+            .image_states
+            .iter()
+            .filter(|(_, state)| state.gsym_map.is_failed())
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        for path in &failed {
+            self.retry_gsym_for_path(path);
+        }
+        self.pending_gsym_builds.clear();
+        self.gsym_build_retry_at = None;
+        self.gsym_cache_generation = session.generation();
+        self.gsym_cache_recheck_batches = GSYM_CACHE_RECHECK_BATCHES;
+        self.gsym_cache = Some(session);
+    }
+
     /// Enable or disable inline frame expansion
     pub(crate) fn set_include_inlines(&mut self, include: bool) {
         if self.include_inlines == include {
@@ -861,6 +1031,67 @@ impl SymbolizerWrapper {
     fn evict_path_states<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
         for path in paths {
             self.evict_path_state(path);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retry_gsym_for_path(&mut self, path: &Path) {
+        let Some(state) = self.image_states.get_mut(path) else {
+            return;
+        };
+        for address in state.cached_addresses.drain(..) {
+            self.resolved_symbols.remove(address);
+        }
+        state.gsym_map = LoadState::Unloaded;
+        state.gsym_build_id = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_published_gsym(&mut self) {
+        let Some(session) = self.gsym_cache.as_ref() else {
+            return;
+        };
+        if !session.builds_enabled() {
+            return;
+        }
+        let generation = session.generation();
+        let published = if generation != self.gsym_cache_generation {
+            let published = session.published_after(self.gsym_cache_generation);
+            self.gsym_cache_generation = generation;
+            self.gsym_cache_recheck_batches = GSYM_CACHE_RECHECK_BATCHES;
+            published
+        } else if self.gsym_cache_recheck_batches == 0 {
+            self.gsym_cache_recheck_batches = GSYM_CACHE_RECHECK_BATCHES;
+            PublishedBuilds::RecheckCache
+        } else {
+            self.gsym_cache_recheck_batches -= 1;
+            return;
+        };
+        let ready_build_ids: HashSet<_> = match published {
+            PublishedBuilds::Incremental(published) => published,
+            PublishedBuilds::RecheckCache => {
+                let mut build_ids: HashSet<_> = self
+                    .image_states
+                    .values()
+                    .filter(|state| state.gsym_map.is_failed())
+                    .filter_map(|state| state.gsym_build_id.clone())
+                    .collect();
+                build_ids
+                    .retain(|build_id| session.cache().lookup(build_id).ok().flatten().is_some());
+                build_ids
+            }
+        };
+        let ready = self
+            .image_states
+            .iter()
+            .filter(|(_, state)| state.gsym_map.is_failed())
+            .filter_map(|(path, state)| {
+                let build_id = state.gsym_build_id.as_ref()?;
+                ready_build_ids.contains(build_id).then(|| path.clone())
+            })
+            .collect::<Vec<_>>();
+        for path in &ready {
+            self.retry_gsym_for_path(path);
         }
     }
 
@@ -927,24 +1158,28 @@ impl SymbolizerWrapper {
                 if let Some(image_base) = image_base {
                     self.ensure_function_symbols_loaded(&path, image_base, scope, backing);
                 }
-            } else if let Some(image_base) = image_base {
-                self.ensure_memory_symbol_map(&path, image_base, backing);
-                if self
-                    .image_states
-                    .get(&path)
-                    .is_none_or(|state| state.symbol_map.get().is_none())
-                {
-                    self.ensure_function_symbols_loaded(
-                        &path,
-                        image_base,
-                        ElfSymbolScope::All,
-                        backing,
-                    );
+            } else if !self.ensure_gsym_map_loaded(&path, image_base, backing) {
+                if let Some(image_base) = image_base {
+                    self.ensure_memory_symbol_map(&path, image_base, backing);
+                    if self
+                        .image_states
+                        .get(&path)
+                        .is_none_or(|state| state.symbol_map.get().is_none())
+                    {
+                        self.ensure_function_symbols_loaded(
+                            &path,
+                            image_base,
+                            ElfSymbolScope::All,
+                            backing,
+                        );
+                    }
+                } else if backing == MappingBacking::Linked {
+                    self.ensure_symbol_map_loaded(&path);
                 }
-            } else if backing == MappingBacking::Linked {
-                self.ensure_symbol_map_loaded(&path);
             }
         }
+        #[cfg(target_os = "linux")]
+        self.request_pending_gsym_builds();
 
         #[cfg(target_os = "macos")]
         for (path, _) in images {
@@ -1032,6 +1267,8 @@ impl SymbolizerWrapper {
         if addrs.is_empty() {
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.refresh_published_gsym();
 
         results.reserve(addrs.len());
         for &addr in addrs {
@@ -1084,9 +1321,11 @@ impl SymbolizerWrapper {
                 module_name: Rc::clone(metadata.module.symbol_path()),
                 is_python_runtime,
             };
-            let symbols_rc: SymbolsRc = B::resolve(self, &image).into();
+            let symbols_rc = B::resolve(self, &image);
             self.cache_insert(addr, &image.path, symbols_rc.clone());
             results.push(symbols_rc);
         }
+        #[cfg(target_os = "linux")]
+        self.request_pending_gsym_builds();
     }
 }

@@ -124,6 +124,58 @@ fn append_run_flags_forwards_symbol_modes() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn append_run_flags_forwards_gsym_generation() {
+    let (capture, args) = forwarded_run_args(&["run", "--pid", "1234", "--native", "--with-gsym"]);
+
+    assert!(capture.generates_gsym());
+    assert_eq!(
+        args,
+        [
+            "--mode",
+            "wall",
+            "--native",
+            "--native-symbols",
+            "full",
+            "--with-gsym",
+        ]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn with_gsym_implies_full_symbolization() {
+    let (capture, args) = forwarded_run_args(&[
+        "run",
+        "--pid",
+        "1234",
+        "--native",
+        "--native-symbols",
+        "functions",
+        "--with-gsym",
+    ]);
+
+    assert_eq!(
+        capture.native_symbols(),
+        chronon::NativeSymbolizationMode::Full
+    );
+    assert!(capture.generates_gsym());
+    assert!(args
+        .windows(2)
+        .any(|args| args == ["--native-symbols", "full"]));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn with_gsym_requires_native_capture() {
+    let Err(error) = Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--with-gsym"]) else {
+        panic!("--with-gsym without native capture should be rejected");
+    };
+
+    assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+}
+
 #[test]
 fn removed_auto_options_are_rejected() {
     assert!(Cli::try_parse_from([

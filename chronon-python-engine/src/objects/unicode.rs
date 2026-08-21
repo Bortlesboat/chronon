@@ -156,8 +156,8 @@ fn decode_ucs1(bytes: Vec<u8>, ascii: bool) -> String {
 
 fn decode_ucs2(raw: Vec<u8>, len: usize) -> String {
     let mut units = Vec::with_capacity(len);
-    for chunk in raw.chunks_exact(2) {
-        units.push(u16::from_ne_bytes([chunk[0], chunk[1]]));
+    for chunk in raw.as_chunks::<2>().0 {
+        units.push(u16::from_ne_bytes(*chunk));
     }
     String::from_utf16_lossy(&units)
 }
@@ -166,8 +166,8 @@ fn decode_ucs4(raw: Vec<u8>, len: usize) -> String {
     // `len` is the codepoint count; UTF-8 needs up to 4 bytes per codepoint,
     // so size the buffer for the worst case to skip mid-decode reallocations.
     let mut out = String::with_capacity(len.saturating_mul(4));
-    for chunk in raw.chunks_exact(4) {
-        let cp = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    for chunk in raw.as_chunks::<4>().0 {
+        let cp = u32::from_ne_bytes(*chunk);
         out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
     }
     out

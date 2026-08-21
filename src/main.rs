@@ -41,6 +41,10 @@ fn dispatch_command(command: Commands) -> io::Result<ExitCode> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if let Some(exit_code) = profiler::gsym_cache::dispatch_hidden_worker() {
+        return exit_code;
+    }
     let cli = Cli::parse();
     cli::telemetry::emit_invocation(&cli);
     if let Err(err) = cli::logging::init() {

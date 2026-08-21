@@ -127,6 +127,11 @@ pub(super) struct NativeTuningArgs {
     )]
     pub(super) native_symbols: chronon::NativeSymbolizationMode,
 
+    /// Generate missing GSYM files in the background (implies full native symbols)
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "native_mode", help_heading = "Stack Unwinding")]
+    pub(super) with_gsym: bool,
+
     /// Maximum native stack capture size in bytes (requires --native or --native-only)
     #[arg(
         long,

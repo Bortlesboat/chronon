@@ -426,7 +426,9 @@ impl DyldModuleManager {
         let mut modules = Vec::with_capacity(count);
         for (i, chunk) in image_info_data
             .as_ref()
-            .chunks_exact(std::mem::size_of::<DyldImageInfo>())
+            .as_chunks::<{ std::mem::size_of::<DyldImageInfo>() }>()
+            .0
+            .iter()
             .enumerate()
         {
             let image_info = bytemuck::pod_read_unaligned::<DyldImageInfo>(chunk);
@@ -739,7 +741,10 @@ fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result
             .get(sections_offset..sections_end)
             .ok_or(Error::MachOSectionTableSize)?;
 
-        for chunk in sections.chunks_exact(std::mem::size_of::<RemoteSection64>()) {
+        for chunk in sections
+            .as_chunks::<{ std::mem::size_of::<RemoteSection64>() }>()
+            .0
+        {
             let section = bytemuck::pod_read_unaligned::<RemoteSection64>(chunk);
             let section_name = trim_fixed_name(&section.sectname);
             let svma = u64::from_le(section.addr);

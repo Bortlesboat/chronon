@@ -117,6 +117,8 @@ impl AnyUnwinder {
 
     pub(crate) fn create(pid: i32, config: UnwinderConfig) -> Result<Self> {
         if config.native.enabled {
+            #[cfg(target_os = "linux")]
+            crate::profiler::gsym_cache::start_for(config.native.symbolization_mode, false);
             Ok(AnyUnwinder::Hybrid(Box::new(
                 HybridUnwinder::attach_with_config(pid, config)?,
             )))
@@ -132,6 +134,8 @@ impl AnyUnwinder {
     /// # Errors
     /// Returns an error if attaching or creating the native unwinder fails.
     pub(crate) fn create_native_only(pid: i32, config: UnwinderConfig) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        crate::profiler::gsym_cache::start_for(config.native.symbolization_mode, false);
         Ok(AnyUnwinder::NativeOnly(Box::new(NativeOnlyUnwinder::new(
             pid, config,
         )?)))

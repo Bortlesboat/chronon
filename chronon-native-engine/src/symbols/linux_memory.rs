@@ -498,6 +498,22 @@ impl SymbolizerWrapper {
         self.image_states.get(path)?.mapped_build_id.get().cloned()
     }
 
+    pub(super) fn expected_build_id(
+        &mut self,
+        path: &Path,
+        image_base: Option<ModuleImageBase>,
+        backing: MappingBacking,
+    ) -> Option<Rc<[u8]>> {
+        image_base
+            .and_then(|base| self.mapped_build_id(path, base))
+            .map(|build_id| build_id.bytes)
+            .or_else(|| {
+                (backing == MappingBacking::Linked)
+                    .then(|| read_linux_build_id(path))
+                    .flatten()
+            })
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn lookup_function_symbol(
         &mut self,
@@ -529,14 +545,7 @@ impl SymbolizerWrapper {
             return;
         }
 
-        let expected_build_id = self
-            .mapped_build_id(path, image_base)
-            .map(|build_id| build_id.bytes)
-            .or_else(|| {
-                (backing == MappingBacking::Linked)
-                    .then(|| read_linux_build_id(path))
-                    .flatten()
-            });
+        let expected_build_id = self.expected_build_id(path, Some(image_base), backing);
         let mut symbol_tables = Vec::new();
         let mut build_id_debug_file = None;
         if matches!(scope, ElfSymbolScope::All) {

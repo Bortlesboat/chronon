@@ -133,6 +133,11 @@ fn options_from_config(config: &RunConfig) -> Result<PerfRunOptions, CliDiagnost
             "Choose one of flamegraph, binary, gecko, speedscope, chrometrace, or stackcollapse.",
         )
     })?;
+    #[cfg(target_os = "linux")]
+    crate::profiler::gsym_cache::start_for(
+        config.opts.capture.native_symbols(),
+        config.opts.capture.generates_gsym(),
+    );
 
     Ok(PerfRunOptions {
         output: config.output.clone(),

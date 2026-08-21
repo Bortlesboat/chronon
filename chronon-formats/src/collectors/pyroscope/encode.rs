@@ -373,7 +373,6 @@ fn arc_display_path(value: &str, basename: usize, full: bool) -> Arc<str> {
 #[cfg(test)]
 mod tests {
     use chronon_unwind::{FrameList, LocationInfo};
-    use prost::Message as _;
 
     use super::super::config::PyroscopeProfileKind;
     use super::super::proto::Profile;

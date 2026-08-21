@@ -390,10 +390,10 @@ fn shared_symbol_maps_reuse_one_load_across_processes() -> crate::Result<()> {
                 Rc::ptr_eq(&a, &b),
                 "second symbolizer should reuse the first symbolizer's map"
             );
-            assert_eq!(shared.live_len(), 1);
+            assert_eq!(shared.live_map_count(), 1);
         }
         // wholesym could not load this image here; sharing is untestable.
-        _ => assert_eq!(shared.live_len(), 0),
+        _ => assert_eq!(shared.live_map_count(), 0),
     }
     Ok(())
 }
@@ -409,7 +409,7 @@ fn shared_symbol_maps_release_maps_once_every_holder_drops() -> crate::Result<()
     drop(symbolizer);
 
     // Entries are weak, so nothing is retained on the cache's behalf.
-    assert_eq!(shared.live_len(), 0);
+    assert_eq!(shared.live_map_count(), 0);
     Ok(())
 }
 
@@ -514,14 +514,15 @@ impl SymbolizationBackend for TestBackend {
     const EXECUTABLE_ONLY: bool = true;
     const CACHE_MISSING_IMAGE_BASE: bool = false;
 
-    fn resolve(_: &mut SymbolizerWrapper, image: &ResolvedImage) -> Vec<NativeSymbol> {
-        vec![build_native_symbol(
+    fn resolve(_: &mut SymbolizerWrapper, image: &ResolvedImage) -> SymbolsRc {
+        build_native_symbol(
             "resolved",
             SourceLocation::default(),
             &image.module_name,
             image.module_offset,
             false,
-        )]
+        )
+        .into()
     }
 }
 
@@ -533,7 +534,7 @@ impl SymbolizationBackend for PanicBackend {
     const EXECUTABLE_ONLY: bool = true;
     const CACHE_MISSING_IMAGE_BASE: bool = false;
 
-    fn resolve(_: &mut SymbolizerWrapper, _: &ResolvedImage) -> Vec<NativeSymbol> {
+    fn resolve(_: &mut SymbolizerWrapper, _: &ResolvedImage) -> SymbolsRc {
         panic!("cached address reached backend")
     }
 }
@@ -712,6 +713,22 @@ fn tool_available(program: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn tools_available(programs: &[&str]) -> bool {
     programs.iter().all(|program| tool_available(program))
+}
+
+#[cfg(target_os = "linux")]
+fn llvm_gsymutil() -> Option<&'static str> {
+    [
+        "llvm-gsymutil",
+        "llvm-gsymutil-22",
+        "llvm-gsymutil-21",
+        "llvm-gsymutil-20",
+        "llvm-gsymutil-19",
+        "llvm-gsymutil-18",
+        "llvm-gsymutil-17",
+        "llvm-gsymutil-16",
+    ]
+    .into_iter()
+    .find(|program| tool_available(program))
 }
 
 #[cfg(target_os = "linux")]
@@ -1165,11 +1182,327 @@ fn add_gnu_debuglink(module: &Path, detached: &Path) {
 }
 
 #[cfg(target_os = "linux")]
+fn gsym_fixture_bytes(build_id: &[u8], address: u64, name: &str) -> Vec<u8> {
+    use gsym::{AddressRange, FileEntry, Function, GsymBuilder, LineEntry};
+
+    let mut builder = GsymBuilder::new().build_id(build_id);
+    let source = builder
+        .add_file(FileEntry::new(b"/gsym/source", b"preferred.c"))
+        .unwrap();
+    builder
+        .add_function(Function {
+            lines: vec![LineEntry::new(address, source, 42)],
+            ..Function::new(AddressRange::new(address, address.saturating_add(2)), name)
+        })
+        .unwrap();
+    builder.to_bytes().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn write_gsym_fixture(output: &Path, build_id: &[u8], address: u64, name: &str) {
+    std::fs::create_dir_all(output.parent().expect("GSYM parent")).unwrap();
+    std::fs::write(output, gsym_fixture_bytes(build_id, address, name)).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn adjacent_gsym_path(module: &Path) -> PathBuf {
+    linux_gsym::gsym_candidate_paths(module, None, &[])
+        .into_iter()
+        .next()
+        .expect("adjacent candidate")
+}
+
+#[cfg(target_os = "linux")]
 fn install_build_id_debug(root: &Path, source: &Path) -> PathBuf {
     let debug_file = root.join(FIXTURE_BUILD_ID_DEBUG_PATH);
     std::fs::create_dir_all(debug_file.parent().unwrap()).unwrap();
     std::fs::copy(source, &debug_file).unwrap();
     debug_file
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_symbolization_prefers_adjacent_gsym() {
+    use wholesym::SymbolManagerConfig;
+
+    if !tool_available("cc") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (source, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    write_gsym_fixture(
+        &adjacent_gsym_path(&module),
+        &FIXTURE_BUILD_ID,
+        internal,
+        "gsym_preferred",
+    );
+
+    let mut symbolizer =
+        SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full).expect("symbolizer");
+    symbolizer.local_debug_dirs = Box::default();
+    symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+    symbolizer.set_modules(vec![SymModule::new(
+        module.clone(),
+        0..u64::MAX,
+        Some((0, 0)),
+        true,
+        false,
+    )]);
+    let [symbol, adjacent_symbol] =
+        symbolize_two(&mut symbolizer, [internal, internal.saturating_add(1)]);
+    let symbol = symbol.expect("GSYM symbol");
+    let adjacent_symbol = adjacent_symbol.expect("adjacent GSYM symbol");
+    assert_eq!(symbol.name.as_ref(), "gsym_preferred");
+    assert_eq!(symbol.file(), Some("/gsym/source/preferred.c"));
+    assert_eq!(symbol.line(), Some(42));
+    assert!(Rc::ptr_eq(&symbol.name, &adjacent_symbol.name));
+    assert!(Rc::ptr_eq(
+        symbol.file_rc().expect("source path"),
+        adjacent_symbol.file_rc().expect("adjacent source path")
+    ));
+    let [fallback, _] = symbolize_two(&mut symbolizer, [exported, u64::MAX]);
+    let fallback = fallback.expect("DWARF fallback");
+    assert_eq!(fallback.name.as_ref(), "exported_function");
+    assert_eq!(fallback.file(), source.to_str());
+    assert_eq!(fallback.line(), Some(6));
+    let state = &symbolizer.image_states[&module];
+    assert!(state.gsym_map.get().is_some());
+    assert!(state.symbol_map.is_attempted());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_symbolizer_adopts_a_published_cache_entry() {
+    use gsym_cache::{BuildId, Cache, PopulationOutcome};
+    use std::io::Write;
+    use std::num::NonZeroUsize;
+    use wholesym::SymbolManagerConfig;
+
+    if !tool_available("cc") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, _) = fixture_function_addresses(&module);
+    let cache = Cache::open(root.path().join("cache"), 1_u32.into()).unwrap();
+    let (session, queue) =
+        GsymCacheSession::new(cache, NonZeroUsize::new(2).expect("nonzero capacity"));
+
+    let mut symbolizer =
+        SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full).unwrap();
+    symbolizer.local_debug_dirs = Box::default();
+    symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+    symbolizer.set_gsym_cache_session(session);
+    symbolizer.set_modules(vec![SymModule::new(
+        module.clone(),
+        0..u64::MAX,
+        Some((0, 0)),
+        true,
+        false,
+    )]);
+
+    let [before, _] = symbolize_two(&mut symbolizer, [internal, u64::MAX]);
+    assert_eq!(
+        before.expect("DWARF fallback").name.as_ref(),
+        "internal_function"
+    );
+    let GsymCacheRequest::Build(request) = queue.recv().expect("cache build request") else {
+        panic!("expected build request");
+    };
+    let build_id = BuildId::new(FIXTURE_BUILD_ID).unwrap();
+    assert_eq!(request.build_id(), &build_id);
+    assert_eq!(request.image(), module);
+
+    let PopulationOutcome::Acquired(population) =
+        queue.cache().try_begin_population(&build_id).unwrap()
+    else {
+        panic!("expected population ownership");
+    };
+    let mut writer = population.into_writer().unwrap();
+    writer
+        .write_all(&gsym_fixture_bytes(
+            &FIXTURE_BUILD_ID,
+            internal,
+            "cached_preferred",
+        ))
+        .unwrap();
+    drop(writer.publish().unwrap().into_entry());
+    queue.finish(request, GsymBuildOutcome::Published);
+
+    let [after, _] = symbolize_two(&mut symbolizer, [internal, u64::MAX]);
+    let after = after.expect("published GSYM symbol");
+    assert_eq!(after.name.as_ref(), "cached_preferred");
+    assert_eq!(after.file(), Some("/gsym/source/preferred.c"));
+    assert_eq!(after.line(), Some(42));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_symbolization_reads_llvm_gsym() {
+    let Some(gsymutil) = llvm_gsymutil() else {
+        return;
+    };
+    if !tool_available("cc") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (source, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    assert!(run_tool(
+        std::process::Command::new(gsymutil)
+            .arg(format!("--convert={}", module.display()))
+            .arg(format!(
+                "--out-file={}",
+                adjacent_gsym_path(&module).display()
+            ))
+            .arg("--num-threads=1")
+            .arg("--quiet")
+    ));
+
+    let [symbol, _] = symbolize_fixture(
+        &module,
+        [internal, exported],
+        NativeSymbolizationMode::Full,
+        &[],
+    );
+    let symbol = symbol.expect("LLVM GSYM symbol");
+    assert_eq!(symbol.name.as_ref(), "internal_function");
+    assert_eq!(symbol.file(), source.to_str());
+    assert!(symbol.line().is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn full_symbolization_finds_gsym_in_build_id_debug_tree() {
+    if !tool_available("cc") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, _) = fixture_function_addresses(&module);
+    write_gsym_fixture(
+        &adjacent_gsym_path(&module),
+        b"a different build",
+        internal,
+        "wrong_adjacent_gsym",
+    );
+    let debug_root = root.path().join("debug-root");
+    let output = debug_root
+        .join(FIXTURE_BUILD_ID_DEBUG_PATH)
+        .with_extension("gsym");
+    write_gsym_fixture(&output, &FIXTURE_BUILD_ID, internal, "build_id_gsym");
+
+    let [symbol, _] = symbolize_fixture(
+        &module,
+        [internal, internal.saturating_add(1)],
+        NativeSymbolizationMode::Full,
+        &[debug_root],
+    );
+    assert_eq!(
+        symbol.expect("build-ID GSYM symbol").name.as_ref(),
+        "build_id_gsym"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mismatched_gsym_build_id_falls_back_to_elf_debug_info() {
+    if !tool_available("cc") {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, exported) = fixture_function_addresses(&module);
+    write_gsym_fixture(
+        &adjacent_gsym_path(&module),
+        b"a different build",
+        internal,
+        "wrong_gsym",
+    );
+
+    let [symbol, _] = symbolize_fixture(
+        &module,
+        [internal, exported],
+        NativeSymbolizationMode::Full,
+        &[],
+    );
+    assert_eq!(
+        symbol.expect("ELF/DWARF fallback").name.as_ref(),
+        "internal_function"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_symbol_maps_reuse_one_gsym_mapping() -> crate::Result<()> {
+    if !tool_available("cc") {
+        return Ok(());
+    }
+    let root = tempfile::tempdir().unwrap();
+    let (_, module) =
+        compile_symbol_fixture(root.path(), &["-O0", "-g", FIXTURE_BUILD_ID_LINKER_ARG]);
+    let (internal, _) = fixture_function_addresses(&module);
+    write_gsym_fixture(
+        &adjacent_gsym_path(&module),
+        &FIXTURE_BUILD_ID,
+        internal,
+        "shared_gsym",
+    );
+    let shared = SharedSymbolMaps::new();
+
+    let mut first = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
+    assert!(first.ensure_gsym_map_loaded(
+        &module,
+        Some(ModuleImageBase::new(0, 0)),
+        MappingBacking::Linked,
+    ));
+    let first_map = first.image_states[&module]
+        .gsym_map
+        .get()
+        .expect("first GSYM map")
+        .clone();
+
+    let mut second = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
+    assert!(second.ensure_gsym_map_loaded(
+        &module,
+        Some(ModuleImageBase::new(0, 0)),
+        MappingBacking::Linked,
+    ));
+    let second_map = second.image_states[&module]
+        .gsym_map
+        .get()
+        .expect("second GSYM map");
+
+    assert!(Rc::ptr_eq(&first_map, second_map));
+    assert_eq!(shared.live_map_count(), 1);
+
+    let mapping = SymModule::new(module.clone(), 0..u64::MAX, Some((0, 0)), true, false);
+    first.set_modules(vec![mapping.clone()]);
+    second.set_modules(vec![mapping]);
+    let [first_symbol, _] = symbolize_two(&mut first, [internal, internal.saturating_add(1)]);
+    let [second_symbol, _] = symbolize_two(&mut second, [internal, internal.saturating_add(1)]);
+    let first_symbol = first_symbol.expect("first GSYM symbol");
+    let second_symbol = second_symbol.expect("second GSYM symbol");
+    assert!(Rc::ptr_eq(&first_symbol.name, &second_symbol.name));
+    assert!(Rc::ptr_eq(
+        first_symbol.file_rc().expect("first source path"),
+        second_symbol.file_rc().expect("second source path")
+    ));
+
+    first_map.invalidate();
+    assert!(!second.ensure_gsym_map_loaded(
+        &module,
+        Some(ModuleImageBase::new(0, 0)),
+        MappingBacking::Linked,
+    ));
+    assert!(second.image_states[&module].gsym_map.get().is_none());
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

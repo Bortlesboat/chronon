@@ -458,7 +458,7 @@ pub(crate) fn kill_pid_best_effort(pid: i32) {
     }
 }
 
-fn wait_for_child_exit(
+pub(crate) fn wait_for_child_exit(
     child: &mut Child,
     timeout: Duration,
 ) -> std::io::Result<Option<ProcessExit>> {

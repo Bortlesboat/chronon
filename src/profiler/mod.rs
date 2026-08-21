@@ -4,6 +4,8 @@ pub(crate) mod benchmark;
 pub(crate) mod bundle;
 pub(crate) mod collector;
 pub(crate) mod dump;
+#[cfg(target_os = "linux")]
+pub(crate) mod gsym_cache;
 pub(crate) mod opcode_names;
 #[cfg(target_os = "linux")]
 pub(crate) mod perf;

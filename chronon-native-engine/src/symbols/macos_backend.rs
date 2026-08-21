@@ -1,10 +1,11 @@
 //! Mach-O and dyld shared-cache symbol loading.
 
 use super::{
-    build_native_symbol, PlatformBackend, ResolvedImage, SymbolizationBackend, SymbolizerWrapper,
+    build_native_symbol, with_path_suffix, PlatformBackend, ResolvedImage, SymbolizationBackend,
+    SymbolizerWrapper, SymbolsRc,
 };
 use crate::macos::map_file_readonly;
-use crate::{NativeSymbol, NativeSymbolizationMode, SourceLocation};
+use crate::{NativeSymbolizationMode, SourceLocation};
 use memmap2::Mmap;
 use object::Object;
 use rustc_hash::FxHashSet as HashSet;
@@ -269,13 +270,6 @@ fn dyld_shared_cache_candidate_paths() -> impl Iterator<Item = PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn with_path_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_owned();
-    os.push(suffix);
-    PathBuf::from(os)
-}
-
-#[cfg(target_os = "macos")]
 fn load_dyld_subcaches(root_path: &Path) -> Box<[Mmap]> {
     let mut subcaches = Vec::with_capacity(8);
 
@@ -527,7 +521,7 @@ impl SymbolizationBackend for PlatformBackend {
     const EXECUTABLE_ONLY: bool = false;
     const CACHE_MISSING_IMAGE_BASE: bool = true;
 
-    fn resolve(symbolizer: &mut SymbolizerWrapper, image: &ResolvedImage) -> Vec<NativeSymbol> {
+    fn resolve(symbolizer: &mut SymbolizerWrapper, image: &ResolvedImage) -> SymbolsRc {
         if symbolizer.symbolization_mode == NativeSymbolizationMode::Full
             && !is_macos_system_library(&image.path)
         {
@@ -535,28 +529,28 @@ impl SymbolizationBackend for PlatformBackend {
                 if let Some(symbols) = symbolizer
                     .symbolize_with_wholesym(image, LookupAddress::Relative(relative_lookup))
                 {
-                    return symbols;
+                    return symbols.into();
                 }
             }
         }
 
         symbolizer.ensure_symbol_table_loaded(&image.path);
 
-        let mut symbols = Vec::new();
-        let name = symbolizer
+        symbolizer
             .image_states
             .get(image.path.as_ref())
             .and_then(|state| state.symbol_table.as_ref())
-            .and_then(|table| table.lookup(image.module_offset));
-        if let Some(name) = name {
-            symbols.push(build_native_symbol(
-                name,
-                SourceLocation::default(),
-                &image.module_name,
-                image.module_offset,
-                image.is_python_runtime,
-            ));
-        }
-        symbols
+            .and_then(|table| table.lookup(image.module_offset))
+            .map(|name| {
+                build_native_symbol(
+                    name,
+                    SourceLocation::default(),
+                    &image.module_name,
+                    image.module_offset,
+                    image.is_python_runtime,
+                )
+                .into()
+            })
+            .unwrap_or_default()
     }
 }

@@ -428,10 +428,7 @@ fn gzip_bytes(input: &[u8]) -> io::Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
-
     use flate2::read::GzDecoder;
-    use prost::Message as _;
     use rustc_hash::FxHashMap;
 
     use super::super::config::{PyroscopeConfig, PyroscopeOptions, PyroscopeProfileKind};

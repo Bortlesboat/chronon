@@ -12,6 +12,34 @@ use crate::profiler::{CaptureEngine, StackMode};
 
 #[cfg(target_os = "linux")]
 pub(crate) const MEMORY_READER_ENV: &str = "CHRONON_MEMORY_READER";
+#[cfg(target_os = "linux")]
+const WITH_GSYM_ENV: &str = "CHRONON_WITH_GSYM";
+
+#[cfg(target_os = "linux")]
+fn parse_env_switch(value: &str) -> Option<bool> {
+    match value {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn gsym_generation_from_env() -> bool {
+    let invalid = |cause: String| {
+        fatal_with(
+            CliDiagnostic::error(format!("{WITH_GSYM_ENV} has an invalid value."))
+                .cause(cause)
+                .fix(format!("Unset {WITH_GSYM_ENV} or set it to true or false.")),
+        )
+    };
+    match std::env::var(WITH_GSYM_ENV) {
+        Ok(value) => parse_env_switch(&value)
+            .unwrap_or_else(|| invalid("Expected true, false, 1, 0, yes, no, on, or off.".into())),
+        Err(std::env::VarError::NotPresent) => false,
+        Err(std::env::VarError::NotUnicode(_)) => invalid("The value is not valid UTF-8.".into()),
+    }
+}
 
 #[cfg(target_os = "linux")]
 fn memory_reader_from_env() -> chronon::LinuxMemoryReader {
@@ -78,6 +106,8 @@ pub(crate) struct CaptureOptions {
     engine: CaptureEngine,
     stack_mode: StackMode,
     explicit_native_tuning: ExplicitNativeTuning,
+    #[cfg(target_os = "linux")]
+    generate_gsym: bool,
     unwinder: chronon::UnwinderConfig,
 }
 
@@ -97,6 +127,8 @@ impl Default for CaptureOptions {
             engine: CaptureEngine::Direct,
             stack_mode: StackMode::Python,
             explicit_native_tuning: ExplicitNativeTuning::default(),
+            #[cfg(target_os = "linux")]
+            generate_gsym: false,
             unwinder,
         }
     }
@@ -211,6 +243,12 @@ impl CaptureOptions {
         self.unwinder.native.symbolization_mode
     }
 
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub(crate) fn generates_gsym(self) -> bool {
+        self.generate_gsym
+    }
+
     #[must_use]
     pub(super) fn show_python_runtime(self) -> bool {
         (self.native() || self.perf()) && !self.unwinder.native.hide_python_runtime
@@ -311,6 +349,10 @@ impl CaptureOptions {
             ..Default::default()
         };
         native.symbolization_mode = args.tuning.native_symbols;
+        #[cfg(target_os = "linux")]
+        if args.tuning.with_gsym {
+            native.symbolization_mode = chronon::NativeSymbolizationMode::Full;
+        }
         let explicit_native_tuning = ExplicitNativeTuning {
             stack_size: args.tuning.native_stack_size.is_some(),
             max_frames: args.tuning.native_max_frames.is_some(),
@@ -322,10 +364,17 @@ impl CaptureOptions {
             native.max_frames = max_frames;
         }
 
+        #[cfg(target_os = "linux")]
+        let generate_gsym = (args.tuning.with_gsym || gsym_generation_from_env())
+            && (native_enabled || matches!(engine, CaptureEngine::Perf { .. }))
+            && native.symbolization_mode == chronon::NativeSymbolizationMode::Full;
+
         Self {
             engine,
             stack_mode,
             explicit_native_tuning,
+            #[cfg(target_os = "linux")]
+            generate_gsym,
             unwinder: chronon::UnwinderConfig {
                 profiling: chronon::ProfilingConfig {
                     mode: profiling_mode,
@@ -394,6 +443,10 @@ impl CaptureOptions {
         };
         capture.unwinder.native.enabled = base.native;
         capture.unwinder.native.hide_python_runtime = base.native;
+        #[cfg(target_os = "linux")]
+        {
+            capture.generate_gsym = base.native && gsym_generation_from_env();
+        }
         capture.unwinder.profiling.blocking = base.blocking;
         capture.unwinder.python.frame_cache = cache_frames.then(chronon::FrameCacheConfig::default);
         // Benchmark measures raw sampling throughput, so skip import tracking
@@ -421,6 +474,10 @@ impl CaptureOptions {
         self,
         mode: chronon::ProfilingMode,
     ) -> chronon::UnwinderConfig {
+        #[cfg(target_os = "linux")]
+        if self.native_enabled() {
+            crate::profiler::gsym_cache::start_for(self.native_symbols(), self.generate_gsym);
+        }
         let mut unwinder = self.unwinder;
         unwinder.profiling.mode = mode;
         unwinder.profiling.skip_non_matching_threads = skip_non_matching_threads(mode);
@@ -483,6 +540,10 @@ impl CaptureOptions {
             cmd.arg("--native-symbols")
                 .arg(self.native_symbols().as_str());
         }
+        #[cfg(target_os = "linux")]
+        if self.generate_gsym {
+            cmd.arg("--with-gsym");
+        }
         if self.opcodes() {
             cmd.arg("--opcodes");
         }
@@ -500,7 +561,20 @@ impl CaptureOptions {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use super::parse_env_switch;
     use chronon::LinuxMemoryReader;
+
+    #[test]
+    fn gsym_environment_switch_accepts_common_boolean_values() {
+        for value in ["1", "true", "yes", "on"] {
+            assert_eq!(parse_env_switch(value), Some(true));
+        }
+        for value in ["0", "false", "no", "off"] {
+            assert_eq!(parse_env_switch(value), Some(false));
+        }
+        assert_eq!(parse_env_switch(""), None);
+        assert_eq!(parse_env_switch("enabled"), None);
+    }
 
     #[test]
     fn every_reader_parses_from_its_own_name() {
