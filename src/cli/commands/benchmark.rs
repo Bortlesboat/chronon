@@ -99,10 +99,6 @@ fn run_inner(
             unwinder: config,
         },
         |event| match event {
-            BenchmarkEvent::InitializingNative => {
-                crate::cli::unwinder::write_native_initialization_status();
-                Ok(())
-            }
             BenchmarkEvent::Initialized => {
                 #[cfg(target_os = "linux")]
                 print_memory_reader(out, capture.memory_reader())?;

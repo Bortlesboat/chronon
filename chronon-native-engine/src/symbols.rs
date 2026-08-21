@@ -39,7 +39,7 @@ use linux_memory::{ElfSymbolScope, MappedBuildId, MemSymTable};
 #[cfg(all(test, target_os = "macos"))]
 use macos_backend::SymbolEntry;
 #[cfg(target_os = "macos")]
-use macos_backend::{is_macos_system_library, DyldSharedCacheData, SymbolTable};
+use macos_backend::{DyldSharedCacheData, SymbolTable};
 pub use model::SymModule;
 use model::{
     build_module_address_index, find_mapping, stale_image_paths, MappingId, MappingLayout,
@@ -73,6 +73,7 @@ use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::cell::RefCell;
+#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::collections::VecDeque;
@@ -82,6 +83,7 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::Instant;
 
 #[cfg(target_os = "linux")]
@@ -1117,87 +1119,6 @@ impl SymbolizerWrapper {
         self.image_states
             .get(path)
             .is_some_and(|state| state.symbol_map.is_attempted())
-    }
-
-    #[cfg(target_os = "macos")]
-    fn executable_images(&self) -> BTreeMap<PathBuf, Option<ModuleImageBase>> {
-        let mut images = BTreeMap::<PathBuf, Option<ModuleImageBase>>::new();
-        for module in self.modules.iter().filter(|module| module.is_executable) {
-            let image_base = images.entry(module.path.clone()).or_default();
-            if image_base.is_none() {
-                *image_base = module.image_base;
-            }
-        }
-        images
-    }
-
-    /// Load symbol data for every mapped executable image. Address lookup stays
-    /// lazy; only the expensive per-image parsing is done up front.
-    pub(crate) fn prepare(&mut self) {
-        #[cfg(target_os = "linux")]
-        let images = linux_executable_images(&self.modules);
-        #[cfg(target_os = "macos")]
-        let images = self.executable_images();
-        let started_at = Instant::now();
-        let image_count = images.len();
-
-        #[cfg(target_os = "linux")]
-        for (path, image) in images {
-            let (image_base, backing) = match image {
-                LinuxExecutableImage::Linked {
-                    representative_base,
-                } => (representative_base, MappingBacking::Linked),
-                LinuxExecutableImage::Deleted { image_base } => {
-                    (Some(image_base), MappingBacking::Deleted)
-                }
-                LinuxExecutableImage::UnresolvedDeleted | LinuxExecutableImage::Ambiguous => {
-                    continue;
-                }
-            };
-            if let Some(scope) = ElfSymbolScope::for_direct_mode(self.symbolization_mode) {
-                if let Some(image_base) = image_base {
-                    self.ensure_function_symbols_loaded(&path, image_base, scope, backing);
-                }
-            } else if !self.ensure_gsym_map_loaded(&path, image_base, backing) {
-                if let Some(image_base) = image_base {
-                    self.ensure_memory_symbol_map(&path, image_base, backing);
-                    if self
-                        .image_states
-                        .get(&path)
-                        .is_none_or(|state| state.symbol_map.get().is_none())
-                    {
-                        self.ensure_function_symbols_loaded(
-                            &path,
-                            image_base,
-                            ElfSymbolScope::All,
-                            backing,
-                        );
-                    }
-                } else if backing == MappingBacking::Linked {
-                    self.ensure_symbol_map_loaded(&path);
-                }
-            }
-        }
-        #[cfg(target_os = "linux")]
-        self.request_pending_gsym_builds();
-
-        #[cfg(target_os = "macos")]
-        for (path, _) in images {
-            if self.symbolization_mode == NativeSymbolizationMode::Full
-                && !is_macos_system_library(&path)
-            {
-                self.ensure_symbol_map_loaded(&path);
-            } else {
-                self.ensure_symbol_table_loaded(&path);
-            }
-        }
-
-        tracing::debug!(
-            target: "chronon::native::symbols",
-            image_count,
-            elapsed_ms = started_at.elapsed().as_millis(),
-            "native symbol metadata warmup completed"
-        );
     }
 
     pub(crate) fn update_modules_for_path(&mut self, path: &Path, modules: Box<[SymModule]>) {

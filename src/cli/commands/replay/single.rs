@@ -522,7 +522,10 @@ pub(super) mod tests {
             serde_json::from_str(&std::fs::read_to_string(&output_path).expect("read output"))
                 .expect("parse json");
         let thread = &json["threads"][0];
-        assert_eq!(thread["samples"]["length"].as_u64(), Some(2));
+        let samples = &thread["samples"];
+        assert_eq!(samples["length"].as_u64(), Some(3));
+        assert_eq!(samples["stack"][1], serde_json::Value::Null);
+        assert_eq!(samples["weight"], serde_json::json!([1, 0, 1]));
 
         let marker_names = thread["markers"]["name"].as_array().expect("marker names");
         assert!(

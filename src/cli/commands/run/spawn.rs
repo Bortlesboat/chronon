@@ -11,11 +11,6 @@ use std::sync::Arc;
 use chronon_suspend::ProcessExit;
 use colored::Colorize;
 
-use crate::cli::output::{
-    emit_diagnostic, fatal_with, symbols, target_error_diagnostic, write_status_line, CliDiagnostic,
-};
-use crate::cli::unwinder::write_native_initialization_status;
-
 use super::config::{ensure_native_only_mode_valid, spawn_startup};
 use super::lifecycle::{
     early_child_exit_failure, exception_detection_unsupported_diagnostic, BootstrapFailure,
@@ -23,6 +18,9 @@ use super::lifecycle::{
 use super::session::{run_profiling_session, ProfilingSession};
 use super::startup::{self, ForkedChildPolicy};
 use super::RunConfig;
+use crate::cli::output::{
+    emit_diagnostic, fatal_with, symbols, target_error_diagnostic, write_status_line, CliDiagnostic,
+};
 use crate::profiler::run::spawn::{
     bootstrap_spawn_target, SpawnBootstrapError, SpawnBootstrapEvent, SpawnRequest,
 };
@@ -165,7 +163,6 @@ fn render_bootstrap_event(event: SpawnBootstrapEvent) {
             target_pid.to_string().yellow().bold(),
             root_pid.to_string().yellow().bold()
         )),
-        SpawnBootstrapEvent::InitializingNative => write_native_initialization_status(),
     }
 }
 

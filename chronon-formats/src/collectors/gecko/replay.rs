@@ -88,14 +88,7 @@ impl ReplayStrategy for GeckoCollector {
 
         for sample in samples {
             let elapsed_us = sample.timestamp_us.saturating_sub(self.start_timestamp_us);
-            let time_ms = elapsed_us as f64 / 1000.0;
-            self.add_sample_with_stack_idx(
-                thread_key,
-                elapsed_us,
-                time_ms,
-                stack_idx,
-                sample.status,
-            )?;
+            self.add_sample_with_stack_idx(thread_key, elapsed_us, stack_idx, sample.status)?;
         }
         Ok(())
     }

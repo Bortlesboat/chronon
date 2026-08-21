@@ -21,7 +21,6 @@ pub(crate) struct BenchmarkProgress {
 
 #[derive(Clone, Copy)]
 pub(crate) enum BenchmarkEvent {
-    InitializingNative,
     Initialized,
     SamplingStarted,
     Progress(BenchmarkProgress),
@@ -57,9 +56,6 @@ pub(crate) fn execute<E>(
 ) -> Result<BenchmarkRun, BenchmarkError<E>> {
     let unwinder =
         AnyUnwinder::create(request.pid, request.unwinder).map_err(BenchmarkError::Attach)?;
-    if unwinder.has_native() {
-        event(BenchmarkEvent::InitializingNative).map_err(BenchmarkError::Event)?;
-    }
     let mut unwinder = unwinder
         .init(request.thread_selection)
         .map_err(BenchmarkError::Initialize)?;

@@ -180,10 +180,12 @@ fn merged_replay_sample_interval(
     options: &MergeReplayOptions,
 ) -> Option<NonZeroU64> {
     match (format, options.downsample_stride) {
-        (CollectorFormat::Speedscope | CollectorFormat::Binary, Some(stride)) => sample_interval
-            .and_then(|interval| {
-                NonZeroU64::new(interval.get().saturating_mul(stride.get() as u64))
-            }),
+        (
+            CollectorFormat::Gecko | CollectorFormat::Speedscope | CollectorFormat::Binary,
+            Some(stride),
+        ) => sample_interval.and_then(|interval| {
+            NonZeroU64::new(interval.get().saturating_mul(stride.get() as u64))
+        }),
         _ => sample_interval,
     }
 }

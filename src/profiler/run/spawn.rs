@@ -106,7 +106,6 @@ impl SpawnRequest {
 pub(crate) enum SpawnBootstrapEvent {
     Attaching { pid: i32 },
     Following { target_pid: i32, root_pid: i32 },
-    InitializingNative,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -288,9 +287,6 @@ pub(crate) fn bootstrap_spawn_target<'a>(
         "spawn startup returned an unwinder"
     );
 
-    if uninit_unwinder.has_native() {
-        on_event(SpawnBootstrapEvent::InitializingNative);
-    }
     let unwinder = match uninit_unwinder.init(thread_selection) {
         Ok(unwinder) => {
             tracing::debug!(

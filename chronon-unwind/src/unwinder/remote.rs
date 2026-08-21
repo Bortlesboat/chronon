@@ -718,38 +718,13 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         Ok(())
     }
 
-    pub(super) fn defer_native_symbolization(&mut self) {
-        if let Some(native_unwinder) = self.native_unwinder.as_mut() {
-            native_unwinder.defer_symbol_loading();
-        }
-    }
-
-    pub(super) fn prepare_native_unwinder(&mut self) -> Result<()> {
-        let Some(native_unwinder) = self.native_unwinder.as_mut() else {
-            return Ok(());
-        };
-
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        native_unwinder.prepare_for_sampling(self.core.r_debug_reader.as_ref())?;
-
-        #[cfg(not(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )))]
-        native_unwinder.prepare_for_sampling()?;
-
-        Ok(())
-    }
-
     pub(super) fn process_controller_mut(
         &mut self,
     ) -> Option<&mut chronon_suspend::ProcessController> {
         self.core.process_controller.as_mut()
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn init_process_exit_watcher(&mut self, pid: i32) {
         if self.core.process_exit_watcher.is_none() {
             self.core.process_exit_watcher = process_exit_watcher(pid);
@@ -796,7 +771,11 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
     /// # Errors
     /// Returns an error if thread seizing fails (e.g. self-profiling with native mode).
     #[cfg(target_os = "linux")]
-    pub(super) fn init_process_controller(&mut self, pid: i32) -> Result<()> {
+    pub(super) fn init_process_controller(
+        &mut self,
+        pid: i32,
+        process: Option<chronon_process::LinuxProcess>,
+    ) -> Result<()> {
         use chronon_suspend::ProcessController;
 
         tracing::debug!(
@@ -809,6 +788,8 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         controller.seize_all_threads()?;
 
         self.init_process_exit_watcher(pid);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        self.init_r_debug_reader(pid, process);
 
         self.core.process_controller = Some(controller);
         tracing::debug!(

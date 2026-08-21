@@ -193,7 +193,7 @@ impl ChrometraceCollector {
 
         for (key, track) in self.threads.iter_mut() {
             let end_timestamp_us = if *key == incoming {
-                timestamp_us.max(track.last_sample_us())
+                track.sample_end_timestamp(timestamp_us, self.sample_interval_us)
             } else {
                 track
                     .last_sample_us()
@@ -238,6 +238,7 @@ impl ChrometraceCollector {
                         self.stacks.frames.frames(),
                         track,
                         timestamp_us,
+                        self.sample_interval_us,
                         &[],
                         status,
                     )?;
@@ -251,6 +252,7 @@ impl ChrometraceCollector {
                 self.stacks.frames.frames(),
                 track,
                 timestamp_us,
+                self.sample_interval_us,
                 &self.stacks.sample,
                 status,
             )?;
@@ -273,6 +275,7 @@ impl ChrometraceCollector {
             self.stacks.frames.frames(),
             &mut track,
             timestamp_us,
+            self.sample_interval_us,
             &self.stacks.sample,
             status,
         )?;
@@ -378,7 +381,7 @@ impl Collector for ChrometraceCollector {
             .threads
             .get_mut(&ThreadKey::new(process_id, thread_id))
             .ok_or_else(|| io::Error::other("Chrome Trace run has no thread"))?;
-        track.advance_last_sample_us(run.last_timestamp_us);
+        track.advance_samples(self.sample_interval_us, run.count - 1);
         self.sample_count = self.sample_count.saturating_add(run.count - 1);
         Ok(())
     }

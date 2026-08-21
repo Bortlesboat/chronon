@@ -39,11 +39,6 @@ pub(crate) enum InitializedAnyUnwinder {
     NativeOnly(Box<NativeOnlyUnwinder>),
 }
 
-enum InitializationMode {
-    Profile,
-    Dump,
-}
-
 /// Run the same expression against whichever unwinder is held, for the calls
 /// that read the same on all three. The methods that still match by hand below
 /// are the ones where native-only genuinely answers differently.
@@ -110,11 +105,6 @@ impl InitializedAnyUnwinder {
 }
 
 impl AnyUnwinder {
-    #[must_use]
-    pub(crate) fn has_native(&self) -> bool {
-        matches!(self, Self::Hybrid(_) | Self::NativeOnly(_))
-    }
-
     pub(crate) fn create(pid: i32, config: UnwinderConfig) -> Result<Self> {
         if config.native.enabled {
             #[cfg(target_os = "linux")]
@@ -142,37 +132,15 @@ impl AnyUnwinder {
     }
 
     pub(crate) fn init(self, selection: ThreadSelection) -> Result<InitializedAnyUnwinder> {
-        self.init_with_mode(selection, InitializationMode::Profile)
-    }
-
-    pub(crate) fn init_for_dump(
-        self,
-        selection: ThreadSelection,
-    ) -> Result<InitializedAnyUnwinder> {
-        self.init_with_mode(selection, InitializationMode::Dump)
-    }
-
-    fn init_with_mode(
-        self,
-        selection: ThreadSelection,
-        mode: InitializationMode,
-    ) -> Result<InitializedAnyUnwinder> {
         match self {
             AnyUnwinder::Python(u) => {
                 Ok(InitializedAnyUnwinder::Python(Box::new(u.init(selection)?)))
             }
             AnyUnwinder::Hybrid(u) => {
-                let unwinder = match mode {
-                    InitializationMode::Profile => u.init(selection)?,
-                    InitializationMode::Dump => u.init_for_dump(selection)?,
-                };
-                Ok(InitializedAnyUnwinder::Hybrid(Box::new(unwinder)))
+                Ok(InitializedAnyUnwinder::Hybrid(Box::new(u.init(selection)?)))
             }
             AnyUnwinder::NativeOnly(mut u) => {
-                match mode {
-                    InitializationMode::Profile => u.init()?,
-                    InitializationMode::Dump => u.init_for_dump()?,
-                }
+                u.init()?;
                 Ok(InitializedAnyUnwinder::NativeOnly(u))
             }
         }

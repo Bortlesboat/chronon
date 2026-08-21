@@ -49,6 +49,37 @@ fn test_chrometrace_identical_samples_do_not_reopen_stack() {
 }
 
 #[test]
+fn test_chrometrace_does_not_charge_timestamp_gaps_to_stacks() {
+    let (_temp, output_path) = temp_output_path();
+    let mut collector = new_chrometrace_collector(&output_path);
+    let first = make_frame_list(&[make_frame("first", "test.py", 1)]);
+    let second = make_frame_list(&[make_frame("second", "test.py", 2)]);
+
+    collector
+        .collect(0, 1, 1_000_000, &first, ThreadStatus::empty())
+        .unwrap();
+    collector
+        .collect(0, 1, 6_000_000, &second, ThreadStatus::empty())
+        .unwrap();
+    Box::new(collector).finish(&output_path).unwrap();
+
+    let trace = read_chrometrace_trace(&output_path);
+    let first_end_timestamp_ns = thread_events(&trace, 0, 1)
+        .find_map(|(packet, event)| {
+            (event.type_() == Type::TYPE_SLICE_END).then(|| packet.timestamp())
+        })
+        .expect("first stack end");
+    let second_timestamp_ns = thread_events(&trace, 0, 1)
+        .find_map(|(packet, event)| {
+            (event.type_() == Type::TYPE_SLICE_BEGIN && event_name(&trace, event) == Some("second"))
+                .then(|| packet.timestamp())
+        })
+        .expect("second stack transition");
+    assert_eq!(first_end_timestamp_ns, 1_000_000);
+    assert_eq!(second_timestamp_ns, 5_000_000_000);
+}
+
+#[test]
 fn test_chrometrace_long_identical_run_stays_compact() {
     // GIVEN
     let (_temp, output_path) = temp_output_path();
@@ -319,7 +350,7 @@ fn test_chrometrace_partial_stack_transition() {
 }
 
 #[test]
-fn test_chrometrace_empty_frame_list_is_skipped() {
+fn test_chrometrace_empty_frame_list_leaves_gap() {
     // GIVEN
     let (_temp, output_path) = temp_output_path();
     let mut collector = new_chrometrace_collector(&output_path);
@@ -343,7 +374,10 @@ fn test_chrometrace_empty_frame_list_is_skipped() {
     let begin_count = thread_event_count(&trace, 0, 1, Type::TYPE_SLICE_BEGIN);
     let end_count = thread_event_count(&trace, 0, 1, Type::TYPE_SLICE_END);
     assert_eq!(begin_count, end_count);
-    assert_eq!(begin_count, 2, "State and frame should each open once");
+    assert_eq!(
+        begin_count, 4,
+        "State and frame should reopen after the empty sample"
+    );
 }
 
 #[test]

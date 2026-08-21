@@ -718,14 +718,9 @@ mod speedscope_collector {
     }
 
     #[test]
-    fn test_speedscope_endvalue_tracks_real_time_when_samples_dropped() {
-        // Regression: when the unwinder drops sampler ticks (empty frame list
-        // for a Python thread parked in GIL-released native code), speedscope
-        // used to weight every surviving sample at the configured interval,
-        // truncating endValue by the dropped fraction. After the fix, the gap
-        // between two accepted samples must show up as the second sample's
-        // weight, so endValue still equals real wall-clock duration.
-        let sample_interval_us = 100_000u64; // 100ms, matches the workload that surfaced this
+    fn test_speedscope_does_not_charge_timestamp_gaps_to_samples() {
+        // Profiler work between samples must not increase a stack's weight.
+        let sample_interval_us = 100_000u64;
         let (_temp, output_path) = temp_output_path();
         let mut collector =
             SpeedscopeCollector::new(&output_path, std::num::NonZeroU64::new(sample_interval_us))
@@ -735,9 +730,6 @@ mod speedscope_collector {
         let list_a = make_frame_list(&frames_a);
         let list_b = make_frame_list(&frames_b);
 
-        // Simulate 16 sampler ticks (1.6s of wall-clock at 100ms intervals)
-        // but only 4 surviving samples on the same thread, two on each stack.
-        // In the buggy world this collector reported 4 * 100ms = 400ms.
         collector
             .collect(0, 1, 0, &list_a, ThreadStatus::empty())
             .unwrap();
@@ -758,14 +750,12 @@ mod speedscope_collector {
         let profile = &json["profiles"][0];
         let weights = profile["weights"].as_array().expect("weights");
 
-        // First run = first sample (interval) + delta to second = 100k + 700k.
-        // Second run = delta to third + delta to fourth = 500k + 300k.
-        assert_eq!(weights[0].as_u64(), Some(800_000));
-        assert_eq!(weights[1].as_u64(), Some(800_000));
+        assert_eq!(weights[0].as_u64(), Some(200_000));
+        assert_eq!(weights[1].as_u64(), Some(200_000));
         assert_eq!(
             profile["endValue"].as_u64(),
-            Some(1_600_000),
-            "endValue must equal real wall-clock duration, not n_samples * interval"
+            Some(400_000),
+            "endValue must be accepted samples times the configured interval"
         );
     }
 

@@ -218,11 +218,6 @@ impl NativeUnwinderCore {
         self.symbolizer.set_modules(sym_modules);
     }
 
-    /// Eagerly load symbol data for the current module map.
-    pub fn prepare_symbolization(&mut self) {
-        self.symbolizer.prepare();
-    }
-
     pub fn update_symbol_modules_for_path(&mut self, path: &Path, sym_modules: Box<[SymModule]>) {
         self.symbolizer.update_modules_for_path(path, sym_modules);
     }
@@ -274,7 +269,7 @@ impl NativeUnwinderCore {
         }
     }
 
-    pub fn add_framehop_modules_for_path(
+    fn add_framehop_modules_for_path(
         &mut self,
         path: PathBuf,
         modules: Box<[framehop::Module<FramehopSectionData>]>,

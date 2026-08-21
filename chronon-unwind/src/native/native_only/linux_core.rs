@@ -13,7 +13,7 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 impl CoreNativeOnlyUnwinder {
-    pub fn from_core_file_for_dump(
+    pub fn from_core_file(
         path: &Path,
         lib_method: LibDiscoveryMethod,
         native_config: NativeUnwindConfig,
@@ -26,10 +26,8 @@ impl CoreNativeOnlyUnwinder {
             return Err(crate::Error::CoreFileHasNoThreadStates);
         }
 
-        let mut native_unwinder =
+        let native_unwinder =
             NativeUnwinder::for_core_file(core.shared_libs(), native_config.into())?;
-        native_unwinder.defer_symbol_loading();
-        native_unwinder.prepare_core_file()?;
         let capture = CoreFileCapture::new(thread_states, core);
 
         Ok(Self {

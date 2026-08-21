@@ -1065,6 +1065,11 @@ target()
             total_samples, 4,
             "stride 2 should keep two parent samples and two child samples"
         );
+        assert_eq!(
+            json["meta"]["interval"].as_f64(),
+            Some(2.0),
+            "stride 2 should double Gecko's represented sample interval"
+        );
     }
 }
 

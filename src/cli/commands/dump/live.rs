@@ -213,9 +213,6 @@ pub(super) fn dump_live_pid(
         opts.display.syscalls,
         &mut native_collector,
         &mut |event| match event {
-            crate::profiler::dump::DumpLifecycleEvent::InitializingNative => {
-                crate::cli::unwinder::write_native_initialization_status();
-            }
             crate::profiler::dump::DumpLifecycleEvent::ReadyToCollect => {
                 header = Some(DumpHeader::for_live_pid(pid, role.lineage()));
             }

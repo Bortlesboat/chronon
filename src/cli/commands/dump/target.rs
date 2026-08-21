@@ -88,8 +88,7 @@ pub(super) fn dispatch_dump(
                         crate::profiler::dump::DumpLifecycleEvent::PythonVersion(version) => {
                             trace_unwinder_initialized(&header, version);
                         }
-                        crate::profiler::dump::DumpLifecycleEvent::InitializingNative
-                        | crate::profiler::dump::DumpLifecycleEvent::ReadyToCollect => {}
+                        crate::profiler::dump::DumpLifecycleEvent::ReadyToCollect => {}
                     },
                     &mut crate::cli::syscall::warn_dump_issue,
                 );

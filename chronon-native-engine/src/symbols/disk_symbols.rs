@@ -1,6 +1,7 @@
 //! On-disk symbol-map loading and Linux debug redirects.
 
 use super::*;
+use std::time::Instant;
 
 impl SymbolizerWrapper {
     #[cfg(any(target_os = "linux", target_os = "macos"))]

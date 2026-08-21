@@ -49,9 +49,8 @@ impl NativeOnlyUnwinder {
     }
 
     pub(super) fn setup_process_controller(&mut self) -> Result<()> {
-        // Seize all threads
         self.controller.seize_all_threads()?;
-
+        self.setup_r_debug_reader();
         Ok(())
     }
 

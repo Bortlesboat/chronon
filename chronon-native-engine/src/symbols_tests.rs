@@ -187,20 +187,7 @@ fn deleted_image_symbolizer() -> crate::Result<(SymbolizerWrapper, PathBuf)> {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn prepare_caches_memory_backed_source_attempts() -> crate::Result<()> {
-    let (mut symbolizer, path) = deleted_image_symbolizer()?;
-
-    symbolizer.prepare();
-
-    let state = symbolizer.image_states.get(&path).expect("prepared image");
-    assert!(state.symbol_map.is_attempted());
-    assert!(state.function_symbols.is_attempted());
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn lookup_without_preparation_keeps_memory_backed_recovery() -> crate::Result<()> {
+fn lazy_lookup_keeps_memory_backed_recovery() -> crate::Result<()> {
     let (mut symbolizer, path) = deleted_image_symbolizer()?;
     assert!(!symbolizer.symbol_map_attempted(&path));
 
@@ -325,7 +312,7 @@ fn test_sym_module_with_range(path: &str, avma_range: Range<u64>) -> SymModule {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn lookup_without_preparation_loads_only_addressed_image_and_reuses_map() -> crate::Result<()> {
+fn lazy_lookup_loads_only_addressed_image_and_reuses_map() -> crate::Result<()> {
     use wholesym::SymbolManagerConfig;
 
     let used = std::env::current_exe().expect("test binary path");
@@ -2286,7 +2273,8 @@ fn deleted_mapping_never_reads_replacement_path() -> crate::Result<()> {
         is_python_runtime: false,
     }]);
 
-    symbolizer.prepare();
+    let mut results = Vec::new();
+    symbolizer.symbolize_batch_into(&[2], &mut results);
 
     let state = &symbolizer.image_states[&path];
     assert!(state.function_symbols.is_attempted());
@@ -2330,7 +2318,8 @@ fn dynsym_mode_does_not_attempt_debug_files() -> crate::Result<()> {
         0x1000..0x2000,
     )]);
 
-    symbolizer.prepare();
+    let mut results = Vec::new();
+    symbolizer.symbolize_batch_into(&[0x1234], &mut results);
 
     let state = &symbolizer.image_states[&path];
     assert!(state.function_symbols.is_attempted());

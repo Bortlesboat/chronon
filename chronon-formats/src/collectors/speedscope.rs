@@ -66,11 +66,6 @@ struct ProfileData {
     name: String,
     spool: ThreadSpool<RunRecord>,
     end_value_us: u64,
-    // Wall-clock of the last accepted sample. Each sample's weight is the
-    // delta from the previous one so endValue tracks real time even when the
-    // unwinder drops ticks (e.g. a Python thread parked in GIL-released native
-    // code with no Python frames).
-    last_timestamp_us: Option<u64>,
 }
 
 impl ProfileData {
@@ -80,25 +75,17 @@ impl ProfileData {
             name: format!("PID {process_id} / Thread-{thread_id}"),
             spool: spool_dir.create_spool(format!("{key}.runs"))?,
             end_value_us: 0,
-            last_timestamp_us: None,
         })
     }
 
     #[inline]
-    fn push_sample(
+    fn push_samples(
         &mut self,
-        timestamp_us: u64,
-        default_weight_us: u64,
+        sample_interval_us: u64,
+        count: u64,
         frames: &[u32],
     ) -> io::Result<()> {
-        // First sample on this thread uses the configured interval, not the
-        // gap from t=0, so a late first sample doesn't gift a runaway weight
-        // to whichever stack won the race.
-        let weight_us = match self.last_timestamp_us {
-            Some(prev) => timestamp_us.saturating_sub(prev),
-            None => default_weight_us,
-        };
-        self.last_timestamp_us = Some(timestamp_us);
+        let weight_us = sample_interval_us.saturating_mul(count);
         self.end_value_us = self.end_value_us.saturating_add(weight_us);
 
         if self.spool.coalesce_pending_with(|pending| {
@@ -117,22 +104,6 @@ impl ProfileData {
             stack: frames.to_vec(),
         })?;
         Ok(())
-    }
-
-    fn extend_last_sample(&mut self, timestamp_us: u64) -> io::Result<()> {
-        let Some(previous) = self.last_timestamp_us.replace(timestamp_us) else {
-            return Err(io::Error::other("Speedscope run has no first sample"));
-        };
-        let weight_us = timestamp_us.saturating_sub(previous);
-        self.end_value_us = self.end_value_us.saturating_add(weight_us);
-        if self.spool.coalesce_pending_with(|pending| {
-            pending.weight_us = pending.weight_us.saturating_add(weight_us);
-            true
-        })? {
-            Ok(())
-        } else {
-            Err(io::Error::other("Speedscope run was already flushed"))
-        }
     }
 }
 
@@ -260,7 +231,7 @@ impl SpeedscopeCollector {
         process_id: i32,
         thread_id: u64,
         frames: &[u32],
-        timestamps_us: impl IntoIterator<Item = u64>,
+        count: u64,
     ) -> io::Result<()> {
         let profile = Self::get_or_create_profile(
             &mut self.profiles,
@@ -269,11 +240,31 @@ impl SpeedscopeCollector {
             process_id,
             thread_id,
         )?;
-        for timestamp_us in timestamps_us {
-            profile.push_sample(timestamp_us, self.sample_interval_us, frames)?;
-            self.sample_count += 1;
-        }
+        profile.push_samples(self.sample_interval_us, count, frames)?;
+        self.sample_count = self.sample_count.saturating_add(count);
         Ok(())
+    }
+
+    fn record_frame_list_samples(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        count: u64,
+        frame_list: &FrameList,
+    ) -> io::Result<()> {
+        if count == 0 || frame_list.is_empty() {
+            return Ok(());
+        }
+
+        self.process_frame_list(frame_list)?;
+        if self.sample_buf.is_empty() {
+            return Ok(());
+        }
+
+        let sample_buf = std::mem::take(&mut self.sample_buf);
+        let result = self.record_interned_stack(process_id, thread_id, &sample_buf, count);
+        self.sample_buf = sample_buf;
+        result
     }
 
     fn write_frames_json(
@@ -443,12 +434,7 @@ impl ReplayStrategy for SpeedscopeCollector {
         frames: &Self::Stack,
         samples: &[ReplaySampleInfo],
     ) -> io::Result<()> {
-        self.record_interned_stack(
-            process_id,
-            thread_id,
-            frames,
-            samples.iter().map(|sample| sample.timestamp_us),
-        )
+        self.record_interned_stack(process_id, thread_id, frames, samples.len() as u64)
     }
 }
 
@@ -457,28 +443,11 @@ impl Collector for SpeedscopeCollector {
         &mut self,
         process_id: i32,
         thread_id: u64,
-        timestamp_us: u64,
+        _timestamp_us: u64,
         frame_list: &FrameList,
         _status: chronon_unwind::ThreadStatus,
     ) -> io::Result<()> {
-        if frame_list.is_empty() {
-            return Ok(());
-        }
-
-        self.process_frame_list(frame_list)?;
-        if self.sample_buf.is_empty() {
-            return Ok(());
-        }
-
-        let sample_buf = std::mem::take(&mut self.sample_buf);
-        let result = self.record_interned_stack(
-            process_id,
-            thread_id,
-            &sample_buf,
-            std::iter::once(timestamp_us),
-        );
-        self.sample_buf = sample_buf;
-        result
+        self.record_frame_list_samples(process_id, thread_id, 1, frame_list)
     }
 
     fn collect_run(
@@ -488,27 +457,7 @@ impl Collector for SpeedscopeCollector {
         run: SampleRun,
         frame_list: &FrameList,
     ) -> io::Result<()> {
-        if run.count == 0 {
-            return Ok(());
-        }
-        let previous_count = self.sample_count;
-        self.collect(
-            process_id,
-            thread_id,
-            run.first_timestamp_us,
-            frame_list,
-            run.status,
-        )?;
-        if run.count == 1 || self.sample_count == previous_count {
-            return Ok(());
-        }
-        let profile = self
-            .profiles
-            .get_mut(&ThreadKey::new(process_id, thread_id))
-            .ok_or_else(|| io::Error::other("Speedscope run has no profile"))?;
-        profile.extend_last_sample(run.last_timestamp_us)?;
-        self.sample_count = self.sample_count.saturating_add(run.count - 1);
-        Ok(())
+        self.record_frame_list_samples(process_id, thread_id, run.count, frame_list)
     }
 
     fn snapshot(&mut self, output: &str) -> io::Result<()> {

@@ -462,11 +462,8 @@ mod gecko_collector {
     }
 
     #[test]
-    fn test_gecko_meta_interval_not_inflated_by_trailing_filtered_samples() {
-        // GIVEN — 5 surviving samples 1 ms apart, then 100 trailing filtered
-        // samples. interval = last_sample_time_ms / sample_count, so without
-        // the fix last_sample_time_ms jumps to 104 ms while sample_count stays
-        // at 5 (interval ≈ 21 ms).
+    fn test_gecko_meta_interval_ignores_timestamp_gaps() {
+        // Profiler-side timestamp gaps must not change Gecko's interval.
         let (_temp, output_path) = temp_output_path();
         let mut collector = GeckoCollector::with_options(
             &output_path,
@@ -485,23 +482,45 @@ mod gecko_collector {
                 .collect(
                     0,
                     1,
-                    1_000_000 + i * 1000,
+                    1_000_000 + i * 100_000,
                     &surviving,
                     ThreadStatus::empty(),
                 )
                 .unwrap();
         }
-        for i in 5..105 {
-            collector
-                .collect(0, 1, 1_000_000 + i * 1000, &filtered, ThreadStatus::empty())
-                .unwrap();
-        }
+        collector
+            .collect(0, 1, 10_000_000, &filtered, ThreadStatus::empty())
+            .unwrap();
         Box::new(collector).finish(&output_path).unwrap();
 
         // THEN
         let json = read_json_file(&output_path);
         let interval_ms = json["meta"]["interval"].as_f64().expect("interval");
-        assert!(interval_ms < 5.0, "got {interval_ms} ms");
+        assert_eq!(interval_ms, 1.0);
+    }
+
+    #[test]
+    fn test_gecko_brackets_timestamp_gaps_with_empty_zero_weight_samples() {
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let frame_list = make_frame_list(&[make_frame("user_func", "app.py", 10)]);
+
+        collector
+            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        collector
+            .collect(0, 1, 1_006_000, &frame_list, ThreadStatus::empty())
+            .unwrap();
+        assert_eq!(collector.sample_count(), 2);
+        Box::new(collector).finish(&output_path).unwrap();
+
+        let json = read_json_file(&output_path);
+        let samples = &json["threads"][0]["samples"];
+        assert_eq!(samples["length"].as_u64(), Some(4));
+        assert_eq!(samples["stack"][1], serde_json::Value::Null);
+        assert_eq!(samples["stack"][2], serde_json::Value::Null);
+        assert_eq!(samples["timeDeltas"], serde_json::json!([0, 1, 4, 1]));
+        assert_eq!(samples["weight"], serde_json::json!([1, 0, 0, 1]));
     }
 
     #[test]

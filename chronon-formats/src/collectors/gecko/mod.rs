@@ -182,11 +182,9 @@ pub struct GeckoCollector {
 
     start_timestamp_us: u64,
     start_time_ms: f64,
-    sample_interval_ms: f64,
-    last_sample_time_ms: f64,
-    /// Like `last_sample_time_ms` but advanced for every sample, including
-    /// dropped ones. Used by `finalize_markers` so trailing intervals close at
-    /// the true run end even when the final samples are skipped.
+    sample_interval_us: u64,
+    /// Advanced for every sample, including dropped ones, so trailing marker
+    /// intervals close at the observed run end.
     last_seen_time_ms: f64,
     sample_count: u64,
     options: GeckoOptions,
@@ -207,6 +205,7 @@ impl GeckoCollector {
     ) -> io::Result<Self> {
         let output_path = output.into();
         let spool_dir = SpoolDir::create(&output_path)?;
+        let sample_interval_us = super::effective_sample_interval_us(sample_interval_us);
 
         Ok(Self {
             output_path,
@@ -219,9 +218,7 @@ impl GeckoCollector {
             start_timestamp_us,
             // Microsecond timestamps converted to millisecond f64 for Gecko format
             start_time_ms: start_timestamp_us as f64 / 1000.0,
-            sample_interval_ms: super::effective_sample_interval_us(sample_interval_us) as f64
-                / 1000.0,
-            last_sample_time_ms: 0.0,
+            sample_interval_us,
             last_seen_time_ms: 0.0,
             sample_count: 0,
             options,
@@ -315,14 +312,7 @@ impl GeckoCollector {
         let result = self
             .collect_frame_list_data(frame_list, &mut frame_data)
             .and_then(|()| {
-                self.add_sample_with_stack_data(
-                    process_id,
-                    tid,
-                    timestamp_us,
-                    time_ms,
-                    &frame_data,
-                    status,
-                )
+                self.add_sample_with_stack_data(process_id, tid, timestamp_us, &frame_data, status)
             });
         self.frame_data_buf = frame_data;
         result
@@ -333,13 +323,10 @@ impl GeckoCollector {
         process_id: i32,
         tid: u64,
         timestamp_us: u64,
-        time_ms: f64,
         frame_data: &[FrameData],
         status: ThreadStatus,
     ) -> io::Result<()> {
-        // Drop fully-filtered samples here: skipping last_sample_time_ms
-        // along with sample_count keeps `interval = last/count` aligned, and
-        // the thread entry is already in place so markers still attach.
+        // The thread entry is already in place so markers still attach.
         if frame_data.is_empty() {
             return Ok(());
         }
@@ -352,14 +339,13 @@ impl GeckoCollector {
                 .ok_or_else(|| io::Error::other("thread state was not initialized"))?;
             Self::build_stack_idx(&mut thread.data, frame_data.iter())?
         };
-        self.add_sample_with_stack_idx(thread_key, timestamp_us, time_ms, stack_idx, status)
+        self.add_sample_with_stack_idx(thread_key, timestamp_us, stack_idx, status)
     }
 
     fn add_sample_with_stack_idx(
         &mut self,
         thread_key: ThreadKey,
         timestamp_us: u64,
-        time_ms: f64,
         stack_idx: Option<StackIdx>,
         status: ThreadStatus,
     ) -> io::Result<()> {
@@ -373,14 +359,10 @@ impl GeckoCollector {
             timestamp_us,
             stack_idx,
             Self::should_coalesce_idle_sample(status),
+            self.sample_interval_us,
         )?;
-        if created_sample {
-            thread.data.sample_len += 1;
-        }
+        thread.data.sample_len += created_sample;
 
-        // Advance the meta clock in lockstep with sample_count so dropped
-        // samples don't stretch `interval = last_sample_time_ms / sample_count`.
-        self.last_sample_time_ms = self.last_sample_time_ms.max(time_ms);
         self.sample_count += 1;
         Ok(())
     }
@@ -415,12 +397,10 @@ impl GeckoCollector {
             .and_then(|()| {
                 samples.iter().try_for_each(|sample| {
                     let elapsed_us = sample.timestamp_us.saturating_sub(self.start_timestamp_us);
-                    let time_ms = elapsed_us as f64 / 1000.0;
                     self.add_sample_with_stack_data(
                         process_id,
                         tid,
                         elapsed_us,
-                        time_ms,
                         &frame_data,
                         sample.status,
                     )
@@ -585,9 +565,6 @@ impl Collector for GeckoCollector {
             .get_mut(&ThreadKey::new(process_id, thread_id))
             .ok_or_else(|| io::Error::other("Gecko run has no thread"))?;
         thread.extend_last_sample(last_timestamp_us, run.count - 1)?;
-        self.last_sample_time_ms = self
-            .last_sample_time_ms
-            .max(last_timestamp_us as f64 / 1000.0);
         self.sample_count = self.sample_count.saturating_add(run.count - 1);
         Ok(())
     }

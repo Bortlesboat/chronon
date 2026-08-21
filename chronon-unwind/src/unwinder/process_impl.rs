@@ -248,36 +248,6 @@ impl<C: ThreadCapture, S> RemoteUnwinder<Process, C, S> {
 }
 
 impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
-    fn confirm_exit_during_init(&mut self) -> bool {
-        let pid = self.core.handle.pid().as_raw();
-        match chronon_process::state::confirm_exit_immediate(
-            &mut self.core.process_exit_watcher,
-            chronon_process::Pid::from_raw(pid),
-        ) {
-            Ok(Some(source)) => {
-                tracing::debug!(pid, source, "target exit confirmed during initialization");
-                true
-            }
-            Ok(None) => false,
-            Err(error) => {
-                tracing::debug!(pid, error = %error, "process exit confirmation failed");
-                false
-            }
-        }
-    }
-
-    /// Initialize for a dump without loading native symbol maps up front.
-    ///
-    /// # Errors
-    /// Returns an error if validating debug offsets or reading initial state fails.
-    pub fn init_for_dump(
-        mut self,
-        selection: ThreadSelection,
-    ) -> Result<RemoteUnwinder<Process, C, Initialized>> {
-        self.defer_native_symbolization();
-        self.init(selection)
-    }
-
     /// Initialize the unwinder with the given thread selection.
     ///
     /// Consumes self and returns an initialized unwinder that can perform
@@ -328,34 +298,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
                 Process::Linux(process) => Some(process.clone()),
                 _ => None,
             };
-            self.init_process_exit_watcher(pid.as_raw());
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            self.init_r_debug_reader(pid.as_raw(), process);
-        }
-
-        #[cfg(target_os = "macos")]
-        if needs_controller && self.process_controller_mut().is_none() {
-            let pid = self.core.handle.pid();
-            self.init_process_exit_watcher(pid.as_raw());
-        }
-
-        if let Err(error) = self.prepare_native_unwinder() {
-            if self.confirm_exit_during_init() {
-                let pid = self.core.handle.pid().as_raw();
-                tracing::debug!(
-                    pid,
-                    error = %error,
-                    "target exited during native metadata preparation"
-                );
-                return Err(chronon_process::Error::ProcessNotFound { pid }.into());
-            }
-            return Err(error);
-        }
-
-        #[cfg(target_os = "linux")]
-        if needs_controller && !self.is_core_file() && self.process_controller_mut().is_none() {
-            let pid = self.core.handle.pid();
-            self.init_process_controller(pid.as_raw())
+            self.init_process_controller(pid.as_raw(), process)
                 .with_context(|| {
                     format!("failed to initialize process controller for pid {pid}")
                 })?;

@@ -27,7 +27,6 @@ pub(crate) struct DumpReport<N> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum DumpLifecycleEvent {
-    InitializingNative,
     ReadyToCollect,
     PythonVersion(PythonVersion),
 }
@@ -96,9 +95,8 @@ pub(crate) fn dump_live_process<C: NativeDumpCollector>(
     if stack_mode == StackMode::NativeOnly {
         let unwinder =
             AnyUnwinder::create_native_only(pid, config).map_err(LiveDumpError::NativeAttach)?;
-        lifecycle(DumpLifecycleEvent::InitializingNative);
         let unwinder = unwinder
-            .init_for_dump(chronon::ThreadSelection::AllThreads)
+            .init(chronon::ThreadSelection::AllThreads)
             .map_err(LiveDumpError::NativeInitialize)?;
         let mut unwinder = unwinder;
         lifecycle(DumpLifecycleEvent::ReadyToCollect);
@@ -121,9 +119,8 @@ pub(crate) fn dump_live_process<C: NativeDumpCollector>(
         if stack_mode == StackMode::Hybrid {
             let unwinder = AnyUnwinder::create_native_only(pid, config)
                 .map_err(LiveDumpError::NativeAttach)?;
-            lifecycle(DumpLifecycleEvent::InitializingNative);
             let unwinder = unwinder
-                .init_for_dump(chronon::ThreadSelection::AllThreads)
+                .init(chronon::ThreadSelection::AllThreads)
                 .map_err(LiveDumpError::NativeInitialize)?;
             let mut unwinder = unwinder;
             lifecycle(DumpLifecycleEvent::ReadyToCollect);
@@ -141,11 +138,8 @@ pub(crate) fn dump_live_process<C: NativeDumpCollector>(
     tracing::debug!(target: "chronon::dump", pid, native = config.native.enabled, "attaching to process for dump");
     let unwinder = AnyUnwinder::create(pid, config).map_err(LiveDumpError::PythonAttach)?;
     tracing::debug!(target: "chronon::dump", pid, "process attached, initializing unwinder");
-    if unwinder.has_native() {
-        lifecycle(DumpLifecycleEvent::InitializingNative);
-    }
     let unwinder = unwinder
-        .init_for_dump(chronon::ThreadSelection::AllThreads)
+        .init(chronon::ThreadSelection::AllThreads)
         .map_err(LiveDumpError::PythonInitialize)?;
     let mut unwinder = unwinder;
     lifecycle(DumpLifecycleEvent::ReadyToCollect);
@@ -213,7 +207,7 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
             let mut config = config;
             config.native.enabled = true;
             let unwinder = CoreFileUnwinder::from_core_file_with_config(path, lib_method, config)
-                .and_then(|unwinder| unwinder.init_for_dump(chronon::ThreadSelection::AllThreads))
+                .and_then(|unwinder| unwinder.init(chronon::ThreadSelection::AllThreads))
                 .map_err(CoreDumpError::HybridOpen)?;
             let mut unwinder = unwinder;
             lifecycle(DumpLifecycleEvent::ReadyToCollect);
@@ -227,7 +221,7 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
                 lib_method,
                 python_aware_config,
             )
-            .and_then(|unwinder| unwinder.init_for_dump(chronon::ThreadSelection::AllThreads))
+            .and_then(|unwinder| unwinder.init(chronon::ThreadSelection::AllThreads))
             {
                 Ok(unwinder) => {
                     let mut unwinder = unwinder;
@@ -243,7 +237,7 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
                     if !error.is_not_python() {
                         on_warning(CoreDumpWarning::PythonAwareNativeFallback(error));
                     }
-                    let unwinder = CoreNativeOnlyUnwinder::from_core_file_for_dump(
+                    let unwinder = CoreNativeOnlyUnwinder::from_core_file(
                         path,
                         lib_method,
                         config.native,

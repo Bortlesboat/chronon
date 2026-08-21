@@ -115,21 +115,31 @@ impl<W: Write> TraceStream<W> {
 
 pub(super) struct ThreadTrack {
     uuid: u64,
-    last_sample_us: u64,
+    last_sample_us: Option<u64>,
     stack: Vec<u32>,
 }
 
 impl ThreadTrack {
     pub(super) fn last_sample_us(&self) -> u64 {
         self.last_sample_us
+            .expect("stored thread track has at least one sample")
     }
 
     pub(super) fn has_open_stack(&self) -> bool {
         !self.stack.is_empty()
     }
 
-    pub(super) fn advance_last_sample_us(&mut self, timestamp_us: u64) {
-        self.last_sample_us = self.last_sample_us.max(timestamp_us);
+    pub(super) fn sample_end_timestamp(&self, timestamp_us: u64, sample_interval_us: u64) -> u64 {
+        self.last_sample_us.map_or(timestamp_us, |previous| {
+            timestamp_us
+                .max(previous)
+                .min(previous.saturating_add(sample_interval_us))
+        })
+    }
+
+    pub(super) fn advance_samples(&mut self, sample_interval_us: u64, count: u64) {
+        let delta = sample_interval_us.saturating_mul(count);
+        self.last_sample_us = Some(self.last_sample_us().saturating_add(delta));
     }
 }
 
@@ -251,7 +261,7 @@ impl TraceWriter {
 
         Ok(ThreadTrack {
             uuid,
-            last_sample_us: 0,
+            last_sample_us: None,
             stack: Vec::new(),
         })
     }
@@ -261,11 +271,23 @@ impl TraceWriter {
         frames: &[FrameMeta],
         track: &mut ThreadTrack,
         timestamp_us: u64,
+        sample_interval_us: u64,
         stack: &[u32],
         status: ThreadStatus,
     ) -> io::Result<()> {
+        let timestamp_us = track
+            .last_sample_us
+            .map_or(timestamp_us, |previous| timestamp_us.max(previous));
+        let previous_end_us = track
+            .last_sample_us
+            .map(|previous| previous.saturating_add(sample_interval_us));
+        if let Some(previous_end_us) =
+            previous_end_us.filter(|end| *end < timestamp_us && track.has_open_stack())
+        {
+            self.transition_stack(frames, track, previous_end_us, &[], status)?;
+        }
         self.transition_stack(frames, track, timestamp_us, stack, status)?;
-        track.last_sample_us = timestamp_us;
+        track.last_sample_us = Some(timestamp_us);
         Ok(())
     }
 
@@ -274,7 +296,7 @@ impl TraceWriter {
         track: &ThreadTrack,
         sample_interval_us: u64,
     ) -> io::Result<()> {
-        let timestamp_us = track.last_sample_us.saturating_add(sample_interval_us);
+        let timestamp_us = track.last_sample_us().saturating_add(sample_interval_us);
         Self::write_track_end(
             self.start_timestamp_us,
             &mut self.stream,
@@ -295,7 +317,7 @@ impl TraceWriter {
             timestamp_us,
         )?;
         track.stack.clear();
-        track.last_sample_us = timestamp_us;
+        track.last_sample_us = Some(timestamp_us);
         Ok(())
     }
 
@@ -316,7 +338,7 @@ impl TraceWriter {
     ) -> io::Result<()> {
         let mut stream = TraceStream::with_output_capacity(output, PACKET_BUFFER_SIZE);
         for track in tracks {
-            let timestamp_us = track.last_sample_us.saturating_add(sample_interval_us);
+            let timestamp_us = track.last_sample_us().saturating_add(sample_interval_us);
             Self::write_track_end(self.start_timestamp_us, &mut stream, track, timestamp_us)?;
         }
         stream.flush()

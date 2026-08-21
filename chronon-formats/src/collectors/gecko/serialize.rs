@@ -14,21 +14,16 @@ impl GeckoCollector {
     }
 
     fn write_meta(&self, writer: &mut impl Write) -> std::io::Result<()> {
-        let interval = if self.sample_count > 0 && self.last_sample_time_ms > 0.0 {
-            // Sample count converted to f64 for interval calculation
-            {
-                self.last_sample_time_ms / self.sample_count as f64
-            }
-        } else {
-            self.sample_interval_ms
-        };
-
         let (arch, platform) = platform_info();
         let cpu_count = std::thread::available_parallelism()
             .map(std::num::NonZero::get)
             .unwrap_or(1);
 
-        write!(writer, r#"{{"meta":{{"interval":{interval},"#)?;
+        write!(
+            writer,
+            r#"{{"meta":{{"interval":{},"#,
+            self.sample_interval_us as f64 / 1000.0
+        )?;
         write!(writer, r#""startTime":{},"#, self.start_time_ms)?;
         write!(writer, r#""abi":"{arch}","#)?;
         write!(writer, r#""misc":"Python profiler","#)?;

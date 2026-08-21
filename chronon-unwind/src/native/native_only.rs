@@ -172,67 +172,8 @@ impl NativeOnlyUnwinder {
 
     pub fn init(&mut self) -> Result<()> {
         self.native_unwinder.refresh_modules()?;
-
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        self.setup_r_debug_reader();
-
-        #[cfg(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        ))]
-        let preparation = self
-            .native_unwinder
-            .prepare_for_sampling(self.r_debug_reader.as_ref());
-
-        #[cfg(not(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )))]
-        let preparation = self.native_unwinder.prepare_for_sampling();
-
-        if let Err(error) = preparation {
-            if self.target_exited() {
-                tracing::debug!(target: "chronon::cli::native_unwinder",
-                    pid = self.pid,
-                    error = %error,
-                    "target exited during native metadata preparation"
-                );
-                return Err(chronon_process::Error::ProcessNotFound { pid: self.pid }.into());
-            }
-            return Err(error);
-        }
-
         self.setup_process_controller()?;
         Ok(())
-    }
-
-    pub fn init_for_dump(&mut self) -> Result<()> {
-        self.native_unwinder.defer_symbol_loading();
-        self.init()
-    }
-
-    fn target_exited(&mut self) -> bool {
-        match chronon_process::state::confirm_exit_immediate(
-            &mut self.exit_watcher,
-            Pid::from_raw(self.pid),
-        ) {
-            Ok(Some(source)) => {
-                tracing::debug!(target: "chronon::cli::native_unwinder",
-                    pid = self.pid,
-                    source,
-                    "target exit confirmed during initialization"
-                );
-                true
-            }
-            Ok(None) => false,
-            Err(error) => {
-                tracing::debug!(target: "chronon::cli::native_unwinder", pid = self.pid, error = %error, "process exit confirmation failed");
-                false
-            }
-        }
     }
 
     fn drain_events(&mut self) -> bool {

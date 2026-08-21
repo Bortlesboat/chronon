@@ -20,9 +20,7 @@ use crate::cli::output::{
     detected_unsupported_python_runtime, ensure_process_exists, fatal_with,
     internal_subprocess_profiler_active, symbols, target_pid_diagnostic,
 };
-use crate::cli::unwinder::{
-    initialize, write_native_initialization_status, InitializedAnyUnwinder,
-};
+use crate::cli::unwinder::InitializedAnyUnwinder;
 use crate::profiler::run::attach::{attach_native, NativeAttachError};
 use crate::profiler::subprocess::{SUBPROCESS_EXIT_ATTACH_FAILED, SUBPROCESS_EXIT_TARGET_GONE};
 use crate::subprocess_tracker::log_subprocess_warning;
@@ -281,7 +279,7 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
         }
     };
 
-    let mut unwinder = match initialize(unwinder, config.opts.capture.thread_selection()) {
+    let mut unwinder = match unwinder.init(config.opts.capture.thread_selection()) {
         Ok(unwinder) => unwinder,
         Err(err) => {
             if internal_subprocess {
@@ -358,7 +356,7 @@ fn attach_native_unwinder(
         ));
     }
 
-    let unwinder = match attach_native(pid, config, write_native_initialization_status) {
+    let unwinder = match attach_native(pid, config) {
         Ok(unwinder) => unwinder,
         Err(NativeAttachError::Create(err)) => {
             if internal_subprocess {

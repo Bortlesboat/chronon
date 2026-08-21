@@ -110,15 +110,12 @@ page](https://hudson-trading.github.io/chronon/changelog/).
   243,524 sample records per second (23.7%), with individual workloads improving
   by 7.8–29.1%.
 
-- **Native and hybrid profiling prepares symbol and unwind metadata before
-  sampling starts.** Early samples no longer pause to parse object files or
-  discover debug data, so short captures are less likely to overrepresent
-  initialization work in the profiler. Interactive runs show a warmup status,
-  and missing metadata is remembered instead of being searched for on every
-  sample. The same preparation applies to native-only, macOS, and core-file
-  workflows.
-
 ### Fixed
+
+- **Native profiling no longer preloads unwind and symbol metadata before
+  sampling.** Live profiling and `dump --native` load metadata only for modules
+  reached by sampled stacks or dump tracebacks. Output formats no longer charge
+  profiler-side symbol-loading gaps to a sampled stack.
 
 - **Unknown source locations no longer appear as line `-1`.** Flamegraphs and
   collapsed stacks omit the nonexistent line, Gecko records `null`, Speedscope

@@ -491,60 +491,6 @@ fn test_lazy_framehop_skips_non_executable_mapping() {
 }
 
 #[test]
-fn prepare_unwind_modules_loads_each_executable_image_once() {
-    let executable = PathBuf::from("/lib/libprepared.so");
-    let data_only = PathBuf::from("/lib/libdata.so");
-    let modules = vec![
-        ModuleInfo {
-            name: "libprepared.so".into(),
-            path: executable.clone(),
-            avma_range: 0x1000..0x2000,
-            image_base: None,
-            file_off_start: 0,
-            is_python: false,
-            is_executable: true,
-            backing: MappingBacking::Linked,
-            section_info: None,
-        },
-        ModuleInfo {
-            name: "libprepared.so".into(),
-            path: executable.clone(),
-            avma_range: 0x2000..0x3000,
-            image_base: None,
-            file_off_start: 0x1000,
-            is_python: false,
-            is_executable: true,
-            backing: MappingBacking::Linked,
-            section_info: None,
-        },
-        ModuleInfo {
-            name: "libdata.so".into(),
-            path: data_only.clone(),
-            avma_range: 0x4000..0x5000,
-            image_base: None,
-            file_off_start: 0,
-            is_python: false,
-            is_executable: false,
-            backing: MappingBacking::Linked,
-            section_info: None,
-        },
-    ];
-    let mut manager = ModuleManager::with_modules(modules).unwrap();
-    manager
-        .elf_cache
-        .insert(executable.clone(), fake_exec_section_info());
-
-    let prepared = manager.prepare_unwind_modules();
-
-    assert_eq!(prepared.len(), 1);
-    assert_eq!(prepared[0].0, executable);
-    assert_eq!(prepared[0].1.len(), 2);
-    assert!(manager.framehop_attempted_paths.contains(&prepared[0].0));
-    assert!(!manager.framehop_attempted_paths.contains(&data_only));
-    assert!(manager.prepare_unwind_modules().is_empty());
-}
-
-#[test]
 fn test_find_module_uses_sorted_address_lookup() {
     let modules = vec![
         ModuleInfo {
