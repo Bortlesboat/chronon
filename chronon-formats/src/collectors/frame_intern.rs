@@ -27,6 +27,7 @@ pub(super) struct FrameMetadata<K> {
     pub(super) line: Option<i32>,
     pub(super) col: Option<i32>,
     pub(super) offset: Option<u64>,
+    #[cfg_attr(not(feature = "chrometrace"), allow(dead_code))]
     pub(super) kind: K,
 }
 
@@ -55,6 +56,7 @@ impl<K: Copy> FrameInternTable<K> {
         &self.frames
     }
 
+    #[cfg(feature = "chrometrace")]
     pub(super) fn push_uncached(&mut self, frame: FrameMetadata<K>) -> io::Result<u32> {
         let idx = frame_index(self.frames.len())?;
         self.frames.push(frame);

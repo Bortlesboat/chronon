@@ -5,21 +5,23 @@
 
 pub mod formatting;
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::hash::BuildHasher;
-use std::io;
 use std::path::Path;
+#[cfg(feature = "flamegraph")]
+use std::{collections::HashMap, hash::BuildHasher, io};
 
+#[cfg(feature = "flamegraph")]
 use crate::collectors::output_fs::write_atomic;
 
 /// Buffer size for the atomic SVG write.
+#[cfg(feature = "flamegraph")]
 const FLAMEGRAPH_IO_CAPACITY: usize = 256 * 1024;
 
 /// Write collapsed stack format to the output file and generate SVG.
 ///
 /// # Errors
 /// Returns an I/O error if writing the SVG file fails.
+#[cfg(feature = "flamegraph")]
 pub(crate) fn write_flamegraph_svg<S: BuildHasher>(
     stack_counts: &HashMap<String, u64, S>,
     output: &str,

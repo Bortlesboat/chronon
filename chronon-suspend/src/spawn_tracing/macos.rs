@@ -9,7 +9,7 @@ use super::{
     is_benign_detach_error, stop_tracee_for_cleanup, terminal_process_exit, wait_for_startup_stop,
     ProcessExit, Result, SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent,
 };
-use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
+use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 use nix::sys::ptrace;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
@@ -238,7 +238,7 @@ impl ProcessEventWaiter {
         let changes = [KEvent::new(
             pid.as_raw() as usize,
             EventFilter::EVFILT_PROC,
-            EventFlag::EV_ADD | EventFlag::EV_ENABLE | EventFlag::EV_CLEAR,
+            EvFlags::EV_ADD | EvFlags::EV_ENABLE | EvFlags::EV_CLEAR,
             FilterFlag::NOTE_EXEC,
             0,
             0,
@@ -258,7 +258,7 @@ impl ProcessEventWaiter {
         let mut events = [KEvent::new(
             0,
             EventFilter::EVFILT_USER,
-            EventFlag::empty(),
+            EvFlags::empty(),
             FilterFlag::empty(),
             0,
             0,

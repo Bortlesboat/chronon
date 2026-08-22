@@ -3,9 +3,11 @@
 mod binary;
 mod capture;
 mod capture_env;
+#[cfg(feature = "chrometrace")]
 mod chrometrace;
 #[cfg(test)]
 mod cross_module_tests;
+#[cfg(feature = "flamegraph")]
 mod flamegraph;
 mod frame_intern;
 mod frame_key;
@@ -26,7 +28,9 @@ mod thread_key;
 pub use binary::BinaryCollector;
 pub use capture::{capture_metadata_for_process, CaptureMetadata, ProcessCaptureInfo};
 pub use capture_env::current_host;
+#[cfg(feature = "chrometrace")]
 pub use chrometrace::ChrometraceCollector;
+#[cfg(feature = "flamegraph")]
 pub use flamegraph::FlamegraphCollector;
 pub use gecko::{GeckoCollector, GeckoOptions};
 pub use multiplex::MultiplexCollector;
@@ -54,6 +58,7 @@ pub fn blocked_syscall_frame(description: &str) -> chronon_unwind::FrameInfo {
     chronon_unwind::FrameInfo::synthetic(&label)
 }
 
+#[cfg(feature = "chrometrace")]
 fn is_blocked_syscall_frame(name: &str, file: Option<&str>) -> bool {
     file == Some(chronon_unwind::SYNTHETIC_FILENAME) && name.starts_with(SYSCALL_FRAME_PREFIX)
 }
@@ -330,10 +335,9 @@ pub mod binary_format;
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        blocked_syscall_frame, effective_sample_interval_us, is_blocked_syscall_frame,
-        DEFAULT_SAMPLE_INTERVAL_US,
-    };
+    #[cfg(feature = "chrometrace")]
+    use super::{blocked_syscall_frame, is_blocked_syscall_frame};
+    use super::{effective_sample_interval_us, DEFAULT_SAMPLE_INTERVAL_US};
 
     #[test]
     fn unspecified_sample_interval_uses_rendering_default() {
@@ -347,6 +351,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "chrometrace")]
     #[test]
     fn blocked_syscall_frame_is_synthetic_and_bounded() {
         // GIVEN

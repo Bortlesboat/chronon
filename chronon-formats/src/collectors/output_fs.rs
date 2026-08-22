@@ -92,6 +92,7 @@ impl TemporaryFileGuard {
         Ok((Self::new(path, destination), file))
     }
 
+    #[cfg(any(feature = "chrometrace", test))]
     pub(super) fn path(&self) -> &Path {
         &self.path
     }

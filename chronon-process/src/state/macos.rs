@@ -1,7 +1,7 @@
 //! macOS process-state inspection via Mach APIs and `proc_pidinfo`.
 
 use crate::LibprocThreadHandle;
-use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
+use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 
 use super::{CpuState, ProcessExitState, ProcessImageIdentity, ProcessLiveness};
 
@@ -25,7 +25,7 @@ impl ProcessExitWatcher {
         let changes = [KEvent::new(
             pid as usize,
             EventFilter::EVFILT_PROC,
-            EventFlag::EV_ADD | EventFlag::EV_ENABLE | EventFlag::EV_CLEAR,
+            EvFlags::EV_ADD | EvFlags::EV_ENABLE | EvFlags::EV_CLEAR,
             FilterFlag::NOTE_EXIT,
             0,
             0,
@@ -48,7 +48,7 @@ impl ProcessExitWatcher {
         let mut events = [KEvent::new(
             0,
             EventFilter::EVFILT_USER,
-            EventFlag::empty(),
+            EvFlags::empty(),
             FilterFlag::empty(),
             0,
             0,

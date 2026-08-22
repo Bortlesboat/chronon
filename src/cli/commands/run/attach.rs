@@ -41,32 +41,33 @@ fn prevent_parent_stderr_deadlock(pid: i32, config: &RunConfig) {
     {
         return;
     }
-    let _ = replace_with_nonblocking_pipe(libc::STDERR_FILENO);
+    let _ = replace_with_nonblocking_stderr_pipe();
 }
 
 #[cfg(target_os = "linux")]
-fn replace_with_nonblocking_pipe(fd: std::os::fd::RawFd) -> nix::Result<bool> {
+fn replace_with_nonblocking_stderr_pipe() -> nix::Result<bool> {
     use nix::fcntl::{fcntl, open, FcntlArg, OFlag};
     use nix::sys::stat::{fstat, Mode, SFlag};
-    use nix::unistd::{close, dup2};
+    use nix::unistd::dup2_stderr;
+    use std::os::fd::AsFd;
 
-    let kind = SFlag::from_bits_truncate(fstat(fd)?.st_mode) & SFlag::S_IFMT;
+    let stderr = std::io::stderr();
+    let stderr_fd = stderr.as_fd();
+    let kind = SFlag::from_bits_truncate(fstat(stderr_fd)?.st_mode) & SFlag::S_IFMT;
     if kind != SFlag::S_IFIFO {
         return Ok(false);
     }
-    let flags = OFlag::from_bits_truncate(fcntl(fd, FcntlArg::F_GETFL)?);
+    let flags = OFlag::from_bits_truncate(fcntl(stderr_fd, FcntlArg::F_GETFL)?);
     if flags.contains(OFlag::O_NONBLOCK) {
         return Ok(true);
     }
 
     let private_fd = open(
-        format!("/proc/self/fd/{fd}").as_str(),
+        "/proc/self/fd/2",
         (flags & OFlag::O_ACCMODE) | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
         Mode::empty(),
     )?;
-    let replaced = dup2(private_fd, fd);
-    let _ = close(private_fd);
-    replaced?;
+    dup2_stderr(private_fd)?;
     Ok(true)
 }
 

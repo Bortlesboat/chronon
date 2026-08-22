@@ -22,13 +22,14 @@ flate2 = { version = "1", optional = true }
 hashbrown = "0.15"
 hostname = "0.4"
 httpdate = { version = "1", optional = true }
-inferno = "0.12"
+# Chronon uses Inferno as a library; its defaults add CLI and parallel-collapse dependencies.
+inferno = { version = "0.12", default-features = false, optional = true }
 itoa = "1.0"
 lru = "0.12"
 memchr.workspace = true
-perfetto_protos.workspace = true
+perfetto_protos = { workspace = true, optional = true }
 prost = { version = "0.14", optional = true }
-protobuf.workspace = true
+protobuf = { workspace = true, optional = true }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-native-roots", "blocking"] }
 rustc-hash.workspace = true
 thiserror.workspace = true
@@ -37,6 +38,9 @@ uuid = { version = "1", optional = true, features = ["v4"] }
 zstd = "0.13"
 
 [features]
+default = ["chrometrace", "flamegraph"]
+chrometrace = ["dep:perfetto_protos", "dep:protobuf"]
+flamegraph = ["dep:inferno"]
 pyroscope = [
     "dep:bytes",
     "dep:fastrand",

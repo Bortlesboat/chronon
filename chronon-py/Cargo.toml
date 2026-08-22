@@ -19,6 +19,7 @@ crate-type = ["cdylib"]
 [dependencies]
 thiserror.workspace = true
 pyo3 = "0.29"
-chronon = { path = ".." }
-chronon-formats = { path = "../chronon-formats" }
+# The extension uses Chronon's library API, not its CLI or perf collector.
+chronon = { path = "..", default-features = false }
+chronon-formats = { path = "../chronon-formats", default-features = false }
 chronon-process = { path = "../chronon-process" }

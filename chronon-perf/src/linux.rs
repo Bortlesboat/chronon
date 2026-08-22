@@ -1,6 +1,8 @@
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -438,7 +440,7 @@ fn take_recording_interrupt(running: &AtomicBool) -> bool {
 }
 
 struct RecordingLoopOutcome {
-    exit_status: Option<nix::sys::wait::WaitStatus>,
+    exit_status: Option<ExitStatus>,
     stopped: bool,
 }
 
@@ -468,21 +470,11 @@ fn kill_process_tree(pid: i32) {
     let _ = chronon_process::state::kill_process(pid);
 }
 
-impl From<nix::sys::wait::WaitStatus> for PerfExitStatus {
-    fn from(status: nix::sys::wait::WaitStatus) -> Self {
-        match status {
-            nix::sys::wait::WaitStatus::Exited(_, code) => Self {
-                code: Some(code),
-                signal: None,
-            },
-            nix::sys::wait::WaitStatus::Signaled(_, signal, _) => Self {
-                code: None,
-                signal: Some(signal as i32),
-            },
-            _ => Self {
-                code: None,
-                signal: None,
-            },
+impl From<ExitStatus> for PerfExitStatus {
+    fn from(status: ExitStatus) -> Self {
+        Self {
+            code: status.code(),
+            signal: status.signal(),
         }
     }
 }

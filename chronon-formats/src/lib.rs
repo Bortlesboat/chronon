@@ -19,6 +19,8 @@
 //! and wire them together in a sampling loop:
 //!
 //! ```rust,no_run
+//! # #[cfg(feature = "flamegraph")]
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use chronon_formats::collectors::{Collector, FlamegraphCollector};
 //! use chronon_unwind::{Error, PythonUnwinder, ThreadSelection, UnwinderConfig};
 //!
@@ -52,11 +54,14 @@
 //! println!("{} samples collected", collector.sample_count());
 //! Box::new(collector).finish("flamegraph.svg")?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
+//! # }
+//! # #[cfg(not(feature = "flamegraph"))]
+//! # fn main() {}
 //! ```
 //!
 //! # Which output format should I use?
 //!
-//! [`FlamegraphCollector`](collectors::FlamegraphCollector) writes
+//! `FlamegraphCollector` writes
 //! self-contained SVG flamegraphs viewable in any browser.
 //! [`SpeedscopeCollector`](collectors::SpeedscopeCollector) writes JSON
 //! for [speedscope](https://www.speedscope.app/) -- good for
@@ -76,6 +81,7 @@
 //! use chronon_formats::collectors::*;
 //!
 //! // Flamegraph: needs the PID for the title.
+//! # #[cfg(feature = "flamegraph")]
 //! let fg = FlamegraphCollector::new(12345);
 //!
 //! // Speedscope: needs output path and sample interval (microseconds).
@@ -92,7 +98,9 @@
 //!     GeckoOptions::default(),
 //! )?;
 //!
-//! # let _ = (fg, ss, gecko);
+//! # #[cfg(feature = "flamegraph")]
+//! # let _ = fg;
+//! # let _ = (ss, gecko);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!

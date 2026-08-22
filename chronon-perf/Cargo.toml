@@ -21,7 +21,7 @@ rustc-hash.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["process"] }
-stackpulse = "0.7.1"
+stackpulse = { version = "0.8.0", default-features = false }
 thiserror.workspace = true
 tracing = { workspace = true, features = ["release_max_level_debug"] }
 

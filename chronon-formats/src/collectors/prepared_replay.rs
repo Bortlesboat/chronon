@@ -5,9 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use chronon_unwind::{FrameList, ThreadStatus};
 
 use super::thread_key::ThreadKey;
+#[cfg(feature = "chrometrace")]
+use super::ChrometraceCollector;
+#[cfg(feature = "flamegraph")]
+use super::FlamegraphCollector;
 use super::{
-    BinaryCollector, CaptureMetadata, ChrometraceCollector, Collector, FlamegraphCollector,
-    GeckoCollector, ReplaySampleInfo, SpeedscopeCollector, StackCollapseCollector,
+    BinaryCollector, CaptureMetadata, Collector, GeckoCollector, ReplaySampleInfo,
+    SpeedscopeCollector, StackCollapseCollector,
 };
 
 static NEXT_REPLAY_ID: AtomicU64 = AtomicU64::new(1);
@@ -449,12 +453,14 @@ macro_rules! impl_from_collector {
 
 impl_from_collector!(
     BinaryCollector,
-    ChrometraceCollector,
-    FlamegraphCollector,
     GeckoCollector,
     SpeedscopeCollector,
     StackCollapseCollector,
 );
+#[cfg(feature = "chrometrace")]
+impl_from_collector!(ChrometraceCollector);
+#[cfg(feature = "flamegraph")]
+impl_from_collector!(FlamegraphCollector);
 
 macro_rules! impl_count_replay_strategy {
     ($collector:ty) => {
