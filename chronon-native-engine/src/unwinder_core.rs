@@ -30,6 +30,27 @@ fn classify_framehop_error(error: framehop::Error) -> crate::NativeFramehopError
 /// owning library path so they can be tracked per-path.
 type InjectedModules = (PathBuf, Box<[framehop::Module<FramehopSectionData>]>);
 
+/// Trim a bootstrap suffix without emptying an all-bootstrap stack.
+fn trim_native_bootstrap_suffix(frames: &mut Vec<NativeFrame>) {
+    let Some(outer_bootstrap) = frames.iter().rposition(|frame| frame.symbol().is_some()) else {
+        return;
+    };
+    if !frames[outer_bootstrap]
+        .symbol()
+        .is_some_and(|symbol| symbol.is_native_bootstrap)
+    {
+        return;
+    }
+
+    if let Some(index) = frames[..outer_bootstrap].iter().rposition(|frame| {
+        !frame
+            .symbol()
+            .is_some_and(|symbol| symbol.is_native_bootstrap)
+    }) {
+        frames.truncate(index + 1);
+    }
+}
+
 fn should_hide_symbolized_runtime_frame(hide: bool, symbol: &crate::NativeSymbol) -> bool {
     hide && symbol.should_ignore && !symbol.is_eval_frame
 }
@@ -412,6 +433,7 @@ impl NativeUnwinderCore {
     #[must_use]
     pub fn symbolize_stack(&mut self, mut stack: NativeStack) -> NativeStack {
         stack.frames = self.symbolize_frames(stack.frames);
+        trim_native_bootstrap_suffix(&mut stack.frames);
         self.stats.record_sample();
         stack
     }
@@ -562,6 +584,47 @@ fn make_framehop_caches() -> Box<[FramehopCache]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(is_native_bootstrap: bool) -> NativeFrame {
+        let mut symbol = crate::NativeSymbol::with_flags(
+            "frame",
+            crate::SourceLocation::default(),
+            "module",
+            0,
+            crate::NativeSymbolFlags::default(),
+        );
+        symbol.is_native_bootstrap = is_native_bootstrap;
+        NativeFrame {
+            pc: 0,
+            resolution: crate::NativeFrameResolution::Symbol(symbol.into()),
+            is_python_runtime: false,
+            kind: Default::default(),
+        }
+    }
+
+    fn unknown_frame() -> NativeFrame {
+        NativeFrame {
+            pc: 1,
+            resolution: crate::NativeFrameResolution::Unknown,
+            is_python_runtime: false,
+            kind: Default::default(),
+        }
+    }
+
+    #[test]
+    fn trims_only_bootstrap_anchored_outer_suffixes() {
+        let cases = [
+            (vec![frame(false), frame(true), frame(true)], 1),
+            (vec![frame(false), frame(true), frame(false)], 3),
+            (vec![frame(true), unknown_frame()], 2),
+            (vec![frame(false), frame(true), unknown_frame()], 1),
+            (vec![frame(false), unknown_frame()], 2),
+        ];
+        for (mut frames, expected_len) in cases {
+            trim_native_bootstrap_suffix(&mut frames);
+            assert_eq!(frames.len(), expected_len);
+        }
+    }
 
     #[test]
     fn unresolved_symbol_attaches_module_fallback() -> crate::Result<()> {

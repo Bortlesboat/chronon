@@ -7,6 +7,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 This file is the single source of truth for the [docs site changelog
 page](https://hudson-trading.github.io/chronon/changelog/).
 
+## [Unreleased]
+
+### Changed
+
+- `--native` and `--native-only` hide terminal process and thread bootstrap
+  frames.
+
 ## 0.13.1 - 2026-08-21
 
 ### Added

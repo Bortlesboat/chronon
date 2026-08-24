@@ -267,6 +267,77 @@ impl NativeModule {
     }
 }
 
+#[inline]
+fn symbol_name_matches(name: &str, expected: &str) -> bool {
+    name == expected
+        || name
+            .strip_prefix(expected)
+            .is_some_and(|suffix| suffix.starts_with('.') || suffix.starts_with('@'))
+}
+
+#[inline]
+fn symbol_name_matches_any(name: &str, expected: &[&str]) -> bool {
+    expected
+        .iter()
+        .any(|candidate| symbol_name_matches(name, candidate))
+}
+
+#[cfg(target_os = "linux")]
+fn is_native_bootstrap(func_name: &str, module: &str) -> bool {
+    if module.starts_with("libc.")
+        || module.starts_with("libc-")
+        || module.starts_with("libpthread.")
+        || module.starts_with("libpthread-")
+        || module.starts_with("ld-musl-")
+    {
+        return true;
+    }
+
+    // Static runtimes place these entry points in the executable.
+    symbol_name_matches_any(
+        func_name,
+        &[
+            "_start",
+            "start",
+            "_libc_start_call_main",
+            "__libc_start_call_main",
+            "_libc_start_main",
+            "__libc_start_main",
+            "_libc_start_main_impl",
+            "__libc_start_main_impl",
+            "_libc_start_main_alias_1",
+            "__libc_start_main_alias_1",
+            "_libc_start_main_alias_2",
+            "__libc_start_main_alias_2",
+            "libc_start_main_stage2",
+            "start_thread",
+            "start_c11",
+            "__pthread_start",
+            "clone",
+            "clone3",
+            "__clone",
+            "__clone3",
+        ],
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn is_native_bootstrap(func_name: &str, module: &str) -> bool {
+    if module == "dyld"
+        || module.starts_with("libdyld.")
+        || module.starts_with("libsystem_pthread.")
+    {
+        return true;
+    }
+
+    symbol_name_matches_any(func_name, &["_start", "_dyld_start", "__dyld_start"])
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn is_native_bootstrap(_func_name: &str, _module: &str) -> bool {
+    false
+}
+
 #[derive(Clone, PartialEq)]
 pub struct NativeSymbol {
     pub name: Rc<str>,
@@ -276,6 +347,8 @@ pub struct NativeSymbol {
     source: PackedSourceLocation,
     pub is_eval_frame: bool,
     pub should_ignore: bool,
+    /// Whether this symbol is platform process/thread bootstrap code.
+    pub(crate) is_native_bootstrap: bool,
 }
 
 impl std::fmt::Debug for NativeSymbol {
@@ -293,6 +366,7 @@ impl std::fmt::Debug for NativeSymbol {
             .field("offset", &self.offset)
             .field("is_eval_frame", &self.is_eval_frame)
             .field("should_ignore", &self.should_ignore)
+            .field("is_native_bootstrap", &self.is_native_bootstrap)
             .finish()
     }
 }
@@ -341,14 +415,17 @@ impl NativeSymbol {
         flags: NativeSymbolFlags,
     ) -> Self {
         let packed_source = PackedSourceLocation::new(&source);
+        let name = name.into();
+        let is_native_bootstrap = is_native_bootstrap(&name, module.as_rc());
         Self {
-            name: name.into(),
+            name,
             file: source.file,
             module,
             offset,
             source: packed_source,
             is_eval_frame: flags.is_eval_frame,
             should_ignore: flags.is_python_runtime,
+            is_native_bootstrap,
         }
     }
 
@@ -661,6 +738,44 @@ impl std::str::FromStr for NativeSymbolizationMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bootstrap_classification_handles_runtime_modules_and_static_entry_points() {
+        for (name, module) in [
+            ("fun_271d0", "libc.so.6"),
+            ("__libc_start_main_impl@@GLIBC_2.34", "application"),
+            ("libc_start_main_stage2", "application"),
+            ("start", "application"),
+            ("stripped", "libc.musl-x86_64.so.1"),
+            ("stripped", "libpthread.so.0"),
+        ] {
+            assert!(is_native_bootstrap(name, module), "{name} in {module}");
+        }
+
+        for (name, module) in [
+            ("start_threadpool", "application"),
+            ("malloc", "application"),
+        ] {
+            assert!(!is_native_bootstrap(name, module), "{name} in {module}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bootstrap_classification_handles_runtime_modules_and_executable_start() {
+        for (name, module) in [
+            ("fun_8d50", "dyld"),
+            ("stripped", "libsystem_pthread.dylib"),
+            ("_start", "application"),
+        ] {
+            assert!(is_native_bootstrap(name, module), "{name} in {module}");
+        }
+
+        for name in ["_pthread_start", "start_wqthread", "start"] {
+            assert!(!is_native_bootstrap(name, "application.dylib"), "{name}");
+        }
+    }
 
     #[test]
     fn native_symbol_stays_packed() {

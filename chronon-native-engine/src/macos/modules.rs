@@ -343,7 +343,7 @@ impl DyldModuleManager {
         }
 
         let current_count = infos.info_array_count as usize;
-        current_count != self.modules.len()
+        current_count + usize::from(infos.dyld_image_load_address != 0) != self.modules.len()
     }
 
     /// Refresh modules from dyld.
@@ -423,7 +423,7 @@ impl DyldModuleManager {
         let image_info_data =
             VmSubData::map_from_task(self.task, infos.info_array, total_size as u64)?;
 
-        let mut modules = Vec::with_capacity(count);
+        let mut modules = Vec::with_capacity(count + 1);
         for (i, chunk) in image_info_data
             .as_ref()
             .as_chunks::<{ std::mem::size_of::<DyldImageInfo>() }>()
@@ -494,6 +494,21 @@ impl DyldModuleManager {
                     section_info: None,
                 });
             }
+        }
+
+        if infos.dyld_image_load_address != 0 {
+            modules.push(ModuleInfo {
+                name: "dyld".to_string(),
+                path: PathBuf::from("/usr/lib/dyld"),
+                avma_range: checked_svma_range(
+                    infos.dyld_image_load_address,
+                    0x1000,
+                    "dyld placeholder range",
+                )?,
+                base_avma: infos.dyld_image_load_address,
+                is_python: false,
+                section_info: None,
+            });
         }
 
         Ok(modules)

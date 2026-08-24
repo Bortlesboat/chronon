@@ -431,6 +431,12 @@ stub names. These are the anchor points where
 [hybrid merging](hybrid-merging.md) splices Python frames into the
 native stack.
 
+### Native bootstrap filtering
+
+The symbolizer caches a bootstrap tag for glibc, musl, and macOS process and
+thread entry points. After inline expansion, Chronon removes only a contiguous
+tagged suffix and preserves all-bootstrap stacks.
+
 ### Symbol caching
 
 Symbol resolution is expensive: it involves parsing binary files,
