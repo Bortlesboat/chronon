@@ -48,7 +48,7 @@ impl OpcodeLabels {
             location: SYNTHETIC_LOCATION,
             func_name: labels[i].clone(),
             opcode: None,
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         });
 
@@ -161,7 +161,7 @@ mod tests {
             },
             func_name: func.into(),
             opcode,
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         }
     }

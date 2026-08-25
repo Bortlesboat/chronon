@@ -184,9 +184,9 @@
 //!     Trust bar() (frozen), re-read foo() (was executing).
 //! ```
 //!
-//! # `extend_above`
+//! # Partial cache extension
 //!
-//! When frame walking stops at a cached frame, `extend_above` appends the
+//! When frame walking stops at a cached frame, `extend_candidate` appends the
 //! cached frames above the match point to the caller's vectors. It skips the
 //! matched frame itself (for the reasons above) and respects capacity limits.
 //!
@@ -203,7 +203,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::python::stack::frames::CompleteChain;
-use crate::types::frame::EntryFrameAddrs;
+use crate::types::frame::EntryFrameState;
 use crate::types::{FrameCacheAnchor, FrameInfo, NativeThreadId};
 use chronon_python_engine::{FrameAddr, ThreadStateAddr};
 use rustc_hash::FxHashSet;
@@ -242,13 +242,12 @@ struct Entry {
     anchor_sequence: usize,
     addrs: Vec<FrameAddr>,
     frames: Rc<Vec<FrameInfo>>,
-    entry_frame_addrs: EntryFrameAddrs,
 }
 
 pub(crate) struct FrameCacheExtension<'a> {
     pub(crate) frames: &'a mut Vec<FrameInfo>,
     pub(crate) frame_addrs: &'a mut Vec<FrameAddr>,
-    pub(crate) entry_frame_addrs: Option<&'a mut Vec<FrameAddr>>,
+    pub(crate) current_group_start: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -409,13 +408,13 @@ impl FrameCache {
         self.entries.iter().position(std::option::Option::is_none)
     }
 
-    pub(crate) fn full_candidate_with_entries(
+    pub(crate) fn full_candidate(
         &self,
         thread_id: NativeThreadId,
         thread_state_addr: ThreadStateAddr,
         frame_addr: FrameAddr,
         anchor: FrameCacheAnchor,
-    ) -> Option<(Rc<Vec<FrameInfo>>, EntryFrameAddrs)> {
+    ) -> Option<Rc<Vec<FrameInfo>>> {
         if anchor.frame.is_null() {
             return None;
         }
@@ -425,7 +424,7 @@ impl FrameCache {
             && frame_addr == anchor.frame
             && entry.addrs.first() == Some(&frame_addr)
             && entry.anchor_sequence == anchor.sequence)
-            .then(|| (Rc::clone(&entry.frames), entry.entry_frame_addrs.clone()))
+            .then(|| Rc::clone(&entry.frames))
     }
 
     pub(crate) fn record_full_hit(&mut self, frame_count: usize) {
@@ -465,7 +464,7 @@ impl FrameCache {
         None
     }
 
-    pub(crate) fn extend_above_with_entries(
+    pub(crate) fn extend_candidate(
         &mut self,
         candidate: PartialCacheCandidate,
         output: FrameCacheExtension<'_>,
@@ -484,22 +483,15 @@ impl FrameCache {
             .min(remaining_capacity);
         let end_idx = start_idx + frames_to_take;
 
-        if let Some(entry_frame_addrs) = output.entry_frame_addrs {
-            let completed_groups = entry.frames[..start_idx]
-                .iter()
-                .filter(|frame| frame.is_entry)
-                .count();
-            let represented_groups = 1 + entry.frames[start_idx..end_idx]
-                .iter()
-                .filter(|frame| frame.is_entry)
-                .count();
-            let entry_end = completed_groups.checked_add(represented_groups)?;
-            entry_frame_addrs.extend_from_slice(
-                entry
-                    .entry_frame_addrs
-                    .as_slice()
-                    .get(completed_groups..entry_end)?,
-            );
+        if let Some(group_start) = output.current_group_start {
+            let group = output.frames.get_mut(group_start)?;
+            if group.entry_frame.is_pending() {
+                let address = entry.frames[..=candidate.match_idx]
+                    .iter()
+                    .rev()
+                    .find_map(|frame| frame.entry_frame.address())?;
+                group.entry_frame = EntryFrameState::complete(address);
+            }
         }
 
         if start_idx >= entry.frames.len() {
@@ -533,15 +525,8 @@ impl FrameCache {
         anchor_sequence: usize,
         chain: CompleteChain,
     ) -> Rc<Vec<FrameInfo>> {
-        let (frames, addrs, entry_frame_addrs) = chain.into_parts();
-        self.store_parts(
-            thread_id,
-            thread_state_addr,
-            anchor_sequence,
-            frames,
-            addrs,
-            entry_frame_addrs,
-        )
+        let (frames, addrs) = chain.into_parts();
+        self.store_parts(thread_id, thread_state_addr, anchor_sequence, frames, addrs)
     }
 
     fn store_parts(
@@ -551,7 +536,6 @@ impl FrameCache {
         anchor_sequence: usize,
         frames: Vec<FrameInfo>,
         addrs: Vec<FrameAddr>,
-        entry_frame_addrs: EntryFrameAddrs,
     ) -> Rc<Vec<FrameInfo>> {
         let Some(slot_idx) = self.find_or_alloc_slot(thread_id) else {
             return Rc::new(frames);
@@ -575,7 +559,6 @@ impl FrameCache {
             anchor_sequence,
             addrs: clamped_addrs,
             frames: rc.clone(),
-            entry_frame_addrs,
         });
 
         self.slot_index.insert(thread_id, slot_idx);

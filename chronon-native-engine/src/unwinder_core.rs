@@ -233,7 +233,7 @@ impl NativeStackSymbolizer {
                         pc: frame.pc,
                         resolution,
                         is_python_runtime: frame.is_python_runtime,
-                        kind: frame.kind,
+                        kind: crate::NativeFrameKind::Native,
                     },
                 );
                 continue;
@@ -246,7 +246,7 @@ impl NativeStackSymbolizer {
                         pc: frame.pc,
                         resolution: crate::NativeFrameResolution::Symbol(symbol),
                         is_python_runtime: frame.is_python_runtime,
-                        kind: frame.kind,
+                        kind: crate::NativeFrameKind::Native,
                     },
                 );
             });
@@ -450,7 +450,6 @@ impl NativeUnwinderCore {
                 pc: addr,
                 stack_pointer: regs.sp(),
                 is_python_runtime: is_python_runtime(addr),
-                kind: Default::default(),
             });
 
             let shard = framehop_cache_shard(addr);
@@ -634,7 +633,6 @@ mod tests {
                     pc: 0x1234,
                     stack_pointer: 0x5678,
                     is_python_runtime: false,
-                    kind: Default::default(),
                 }],
                 stop_reason: NativeUnwindStopReason::Complete,
             },
@@ -659,7 +657,6 @@ mod tests {
             pc,
             stack_pointer,
             is_python_runtime,
-            kind: Default::default(),
         };
 
         let stack = unwinder.process_stack(

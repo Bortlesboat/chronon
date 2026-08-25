@@ -140,11 +140,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 result => result,
             };
             let python_stack = std::mem::take(&mut thread_info.stack);
-            thread_info.stack = self.merge_raw_native_stack(
-                python_stack,
-                native_stack,
-                unwind_result.entry_frame_addrs.as_slice(),
-            )?;
+            thread_info.stack = self.merge_raw_native_stack(python_stack, native_stack)?;
         }
 
         Ok((unwind_result, None))
@@ -209,7 +205,6 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             let super::OwnedThreadSample {
                 interpreter_id,
                 thread_info,
-                entry_frame_addrs,
                 stop_state,
                 raw_native,
             } = sample;
@@ -226,7 +221,6 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     thread_id: thread_info.thread_id,
                     status: thread_info.status,
                     frames: &thread_info.stack,
-                    entry_frame_addrs: entry_frame_addrs.as_slice(),
                     raw_native,
                     fatal_native_truncation: if interpreter_id.is_some() {
                         crate::FatalNativeTruncation::FailSample

@@ -468,7 +468,7 @@ mod tests {
             location: LocationInfo::default(),
             func_name: name.into(),
             opcode: None,
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         }])
     }

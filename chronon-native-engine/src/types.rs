@@ -608,22 +608,15 @@ pub struct RawNativeFrame {
     pub(crate) pc: u64,
     pub(crate) stack_pointer: u64,
     pub(crate) is_python_runtime: bool,
-    pub(crate) kind: NativeFrameKind,
 }
 
 impl RawNativeFrame {
     #[must_use]
-    pub fn new(
-        pc: u64,
-        stack_pointer: u64,
-        is_python_runtime: bool,
-        kind: NativeFrameKind,
-    ) -> Self {
+    pub fn new(pc: u64, stack_pointer: u64, is_python_runtime: bool) -> Self {
         Self {
             pc,
             stack_pointer,
             is_python_runtime,
-            kind,
         }
     }
 

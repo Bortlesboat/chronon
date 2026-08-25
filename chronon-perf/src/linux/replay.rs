@@ -324,8 +324,9 @@ fn convert_frame(frame: &ResolvedFrame) -> HybridFrame {
             },
             func_name: Rc::clone(&frame.func_name),
             opcode: frame.opcode,
-            is_entry: frame.is_entry,
-            basename_start: chronon_process::basename_start(&frame.file_name),
+            entry_frame: Default::default(),
+            basename_start: u32::try_from(chronon_process::basename_start(&frame.file_name))
+                .unwrap_or(u32::MAX),
         }),
         ResolvedFrame::Native(frame) => HybridFrame::Native(convert_native_frame(frame)),
     }

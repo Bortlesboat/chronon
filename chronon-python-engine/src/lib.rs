@@ -135,8 +135,8 @@ pub use types::address::{
     CodeObjectAddr, FrameAddr, InterpreterStateAddr, PythonThreadId, ThreadStateAddr,
 };
 pub use types::frame::{
-    FrameCacheAnchor, FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo, StackChunkList,
-    SYNTHETIC_FILENAME,
+    EntryFrameState, FrameCacheAnchor, FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo,
+    StackChunkList, SYNTHETIC_FILENAME,
 };
 pub use types::tlbc::TLBCIndex;
 

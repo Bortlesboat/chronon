@@ -100,7 +100,7 @@ impl GeckoCollector {
 
     fn python_frame_data(&mut self, frame: &FrameInfo) -> io::Result<FrameData> {
         let name_idx = self.strings.intern(&frame.func_name)?;
-        let file_idx = if self.options.full_filenames || frame.basename_start == 0 {
+        let file_idx = if self.options.full_filenames || frame.basename_start() == 0 {
             self.strings.intern(&frame.file_name)?
         } else {
             self.strings.intern_str(frame.basename())?

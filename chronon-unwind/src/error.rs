@@ -5,22 +5,26 @@ use chronon_native_engine::NativeFramehopErrorKind;
 use tracing_error::SpanTrace;
 
 /// Concrete reasons why native/Python stack merge alignment failed.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum MergeAlignmentCause {
-    #[error("too many Python frame groups ({python_groups}) for entry frames ({entry_frames})")]
-    TooManyPythonGroups {
-        python_groups: usize,
-        entry_frames: usize,
-    },
-    #[error("too few Python frame groups ({python_groups}) for entry frames ({entry_frames})")]
-    TooFewPythonGroups {
-        python_groups: usize,
-        entry_frames: usize,
-    },
+    #[error("a Python frame group has no entry-frame address")]
+    MissingEntryFrame,
     #[error("entry frame 0x{address:x} is outside the captured native stack")]
     UnmappedEntryFrame { address: usize },
     #[error("native framehop stopped the unwind before merge alignment")]
     NativeFramehop(#[source] NativeFramehopErrorKind),
+}
+
+impl MergeAlignmentCause {
+    pub(crate) fn error_kind(&self) -> crate::stats::SampleErrorKind {
+        match self {
+            Self::MissingEntryFrame => crate::stats::SampleErrorKind::MergeMissingEntryFrame,
+            Self::UnmappedEntryFrame { .. } => {
+                crate::stats::SampleErrorKind::MergeUnmappedEntryFrame
+            }
+            Self::NativeFramehop(kind) => crate::stats::sample_error_for_framehop(*kind),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -295,16 +299,12 @@ mod tests {
     #[test]
     fn test_is_native_python_merge_alignment_failed() {
         let err =
-            Error::native_python_merge_alignment_failed(MergeAlignmentCause::TooManyPythonGroups {
-                python_groups: 3,
-                entry_frames: 2,
-            });
+            Error::native_python_merge_alignment_failed(MergeAlignmentCause::MissingEntryFrame);
         assert!(err.is_native_python_merge_alignment_failed());
 
         let wrapped =
-            Error::native_python_merge_alignment_failed(MergeAlignmentCause::TooFewPythonGroups {
-                python_groups: 1,
-                entry_frames: 2,
+            Error::native_python_merge_alignment_failed(MergeAlignmentCause::UnmappedEntryFrame {
+                address: 0x1234,
             })
             .with_context("while merging native and Python frames");
         assert!(wrapped.is_native_python_merge_alignment_failed());

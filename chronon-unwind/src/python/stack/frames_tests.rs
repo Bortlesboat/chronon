@@ -83,35 +83,59 @@ fn make_frame(file: &str, func: &str) -> FrameInfo {
         location: chronon_python_engine::LocationInfo::default(),
         func_name: func.into(),
         opcode: None,
-        is_entry: false,
-        basename_start: chronon_process::basename_start(file),
+        entry_frame: Default::default(),
+        basename_start: u32::try_from(chronon_process::basename_start(file)).unwrap_or(u32::MAX),
+    }
+}
+
+fn frame_with_entry(file: &str, func: &str, address: usize) -> FrameInfo {
+    FrameInfo {
+        entry_frame: chronon_python_engine::EntryFrameState::complete(addr(address)),
+        ..make_frame(file, func)
     }
 }
 
 #[test]
-fn discarded_cached_top_group_drops_its_entry_address() {
-    let leaf = make_frame("test.py", "leaf");
-    let mut caller = make_frame("test.py", "caller");
-    caller.is_entry = true;
-    let entries = vec![addr(0x1800), addr(0x2800)];
+fn refreshed_cached_top_keeps_its_group_entry_address() {
+    let cached = std::rc::Rc::new(vec![frame_with_entry("test.py", "leaf", 0x1800)]);
 
-    let retained = entry_frame_addrs_after_top_refresh(&[leaf, caller], entries.into(), false)
-        .expect("valid cached group metadata");
+    let refreshed = refresh_cached_top(cached, Some(make_frame("test.py", "leaf"))).into_vec();
 
-    assert_eq!(retained.as_slice(), [addr(0x2800)]);
+    assert_eq!(refreshed, vec![frame_with_entry("test.py", "leaf", 0x1800)]);
 }
 
 #[test]
-fn discarded_cached_top_frame_keeps_its_group_entry_address() {
-    let leaf = make_frame("test.py", "leaf");
-    let caller = make_frame("test.py", "caller");
-    let entries = vec![addr(0x1800)];
+fn discarded_cached_top_group_drops_its_entry_address() {
+    let cached = std::rc::Rc::new(vec![
+        frame_with_entry("test.py", "leaf", 0x1800),
+        frame_with_entry("test.py", "caller", 0x2800),
+    ]);
 
-    let retained =
-        entry_frame_addrs_after_top_refresh(&[leaf, caller], entries.clone().into(), false)
-            .expect("valid cached group metadata");
+    let retained = refresh_cached_top(cached, None).into_vec();
 
-    assert_eq!(retained.as_slice(), entries);
+    assert_eq!(
+        retained,
+        vec![frame_with_entry("test.py", "caller", 0x2800)]
+    );
+}
+
+#[test]
+fn discarded_cached_top_frame_moves_its_group_entry_address() {
+    let cached = std::rc::Rc::new(vec![
+        frame_with_entry("test.py", "leaf", 0x1800),
+        FrameInfo::synthetic("<import package>"),
+        make_frame("test.py", "caller"),
+    ]);
+
+    let retained = refresh_cached_top(cached, None).into_vec();
+
+    assert_eq!(
+        retained,
+        vec![
+            FrameInfo::synthetic("<import package>"),
+            frame_with_entry("test.py", "caller", 0x1800),
+        ]
+    );
 }
 
 #[test]
@@ -317,11 +341,9 @@ fn test_frame_chain_termination_incomplete() {
         FrameChainTermination::StoppedAtCachedFrame { .. }
     ));
     assert!(term.is_incomplete());
-    assert!(term
-        .seal(Vec::new(), Vec::new(), Vec::new().into())
-        .is_none());
+    assert!(term.seal(Vec::new(), Vec::new()).is_none());
     assert!(FrameChainTermination::FullyWalked
-        .seal(Vec::new(), Vec::new(), Vec::new().into())
+        .seal(Vec::new(), Vec::new())
         .is_some());
 }
 

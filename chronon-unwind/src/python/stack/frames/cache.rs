@@ -4,31 +4,49 @@ use super::chain::{FrameChainTermination, FrameWalker, WalkStart};
 use super::chunks::copy_stack_chunks;
 use super::parsing::parse_frame_object_or_snapshot;
 use crate::cache::FrameCacheExtension;
-use crate::types::frame::{EntryFrameAddrs, FrameCacheAnchor, FrameList, FrameWalkContext};
+use crate::types::frame::{EntryFrameState, FrameCacheAnchor, FrameList, FrameWalkContext};
 use crate::{Error, ProcessMemory, Result};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::{debug_log, RemoteRead};
 use chronon_python_engine::constants::FRAME_CACHE_MAX_FRAMES;
 use chronon_python_engine::{FrameAddr, ThreadStateAddr};
+use std::rc::Rc;
 
-pub(super) fn entry_frame_addrs_after_top_refresh(
-    cached_frames: &[chronon_python_engine::FrameInfo],
-    entry_frame_addrs: EntryFrameAddrs,
-    top_frame_retained: bool,
-) -> Option<EntryFrameAddrs> {
-    if top_frame_retained {
-        return Some(entry_frame_addrs);
-    }
-    if cached_frames.is_empty() {
-        return None;
+pub(super) fn refresh_cached_top(
+    cached: Rc<Vec<chronon_python_engine::FrameInfo>>,
+    current: Option<chronon_python_engine::FrameInfo>,
+) -> FrameList {
+    if let Some(mut current) = current {
+        current.entry_frame = cached[0].entry_frame;
+        return if cached.len() > 1 {
+            FrameList::chain(vec![current], cached, 1)
+        } else {
+            FrameList::owned(vec![current])
+        };
     }
 
-    let dropped_group =
-        cached_frames.len() == 1 || cached_frames.get(1).is_some_and(|frame| frame.is_entry);
-    if dropped_group {
-        return entry_frame_addrs.drop_first();
+    if cached.len() <= 1 {
+        return FrameList::default();
     }
-    Some(entry_frame_addrs)
+
+    let dropped_entry = cached[0].entry_frame;
+    let next_real = cached[1..]
+        .iter()
+        .position(|frame| !frame.is_synthetic())
+        .map(|index| index + 1);
+    match next_real {
+        Some(index)
+            if dropped_entry != EntryFrameState::NONE
+                && cached[index].entry_frame == EntryFrameState::NONE =>
+        {
+            let mut fresh = cached[1..index].to_vec();
+            let mut promoted = cached[index].clone();
+            promoted.entry_frame = dropped_entry;
+            fresh.push(promoted);
+            FrameList::chain(fresh, cached, index + 1)
+        }
+        _ => FrameList::chain(Vec::new(), cached, 1),
+    }
 }
 
 pub(super) fn read_frame_cache_anchor<P: ProcessMemory>(
@@ -111,20 +129,15 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         }
     }
 
-    fn try_full_cache_hit(&mut self) -> Result<Option<(FrameList, EntryFrameAddrs)>> {
+    fn try_full_cache_hit(&mut self) -> Result<Option<FrameList>> {
         let frame_addr = self.ctx.initial_frame;
         let Some(anchor) = self.ctx.frame_cache_anchor else {
             return Ok(None);
         };
         let cached = self.unwinder.frame_cache().and_then(|cache| {
-            cache.full_candidate_with_entries(
-                self.ctx.thread_id,
-                self.owner_tstate,
-                frame_addr,
-                anchor,
-            )
+            cache.full_candidate(self.ctx.thread_id, self.owner_tstate, frame_addr, anchor)
         });
-        let Some((cached_rc, entry_frame_addrs)) = cached else {
+        let Some(cached_rc) = cached else {
             return Ok(None);
         };
 
@@ -132,44 +145,20 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         let parsed = parse_frame_object_or_snapshot(
             self.unwinder,
             frame_addr,
-            false,
             self.top_frame_snapshot.as_ref(),
         )?;
         if !self.frame_cache_anchor_matches() {
             return Ok(None);
         }
 
-        let current_frame = parsed.frame_result.ok();
-        let entry_frame_addrs = if self.entry_frame_addrs.is_some() {
-            let Some(entry_frame_addrs) = entry_frame_addrs_after_top_refresh(
-                &cached_rc,
-                entry_frame_addrs,
-                current_frame.is_some(),
-            ) else {
-                return Ok(None);
-            };
-            entry_frame_addrs
-        } else {
-            EntryFrameAddrs::default()
-        };
-
         if let Some(cache) = self.unwinder.frame_cache_mut() {
             cache.record_full_hit(cached_rc.len());
         }
 
-        let result = if let Some(current_frame) = current_frame {
-            if cached_rc.len() > 1 {
-                FrameList::chain(vec![current_frame], cached_rc, 1)
-            } else {
-                FrameList::owned(vec![current_frame])
-            }
-        } else if cached_rc.len() > 1 {
-            FrameList::chain(vec![], cached_rc, 1)
-        } else {
-            FrameList::default()
-        };
-
-        Ok(Some((result, entry_frame_addrs)))
+        Ok(Some(refresh_cached_top(
+            cached_rc,
+            parsed.frame_result.ok(),
+        )))
     }
 
     /// Extend from the cache or walk from the matched frame's caller.
@@ -184,12 +173,12 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             });
             if let Some(candidate) = candidate.filter(|_| self.frame_cache_anchor_matches()) {
                 self.unwinder.frame_cache_mut().and_then(|cache| {
-                    cache.extend_above_with_entries(
+                    cache.extend_candidate(
                         candidate,
                         FrameCacheExtension {
                             frames: &mut self.frame_info,
                             frame_addrs: &mut self.frame_addrs,
-                            entry_frame_addrs: self.entry_frame_addrs.as_mut(),
+                            current_group_start: self.current_group_start,
                         },
                         FRAME_CACHE_MAX_FRAMES,
                     )
@@ -240,7 +229,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         }
     }
 
-    pub(super) fn collect_with_cache(mut self) -> Result<(FrameList, EntryFrameAddrs)> {
+    pub(super) fn collect_with_cache(mut self) -> Result<FrameList> {
         let frame_addr = self.ctx.initial_frame;
         let thread_id = self.ctx.thread_id;
         debug_log!(
@@ -256,12 +245,12 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         );
 
         match self.try_full_cache_hit()? {
-            Some((frame_list, entry_frame_addrs)) => {
+            Some(frame_list) => {
                 debug_log!(
                     "Full cache hit",
                     "FrameWalker::collect_with_cache: full cache hit"
                 );
-                return Ok((frame_list, entry_frame_addrs));
+                return Ok(frame_list);
             }
             None => {
                 debug_log!(
@@ -294,7 +283,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
                 "Incomplete walk rejected",
                 "FrameWalker::collect_with_cache: incomplete walk - sample rejected"
             );
-            return Ok((FrameList::default(), EntryFrameAddrs::default()));
+            return Ok(FrameList::default());
         }
 
         let walk_resume_addr = if let FrameChainTermination::StoppedAtCachedFrame {
@@ -307,7 +296,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         };
         if let Some(walk_resume_addr) = walk_resume_addr {
             if !self.extend_from_cache_or_walk(walk_resume_addr)? {
-                return Ok((FrameList::default(), EntryFrameAddrs::default()));
+                return Ok(FrameList::default());
             }
         } else {
             self.record_cache_miss();
@@ -318,10 +307,8 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             let anchor = self.ctx.frame_cache_anchor.ok_or_else(|| {
                 Error::InvalidData("frame cache is enabled without an anchor".to_string())
             })?;
-            let entry_frame_addrs =
-                EntryFrameAddrs::from(self.entry_frame_addrs.unwrap_or_default());
             let chain_result = chain_result
-                .seal(self.frame_info, self.frame_addrs, entry_frame_addrs.clone())
+                .seal(self.frame_info, self.frame_addrs)
                 .ok_or_else(|| {
                     Error::InvalidData("cannot cache an incomplete frame chain".to_string())
                 })?;
@@ -331,12 +318,9 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
                 anchor.sequence,
                 chain_result,
             );
-            Ok((FrameList::from_cache(rc), entry_frame_addrs))
+            Ok(FrameList::from_cache(rc))
         } else {
-            Ok((
-                FrameList::owned(self.frame_info),
-                self.entry_frame_addrs.unwrap_or_default().into(),
-            ))
+            Ok(FrameList::owned(self.frame_info))
         }
     }
 }

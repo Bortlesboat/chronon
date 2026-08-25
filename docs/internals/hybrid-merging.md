@@ -1,174 +1,115 @@
-# Hybrid Merging
+# Hybrid merging
 
-When `--native` mode is active, Chronon has two independent views of each
-thread at the same moment in time: the
-[Python call stack](sampling-python.md) (read from CPython's
-`_PyInterpreterFrame` linked list) and the
-[native call stack](native-unwinding.md) (obtained by unwinding the
-hardware stack). Each view
-alone is incomplete. This page describes how Chronon merges them into a
-single unified hybrid stack.
+With `--native`, Chronon reads two stacks for each sampled thread. The Python
+walk follows CPython's `_PyInterpreterFrame` chain. The native walk starts from
+the thread's registers and unwinds the machine stack. Neither stack contains
+enough information on its own, so Chronon merges them before it records the
+sample.
 
----
+In blocking mode both walks happen while the thread is stopped. In nonblocking
+mode the process can move between the two reads. A merge can therefore fail if
+the Python call chain changes at the wrong time; Chronon rejects that thread's
+sample instead of joining stacks that do not agree.
 
-## How the two stacks relate
+## Finding the Python groups
 
-Each time native code enters CPython's evaluator, CPython puts an internal
-entry frame in the `_PyInterpreterFrame` chain. The entry frame is stored in
-the evaluator's C stack activation. It separates one group of Python calls
-from the next, and its address lies inside the native activation responsible
-for that group.
+When native code enters CPython's evaluator, CPython adds an internal entry
+frame to the `_PyInterpreterFrame` chain. It is not a Python call and Chronon
+does not show it in the profile. Its address is useful, though: the frame lives
+inside the native evaluator activation that owns the adjacent group of Python
+calls.
 
-Consider a program where Python calls a C extension, which calls back into
-Python:
-
-```
-Python: main() -> process() -> [C extension] -> compute()
-```
-
-Chronon walks the Python frame chain from the innermost call outwards. The
-internal entry frames appear in the chain but are not emitted:
+For example, Python may call an extension which then calls back into Python:
 
 ```
-compute     (helper.py:5)
-entry frame at 0x1800              <- skipped, address recorded
-process     (app.py:25)            <- is_entry
-main        (app.py:10)
-entry frame at 0x3800              <- skipped, address recorded
+main -> process -> [C extension] -> compute
 ```
 
-The visible Python frames form two groups. `compute` is the first group;
-`process` and `main` are the second. The first visible frame after an entry
-frame has `is_entry = true`, which marks the start of the next group. The
-innermost group starts at the first visible frame and needs no marker.
-
-The native stack for the same thread might look like this, also from the
-innermost frame outwards:
+The Python walk, from the innermost frame out, looks roughly like this:
 
 ```
-_PyEval_EvalFrameDefault            SP 0x1000
-_PyEval_EvalFrameDefault.cold       SP 0x1000  (same activation)
-my_c_extension                      SP 0x2000
-_PyEval_EvalFrameDefault            SP 0x3000
-Py_RunMain                           SP 0x4000
+compute                 group entry address: 0x1800
+[interpreter frame at 0x1800, skipped]
+process                 group entry address: 0x3800
+main
+[interpreter frame at 0x3800, skipped]
 ```
 
-The entry frame at `0x1800` falls between stack pointers `0x1000` and
-`0x2000`, so it belongs to the activation at `0x1000`. The entry frame at
-`0x3800` falls between `0x3000` and `0x4000`, so it belongs to the activation
-at `0x3000`.
+Chronon initially marks the first real frame in a group as pending. When the
+walker reaches the skipped interpreter frame, it writes that address onto the
+group's first `FrameInfo`. The address and the group cannot get out of step
+because they are stored together. The frame cache preserves the same field on
+full and partial hits.
 
-The lookup works the same with stripped binaries, compiler suffixes such as
-`.cold` and `.lto_priv.N`, and the function names used by the 3.14 tail-call
-interpreter.
+Synthetic import markers are not groups. They stay next to the Python group
+that follows them. The merger discards `<GC>` placeholders.
 
----
+## Matching groups to native activations
 
-## The merging algorithm
-
-Chronon builds the mapping from the Python frame chain and native stack
-pointers.
-
-### Collect Python groups and entry-frame addresses
-
-The Python walker splits visible frames at each `is_entry` boundary and keeps
-the address of the internal entry frame for each group. The groups and
-addresses are ordered from the innermost call to the outermost call.
-
-The merger drops Chronon's synthetic `<native>` and `<GC>` markers before
-counting groups.
-
-### Plan the merge on raw native frames
-
-Native unwinding produces a stack pointer for each physical activation.
-Chronon maps the entry-frame addresses while the native stack is still raw.
-Mapped activations are removed before symbolization. Unmatched CPython runtime
-activations are also removed here unless `--show-python-runtime` is set.
-
-For each mapped activation, Chronon records where its Python group belongs
-among the remaining raw native frames. This list has one boundary per mapped
-Python group. It does not copy stack pointers into the processed stack.
-
-### Validate the mapping
-
-The number of Python groups must equal the number of recorded entry frames.
-The planner then walks both stacks in order and finds the native stack-pointer
-interval containing each entry-frame address:
+The native walk records a stack pointer for each raw native frame. A matching
+stack might be:
 
 ```
-activation_sp <= entry_frame_address < caller_sp
+_PyEval_EvalFrameDefault       SP 0x1000
+_PyEval_EvalFrameDefault.cold  SP 0x1000
+my_c_extension                 SP 0x2000
+_PyEval_EvalFrameDefault       SP 0x3000
+Py_RunMain                     SP 0x4000
 ```
 
-Stack pointers must advance towards callers. Zero values are skipped, and
-repeated values remain part of the same activation. If the native stack is
-complete, every entry-frame address must fit in one of its intervals.
-
-The captured registers and platform unwind information supply these stack
-pointers. Frame pointers are optional.
-
-### Substitute
-
-Only the raw frame that owns the mapped interval is removed. If several raw
-frames have the same stack pointer, the last one owns the interval up to the
-caller's stack pointer. Earlier frameless activations remain in the stack.
-
-Chronon then symbolizes the remaining native frames in one batch and writes
-them straight into the hybrid stack. Python groups are inserted before the raw
-frame at their recorded boundary. Inline frames keep the same raw-frame index,
-so a group is inserted once before the whole inline expansion:
+An entry address belongs to the half-open stack interval containing it:
 
 ```
-compute     (helper.py:5)
+activation_sp <= entry_address < caller_sp
+```
+
+Here `0x1800` maps to the activation at `0x1000`, and `0x3800` maps to the one
+at `0x3000`. Equal stack pointers are part of one physical activation, so the
+last raw frame with that pointer owns the interval. Zero stack pointers are
+ignored. A decrease in stack pointers makes the mapping invalid.
+
+This uses the stack pointers produced by the platform unwinder. Frame pointers
+are not required; DWARF or compact unwind information works too.
+
+The mapping happens before symbolization. Chronon removes each matched
+evaluator activation and, unless `--show-python-runtime` is set, unmatched
+CPython runtime frames. It records an insertion boundary for each Python group
+and symbolizes only the native frames that remain. Compiler suffixes, inline
+frames, and changes to CPython's evaluator symbol names cannot affect the
+alignment because symbols are not consulted.
+
+For the example above, the result is:
+
+```
+compute
 my_c_extension
-process     (app.py:25)
-main        (app.py:10)
+process
+main
 Py_RunMain
 ```
 
-Symbols supply native function names, source locations, and inline frames.
-Entry addresses and stack pointers control alignment.
+Inline expansion does not duplicate a Python group. Every symbolized inline
+frame keeps the index of its raw input frame, and the group is inserted once at
+that input boundary.
 
-The output is a sequence of `HybridFrame` values, each tagged as either
-Python or native:
+## Truncation and failed merges
 
-```
-HybridFrame::Python(FrameInfo)    --Python frame with function name, file, line
-HybridFrame::Native(NativeFrame)  --native frame with optional symbol name
-```
+If the native unwinder stops early, Chronon keeps the prefix whose entry
+addresses mapped successfully. It adds `<truncated tail>` before the Python
+groups that lie beyond the captured native stack. The native unwind reason is
+reported separately.
 
-### Truncated native stacks
+A complete native stack is rejected when a Python group has no completed entry
+address (`MissingEntryFrame`) or an address does not fit any native stack
+interval (`UnmappedEntryFrame`). Live and deferred sampling drop that thread's
+sample. Core-file unwinding keeps the Python-only stack because there is no
+later sample to retry.
 
-The native walk can stop at the frame limit or at an activation it cannot
-unwind. Chronon keeps a captured prefix when all entry frames within it map
-correctly, then emits `<truncated tail>` and the remaining Python groups.
-Chronon records `NativeStackMaxFrames` or the framehop error as the failure
-cause.
-
-!!! warning "When merging fails"
-    The merger rejects a complete native stack if the Python groups and entry
-    frames disagree or an entry-frame address falls outside the captured stack.
-    In non-blocking mode, this usually means the Python and native walks saw
-    different states while the target kept running. Bad or incomplete unwind
-    information can also make an entry frame impossible to map.
-
-    The merger can fail in three ways:
-
-    - `TooManyPythonGroups`: more Python groups than entry-frame addresses.
-    - `TooFewPythonGroups`: fewer Python groups than entry-frame addresses.
-    - `UnmappedEntryFrame`: an entry-frame address does not fit in any native
-      stack-pointer interval.
-    Live and deferred sampling reject a sample that cannot be aligned. Core
-    file unwinding keeps the Python-only stack because the process can no
-    longer be sampled again.
-
-    Chronon tracks merge failures separately from native unwind failures and
-    prints both breakdowns at the end of a run when `--show-stats` is set.
-
----
+Merge failures appear in `--show-stats` separately from native unwind failures.
 
 ## See also
 
 - [Sampling Python](sampling-python.md)
-- [Native Stack Unwinding](native-unwinding.md)
-- [Modules and Symbols](modules-and-symbols.md)
-- [Blocking vs Non-blocking](blocking-mode.md)
+- [Native stack unwinding](native-unwinding.md)
+- [Modules and symbols](modules-and-symbols.md)
+- [Blocking vs nonblocking](blocking-mode.md)

@@ -15,7 +15,6 @@ fn owned_sample(
 ) -> OwnedThreadSample {
     OwnedThreadSample {
         interpreter_id,
-        entry_frame_addrs: Default::default(),
         stop_state: crate::ThreadStopState::None,
         raw_native: None,
         thread_info: ThreadInfo {

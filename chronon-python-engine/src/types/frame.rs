@@ -24,6 +24,50 @@ pub struct LocationInfo {
     pub end_column: i32,
 }
 
+/// Structural metadata for the Python group that starts at a frame.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntryFrameState(usize);
+
+impl EntryFrameState {
+    pub const NONE: Self = Self(0);
+    pub const PENDING: Self = Self(1);
+
+    #[must_use]
+    #[inline]
+    pub fn complete(address: FrameAddr) -> Self {
+        assert!(
+            address.as_usize() > Self::PENDING.0,
+            "entry frames are aligned non-null pointers"
+        );
+        Self(address.as_usize())
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn address(self) -> Option<FrameAddr> {
+        (self.0 > Self::PENDING.0).then(|| FrameAddr::new(self.0))
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_pending(self) -> bool {
+        self == Self::PENDING
+    }
+}
+
+impl std::fmt::Debug for EntryFrameState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            0 => f.write_str("None"),
+            1 => f.write_str("Pending"),
+            address => f
+                .debug_tuple("Complete")
+                .field(&FrameAddr::new(address))
+                .finish(),
+        }
+    }
+}
+
 impl LocationInfo {
     /// Starting line, or `None` when unknown.
     #[inline]
@@ -68,12 +112,11 @@ pub struct FrameInfo {
     pub location: LocationInfo,
     pub func_name: Rc<str>,
     pub opcode: Option<u8>,
-    /// Whether this is an entry frame (marks boundary for native unwinding).
-    /// True when this Python frame immediately follows a native/C frame.
-    pub is_entry: bool,
+    /// Address of the native entry frame for this Python group.
+    pub entry_frame: EntryFrameState,
     /// Cached offset where the basename starts in `file_name` (after last '/').
     /// Pre-computed to avoid memrchr in hot path.
-    pub basename_start: usize,
+    pub basename_start: u32,
 }
 
 impl FrameInfo {
@@ -89,7 +132,7 @@ impl FrameInfo {
             },
             func_name: marker.into(),
             opcode: None,
-            is_entry: false, // Synthetic frames are never entry frames
+            entry_frame: EntryFrameState::NONE,
             basename_start: 0,
         }
     }
@@ -98,7 +141,17 @@ impl FrameInfo {
     #[inline]
     #[must_use]
     pub fn basename(&self) -> &str {
-        &self.file_name[self.basename_start..]
+        &self.file_name[self.basename_start()..]
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn basename_start(&self) -> usize {
+        if self.basename_start == u32::MAX {
+            chronon_process::basename_start(&self.file_name)
+        } else {
+            self.basename_start as usize
+        }
     }
 
     #[inline]
@@ -165,8 +218,9 @@ mod tests {
             location: LocationInfo::default(),
             func_name: func_name.into(),
             opcode: None,
-            is_entry: false,
-            basename_start: chronon_process::basename_start(file_name),
+            entry_frame: EntryFrameState::NONE,
+            basename_start: u32::try_from(chronon_process::basename_start(file_name))
+                .unwrap_or(u32::MAX),
         }
     }
 
@@ -191,9 +245,13 @@ mod tests {
     #[test]
     fn basename_offset_preserves_long_paths() {
         let path = format!("{}/file.py", "a".repeat(70_000));
-        let frame = test_frame(&path, "func");
+        let mut frame = test_frame(&path, "func");
 
-        assert_eq!(frame.basename_start, 70_001);
+        assert_eq!(frame.basename_start(), 70_001);
+        assert_eq!(frame.basename(), "file.py");
+
+        frame.basename_start = u32::MAX;
+        assert_eq!(frame.basename_start(), 70_001);
         assert_eq!(frame.basename(), "file.py");
     }
 

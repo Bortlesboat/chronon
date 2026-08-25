@@ -339,7 +339,7 @@ mod tests {
             location: LocationInfo::default(),
             func_name: "worker".into(),
             opcode: None,
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         }
     }
@@ -406,7 +406,7 @@ mod tests {
             location: LocationInfo::default(),
             func_name: "_find_and_load_unlocked".into(),
             opcode: None,
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         }
     }

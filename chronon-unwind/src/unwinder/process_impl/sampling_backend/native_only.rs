@@ -71,7 +71,6 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         };
         let sample = OwnedThreadSample {
             interpreter_id: None,
-            entry_frame_addrs: Default::default(),
             stop_state,
             raw_native,
             thread_info: ThreadInfo {

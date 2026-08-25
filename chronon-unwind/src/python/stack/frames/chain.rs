@@ -7,7 +7,7 @@ use super::parsing::{
 use super::{invalid_frame_structure, FrameStructureError};
 use crate::python::stack::prefetch::FrameSnapshot;
 use crate::stats::SampleErrorKind;
-use crate::types::frame::{EntryFrameAddrs, FrameList, FrameWalkContext, StackChunkList};
+use crate::types::frame::{EntryFrameState, FrameList, FrameWalkContext, StackChunkList};
 use crate::unwinder::RemoteUnwinder;
 use crate::{ErrorContext, IncompleteFrameWalkReason, ProcessMemory, Result};
 use chronon_process::capture::ThreadCapture;
@@ -25,14 +25,13 @@ pub(in crate::python::stack) struct FrameWalker<'a, P: ProcessMemory, C: ThreadC
     pub(super) top_frame_snapshot: Option<FrameSnapshot>,
     pub(super) frame_info: Vec<FrameInfo>,
     pub(super) frame_addrs: Vec<FrameAddr>,
-    pub(super) entry_frame_addrs: Option<Vec<FrameAddr>>,
     frame_addr: FrameAddr,
     prev_frame_addr: FrameAddr,
     next_frame_addr: FrameAddr,
     last_frame_addr: FrameAddr,
     frame_count: usize,
-    prev_was_native: bool,
-    current_group_has_frame: bool,
+    track_entry_frames: bool,
+    pub(super) current_group_start: Option<usize>,
     imports: ImportTracker,
 }
 
@@ -45,7 +44,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         top_frame_snapshot: Option<FrameSnapshot>,
     ) -> Self {
         let imports = ImportTracker::new(unwinder.core.python_config.track_imports);
-        let entry_frame_addrs = unwinder.native_enabled().then(Vec::new);
+        let track_entry_frames = unwinder.native_enabled();
         Self {
             unwinder,
             chunks,
@@ -54,14 +53,13 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             top_frame_snapshot,
             frame_info: Vec::new(),
             frame_addrs: Vec::new(),
-            entry_frame_addrs,
             frame_addr: ctx.initial_frame,
             prev_frame_addr: FrameAddr::NULL,
             next_frame_addr: FrameAddr::NULL,
             last_frame_addr: FrameAddr::NULL,
             frame_count: 0,
-            prev_was_native: false,
-            current_group_has_frame: false,
+            track_entry_frames,
+            current_group_start: None,
             imports,
         }
     }
@@ -70,12 +68,12 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
     ///
     /// # Errors
     /// Returns an error if reading frame data from remote memory fails.
-    pub(in crate::python::stack) fn collect(self) -> Result<(FrameList, EntryFrameAddrs)> {
+    pub(in crate::python::stack) fn collect(self) -> Result<FrameList> {
         if self.unwinder.is_frame_cache_enabled() {
             return self.collect_with_cache();
         }
-        let (frames, _, entry_frame_addrs) = self.collect_uncached_with_status()?;
-        Ok((frames, entry_frame_addrs))
+        let (frames, _) = self.collect_uncached_with_status()?;
+        Ok(frames)
     }
 
     /// Collect frames without cache, returning both frames and incomplete reason (if any).
@@ -84,11 +82,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
     /// Returns an error if reading frame data from remote memory fails.
     pub(in crate::python::stack) fn collect_uncached_with_status(
         mut self,
-    ) -> Result<(
-        FrameList,
-        Option<IncompleteFrameWalkReason>,
-        EntryFrameAddrs,
-    )> {
+    ) -> Result<(FrameList, Option<IncompleteFrameWalkReason>)> {
         let result = self.walk_chain(WalkStart::Fresh)?;
         let incomplete_reason =
             if let FrameChainTermination::IncompleteWalk {
@@ -102,11 +96,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             } else {
                 None
             };
-        Ok((
-            FrameList::owned(self.frame_info),
-            incomplete_reason,
-            self.entry_frame_addrs.unwrap_or_default().into(),
-        ))
+        Ok((FrameList::owned(self.frame_info), incomplete_reason))
     }
 }
 
@@ -134,25 +124,16 @@ pub(super) enum FrameChainTermination {
 pub(crate) struct CompleteChain {
     frames: Vec<FrameInfo>,
     addrs: Vec<FrameAddr>,
-    entry_frame_addrs: EntryFrameAddrs,
 }
 
 impl CompleteChain {
-    pub(crate) fn into_parts(self) -> (Vec<FrameInfo>, Vec<FrameAddr>, EntryFrameAddrs) {
-        (self.frames, self.addrs, self.entry_frame_addrs)
+    pub(crate) fn into_parts(self) -> (Vec<FrameInfo>, Vec<FrameAddr>) {
+        (self.frames, self.addrs)
     }
 
     #[cfg(test)]
-    pub(crate) fn from_parts_with_entries_for_test(
-        frames: Vec<FrameInfo>,
-        addrs: Vec<FrameAddr>,
-        entry_frame_addrs: Vec<FrameAddr>,
-    ) -> Self {
-        Self {
-            frames,
-            addrs,
-            entry_frame_addrs: entry_frame_addrs.into(),
-        }
+    pub(crate) fn from_parts_for_test(frames: Vec<FrameInfo>, addrs: Vec<FrameAddr>) -> Self {
+        Self { frames, addrs }
     }
 }
 
@@ -169,16 +150,11 @@ impl FrameChainTermination {
         self,
         frames: Vec<FrameInfo>,
         addrs: Vec<FrameAddr>,
-        entry_frame_addrs: EntryFrameAddrs,
     ) -> Option<CompleteChain> {
         if self.is_incomplete() {
             None
         } else {
-            Some(CompleteChain {
-                frames,
-                addrs,
-                entry_frame_addrs,
-            })
+            Some(CompleteChain { frames, addrs })
         }
     }
 }
@@ -210,8 +186,9 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         self.next_frame_addr = FrameAddr::NULL;
         self.last_frame_addr = FrameAddr::NULL;
         self.frame_count = 0;
-        self.prev_was_native = false;
-        self.current_group_has_frame = matches!(start, WalkStart::ContinueCurrentGroup);
+        if matches!(start, WalkStart::Fresh) {
+            self.current_group_start = None;
+        }
         self.imports.reset();
     }
 
@@ -234,22 +211,15 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             parse_frame_object_or_snapshot(
                 self.unwinder,
                 frame_addr,
-                self.prev_was_native,
                 self.top_frame_snapshot.as_ref(),
             )
             .with_context(|| format!("failed to parse frame at 0x{:x}", frame_addr.as_usize()))?
         } else {
-            match parse_frame_from_chunks(
-                self.unwinder,
-                frame_addr,
-                &self.chunks,
-                self.prev_was_native,
-            ) {
+            match parse_frame_from_chunks(self.unwinder, frame_addr, &self.chunks) {
                 Ok(result) => result,
                 Err(_) => parse_frame_object_or_snapshot(
                     self.unwinder,
                     frame_addr,
-                    self.prev_was_native,
                     self.top_frame_snapshot.as_ref(),
                 )
                 .with_context(|| {
@@ -297,7 +267,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             }
         }
 
-        let frame = match frame_result {
+        let mut frame = match frame_result {
             Ok(frame) => frame,
             Err(reason) => return Ok(FrameStep::Skipped(reason)),
         };
@@ -313,8 +283,11 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             &mut self.frame_info,
             &mut self.frame_addrs,
         );
+        if self.track_entry_frames && self.current_group_start.is_none() {
+            frame.entry_frame = EntryFrameState::PENDING;
+            self.current_group_start = Some(self.frame_info.len());
+        }
         self.record_frame(frame, frame_addr)?;
-        self.current_group_has_frame = true;
 
         if self
             .ctx
@@ -378,14 +351,13 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             );
 
             match self.step(frame_addr)? {
-                FrameStep::Recorded => self.prev_was_native = false,
+                FrameStep::Recorded => {}
                 FrameStep::Skipped(reason) => {
-                    self.prev_was_native = reason == FrameSkipReason::InterpreterOwned;
-                    if self.prev_was_native && self.current_group_has_frame {
-                        if let Some(entry_frame_addrs) = &mut self.entry_frame_addrs {
-                            entry_frame_addrs.push(frame_addr);
+                    if reason == FrameSkipReason::InterpreterOwned {
+                        if let Some(group_start) = self.current_group_start.take() {
+                            self.frame_info[group_start].entry_frame =
+                                EntryFrameState::complete(frame_addr);
                         }
-                        self.current_group_has_frame = false;
                     }
                     debug_log!(
                         "Frame skipped",

@@ -4,7 +4,7 @@ use crate::types::LocationInfo;
 use chronon_native_engine::RawNativeFrame;
 use std::rc::Rc;
 
-fn python_frame(name: &str, is_entry: bool) -> FrameInfo {
+fn python_frame(name: &str, starts_group: bool) -> FrameInfo {
     FrameInfo {
         file_name: Rc::from("test.py"),
         location: LocationInfo {
@@ -15,17 +15,17 @@ fn python_frame(name: &str, is_entry: bool) -> FrameInfo {
         },
         func_name: Rc::from(name),
         opcode: None,
-        is_entry,
+        entry_frame: if starts_group {
+            EntryFrameState::PENDING
+        } else {
+            EntryFrameState::NONE
+        },
         basename_start: 0,
     }
 }
 
-fn native_frame_with_runtime(
-    name: &str,
-    is_python_runtime: bool,
-    symbol_is_python_runtime: bool,
-) -> NativeFrame {
-    let symbol = if symbol_is_python_runtime {
+fn native_frame_with_runtime(name: &str, is_python_runtime: bool) -> NativeFrame {
+    let symbol = if is_python_runtime {
         NativeSymbol::python_runtime(name, SourceLocation::default(), "test.so", 0)
     } else {
         NativeSymbol::new(name, SourceLocation::default(), "test.so", 0)
@@ -39,11 +39,11 @@ fn native_frame_with_runtime(
 }
 
 fn native_frame(name: &str) -> NativeFrame {
-    native_frame_with_runtime(name, false, false)
+    native_frame_with_runtime(name, false)
 }
 
 fn python_runtime_frame(name: &str) -> NativeFrame {
-    native_frame_with_runtime(name, true, true)
+    native_frame_with_runtime(name, true)
 }
 
 struct TestNativeStack {
@@ -63,7 +63,7 @@ fn stack(
         .enumerate()
         .map(|(index, (frame, stack_pointer))| {
             frame.pc = index as u64 + 1;
-            RawNativeFrame::new(frame.pc, stack_pointer, frame.is_python_runtime, frame.kind)
+            RawNativeFrame::new(frame.pc, stack_pointer, frame.is_python_runtime)
         })
         .collect();
     TestNativeStack {
@@ -77,20 +77,40 @@ fn complete_stack(frames: Vec<NativeFrame>, stack_pointers: Vec<u64>) -> TestNat
 }
 
 fn merge_test(
-    python_frames: Vec<FrameInfo>,
+    mut python_frames: Vec<FrameInfo>,
     native_stack: TestNativeStack,
-    entry_frame_addrs: &[FrameAddr],
+    entry_addresses: &[FrameAddr],
     hide_python_runtime: bool,
-) -> Result<Vec<HybridFrame>, (MergeError, Vec<FrameInfo>)> {
+) -> Result<Vec<HybridFrame>, (MergeAlignmentCause, Vec<FrameInfo>)> {
+    bind_entry_frames(&mut python_frames, entry_addresses);
     let TestNativeStack { raw, symbolized } = native_stack;
-    let prepared =
-        prepare_stacks_by_entry_frames(python_frames, raw, entry_frame_addrs, hide_python_runtime)?;
-    let (native_frames, mut sink) = prepared.into_symbolization();
+    let (native_frames, mut sink) = prepare_hybrid_merge(python_frames, raw, hide_python_runtime)?;
     sink.reserve_frames(native_frames.len());
     for (input_index, frame) in native_frames.into_iter().enumerate() {
         sink.push_frame(input_index, symbolized[frame.pc() as usize - 1].clone());
     }
-    Ok(sink.finish())
+    let frames = sink.finish();
+    assert!(frames.iter().all(|frame| {
+        matches!(frame, HybridFrame::Native(_))
+            || matches!(frame, HybridFrame::Python(frame) if frame.entry_frame == EntryFrameState::NONE)
+    }));
+    Ok(frames)
+}
+
+fn bind_entry_frames(frames: &mut [FrameInfo], addresses: &[FrameAddr]) {
+    let mut addresses = addresses.iter().copied();
+    let mut first_real = true;
+    for frame in frames.iter_mut() {
+        let real = !frame.is_synthetic();
+        let starts_group = real && (first_real || frame.entry_frame.is_pending());
+        first_real &= !real;
+        if starts_group {
+            frame.entry_frame = addresses
+                .next()
+                .map_or(EntryFrameState::PENDING, EntryFrameState::complete);
+        }
+    }
+    assert!(addresses.next().is_none(), "too many test entry addresses");
 }
 
 fn frame_name(frame: &HybridFrame) -> &str {
@@ -118,7 +138,7 @@ fn entry_address_selects_the_slot_even_when_symbols_disagree() {
     let result = merge_test(
         vec![python_frame("python", false)],
         native,
-        &[FrameAddr::new(0x2080)],
+        &[FrameAddr::new(0x2000)],
         false,
     )
     .unwrap();
@@ -293,14 +313,12 @@ fn inline_expansion_does_not_repeat_an_insertion_boundary() {
         vec![0x1000, 0x2000, 0x3000, 0x4000],
     );
     let TestNativeStack { raw, symbolized } = native;
-    let prepared = prepare_stacks_by_entry_frames(
-        vec![python_frame("inner", false), python_frame("outer", true)],
-        raw,
+    let mut python = vec![python_frame("inner", false), python_frame("outer", true)];
+    bind_entry_frames(
+        &mut python,
         &[FrameAddr::new(0x1800), FrameAddr::new(0x3800)],
-        true,
-    )
-    .unwrap();
-    let (native_frames, mut sink) = prepared.into_symbolization();
+    );
+    let (native_frames, mut sink) = prepare_hybrid_merge(python, raw, true).unwrap();
     sink.reserve_frames(native_frames.len() + 1);
 
     for (input_index, frame) in native_frames.into_iter().enumerate() {
@@ -331,14 +349,12 @@ fn unresolved_frames_still_emit_between_insertion_boundaries() {
         ],
         vec![0x1000, 0x2000, 0x3000, 0x4000],
     );
-    let prepared = prepare_stacks_by_entry_frames(
-        vec![python_frame("inner", false), python_frame("outer", true)],
-        native.raw,
+    let mut python = vec![python_frame("inner", false), python_frame("outer", true)];
+    bind_entry_frames(
+        &mut python,
         &[FrameAddr::new(0x1800), FrameAddr::new(0x3800)],
-        true,
-    )
-    .unwrap();
-    let (native_frames, mut sink) = prepared.into_symbolization();
+    );
+    let (native_frames, mut sink) = prepare_hybrid_merge(python, native.raw, true).unwrap();
     let config = NativeConfig::default();
     let mut symbolizer = NativeStackSymbolizer::new(std::process::id() as i32, config).unwrap();
     let mut stats = NativeUnwinderStats::default();
@@ -410,24 +426,20 @@ fn runtime_filtering_applies_without_python_frames() {
 }
 
 #[test]
-fn count_mismatches_report_entry_frame_counts() {
+fn incomplete_entry_metadata_is_rejected() {
     let native = complete_stack(
         vec![native_frame("slot"), native_frame("main")],
         vec![0x1000, 0x2000],
     );
     let python = vec![python_frame("inner", false), python_frame("outer", true)];
 
-    let (error, returned) =
-        merge_test(python.clone(), native, &[FrameAddr::new(0x1800)], false).unwrap_err();
+    let (error, returned) = merge_test(python, native, &[], false).unwrap_err();
 
+    assert_eq!(error, MergeAlignmentCause::MissingEntryFrame);
     assert_eq!(
-        error,
-        MergeError::TooManyPythonGroups {
-            python_groups: 2,
-            entry_frames: 1,
-        }
+        names(returned.into_iter().map(HybridFrame::Python).collect()),
+        ["inner", "outer"]
     );
-    assert_eq!(returned, python);
 }
 
 #[test]
@@ -437,12 +449,33 @@ fn an_unmapped_entry_frame_has_its_own_error() {
         vec![0x2000, 0x3000],
     );
     let python = vec![python_frame("python", false)];
+    let mut expected = python.clone();
+    bind_entry_frames(&mut expected, &[FrameAddr::new(0x1800)]);
 
     let (error, returned) =
-        merge_test(python.clone(), native, &[FrameAddr::new(0x1800)], false).unwrap_err();
+        merge_test(python, native, &[FrameAddr::new(0x1800)], false).unwrap_err();
 
-    assert_eq!(error, MergeError::UnmappedEntryFrame { address: 0x1800 });
-    assert_eq!(returned, python);
+    assert_eq!(
+        error,
+        MergeAlignmentCause::UnmappedEntryFrame { address: 0x1800 }
+    );
+    assert_eq!(returned, expected);
+}
+
+#[test]
+fn entry_beyond_a_complete_native_stack_is_unmapped() {
+    let native = complete_stack(
+        vec![native_frame("leaf"), native_frame("main")],
+        vec![0x1000, 0x2000],
+    );
+    let python = vec![python_frame("python", false)];
+
+    let (error, _) = merge_test(python, native, &[FrameAddr::new(0x2800)], false).unwrap_err();
+
+    assert_eq!(
+        error,
+        MergeAlignmentCause::UnmappedEntryFrame { address: 0x2800 }
+    );
 }
 
 #[test]
@@ -452,12 +485,17 @@ fn decreasing_stack_pointers_reject_the_mapping() {
         vec![0x3000, 0x2000],
     );
     let python = vec![python_frame("python", false)];
+    let mut expected = python.clone();
+    bind_entry_frames(&mut expected, &[FrameAddr::new(0x3800)]);
 
     let (error, returned) =
-        merge_test(python.clone(), native, &[FrameAddr::new(0x3800)], false).unwrap_err();
+        merge_test(python, native, &[FrameAddr::new(0x3800)], false).unwrap_err();
 
-    assert_eq!(error, MergeError::UnmappedEntryFrame { address: 0x3800 });
-    assert_eq!(returned, python);
+    assert_eq!(
+        error,
+        MergeAlignmentCause::UnmappedEntryFrame { address: 0x3800 }
+    );
+    assert_eq!(returned, expected);
 }
 
 #[test]
@@ -484,7 +522,7 @@ fn zero_stack_pointers_do_not_hide_the_first_mappable_activation() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
-fn bootstrap_trimming_stops_at_an_inserted_python_group() {
+fn bootstrap_suffix_is_trimmed_after_structural_merge() {
     let native = complete_stack(
         vec![python_runtime_frame("slot"), native_frame("_start")],
         vec![0x1000, 0x2000],
@@ -529,20 +567,52 @@ fn bootstrap_trimming_preserves_a_truncated_python_tail() {
 }
 
 #[test]
-fn synthetic_python_frames_do_not_create_groups() {
-    let native = complete_stack(Vec::new(), Vec::new());
+fn import_marker_stays_with_the_following_python_group() {
+    let native = complete_stack(
+        vec![
+            python_runtime_frame("inner slot"),
+            native_frame("extension"),
+            python_runtime_frame("outer slot"),
+            native_frame("main"),
+        ],
+        vec![0x1000, 0x2000, 0x3000, 0x4000],
+    );
 
     let result = merge_test(
         vec![
-            FrameInfo::synthetic("<native>"),
-            python_frame("python", false),
-            FrameInfo::synthetic("<GC>"),
+            python_frame("inner", false),
+            FrameInfo::synthetic("<import package>"),
+            python_frame("outer", true),
         ],
         native,
-        &[],
-        false,
+        &[FrameAddr::new(0x1800), FrameAddr::new(0x3800)],
+        true,
     )
     .unwrap();
 
-    assert_eq!(names(result), ["python"]);
+    assert_eq!(
+        names(result),
+        ["inner", "extension", "<import package>", "outer", "main"]
+    );
+}
+
+#[test]
+fn terminal_import_marker_stays_before_the_native_caller() {
+    let native = complete_stack(
+        vec![python_runtime_frame("slot"), native_frame("main")],
+        vec![0x1000, 0x2000],
+    );
+
+    let result = merge_test(
+        vec![
+            python_frame("python", false),
+            FrameInfo::synthetic("<import package>"),
+        ],
+        native,
+        &[FrameAddr::new(0x1800)],
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(names(result), ["python", "<import package>", "main"]);
 }

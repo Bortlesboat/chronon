@@ -6,6 +6,22 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use chronon_native_engine::NativeFramehopErrorKind;
+
+pub(crate) fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
+    match kind {
+        NativeFramehopErrorKind::CouldNotReadStack => SampleErrorKind::NativeStackTruncated,
+        NativeFramehopErrorKind::DidNotAdvance => SampleErrorKind::NativeFramehopDidNotAdvance,
+        NativeFramehopErrorKind::ReturnAddressIsNull => {
+            SampleErrorKind::NativeFramehopReturnAddressNull
+        }
+        NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards => {
+            SampleErrorKind::NativeFramehopMovedBackwards
+        }
+        NativeFramehopErrorKind::IntegerOverflow => SampleErrorKind::NativeFramehopIntegerOverflow,
+    }
+}
+
 /// Declare [`SampleErrorKind`] together with everything reports need from it, so
 /// a new kind cannot be added without a category, a description, and a slot in
 /// `ALL`.
@@ -110,10 +126,8 @@ sample_error_kinds! {
     }
 
     "Stack Merging" {
-        /// More Python frame groups than captured entry frames
-        MergeTooManyPythonGroups = 60 => "Too many Python groups for entry frames",
-        /// Fewer Python frame groups than captured entry frames
-        MergeTooFewPythonGroups = 61 => "Too few Python groups for entry frames",
+        /// A Python frame group lacked an entry-frame address
+        MergeMissingEntryFrame = 60 => "Python group missing entry-frame address",
         /// An entry frame address did not fit a captured native activation
         MergeUnmappedEntryFrame = 62 => "Entry frame outside captured native stack",
     }
@@ -266,27 +280,27 @@ mod tests {
         let stats = SampleErrorStats::default();
         stats.record(SampleErrorKind::FrameChainBroken);
         stats.record(SampleErrorKind::FrameChainBroken);
-        stats.record(SampleErrorKind::MergeTooManyPythonGroups);
+        stats.record(SampleErrorKind::MergeMissingEntryFrame);
 
         let nonzero: Vec<_> = stats.iter_nonzero().collect();
         assert_eq!(nonzero.len(), 2);
 
         assert!(nonzero.contains(&(SampleErrorKind::FrameChainBroken, 2)));
-        assert!(nonzero.contains(&(SampleErrorKind::MergeTooManyPythonGroups, 1)));
+        assert!(nonzero.contains(&(SampleErrorKind::MergeMissingEntryFrame, 1)));
     }
 
     #[test]
     fn test_iter_nonzero_preserves_order() {
         let stats = SampleErrorStats::default();
         // Record in reverse order
-        stats.record(SampleErrorKind::MergeTooManyPythonGroups);
+        stats.record(SampleErrorKind::MergeMissingEntryFrame);
         stats.record(SampleErrorKind::StackChunkInvalidSize);
 
         let nonzero: Vec<_> = stats.iter_nonzero().collect();
 
         // Should be in ALL order, not recording order
         assert_eq!(nonzero[0].0, SampleErrorKind::StackChunkInvalidSize);
-        assert_eq!(nonzero[1].0, SampleErrorKind::MergeTooManyPythonGroups);
+        assert_eq!(nonzero[1].0, SampleErrorKind::MergeMissingEntryFrame);
     }
 
     // Thread safety (basic verification)

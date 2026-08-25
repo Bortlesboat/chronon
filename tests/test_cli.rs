@@ -875,7 +875,7 @@ mod replay_command {
             },
             func_name: func_name.into(),
             opcode: None,
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         }]);
         for &timestamp in timestamps {

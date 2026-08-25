@@ -171,16 +171,19 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         &mut self,
         frame_list: FrameList,
         unwind_result: RawNativeUnwindResult,
-        entry_frame_addrs: &[chronon_python_engine::FrameAddr],
     ) -> Result<FrameList> {
-        let python_frames = frame_list.into_vec();
+        let mut python_frames = frame_list.into_vec();
         self.record_native_unwind_outcome(unwind_result.as_ref().map(|stack| stack.stop_reason()));
         let raw_native = match unwind_result {
-            Err(_) => return Ok(FrameList::owned(python_frames)),
+            Err(_) => {
+                crate::native::hybrid::clear_entry_frames(&mut python_frames);
+                return Ok(FrameList::owned(python_frames));
+            }
             Ok(stack) if is_fatal_native_truncation(stack.stop_reason().framehop_error_kind()) => {
                 let cause =
                     MergeAlignmentCause::NativeFramehop(NativeFramehopErrorKind::CouldNotReadStack);
                 if self.is_core_file() {
+                    crate::native::hybrid::clear_entry_frames(&mut python_frames);
                     return Ok(FrameList::owned(python_frames));
                 }
                 return Err(Error::native_python_merge_alignment_failed(cause));
@@ -194,16 +197,15 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let prepared = time_phase!(
             self.core.collect_stats,
             self.core.stats.phase_timing.merge,
-            crate::native::hybrid::prepare_stacks_by_entry_frames(
+            crate::native::hybrid::prepare_hybrid_merge(
                 python_frames,
                 raw_native,
-                entry_frame_addrs,
                 hide_python_runtime,
             )
         );
-        let prepared = match prepared {
+        let (native_frames, mut sink) = match prepared {
             Ok(prepared) => prepared,
-            Err((err, python_frames)) => {
+            Err((err, mut python_frames)) => {
                 tracing::trace!(
                     target: "chronon::unwinder::native",
                     error = %err,
@@ -213,14 +215,12 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     self.core.record_sample_error(err.error_kind());
                 }
                 if self.is_core_file() {
+                    crate::native::hybrid::clear_entry_frames(&mut python_frames);
                     return Ok(FrameList::owned(python_frames));
                 }
-                return Err(Error::native_python_merge_alignment_failed(
-                    MergeAlignmentCause::from(err),
-                ));
+                return Err(Error::native_python_merge_alignment_failed(err));
             }
         };
-        let (native_frames, mut sink) = prepared.into_symbolization();
         self.process_native_frames_into(native_frames, &mut sink);
         let frames = time_phase!(
             self.core.collect_stats,

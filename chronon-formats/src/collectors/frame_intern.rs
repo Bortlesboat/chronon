@@ -89,7 +89,7 @@ impl<K: Copy> FrameInternTable<K> {
                         let basename_start = if policy.full_path {
                             0
                         } else {
-                            frame.basename_start
+                            frame.basename_start()
                         };
                         (Some(frame.file_name.clone()), basename_start)
                     };

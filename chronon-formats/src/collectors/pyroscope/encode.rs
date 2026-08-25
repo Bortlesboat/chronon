@@ -326,7 +326,7 @@ impl RemoteFrame {
     fn from_python(frame: &FrameInfo, full_filenames: bool) -> Self {
         Self {
             name: arc_from_rc(&frame.func_name),
-            file: arc_display_path(&frame.file_name, frame.basename_start, full_filenames),
+            file: arc_display_path(&frame.file_name, frame.basename_start(), full_filenames),
             line: frame.location.line().map_or(0, i64::from),
             start_line: 0,
         }
@@ -391,7 +391,7 @@ mod tests {
             },
             func_name: func.into(),
             opcode: None,
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         }
     }

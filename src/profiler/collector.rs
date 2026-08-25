@@ -470,7 +470,7 @@ mod tests {
             },
             func_name: func.into(),
             opcode: Some(opcode),
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         }
     }

@@ -8,7 +8,6 @@ use bitflags::bitflags;
 use crate::python::stack::frames::{copy_stack_chunks, FrameWalker};
 use crate::python::stack::prefetch::{FrameReadBuffer, FrameSnapshot, ThreadStateSnapshot};
 use crate::stats::SampleErrorKind;
-use crate::types::frame::EntryFrameAddrs;
 use crate::types::FrameWalkContext;
 use crate::unwinder::RemoteUnwinder;
 use crate::{Error, ErrorContext, ProcessMemory, ProfilingMode, Result};
@@ -361,8 +360,6 @@ pub(crate) struct ThreadUnwindResult {
     /// Address of the next thread state in the linked list.
     pub(crate) next_tstate: ThreadStateAddr,
     pub(crate) stop_state: crate::ThreadStopState,
-    /// Addresses of `_PyEntryFrame` sentinels, from innermost to outermost.
-    pub(crate) entry_frame_addrs: EntryFrameAddrs,
 }
 
 /// Detect thread status (GIL, CPU, exceptions) from thread state.
@@ -540,7 +537,6 @@ fn collect_frames_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
 ) -> Result<(
     crate::types::FrameList,
     Option<crate::IncompleteFrameWalkReason>,
-    EntryFrameAddrs,
 )> {
     let CollectFramesContext {
         current_tstate,
@@ -591,10 +587,10 @@ fn collect_frames_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
         max_addrs: FRAME_CACHE_MAX_FRAMES,
     };
 
-    let (frame_list, incomplete_reason, entry_frame_addrs) = if cache_enabled {
+    let (frame_list, incomplete_reason) = if cache_enabled {
         match FrameWalker::new(unwinder, walk_ctx, chunks, current_tstate, frame_snapshot).collect()
         {
-            Ok((fl, entry_frame_addrs)) => (fl, None, entry_frame_addrs),
+            Ok(fl) => (fl, None),
             Err(e) => {
                 let lpf_addr = current_tstate
                     .as_remote()
@@ -629,7 +625,7 @@ fn collect_frames_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
         match FrameWalker::new(unwinder, walk_ctx, chunks, current_tstate, frame_snapshot)
             .collect_uncached_with_status()
         {
-            Ok((fl, reason, entry_frame_addrs)) => (fl, reason, entry_frame_addrs),
+            Ok((fl, reason)) => (fl, reason),
             Err(e) => {
                 return Err(e.with_context(format!(
                     "failed to collect frames for thread {} at 0x{:x}",
@@ -667,7 +663,7 @@ fn collect_frames_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
         }
     }
 
-    Ok((frame_list, incomplete_reason, entry_frame_addrs))
+    Ok((frame_list, incomplete_reason))
 }
 
 /// Unwind the stack for a single thread.
@@ -715,7 +711,6 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
             traversed_thread_id: None,
             next_tstate,
             stop_state: crate::ThreadStopState::None,
-            entry_frame_addrs: EntryFrameAddrs::default(),
         });
     };
     let interp_matches = ts.interp()? == ctx.interp_addr;
@@ -752,7 +747,6 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
             traversed_thread_id: Some(tid),
             next_tstate,
             stop_state: crate::ThreadStopState::None,
-            entry_frame_addrs: EntryFrameAddrs::default(),
         });
     }
 
@@ -770,7 +764,6 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
             traversed_thread_id: Some(tid),
             next_tstate,
             stop_state: crate::ThreadStopState::None,
-            entry_frame_addrs: EntryFrameAddrs::default(),
         });
     }
 
@@ -795,7 +788,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
         None
     };
 
-    let (frame_list, incomplete_reason, entry_frame_addrs) = collect_frames_for_thread(
+    let (frame_list, incomplete_reason) = collect_frames_for_thread(
         unwinder,
         CollectFramesContext {
             current_tstate,
@@ -846,7 +839,6 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
         traversed_thread_id: Some(tid),
         next_tstate,
         stop_state: crate::ThreadStopState::None,
-        entry_frame_addrs,
     })
 }
 

@@ -109,7 +109,6 @@ pub(super) fn validate_frame_result(
 fn parse_frame_object<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     address: FrameAddr,
-    is_entry: bool,
 ) -> Result<ParsedFrame> {
     debug_log!(
         "Frame object parse",
@@ -124,22 +123,21 @@ fn parse_frame_object<P: ProcessMemory, C: ThreadCapture, S>(
         .core
         .record_memory_reads(1, RemoteInterpreterFrame::buffer_size() as u64);
 
-    process_interpreter_frame(unwinder, &frame, is_entry)
+    process_interpreter_frame(unwinder, &frame)
 }
 
 pub(super) fn parse_frame_object_or_snapshot<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     address: FrameAddr,
-    is_entry: bool,
     frame_snapshot: Option<&FrameSnapshot>,
 ) -> Result<ParsedFrame> {
     if let Some(snapshot) = frame_snapshot {
         if snapshot.addr == address {
-            return process_interpreter_frame(unwinder, &snapshot.frame, is_entry);
+            return process_interpreter_frame(unwinder, &snapshot.frame);
         }
     }
 
-    parse_frame_object(unwinder, address, is_entry)
+    parse_frame_object(unwinder, address)
 }
 
 /// Parse a frame from cached stack chunks (faster than remote memory read).
@@ -150,7 +148,6 @@ pub(super) fn parse_frame_from_chunks<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     address: FrameAddr,
     chunks: &StackChunkList,
-    is_entry: bool,
 ) -> Result<ParsedFrame> {
     let frame_data = find_frame_in_chunks(chunks, address).ok_or_else(|| {
         invalid_frame_structure(FrameStructureError::FrameOutsideChunks {
@@ -161,7 +158,7 @@ pub(super) fn parse_frame_from_chunks<P: ProcessMemory, C: ThreadCapture, S>(
 
     let frame = RemoteInterpreterFrame::from_slice(frame_data, &unwinder.core.debug_offsets)?;
 
-    process_interpreter_frame(unwinder, &frame, is_entry)
+    process_interpreter_frame(unwinder, &frame)
 }
 
 /// Process an interpreter frame and extract frame info.
@@ -170,7 +167,6 @@ pub(super) fn parse_frame_from_chunks<P: ProcessMemory, C: ThreadCapture, S>(
 fn process_interpreter_frame<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     frame: &RemoteInterpreterFrame,
-    is_entry: bool,
 ) -> Result<ParsedFrame> {
     let previous_frame = frame.previous()?;
     let code_object = frame.executable()?;
@@ -207,13 +203,7 @@ fn process_interpreter_frame<P: ProcessMemory, C: ThreadCapture, S>(
     // Free-threaded builds have per-thread code caches (TLBC = Thread-Local Bytecode Cache)
     let tlbc_index = unwinder.core.runtime.get_tlbc_index(frame)?;
 
-    let frame_info = parse_code_object(
-        unwinder,
-        code_object,
-        instruction_pointer,
-        tlbc_index,
-        is_entry,
-    )?;
+    let frame_info = parse_code_object(unwinder, code_object, instruction_pointer, tlbc_index)?;
     Ok(ParsedFrame {
         frame_result: Ok(frame_info),
         next_frame_addr: previous_frame,

@@ -283,7 +283,7 @@ impl StackCounts {
         FrameData::Python {
             func_name: f.func_name.clone(),
             file_name: f.file_name.clone(),
-            basename_start: self.basename_offset(f.basename_start),
+            basename_start: self.basename_offset(f.basename_start()),
             lineno: f.location.lineno,
             is_synthetic: f.is_synthetic(),
         }
@@ -444,8 +444,9 @@ mod tests {
             },
             func_name: func.into(),
             opcode: None,
-            is_entry: false,
-            basename_start: file.rfind('/').map_or(0, |index| index + 1),
+            entry_frame: Default::default(),
+            basename_start: u32::try_from(file.rfind('/').map_or(0, |index| index + 1))
+                .unwrap_or(u32::MAX),
         }
     }
 

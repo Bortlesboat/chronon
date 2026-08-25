@@ -5,7 +5,6 @@ use std::time::Duration;
 use chronon_native_engine::{
     NativeStackSymbolizer, NativeUnwinderStats, RawNativeStack, SymModule,
 };
-use chronon_python_engine::FrameAddr;
 use rustc_hash::FxHashMap;
 
 use super::unwinder::{map_native_error, NativeProcessorSetup};
@@ -17,9 +16,8 @@ use crate::{
 const MAX_POINTER_CACHE_ENTRIES: usize = 4_096;
 const MAX_STRING_DEFINITIONS: usize = 4_096;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
-const MERGE_ERROR_KINDS: [crate::SampleErrorKind; 3] = [
-    crate::SampleErrorKind::MergeTooManyPythonGroups,
-    crate::SampleErrorKind::MergeTooFewPythonGroups,
+const MERGE_ERROR_KINDS: [crate::SampleErrorKind; 2] = [
+    crate::SampleErrorKind::MergeMissingEntryFrame,
     crate::SampleErrorKind::MergeUnmappedEntryFrame,
 ];
 
@@ -28,8 +26,8 @@ struct EncodedPythonFrame {
     function: u32,
     location: LocationInfo,
     opcode: Option<u8>,
-    is_entry: bool,
-    basename_start: usize,
+    entry_frame: chronon_python_engine::EntryFrameState,
+    basename_start: u32,
 }
 
 struct EncodedThread {
@@ -37,7 +35,6 @@ struct EncodedThread {
     thread_id: NativeThreadId,
     status: ThreadStatus,
     frames: Range<usize>,
-    entry_frame_addrs: Range<usize>,
     raw_native: Option<RawNativeStack>,
     fatal_native_truncation: crate::FatalNativeTruncation,
     incomplete_reason: Option<IncompleteFrameWalkReason>,
@@ -57,7 +54,6 @@ pub struct CapturedSampleBatch {
     definitions: Vec<Box<str>>,
     reset_strings: bool,
     frames: Vec<EncodedPythonFrame>,
-    entry_frame_addrs: Vec<FrameAddr>,
     threads: Vec<EncodedThread>,
     pub(super) module_transition: Option<ModuleTransition>,
 }
@@ -65,7 +61,6 @@ pub struct CapturedSampleBatch {
 impl CapturedSampleBatch {
     fn reset(&mut self) {
         self.frames.clear();
-        self.entry_frame_addrs.clear();
         self.threads.clear();
     }
 
@@ -151,14 +146,10 @@ impl DeferredCaptureState {
                     .intern_rc(&frame.func_name, &mut batch.definitions),
                 location: frame.location,
                 opcode: frame.opcode,
-                is_entry: frame.is_entry,
+                entry_frame: frame.entry_frame,
                 basename_start: frame.basename_start,
             });
         }
-        let entry_frame_start = batch.entry_frame_addrs.len();
-        batch
-            .entry_frame_addrs
-            .extend_from_slice(sample.entry_frame_addrs);
         #[cfg(target_os = "linux")]
         let syscall = sample
             .syscall_description
@@ -168,7 +159,6 @@ impl DeferredCaptureState {
             thread_id: sample.thread_id,
             status: sample.status,
             frames: frame_start..batch.frames.len(),
-            entry_frame_addrs: entry_frame_start..batch.entry_frame_addrs.len(),
             raw_native: sample.raw_native,
             fatal_native_truncation: sample.fatal_native_truncation,
             incomplete_reason: sample.incomplete_reason.copied(),
@@ -207,7 +197,7 @@ pub struct NativeSampleProcessor {
     hide_python_runtime: bool,
     native_stats: NativeUnwinderStats,
     strings: Vec<Rc<str>>,
-    merge_errors: crate::SampleErrorStats,
+    merge_errors: [u64; MERGE_ERROR_KINDS.len()],
     collect_stats: bool,
     symbolization_time: Duration,
     merge_time: Duration,
@@ -241,7 +231,7 @@ impl NativeSampleProcessor {
             hide_python_runtime,
             native_stats: NativeUnwinderStats::default(),
             strings: Vec::new(),
-            merge_errors: crate::SampleErrorStats::default(),
+            merge_errors: [0; MERGE_ERROR_KINDS.len()],
             collect_stats: setup.collect_stats,
             symbolization_time: Duration::ZERO,
             merge_time: Duration::ZERO,
@@ -263,7 +253,7 @@ impl NativeSampleProcessor {
                     location: frame.location,
                     func_name: Rc::clone(&self.strings[frame.function as usize]),
                     opcode: frame.opcode,
-                    is_entry: frame.is_entry,
+                    entry_frame: frame.entry_frame,
                     basename_start: frame.basename_start,
                 });
             }
@@ -271,7 +261,6 @@ impl NativeSampleProcessor {
                 python_frames,
                 thread.raw_native.take(),
                 thread.fatal_native_truncation,
-                &batch.entry_frame_addrs[thread.entry_frame_addrs.clone()],
             ) else {
                 failed = true;
                 break;
@@ -315,9 +304,10 @@ impl NativeSampleProcessor {
         python_frames: Vec<FrameInfo>,
         raw_native: Option<RawNativeStack>,
         fatal_native_truncation: crate::FatalNativeTruncation,
-        entry_frame_addrs: &[FrameAddr],
     ) -> Option<FrameList> {
         let Some(raw_native) = raw_native else {
+            let mut python_frames = python_frames;
+            super::hybrid::clear_entry_frames(&mut python_frames);
             return Some(FrameList::owned(python_frames));
         };
 
@@ -337,23 +327,26 @@ impl NativeSampleProcessor {
         let prepared = crate::time_phase!(
             self.collect_stats,
             self.merge_time,
-            super::hybrid::prepare_stacks_by_entry_frames(
+            super::hybrid::prepare_hybrid_merge(
                 python_frames,
                 raw_native,
-                entry_frame_addrs,
                 self.hide_python_runtime,
             )
         );
-        let prepared = match prepared {
+        let (native_frames, mut sink) = match prepared {
             Ok(prepared) => prepared,
             Err((error, _)) => {
                 if !native_truncated {
-                    self.merge_errors.record(error.error_kind());
+                    let kind = error.error_kind();
+                    let index = MERGE_ERROR_KINDS
+                        .iter()
+                        .position(|candidate| *candidate == kind)
+                        .expect("hybrid merge errors have a deferred counter");
+                    self.merge_errors[index] += 1;
                 }
                 return None;
             }
         };
-        let (native_frames, mut sink) = prepared.into_symbolization();
         crate::time_phase!(
             self.collect_stats,
             self.symbolization_time,
@@ -368,7 +361,7 @@ impl NativeSampleProcessor {
     pub fn stats(&self) -> NativeProcessorStats {
         NativeProcessorStats {
             native: self.native_stats,
-            merge_errors: MERGE_ERROR_KINDS.map(|kind| self.merge_errors.get(kind)),
+            merge_errors: self.merge_errors,
             symbolization_time: self.symbolization_time,
             merge_time: self.merge_time,
         }

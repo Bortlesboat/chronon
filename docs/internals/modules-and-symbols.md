@@ -420,8 +420,7 @@ them with the corresponding Python frames.
 The native unwinder tags every activation as either "Python runtime" or "not
 Python runtime" from its owning module. Hybrid merging uses that tag to remove
 unmatched interpreter activations before symbolization. The
-`--show-python-runtime` flag keeps them. Perf-replay symbols carry the same tag
-as `is_python_runtime`.
+`--show-python-runtime` flag keeps them.
 
 ### Native bootstrap filtering
 

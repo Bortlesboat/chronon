@@ -10,11 +10,12 @@ use std::time::Instant;
 #[cfg(target_os = "macos")]
 use super::remote::MacThreadSnapshot;
 use super::remote::{Initialized, RemoteUnwinder, Uninitialized};
-use crate::native::{NativeFramehopErrorKind, NativeUnwindStopReason};
+#[cfg(test)]
+use crate::native::NativeFramehopErrorKind;
+use crate::native::NativeUnwindStopReason;
 use crate::python::stack::prefetch::{FrameReadBuffer, ThreadStateSnapshot};
 use crate::python::stack::threads;
-use crate::stats::SampleErrorKind;
-use crate::types::frame::EntryFrameAddrs;
+use crate::stats::{sample_error_for_framehop, SampleErrorKind};
 #[cfg(test)]
 use crate::types::frame::FrameList;
 use crate::ThreadSelection;
@@ -91,21 +92,6 @@ impl SamplingThreadStop {
 }
 
 #[inline]
-fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
-    match kind {
-        NativeFramehopErrorKind::CouldNotReadStack => SampleErrorKind::NativeStackTruncated,
-        NativeFramehopErrorKind::DidNotAdvance => SampleErrorKind::NativeFramehopDidNotAdvance,
-        NativeFramehopErrorKind::ReturnAddressIsNull => {
-            SampleErrorKind::NativeFramehopReturnAddressNull
-        }
-        NativeFramehopErrorKind::FramepointerUnwindingMovedBackwards => {
-            SampleErrorKind::NativeFramehopMovedBackwards
-        }
-        NativeFramehopErrorKind::IntegerOverflow => SampleErrorKind::NativeFramehopIntegerOverflow,
-    }
-}
-
-#[inline]
 fn sample_error_for_stop_reason(reason: &NativeUnwindStopReason) -> Option<SampleErrorKind> {
     match reason {
         NativeUnwindStopReason::Complete => None,
@@ -149,7 +135,6 @@ struct InterpreterRead {
 struct OwnedThreadSample {
     interpreter_id: Option<i64>,
     thread_info: ThreadInfo,
-    entry_frame_addrs: EntryFrameAddrs,
     stop_state: crate::ThreadStopState,
     raw_native: Option<chronon_native_engine::RawNativeStack>,
 }
@@ -541,7 +526,6 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         traversed_thread_id,
                         next_tstate,
                         stop_state,
-                        entry_frame_addrs,
                     },
                     raw_native,
                 ) = self.unwind_thread_complete(
@@ -558,7 +542,6 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     sink(ThreadSampleEvent::Thread(OwnedThreadSample {
                         interpreter_id: Some(state.interpreter_id),
                         thread_info,
-                        entry_frame_addrs,
                         stop_state,
                         raw_native,
                     }))?;

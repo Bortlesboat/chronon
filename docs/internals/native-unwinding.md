@@ -639,8 +639,7 @@ For full blocking/non-blocking mechanics and tradeoffs, see
 Not every thread in a Python process is a Python thread. C extensions,
 embedded runtimes, and libraries like OpenBLAS or gRPC create their own
 OS threads that are never registered with CPython's interpreter. These
-threads have no `PyThreadState`, no Python frames, and no `is_entry`
-boundaries.
+threads have no `PyThreadState` and no Python frames to merge.
 
 When `--native` mode is active, Chronon also samples these **native-only
 threads**. Since there is no Python stack to merge, the output is a pure

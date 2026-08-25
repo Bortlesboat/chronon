@@ -278,7 +278,6 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
     address: CodeObjectAddr,
     instruction_pointer: RemoteAddress,
     tlbc_index: TLBCIndex,
-    is_entry: bool,
 ) -> Result<FrameInfo> {
     debug_log!(
         "Code object parse start",
@@ -370,8 +369,8 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
         location,
         func_name: meta.func_name.clone(),
         opcode: opcode_obj,
-        is_entry,
-        basename_start: meta.basename_start,
+        entry_frame: Default::default(),
+        basename_start: u32::try_from(meta.basename_start).unwrap_or(u32::MAX),
     };
 
     debug_log!(

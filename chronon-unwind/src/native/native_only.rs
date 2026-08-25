@@ -56,7 +56,6 @@ fn captured_native_thread_sample<'a>(
         thread_id,
         status,
         frames,
-        entry_frame_addrs: &[],
         raw_native,
         fatal_native_truncation: crate::FatalNativeTruncation::KeepPartial,
         incomplete_reason: None,

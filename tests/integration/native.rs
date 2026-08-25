@@ -353,7 +353,7 @@ fn assert_python_frame_metadata(
     assert_eq!(python.func_name.as_ref(), function);
     assert_eq!(python.file_name.as_ref(), expected_path.as_ref());
     assert_eq!(python.location.lineno, line as i32);
-    assert_eq!(python.basename_start, expected_basename_start);
+    assert_eq!(python.basename_start(), expected_basename_start);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -60,8 +60,8 @@ pub(crate) fn build_frame_table_with_interner(
                     },
                     func_name,
                     opcode: frame.position.opcode,
-                    is_entry: false,
-                    basename_start,
+                    entry_frame: Default::default(),
+                    basename_start: u32::try_from(basename_start).unwrap_or(u32::MAX),
                 }),
                 FrameKind::Native | FrameKind::Kernel => ReplayFrame::Native(ReplayNativeFrame {
                     func_name,

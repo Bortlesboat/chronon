@@ -288,7 +288,7 @@ pub(super) mod tests {
             },
             func_name: func.into(),
             opcode: None,
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         }])
     }
@@ -425,7 +425,7 @@ pub(super) mod tests {
             },
             func_name: "python_func".into(),
             opcode: Some(42),
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         };
         let native = NativeFrame {

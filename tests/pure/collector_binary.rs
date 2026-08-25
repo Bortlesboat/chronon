@@ -340,7 +340,7 @@ mod binary_collector {
             },
             func_name: "opcode_target".into(),
             opcode: Some(124),
-            is_entry: false,
+            entry_frame: Default::default(),
             basename_start: 0,
         }]);
 

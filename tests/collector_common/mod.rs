@@ -21,8 +21,8 @@ pub(crate) fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
         },
         func_name: func.into(),
         opcode: None,
-        is_entry: false,
-        basename_start: chronon_process::basename_start(file),
+        entry_frame: Default::default(),
+        basename_start: u32::try_from(chronon_process::basename_start(file)).unwrap_or(u32::MAX),
     }
 }
 
