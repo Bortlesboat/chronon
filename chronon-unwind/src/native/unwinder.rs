@@ -52,6 +52,12 @@ pub(super) fn map_native_error(error: NativeError) -> Error {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RuntimeFrameVisibility {
+    Configured,
+    Preserve,
+}
+
 /// Main native stack unwinder.
 pub struct NativeUnwinder {
     #[cfg(target_os = "linux")]
@@ -83,6 +89,10 @@ pub struct NativeUnwinder {
 }
 
 impl NativeUnwinder {
+    pub(crate) fn hides_python_runtime(&self) -> bool {
+        self.core.config().hide_python_runtime
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn with_process(
         process: chronon_process::LinuxProcess,
@@ -409,11 +419,34 @@ impl NativeUnwinder {
         stack: RawNativeStack,
         timing: Option<&mut std::time::Duration>,
     ) -> ProcessedNativeStack {
+        self.process_stack_with_visibility(stack, timing, RuntimeFrameVisibility::Configured)
+    }
+
+    pub(crate) fn process_stack_for_hybrid(
+        &mut self,
+        stack: RawNativeStack,
+        timing: Option<&mut std::time::Duration>,
+    ) -> ProcessedNativeStack {
+        self.process_stack_with_visibility(stack, timing, RuntimeFrameVisibility::Preserve)
+    }
+
+    fn process_stack_with_visibility(
+        &mut self,
+        stack: RawNativeStack,
+        timing: Option<&mut std::time::Duration>,
+        visibility: RuntimeFrameVisibility,
+    ) -> ProcessedNativeStack {
         let Some(symbolizer) = &mut self.symbolizer else {
             return ProcessedNativeStack::Deferred(stack);
         };
         let started = timing.is_some().then(std::time::Instant::now);
-        let processed = ProcessedNativeStack::Inline(self.core.process_stack(symbolizer, stack));
+        let stack = match visibility {
+            RuntimeFrameVisibility::Configured => self.core.process_stack(symbolizer, stack),
+            RuntimeFrameVisibility::Preserve => {
+                self.core.process_stack_for_hybrid(symbolizer, stack)
+            }
+        };
+        let processed = ProcessedNativeStack::Inline(stack);
         if let (Some(timing), Some(started)) = (timing, started) {
             *timing += started.elapsed();
         }

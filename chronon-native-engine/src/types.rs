@@ -588,6 +588,7 @@ impl NativeUnwindStopReason {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct RawNativeFrame {
     pub(crate) pc: u64,
+    pub(crate) stack_pointer: u64,
     pub(crate) is_python_runtime: bool,
     pub(crate) kind: NativeFrameKind,
 }
@@ -616,19 +617,56 @@ impl RawNativeStack {
 pub struct NativeStack {
     pub frames: Vec<NativeFrame>,
     pub stop_reason: NativeUnwindStopReason,
+    pub(crate) stack_pointers: Vec<u64>,
 }
 
 impl NativeStack {
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn with_stop_reason(
-        frames: Vec<NativeFrame>,
-        stop_reason: NativeUnwindStopReason,
-    ) -> Self {
+    pub fn with_stop_reason(frames: Vec<NativeFrame>, stop_reason: NativeUnwindStopReason) -> Self {
         Self {
+            stack_pointers: vec![0; frames.len()],
             frames,
             stop_reason,
         }
+    }
+
+    #[must_use]
+    pub fn with_stack_pointers(
+        frames: Vec<NativeFrame>,
+        stack_pointers: Vec<u64>,
+        stop_reason: NativeUnwindStopReason,
+    ) -> Self {
+        assert_eq!(
+            frames.len(),
+            stack_pointers.len(),
+            "native frames and stack pointers must have equal lengths"
+        );
+        Self {
+            frames,
+            stop_reason,
+            stack_pointers,
+        }
+    }
+
+    #[must_use]
+    pub fn stack_pointers(&self) -> &[u64] {
+        &self.stack_pointers
+    }
+
+    #[must_use]
+    pub fn frames(&self) -> &[NativeFrame] {
+        &self.frames
+    }
+
+    #[must_use]
+    pub fn into_frames(self) -> Vec<NativeFrame> {
+        self.frames
+    }
+
+    #[must_use]
+    pub fn into_frames_with_stack_pointers(self) -> (Vec<NativeFrame>, Vec<u64>) {
+        (self.frames, self.stack_pointers)
     }
 
     #[must_use]
