@@ -84,7 +84,7 @@ fn skip_frame_with_importlib(
             filters.importlib && !pf.is_synthetic() && is_importlib(&pf.file_name)
         }
         FrameRef::Native(nf) => {
-            filters.python_runtime && matches!(nf.symbol(), Some(s) if s.should_ignore)
+            filters.python_runtime && matches!(nf.symbol(), Some(s) if s.is_python_runtime)
         }
     }
 }
@@ -431,9 +431,7 @@ impl StackCounts {
 mod tests {
     use super::*;
     use chronon_unwind::{FrameInfo, LocationInfo};
-    use chronon_unwind::{
-        HybridFrame, NativeFrameResolution, NativeSymbol, NativeSymbolFlags, SourceLocation,
-    };
+    use chronon_unwind::{HybridFrame, NativeFrameResolution, NativeSymbol, SourceLocation};
 
     fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
         FrameInfo {
@@ -459,7 +457,7 @@ mod tests {
         let frame = NativeFrame {
             pc: 0x1234,
             resolution: NativeFrameResolution::Symbol(
-                NativeSymbol::with_flags(
+                NativeSymbol::new(
                     "native",
                     SourceLocation {
                         line: Some(line),
@@ -467,7 +465,6 @@ mod tests {
                     },
                     "libexample.so",
                     0,
-                    NativeSymbolFlags::default(),
                 )
                 .into(),
             ),

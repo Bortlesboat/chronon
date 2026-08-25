@@ -155,7 +155,7 @@ where
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon::{HybridFrame, NativeFrame};
-use chronon_unwind::{NativeFrameResolution, NativeSymbol, NativeSymbolFlags, SourceLocation};
+use chronon_unwind::{NativeFrameResolution, NativeSymbol, SourceLocation};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn make_hybrid_python_frame(func: &str, file: &str, lineno: i32) -> HybridFrame {
@@ -169,35 +169,29 @@ pub(crate) fn make_hybrid_native_frame_with_symbol(
     line: Option<u32>,
     pc: u64,
 ) -> HybridFrame {
-    make_hybrid_native_frame_with_symbol_flags(name, module, line, pc, false)
+    make_hybrid_native_frame_with_runtime_symbol(name, module, line, pc, false)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) fn make_hybrid_native_frame_with_symbol_flags(
+pub(crate) fn make_hybrid_native_frame_with_runtime_symbol(
     name: &str,
     module: &str,
     line: Option<u32>,
     pc: u64,
     is_python_runtime: bool,
 ) -> HybridFrame {
+    let source = SourceLocation {
+        line,
+        ..Default::default()
+    };
+    let symbol = if is_python_runtime {
+        NativeSymbol::python_runtime(name, source, module, 0)
+    } else {
+        NativeSymbol::new(name, source, module, 0)
+    };
     HybridFrame::Native(NativeFrame {
         pc,
-        resolution: NativeFrameResolution::Symbol(
-            NativeSymbol::with_flags(
-                name,
-                SourceLocation {
-                    line,
-                    ..Default::default()
-                },
-                module,
-                0,
-                NativeSymbolFlags {
-                    is_python_runtime,
-                    ..Default::default()
-                },
-            )
-            .into(),
-        ),
+        resolution: NativeFrameResolution::Symbol(symbol.into()),
         is_python_runtime: false,
         kind: Default::default(),
     })
@@ -223,7 +217,7 @@ pub(crate) fn make_hybrid_native_frame_with_details(
     HybridFrame::Native(NativeFrame {
         pc: details.pc,
         resolution: NativeFrameResolution::Symbol(
-            NativeSymbol::with_flags(
+            NativeSymbol::new(
                 details.name,
                 SourceLocation {
                     file: details.file.map(Rc::from),
@@ -234,7 +228,6 @@ pub(crate) fn make_hybrid_native_frame_with_details(
                 },
                 details.module,
                 details.offset,
-                NativeSymbolFlags::default(),
             )
             .into(),
         ),

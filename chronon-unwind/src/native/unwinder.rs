@@ -12,7 +12,8 @@ use crate::native::{
 };
 use crate::{Error, Result};
 use chronon_native_engine::{
-    Error as NativeError, ModuleSource, NativeUnwinderCore, RawNativeStack, SymModule,
+    Error as NativeError, ModuleSource, NativeUnwinderCore, RawNativeFrame, RawNativeStack,
+    SymModule, SymbolizedNativeFrameSink,
 };
 use chronon_process::capture::CapturedState;
 
@@ -52,12 +53,6 @@ pub(super) fn map_native_error(error: NativeError) -> Error {
     }
 }
 
-#[derive(Clone, Copy)]
-enum RuntimeFrameVisibility {
-    Configured,
-    Preserve,
-}
-
 /// Main native stack unwinder.
 pub struct NativeUnwinder {
     #[cfg(target_os = "linux")]
@@ -91,6 +86,10 @@ pub struct NativeUnwinder {
 impl NativeUnwinder {
     pub(crate) fn hides_python_runtime(&self) -> bool {
         self.core.config().hide_python_runtime
+    }
+
+    pub(crate) fn defers_processing(&self) -> bool {
+        self.symbolizer.is_none()
     }
 
     #[cfg(target_os = "linux")]
@@ -419,38 +418,33 @@ impl NativeUnwinder {
         stack: RawNativeStack,
         timing: Option<&mut std::time::Duration>,
     ) -> ProcessedNativeStack {
-        self.process_stack_with_visibility(stack, timing, RuntimeFrameVisibility::Configured)
-    }
-
-    pub(crate) fn process_stack_for_hybrid(
-        &mut self,
-        stack: RawNativeStack,
-        timing: Option<&mut std::time::Duration>,
-    ) -> ProcessedNativeStack {
-        self.process_stack_with_visibility(stack, timing, RuntimeFrameVisibility::Preserve)
-    }
-
-    fn process_stack_with_visibility(
-        &mut self,
-        stack: RawNativeStack,
-        timing: Option<&mut std::time::Duration>,
-        visibility: RuntimeFrameVisibility,
-    ) -> ProcessedNativeStack {
         let Some(symbolizer) = &mut self.symbolizer else {
             return ProcessedNativeStack::Deferred(stack);
         };
         let started = timing.is_some().then(std::time::Instant::now);
-        let stack = match visibility {
-            RuntimeFrameVisibility::Configured => self.core.process_stack(symbolizer, stack),
-            RuntimeFrameVisibility::Preserve => {
-                self.core.process_stack_for_hybrid(symbolizer, stack)
-            }
-        };
+        let stack = self.core.process_stack(symbolizer, stack);
         let processed = ProcessedNativeStack::Inline(stack);
         if let (Some(timing), Some(started)) = (timing, started) {
             *timing += started.elapsed();
         }
         processed
+    }
+
+    pub(crate) fn process_frames_into(
+        &mut self,
+        frames: Vec<RawNativeFrame>,
+        sink: &mut impl SymbolizedNativeFrameSink,
+        timing: Option<&mut std::time::Duration>,
+    ) {
+        let started = timing.is_some().then(std::time::Instant::now);
+        let symbolizer = self
+            .symbolizer
+            .as_mut()
+            .expect("deferred native stack reached inline hybrid processing");
+        self.core.process_frames_into(symbolizer, frames, sink);
+        if let (Some(timing), Some(started)) = (timing, started) {
+            *timing += started.elapsed();
+        }
     }
 
     #[cfg(target_os = "linux")]

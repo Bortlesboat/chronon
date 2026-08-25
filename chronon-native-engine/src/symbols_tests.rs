@@ -123,37 +123,6 @@ fn unresolved_module_identity_distinguishes_non_utf8_paths() {
     );
 }
 
-#[test]
-fn test_is_eval_frame_tail_call_variants() {
-    assert!(is_eval_frame("_TAIL_CALL_BINARY_OP.llvm.1234567890"));
-    assert!(is_eval_frame("TAIL_CALL_CALL.llvm.9000656869750701268"));
-    assert!(is_eval_frame("_TAIL_CALL_RESUME"));
-    assert!(is_eval_frame("TAIL_CALL_CALL"));
-    assert!(!is_eval_frame("some_function.llvm.123"));
-}
-
-#[test]
-fn eval_frame_flag_is_limited_to_python_runtime_modules() {
-    let module = NativeSymbolPath::shared("example.so");
-    let python_symbol = build_native_symbol(
-        "_TAIL_CALL_RESUME".to_owned(),
-        SourceLocation::default(),
-        &module,
-        0,
-        true,
-    );
-    let unrelated_symbol = build_native_symbol(
-        "_TAIL_CALL_RESUME".to_owned(),
-        SourceLocation::default(),
-        &module,
-        0,
-        false,
-    );
-
-    assert!(python_symbol.is_eval_frame);
-    assert!(!unrelated_symbol.is_eval_frame);
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn recovery_header_avma_returns_image_base_avma_for_pie_and_non_pie() {

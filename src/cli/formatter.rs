@@ -206,7 +206,8 @@ impl<'a> FrameFormatter<'a> {
         match frame {
             FrameRef::Native(nf) => {
                 filters.runtime
-                    && (nf.is_python_runtime || nf.symbol().is_some_and(|sym| sym.should_ignore))
+                    && (nf.is_python_runtime
+                        || nf.symbol().is_some_and(|sym| sym.is_python_runtime))
             }
             FrameRef::Python(pf) => {
                 filters.importlib && !pf.is_synthetic() && is_importlib_frame(pf.file_name.as_ref())
@@ -304,7 +305,7 @@ impl<'a> FrameFormatter<'a> {
 mod tests {
     use super::*;
     use chronon::LocationInfo;
-    use chronon_unwind::{NativeFrameResolution, NativeSymbol, NativeSymbolFlags, SourceLocation};
+    use chronon_unwind::{NativeFrameResolution, NativeSymbol, SourceLocation};
 
     fn make_native_frame(
         is_python_runtime: bool,
@@ -315,22 +316,16 @@ mod tests {
             resolution: symbol_is_python_runtime.map_or(
                 NativeFrameResolution::Unknown,
                 |is_python_runtime| {
-                    NativeFrameResolution::Symbol(
-                        NativeSymbol::with_flags(
-                            "test_symbol",
-                            SourceLocation {
-                                line: Some(42),
-                                ..Default::default()
-                            },
-                            "libtest.dylib",
-                            0x10,
-                            NativeSymbolFlags {
-                                is_python_runtime,
-                                ..Default::default()
-                            },
-                        )
-                        .into(),
-                    )
+                    let source = SourceLocation {
+                        line: Some(42),
+                        ..Default::default()
+                    };
+                    let symbol = if is_python_runtime {
+                        NativeSymbol::python_runtime("test_symbol", source, "libtest.dylib", 0x10)
+                    } else {
+                        NativeSymbol::new("test_symbol", source, "libtest.dylib", 0x10)
+                    };
+                    NativeFrameResolution::Symbol(symbol.into())
                 },
             ),
             is_python_runtime,
@@ -437,7 +432,7 @@ mod tests {
         let frame = NativeFrame {
             pc: 0x1234,
             resolution: NativeFrameResolution::Symbol(
-                NativeSymbol::with_flags(
+                NativeSymbol::new(
                     "native_func",
                     SourceLocation {
                         file: Some("src/native.c".into()),
@@ -448,7 +443,6 @@ mod tests {
                     },
                     "libnative.so",
                     0x123,
-                    NativeSymbolFlags::default(),
                 )
                 .into(),
             ),

@@ -3,7 +3,7 @@ use chronon_formats::collectors::binary_format::{
 };
 use chronon_formats::collectors::{Collector, ReplaySampleInfo};
 use chronon_unwind::{FrameInfo, FrameList};
-use chronon_unwind::{HybridFrame, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation};
+use chronon_unwind::{HybridFrame, NativeFrame, NativeSymbol, SourceLocation};
 use chronon_unwind::{NativeThreadId, ThreadStatus};
 
 use super::error::ReplayError;
@@ -254,7 +254,7 @@ fn native_frame(frame: ReplayNativeFrame) -> HybridFrame {
     HybridFrame::Native(NativeFrame {
         pc: 0,
         resolution: chronon_unwind::NativeFrameResolution::Symbol(
-            NativeSymbol::with_flags(
+            NativeSymbol::new(
                 frame.func_name,
                 SourceLocation {
                     file: Some(frame.file_or_module),
@@ -264,7 +264,6 @@ fn native_frame(frame: ReplayNativeFrame) -> HybridFrame {
                 },
                 module,
                 0,
-                NativeSymbolFlags::default(),
             )
             .into(),
         ),

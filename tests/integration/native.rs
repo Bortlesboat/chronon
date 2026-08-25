@@ -299,7 +299,7 @@ fn assert_native_frame_metadata(
     assert_eq!(symbol.name.as_ref(), frame.func_name());
     assert!(native.pc > 0, "Expected native PC to be non-zero");
     assert!(
-        !native.is_python_runtime && !symbol.should_ignore,
+        !native.is_python_runtime && !symbol.is_python_runtime,
         "Expected Rust fixture frame {} to be retained",
         symbol.name,
     );

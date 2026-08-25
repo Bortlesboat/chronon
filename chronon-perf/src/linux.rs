@@ -16,8 +16,7 @@ use chronon_native_engine::{
 use chronon_unwind::{
     FrameInfo, FrameList, HybridFrame, LocationInfo, NativeFrame as ChrononNativeFrame,
     NativeFrameKind as ChrononNativeFrameKind, NativeSymbol as UnwindNativeSymbol,
-    NativeSymbolFlags as UnwindNativeSymbolFlags, SourceLocation as UnwindSourceLocation,
-    ThreadStatus,
+    SourceLocation as UnwindSourceLocation, ThreadStatus,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use stackpulse::process::{RunningProcess, SuspendedLaunchedProcess};

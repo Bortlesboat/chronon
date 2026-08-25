@@ -345,8 +345,7 @@ pub struct NativeSymbol {
     module: Rc<NativeSymbolPath>,
     pub offset: u64,
     source: PackedSourceLocation,
-    pub is_eval_frame: bool,
-    pub should_ignore: bool,
+    pub is_python_runtime: bool,
     /// Whether this symbol is platform process/thread bootstrap code.
     pub(crate) is_native_bootstrap: bool,
 }
@@ -364,26 +363,37 @@ impl std::fmt::Debug for NativeSymbol {
             .field("module_basename_start", &self.module_basename_start())
             .field("file_basename_start", &self.file_basename_start())
             .field("offset", &self.offset)
-            .field("is_eval_frame", &self.is_eval_frame)
-            .field("should_ignore", &self.should_ignore)
+            .field("is_python_runtime", &self.is_python_runtime)
             .field("is_native_bootstrap", &self.is_native_bootstrap)
             .finish()
     }
 }
 
-#[derive(Default)]
-pub struct NativeSymbolFlags {
-    pub is_eval_frame: bool,
-    pub is_python_runtime: bool,
-}
-
 impl NativeSymbol {
-    pub fn with_flags(
+    pub fn new(
         name: impl Into<Rc<str>>,
         source: SourceLocation,
         module: impl Into<Rc<str>>,
         offset: u64,
-        flags: NativeSymbolFlags,
+    ) -> Self {
+        Self::with_runtime_tag(name, source, module, offset, false)
+    }
+
+    pub fn python_runtime(
+        name: impl Into<Rc<str>>,
+        source: SourceLocation,
+        module: impl Into<Rc<str>>,
+        offset: u64,
+    ) -> Self {
+        Self::with_runtime_tag(name, source, module, offset, true)
+    }
+
+    fn with_runtime_tag(
+        name: impl Into<Rc<str>>,
+        source: SourceLocation,
+        module: impl Into<Rc<str>>,
+        offset: u64,
+        is_python_runtime: bool,
     ) -> Self {
         let SourceLocation {
             file,
@@ -403,7 +413,7 @@ impl NativeSymbol {
             },
             NativeSymbolPath::shared(module),
             offset,
-            flags,
+            is_python_runtime,
         )
     }
 
@@ -412,7 +422,7 @@ impl NativeSymbol {
         source: SourceLocation<Rc<NativeSymbolPath>>,
         module: Rc<NativeSymbolPath>,
         offset: u64,
-        flags: NativeSymbolFlags,
+        is_python_runtime: bool,
     ) -> Self {
         let packed_source = PackedSourceLocation::new(&source);
         let name = name.into();
@@ -423,8 +433,7 @@ impl NativeSymbol {
             module,
             offset,
             source: packed_source,
-            is_eval_frame: flags.is_eval_frame,
-            should_ignore: flags.is_python_runtime,
+            is_python_runtime,
             is_native_bootstrap,
         }
     }
@@ -514,6 +523,14 @@ impl NativeFrame {
         }
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    #[inline]
+    pub fn is_native_bootstrap(&self) -> bool {
+        self.symbol()
+            .is_some_and(|symbol| symbol.is_native_bootstrap)
+    }
+
     #[must_use]
     #[inline]
     pub fn module(&self) -> Option<&NativeModule> {
@@ -586,11 +603,47 @@ impl NativeUnwindStopReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct RawNativeFrame {
+#[doc(hidden)]
+pub struct RawNativeFrame {
     pub(crate) pc: u64,
     pub(crate) stack_pointer: u64,
     pub(crate) is_python_runtime: bool,
     pub(crate) kind: NativeFrameKind,
+}
+
+impl RawNativeFrame {
+    #[must_use]
+    pub fn new(
+        pc: u64,
+        stack_pointer: u64,
+        is_python_runtime: bool,
+        kind: NativeFrameKind,
+    ) -> Self {
+        Self {
+            pc,
+            stack_pointer,
+            is_python_runtime,
+            kind,
+        }
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn pc(&self) -> u64 {
+        self.pc
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn stack_pointer(&self) -> u64 {
+        self.stack_pointer
+    }
+
+    #[must_use]
+    #[inline]
+    pub fn is_python_runtime(&self) -> bool {
+        self.is_python_runtime
+    }
 }
 
 #[derive(Debug)]
@@ -610,6 +663,29 @@ impl RawNativeStack {
     pub fn stop_reason(&self) -> &NativeUnwindStopReason {
         &self.stop_reason
     }
+
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        self.stop_reason.is_truncated()
+    }
+
+    #[must_use]
+    pub fn frames(&self) -> &[RawNativeFrame] {
+        &self.frames
+    }
+
+    #[must_use]
+    pub fn into_frames(self) -> Vec<RawNativeFrame> {
+        self.frames
+    }
+
+    #[must_use]
+    pub fn from_parts(frames: Vec<RawNativeFrame>, stop_reason: NativeUnwindStopReason) -> Self {
+        Self {
+            frames,
+            stop_reason,
+        }
+    }
 }
 
 /// Frames from innermost (top) to outermost (bottom).
@@ -617,40 +693,15 @@ impl RawNativeStack {
 pub struct NativeStack {
     pub(crate) frames: Vec<NativeFrame>,
     pub stop_reason: NativeUnwindStopReason,
-    pub(crate) stack_pointers: Vec<u64>,
 }
 
 impl NativeStack {
     #[must_use]
-    pub fn with_stop_reason(frames: Vec<NativeFrame>, stop_reason: NativeUnwindStopReason) -> Self {
-        Self {
-            stack_pointers: vec![0; frames.len()],
-            frames,
-            stop_reason,
-        }
-    }
-
-    #[must_use]
-    pub fn with_stack_pointers(
-        frames: Vec<NativeFrame>,
-        stack_pointers: Vec<u64>,
-        stop_reason: NativeUnwindStopReason,
-    ) -> Self {
-        assert_eq!(
-            frames.len(),
-            stack_pointers.len(),
-            "native frames and stack pointers must have equal lengths"
-        );
+    pub(crate) fn new(frames: Vec<NativeFrame>, stop_reason: NativeUnwindStopReason) -> Self {
         Self {
             frames,
             stop_reason,
-            stack_pointers,
         }
-    }
-
-    #[must_use]
-    pub fn stack_pointers(&self) -> &[u64] {
-        &self.stack_pointers
     }
 
     #[must_use]
@@ -664,24 +715,8 @@ impl NativeStack {
     }
 
     #[must_use]
-    pub fn into_frames_with_stack_pointers(self) -> (Vec<NativeFrame>, Vec<u64>) {
-        (self.frames, self.stack_pointers)
-    }
-
-    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.frames.is_empty()
-    }
-
-    #[must_use]
-    pub fn framehop_error_kind(&self) -> Option<NativeFramehopErrorKind> {
-        self.stop_reason.framehop_error_kind()
-    }
-
-    // Exhaustive so new stop reasons must decide whether they truncate
-    #[must_use]
-    pub fn is_truncated(&self) -> bool {
-        self.stop_reason.is_truncated()
     }
 }
 
@@ -890,7 +925,7 @@ mod tests {
 
     #[test]
     fn optional_fields_round_trip() {
-        let symbol = NativeSymbol::with_flags(
+        let symbol = NativeSymbol::new(
             "func",
             SourceLocation {
                 file: Some(Rc::from("/tmp/dir/source.c")),
@@ -901,7 +936,6 @@ mod tests {
             },
             "/tmp/dir/module.so",
             0x10,
-            NativeSymbolFlags::default(),
         );
 
         assert_eq!(symbol.line(), Some(12));
@@ -934,18 +968,6 @@ mod tests {
         assert_eq!(
             unresolved_module_display_name(concat!("\0libplugin.so", "\0", "2f706c7567696e73")),
             "libplugin.so"
-        );
-    }
-
-    #[test]
-    fn test_framehop_error_kind_extraction() {
-        let stack = NativeStack::with_stop_reason(
-            Vec::new(),
-            NativeUnwindStopReason::FramehopError(NativeFramehopErrorKind::CouldNotReadStack),
-        );
-        assert_eq!(
-            stack.framehop_error_kind(),
-            Some(NativeFramehopErrorKind::CouldNotReadStack)
         );
     }
 }

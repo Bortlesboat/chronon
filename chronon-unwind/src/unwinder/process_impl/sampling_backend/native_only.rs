@@ -16,9 +16,7 @@ use crate::{ProfilingMode, Result, ThreadInfo};
 use super::super::MacThreadSnapshot;
 #[cfg(not(target_os = "macos"))]
 use super::super::OsThread;
-use super::super::{
-    Initialized, OwnedThreadSample, ProcessedNativeUnwind, RemoteUnwinder, ThreadSampleEvent,
-};
+use super::super::{Initialized, OwnedThreadSample, RemoteUnwinder, ThreadSampleEvent};
 
 impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Unwind a native-only thread (no Python frames).
@@ -44,25 +42,29 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             .finish_thread_unwind(state)?
             .and_then(|state| self.unwind_native_stack(state));
         let (stack, raw_native) = match native_result {
+            Some(Ok(raw_stack))
+                if crate::native::is_fatal_native_truncation(
+                    raw_stack.stop_reason().framehop_error_kind(),
+                ) =>
+            {
+                self.record_native_unwind_outcome(Ok(raw_stack.stop_reason()));
+                (FrameList::default(), None)
+            }
             Some(Ok(raw_stack)) => match self.process_native_stack(raw_stack) {
                 crate::native::ProcessedNativeStack::Deferred(raw_stack) => {
                     self.record_native_unwind_outcome(Ok(raw_stack.stop_reason()));
                     (FrameList::default(), Some(raw_stack))
                 }
                 crate::native::ProcessedNativeStack::Inline(native_stack) => {
-                    let frames = match self.process_native_unwind_result(Ok(native_stack)) {
-                        ProcessedNativeUnwind::Stack(stack) if !stack.is_empty() => {
-                            crate::native::native_frames_to_frame_list(stack.into_frames())
-                        }
-                        ProcessedNativeUnwind::Stack(_)
-                        | ProcessedNativeUnwind::FatalTruncation
-                        | ProcessedNativeUnwind::ReadError => FrameList::default(),
-                    };
-                    (frames, None)
+                    self.record_native_unwind_outcome(Ok(&native_stack.stop_reason));
+                    (
+                        crate::FrameList::from_native(native_stack.into_frames()),
+                        None,
+                    )
                 }
             },
             Some(Err(error)) => {
-                self.process_native_unwind_result(Err(error));
+                self.record_native_unwind_outcome(Err(&error));
                 (FrameList::default(), None)
             }
             None => (FrameList::default(), None),

@@ -268,9 +268,7 @@ pub(super) mod tests {
     use chronon_formats::collectors::{BinaryCollector, Collector, GeckoCollector, GeckoOptions};
     use chronon_unwind::ThreadStatus;
     use chronon_unwind::{FrameInfo, FrameList, FrameRef, LocationInfo};
-    use chronon_unwind::{
-        HybridFrame, NativeFrame, NativeSymbol, NativeSymbolFlags, SourceLocation,
-    };
+    use chronon_unwind::{HybridFrame, NativeFrame, NativeSymbol, SourceLocation};
     use tempfile::{NamedTempFile, TempDir};
 
     use super::{replay_with_collector_hidden, run_single};
@@ -433,7 +431,7 @@ pub(super) mod tests {
         let native = NativeFrame {
             pc: 0x1234,
             resolution: chronon_unwind::NativeFrameResolution::Symbol(
-                NativeSymbol::with_flags(
+                NativeSymbol::new(
                     "native_func",
                     SourceLocation {
                         file: Some(Rc::from("/src/native.c")),
@@ -443,7 +441,6 @@ pub(super) mod tests {
                     },
                     "libnative.so",
                     0,
-                    NativeSymbolFlags::default(),
                 )
                 .into(),
             ),

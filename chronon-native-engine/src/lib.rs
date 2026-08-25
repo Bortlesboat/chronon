@@ -44,9 +44,8 @@
 //! stopped.resume(None)?;
 //!
 //! // Step 4 — unwind.
-//! // The is_python_runtime callback marks CPython eval-loop frames so
-//! // chronon-unwind can splice in Python frames later. Pass |_| false
-//! // if you don't care about Python.
+//! // The is_python_runtime callback marks CPython runtime activations for
+//! // callers that want to filter them. Pass |_| false to keep every frame.
 //! let config = NativeConfig::default();
 //! let mut unwinder = NativeUnwinderCore::new(config);
 //! let mut symbolizer = NativeStackSymbolizer::new(pid, config)?;
@@ -148,13 +147,14 @@ pub use symbols::{SymModule, SymbolizerWrapper, SymbolsRc};
 pub use types::{
     unresolved_module_display_name, NativeConfig, NativeFrame, NativeFrameKind,
     NativeFrameResolution, NativeFramehopErrorKind, NativeModule, NativeModuleRef, NativeStack,
-    NativeSymbol, NativeSymbolFlags, NativeSymbolRef, NativeSymbolizationMode,
-    NativeUnwindStopReason, NativeUnwinderStats, RawNativeStack, SourceLocation,
-    UnresolvedFrameIdentity,
+    NativeSymbol, NativeSymbolRef, NativeSymbolizationMode, NativeUnwindStopReason,
+    NativeUnwinderStats, RawNativeFrame, RawNativeStack, SourceLocation, UnresolvedFrameIdentity,
 };
 #[doc(hidden)]
 pub use unwinder_core::NativeStackSymbolizer;
 pub use unwinder_core::NativeUnwinderCore;
+#[doc(hidden)]
+pub use unwinder_core::SymbolizedNativeFrameSink;
 #[cfg(target_os = "linux")]
 pub(crate) use utils::is_python_module;
 pub(crate) use utils::path_to_name;

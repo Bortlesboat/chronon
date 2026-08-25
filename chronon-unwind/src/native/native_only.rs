@@ -12,9 +12,7 @@ mod macos;
 use std::time::Instant;
 
 use crate::{FrameList, ThreadSample, ThreadStatus};
-use crate::{
-    HybridFrame, NativeUnwinder, NativeUnwinderStats, ProfilingMode, Result, UnwinderStats,
-};
+use crate::{NativeUnwinder, NativeUnwinderStats, ProfilingMode, Result, UnwinderStats};
 #[cfg(target_os = "linux")]
 use chronon_process::capture::CapturedState;
 use chronon_process::state::CpuState;
@@ -34,18 +32,12 @@ use crate::MacOSLiveCapture;
 #[cfg(target_os = "macos")]
 use chronon_suspend::ProcessController;
 
-/// Convert native frames into a `FrameList` for the dump pipeline.
-pub(crate) fn native_frames_to_frame_list(frames: Vec<crate::NativeFrame>) -> FrameList {
-    let hybrid_frames: Vec<HybridFrame> = frames.into_iter().map(HybridFrame::Native).collect();
-    FrameList::from_hybrid(hybrid_frames)
-}
-
 fn split_processed_stack(
     stack: crate::native::ProcessedNativeStack,
 ) -> (FrameList, Option<crate::RawNativeStack>) {
     match stack {
         crate::native::ProcessedNativeStack::Inline(stack) => {
-            (native_frames_to_frame_list(stack.into_frames()), None)
+            (FrameList::from_native(stack.into_frames()), None)
         }
         crate::native::ProcessedNativeStack::Deferred(stack) => (FrameList::default(), Some(stack)),
     }

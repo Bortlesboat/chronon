@@ -128,30 +128,23 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             let Some(native_stack) = self.unwind_native_stack(native_state) else {
                 return Ok((unwind_result, None));
             };
-            match native_stack {
-                Ok(raw_stack) => match self.process_native_stack_for_hybrid(raw_stack) {
-                    crate::native::ProcessedNativeStack::Deferred(raw_stack) => {
-                        self.record_native_unwind_outcome(Ok(raw_stack.stop_reason()));
-                        return Ok((unwind_result, Some(raw_stack)));
-                    }
-                    crate::native::ProcessedNativeStack::Inline(native_stack) => {
-                        let python_stack = std::mem::take(&mut thread_info.stack);
-                        thread_info.stack = self.merge_native_stack(
-                            python_stack,
-                            Ok(native_stack),
-                            unwind_result.entry_frame_addrs.as_slice(),
-                        )?;
-                    }
-                },
-                Err(error) => {
-                    let python_stack = std::mem::take(&mut thread_info.stack);
-                    thread_info.stack = self.merge_native_stack(
-                        python_stack,
-                        Err(error),
-                        unwind_result.entry_frame_addrs.as_slice(),
-                    )?;
+            let native_stack = match native_stack {
+                Ok(raw_stack)
+                    if self
+                        .native_unwinder_opt_mut()
+                        .is_some_and(|unwinder| unwinder.defers_processing()) =>
+                {
+                    self.record_native_unwind_outcome(Ok(raw_stack.stop_reason()));
+                    return Ok((unwind_result, Some(raw_stack)));
                 }
-            }
+                result => result,
+            };
+            let python_stack = std::mem::take(&mut thread_info.stack);
+            thread_info.stack = self.merge_raw_native_stack(
+                python_stack,
+                native_stack,
+                unwind_result.entry_frame_addrs.as_slice(),
+            )?;
         }
 
         Ok((unwind_result, None))

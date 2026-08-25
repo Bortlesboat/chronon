@@ -311,8 +311,8 @@ pub use native::{
     HybridFrame, NativeBatchResult, NativeFrame, NativeFrameKind, NativeFrameResolution,
     NativeFramehopErrorKind, NativeModule, NativeModuleRef, NativeOnlyUnwinder,
     NativeProcessorSetup, NativeProcessorStats, NativeSampleProcessor, NativeStack, NativeSymbol,
-    NativeSymbolFlags, NativeSymbolizationMode, NativeUnwinder, NativeUnwinderStats,
-    RawNativeStack, SourceLocation, UnresolvedFrameIdentity,
+    NativeSymbolizationMode, NativeUnwinder, NativeUnwinderStats, RawNativeStack, SourceLocation,
+    UnresolvedFrameIdentity,
 };
 
 #[cfg(target_os = "macos")]

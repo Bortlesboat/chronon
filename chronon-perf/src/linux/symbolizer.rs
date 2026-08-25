@@ -121,7 +121,7 @@ fn convert_chronon_symbol(symbol: &ChrononNativeSymbol) -> stackpulse::NativeSym
         },
         Rc::clone(symbol.module_rc()),
         symbol.offset,
-        symbol.is_eval_frame,
-        symbol.should_ignore,
+        false,
+        symbol.is_python_runtime,
     )
 }

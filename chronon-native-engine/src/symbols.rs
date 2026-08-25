@@ -48,8 +48,8 @@ use model::{
 
 use crate::types::{NativeModuleBase, NativeSymbolPath};
 use crate::{
-    ModuleImageBase, NativeModule, NativeModuleRef, NativeSymbol, NativeSymbolFlags,
-    NativeSymbolRef, NativeSymbolizationMode, SourceLocation,
+    ModuleImageBase, NativeModule, NativeModuleRef, NativeSymbol, NativeSymbolRef,
+    NativeSymbolizationMode, SourceLocation,
 };
 
 #[cfg(target_os = "linux")]
@@ -120,6 +120,18 @@ impl Deref for SymbolsRc {
 }
 
 impl SymbolsRc {
+    pub(crate) fn emit_symbols(self, mut emit: impl FnMut(NativeSymbolRef)) {
+        match self.0 {
+            SymbolsStorage::Empty => {}
+            SymbolsStorage::One(symbol) => emit(symbol),
+            SymbolsStorage::Many(symbols) => {
+                for symbol in symbols.iter() {
+                    emit(Rc::clone(symbol));
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
@@ -226,29 +238,6 @@ impl ResolvedSymbolCache {
 #[cfg(test)]
 #[path = "symbols_tests.rs"]
 mod tests;
-
-/// Symbols that indicate the Python eval loop.
-///
-/// Different symbol sources disagree on whether the leading Mach-O underscore
-/// is present, so we accept both spellings.
-const EVAL_FRAME_SYMBOLS: &[&str] = &[
-    "_PyEval_EvalFrameDefault",
-    "PyEval_EvalFrameDefault",
-    "PyEval_EvalFrameEx",
-];
-
-#[inline]
-fn is_eval_frame(func_name: &str) -> bool {
-    if EVAL_FRAME_SYMBOLS.iter().any(|sym| func_name.contains(sym)) {
-        return true;
-    }
-    // CPython 3.14's tail-call interpreter symbols commonly carry an LLVM
-    // suffix (for example `_TAIL_CALL_RESUME.llvm.123`).  CPython 3.15 also
-    // emits the same opcode handlers without that suffix.  Both forms are eval
-    // frames: a tail-call handler occupies the native slot corresponding to a
-    // Python frame group.
-    func_name.starts_with("_TAIL_CALL_") || func_name.starts_with("TAIL_CALL_")
-}
 
 #[cfg(target_os = "macos")]
 fn build_symbol_manager_config(_debug_dirs: &[PathBuf]) -> SymbolManagerConfig {
@@ -681,18 +670,7 @@ fn build_native_symbol(
     offset: u64,
     is_python_runtime: bool,
 ) -> NativeSymbol {
-    let name = name.into();
-    let is_eval_frame = is_python_runtime && is_eval_frame(&name);
-    NativeSymbol::with_shared_paths(
-        name,
-        source,
-        Rc::clone(module),
-        offset,
-        NativeSymbolFlags {
-            is_eval_frame,
-            is_python_runtime,
-        },
-    )
+    NativeSymbol::with_shared_paths(name, source, Rc::clone(module), offset, is_python_runtime)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

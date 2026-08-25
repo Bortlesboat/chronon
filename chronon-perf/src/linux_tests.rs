@@ -140,14 +140,7 @@ fn native_frame(name: &str) -> HybridFrame {
     HybridFrame::Native(ChrononNativeFrame {
         pc: 0,
         resolution: chronon_unwind::NativeFrameResolution::Symbol(
-            UnwindNativeSymbol::with_flags(
-                name,
-                UnwindSourceLocation::default(),
-                "python",
-                0,
-                UnwindNativeSymbolFlags::default(),
-            )
-            .into(),
+            UnwindNativeSymbol::new(name, UnwindSourceLocation::default(), "python", 0).into(),
         ),
         is_python_runtime: false,
         kind: Default::default(),

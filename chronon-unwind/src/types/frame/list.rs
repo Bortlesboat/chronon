@@ -37,6 +37,8 @@ enum FrameListInner {
     },
     /// Hybrid stack containing both Python and native frames
     Hybrid(Vec<HybridFrame>),
+    /// Native-only stack, kept in its original allocation
+    Native(Vec<NativeFrame>),
 }
 
 /// An opaque collection of stack frames.
@@ -45,6 +47,7 @@ enum FrameListInner {
 /// - Owned frames (newly read from memory)
 /// - Cached frames (from the frame cache, O(1) clone)
 /// - Hybrid frames (Python + native frames from hybrid unwinding)
+/// - Native-only frames in their symbolizer-owned allocation
 ///
 /// Users iterate over frames using the provided methods rather than
 /// pattern matching on internal representation.
@@ -184,6 +187,14 @@ impl FrameList {
         }
     }
 
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_native(native: Vec<NativeFrame>) -> Self {
+        FrameList {
+            inner: FrameListInner::Native(native),
+        }
+    }
+
     /// Return a copy with a synthetic Python frame at the leaf of the stack.
     ///
     /// Stack-order iterators yield this frame first; flamegraph-order iterators
@@ -205,6 +216,12 @@ impl FrameList {
             FrameListInner::Hybrid(stack) => {
                 FrameListInner::Hybrid(prepend(HybridFrame::Python(frame), stack))
             }
+            FrameListInner::Native(stack) => {
+                let mut hybrid = Vec::with_capacity(stack.len() + 1);
+                hybrid.push(HybridFrame::Python(frame));
+                hybrid.extend(stack.iter().cloned().map(HybridFrame::Native));
+                FrameListInner::Hybrid(hybrid)
+            }
         };
         Self { inner }
     }
@@ -221,6 +238,7 @@ impl FrameList {
                 start_idx,
             } => fresh.len() + (tail.len() - start_idx),
             FrameListInner::Hybrid(h) => h.len(),
+            FrameListInner::Native(n) => n.len(),
         }
     }
 
@@ -249,13 +267,14 @@ impl FrameList {
                 cached_iter: tail[*start_idx..].iter(),
             },
             FrameListInner::Hybrid(h) => FrameListIter::Hybrid(h.iter()),
+            FrameListInner::Native(_) => FrameListIter::Native,
         }
     }
 
     /// Iterate over all frames (Python + Native) in stack order (top to bottom).
     ///
     /// Returns `FrameRef` enum to distinguish Python from native frames.
-    /// For non-hybrid stacks, all frames are Python.
+    /// Python-only stacks yield Python frames; native-only stacks yield native frames.
     #[inline]
     #[must_use]
     pub fn iter_all(&self) -> impl DoubleEndedIterator<Item = FrameRef<'_>> + FusedIterator + '_ {
@@ -271,13 +290,14 @@ impl FrameList {
                 in_fresh: true,
             },
             FrameListInner::Hybrid(h) => FrameListAllStackIter::Hybrid(h.iter()),
+            FrameListInner::Native(n) => FrameListAllStackIter::Native(n.iter()),
         }
     }
 
     /// Iterate over all frames (Python + Native) in flamegraph order (bottom to top).
     ///
     /// Returns `FrameRef` enum to distinguish Python from native frames.
-    /// For non-hybrid stacks, all frames are Python.
+    /// Python-only stacks yield Python frames; native-only stacks yield native frames.
     #[inline]
     pub fn iter_all_flamegraph_order(
         &self,
@@ -308,6 +328,7 @@ impl FrameList {
                     HybridFrame::Native(_) => None,
                 })
                 .collect(),
+            FrameListInner::Native(_) => Vec::new(),
         }
     }
 }
@@ -328,6 +349,7 @@ pub enum FrameListIter<'a> {
         cached_iter: std::slice::Iter<'a, FrameInfo>,
     },
     Hybrid(std::slice::Iter<'a, HybridFrame>),
+    Native,
 }
 
 impl<'a> Iterator for FrameListIter<'a> {
@@ -349,6 +371,7 @@ impl<'a> Iterator for FrameListIter<'a> {
                     }
                 }
             }
+            FrameListIter::Native => None,
         }
     }
 
@@ -364,6 +387,7 @@ impl<'a> Iterator for FrameListIter<'a> {
                 let (_, hi) = iter.size_hint();
                 (0, hi)
             }
+            FrameListIter::Native => (0, Some(0)),
         }
     }
 }
@@ -394,6 +418,7 @@ impl DoubleEndedIterator for FrameListIter<'_> {
                     }
                 }
             }
+            FrameListIter::Native => None,
         }
     }
 }
@@ -407,6 +432,7 @@ enum FrameListAllStackIter<'a> {
         in_fresh: bool,
     },
     Hybrid(std::slice::Iter<'a, HybridFrame>),
+    Native(std::slice::Iter<'a, NativeFrame>),
 }
 
 impl<'a> Iterator for FrameListAllStackIter<'a> {
@@ -432,6 +458,7 @@ impl<'a> Iterator for FrameListAllStackIter<'a> {
                 HybridFrame::Python(pf) => FrameRef::Python(pf),
                 HybridFrame::Native(nf) => FrameRef::Native(nf),
             }),
+            FrameListAllStackIter::Native(iter) => iter.next().map(FrameRef::Native),
         }
     }
 
@@ -444,6 +471,7 @@ impl<'a> Iterator for FrameListAllStackIter<'a> {
                 ..
             } => add_size_hints(fresh_iter.size_hint(), cached_iter.size_hint()),
             FrameListAllStackIter::Hybrid(iter) => iter.size_hint(),
+            FrameListAllStackIter::Native(iter) => iter.size_hint(),
         }
     }
 }
@@ -464,6 +492,7 @@ impl<'a> DoubleEndedIterator for FrameListAllStackIter<'a> {
                 HybridFrame::Python(frame) => FrameRef::Python(frame),
                 HybridFrame::Native(frame) => FrameRef::Native(frame),
             }),
+            FrameListAllStackIter::Native(iter) => iter.next_back().map(FrameRef::Native),
         }
     }
 }

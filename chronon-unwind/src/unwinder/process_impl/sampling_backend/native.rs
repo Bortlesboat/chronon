@@ -10,8 +10,7 @@ use crate::types::frame::FrameList;
 use crate::{Error, MergeAlignmentCause, Result};
 
 use super::super::{
-    merge_alignment_failure_cause, sample_error_for_stop_reason, CapturedNativeState, Initialized,
-    NativeMergeResult, NativeUnwindResult, ProcessedNativeUnwind, RawNativeUnwindResult,
+    sample_error_for_stop_reason, CapturedNativeState, Initialized, RawNativeUnwindResult,
     RemoteUnwinder, SamplingThreadStop, StoppedThreadState,
 };
 
@@ -130,43 +129,25 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     ) -> crate::native::ProcessedNativeStack {
         let mut elapsed = std::time::Duration::ZERO;
         let timing = self.core.collect_stats.then_some(&mut elapsed);
-        let processed = self
+        let unwinder = self
             .native_unwinder_opt_mut()
-            .expect("native stack captured without a native unwinder")
-            .process_stack(stack, timing);
+            .expect("native stack captured without a native unwinder");
+        let processed = unwinder.process_stack(stack, timing);
         self.core.stats.phase_timing.symbolization += elapsed;
         processed
     }
 
-    pub(super) fn process_native_stack_for_hybrid(
+    fn process_native_frames_into(
         &mut self,
-        stack: chronon_native_engine::RawNativeStack,
-    ) -> crate::native::ProcessedNativeStack {
+        frames: Vec<chronon_native_engine::RawNativeFrame>,
+        sink: &mut impl chronon_native_engine::SymbolizedNativeFrameSink,
+    ) {
         let mut elapsed = std::time::Duration::ZERO;
         let timing = self.core.collect_stats.then_some(&mut elapsed);
-        let processed = self
-            .native_unwinder_opt_mut()
+        self.native_unwinder_opt_mut()
             .expect("native stack captured without a native unwinder")
-            .process_stack_for_hybrid(stack, timing);
+            .process_frames_into(frames, sink, timing);
         self.core.stats.phase_timing.symbolization += elapsed;
-        processed
-    }
-
-    pub(super) fn process_native_unwind_result(
-        &mut self,
-        unwind_result: NativeUnwindResult,
-    ) -> ProcessedNativeUnwind {
-        self.record_native_unwind_outcome(unwind_result.as_ref().map(|stack| &stack.stop_reason));
-        match unwind_result {
-            Err(_) => ProcessedNativeUnwind::ReadError,
-            Ok(native_stack) => {
-                if is_fatal_native_truncation(native_stack.framehop_error_kind()) {
-                    ProcessedNativeUnwind::FatalTruncation
-                } else {
-                    ProcessedNativeUnwind::Stack(native_stack)
-                }
-            }
-        }
     }
 
     pub(super) fn record_native_unwind_outcome(
@@ -185,77 +166,67 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         }
     }
 
-    /// Common implementation for merging native stack with Python frames.
-    ///
-    /// Handles native unwinding, error recording, and debug output.
-    fn merge_with_native(
-        &mut self,
-        python_frames: Vec<crate::types::frame::FrameInfo>,
-        unwind_result: NativeUnwindResult,
-        entry_frame_addrs: &[chronon_python_engine::FrameAddr],
-    ) -> NativeMergeResult {
-        let hide_python_runtime = self
-            .native_unwinder_opt_mut()
-            .is_some_and(|unwinder| unwinder.hides_python_runtime());
-        match self.process_native_unwind_result(unwind_result) {
-            ProcessedNativeUnwind::ReadError => NativeMergeResult::PythonOnly(python_frames),
-            ProcessedNativeUnwind::FatalTruncation => NativeMergeResult::MergeFailed(
-                python_frames,
-                merge_alignment_failure_cause(Some(NativeFramehopErrorKind::CouldNotReadStack)),
-            ),
-            ProcessedNativeUnwind::Stack(native_stack) => {
-                let native_truncated = native_stack.is_truncated();
-                let merge_result = time_phase!(
-                    self.core.collect_stats,
-                    self.core.stats.phase_timing.merge,
-                    {
-                        crate::native::hybrid::merge_stacks_by_entry_frames(
-                            python_frames,
-                            native_stack,
-                            entry_frame_addrs,
-                            hide_python_runtime,
-                        )
-                    }
-                );
-                match merge_result {
-                    Ok(success) => NativeMergeResult::Hybrid(success.into_frames()),
-                    Err((err, python_frames)) => {
-                        tracing::trace!(
-                            target: "chronon::unwinder::native",
-                            error = %err,
-                            "stack merge failed"
-                        );
-                        // Record merge error only when no native truncation explains the failure
-                        if !native_truncated {
-                            self.core.record_sample_error(err.error_kind());
-                        }
-                        NativeMergeResult::MergeFailed(
-                            python_frames,
-                            MergeAlignmentCause::from(err),
-                        )
-                    }
-                }
-            }
-        }
-    }
-
     /// Merge native frames into a Python stack without cloning its owned frames.
-    pub(super) fn merge_native_stack(
+    pub(super) fn merge_raw_native_stack(
         &mut self,
         frame_list: FrameList,
-        native_stack: NativeUnwindResult,
+        unwind_result: RawNativeUnwindResult,
         entry_frame_addrs: &[chronon_python_engine::FrameAddr],
     ) -> Result<FrameList> {
         let python_frames = frame_list.into_vec();
-        match self.merge_with_native(python_frames, native_stack, entry_frame_addrs) {
-            NativeMergeResult::Hybrid(hybrid) => Ok(FrameList::from_hybrid(hybrid)),
-            NativeMergeResult::PythonOnly(frames) => Ok(FrameList::owned(frames)),
-            NativeMergeResult::MergeFailed(frames, _) if self.is_core_file() => {
-                Ok(FrameList::owned(frames))
+        self.record_native_unwind_outcome(unwind_result.as_ref().map(|stack| stack.stop_reason()));
+        let raw_native = match unwind_result {
+            Err(_) => return Ok(FrameList::owned(python_frames)),
+            Ok(stack) if is_fatal_native_truncation(stack.stop_reason().framehop_error_kind()) => {
+                let cause =
+                    MergeAlignmentCause::NativeFramehop(NativeFramehopErrorKind::CouldNotReadStack);
+                if self.is_core_file() {
+                    return Ok(FrameList::owned(python_frames));
+                }
+                return Err(Error::native_python_merge_alignment_failed(cause));
             }
-            NativeMergeResult::MergeFailed(_, cause) => {
-                Err(Error::native_python_merge_alignment_failed(cause))
+            Ok(stack) => stack,
+        };
+        let native_truncated = raw_native.is_truncated();
+        let hide_python_runtime = self
+            .native_unwinder_opt_mut()
+            .is_some_and(|unwinder| unwinder.hides_python_runtime());
+        let prepared = time_phase!(
+            self.core.collect_stats,
+            self.core.stats.phase_timing.merge,
+            crate::native::hybrid::prepare_stacks_by_entry_frames(
+                python_frames,
+                raw_native,
+                entry_frame_addrs,
+                hide_python_runtime,
+            )
+        );
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err((err, python_frames)) => {
+                tracing::trace!(
+                    target: "chronon::unwinder::native",
+                    error = %err,
+                    "stack merge failed"
+                );
+                if !native_truncated {
+                    self.core.record_sample_error(err.error_kind());
+                }
+                if self.is_core_file() {
+                    return Ok(FrameList::owned(python_frames));
+                }
+                return Err(Error::native_python_merge_alignment_failed(
+                    MergeAlignmentCause::from(err),
+                ));
             }
-        }
+        };
+        let (native_frames, mut sink) = prepared.into_symbolization();
+        self.process_native_frames_into(native_frames, &mut sink);
+        let frames = time_phase!(
+            self.core.collect_stats,
+            self.core.stats.phase_timing.merge,
+            sink.finish()
+        );
+        Ok(FrameList::from_hybrid(frames))
     }
 }

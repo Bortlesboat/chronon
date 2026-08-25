@@ -30,12 +30,11 @@ pub(crate) use chronon_native_engine::NativeStackSymbolizer;
 pub use chronon_native_engine::{
     unresolved_module_display_name, NativeFrame, NativeFrameKind, NativeFrameResolution,
     NativeFramehopErrorKind, NativeModule, NativeModuleRef, NativeStack, NativeSymbol,
-    NativeSymbolFlags, NativeSymbolizationMode, NativeUnwinderStats, RawNativeStack,
-    SourceLocation, UnresolvedFrameIdentity,
+    NativeSymbolizationMode, NativeUnwinderStats, RawNativeStack, SourceLocation,
+    UnresolvedFrameIdentity,
 };
 pub(crate) use chronon_native_engine::{NativeConfig, NativeUnwindStopReason};
 pub use hybrid::HybridFrame;
-pub(crate) use native_only::native_frames_to_frame_list;
 #[cfg(target_os = "linux")]
 pub use native_only::CoreNativeOnlyUnwinder;
 pub use native_only::NativeOnlyUnwinder;

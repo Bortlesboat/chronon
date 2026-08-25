@@ -19,8 +19,7 @@ use crate::types::frame::EntryFrameAddrs;
 use crate::types::frame::FrameList;
 use crate::ThreadSelection;
 use crate::{
-    Error, ErrorContext, InterpreterResult, MergeAlignmentCause, ProcessMemory, Result, ThreadInfo,
-    ThreadSample,
+    Error, ErrorContext, InterpreterResult, ProcessMemory, Result, ThreadInfo, ThreadSample,
 };
 use chronon_process::capture::{CapturedState, ThreadCapture};
 #[cfg(any(not(target_os = "macos"), test))]
@@ -33,7 +32,6 @@ use chronon_python_engine::{
     ThreadStateAddr,
 };
 
-type NativeUnwindResult = std::result::Result<crate::native::NativeStack, Error>;
 type RawNativeUnwindResult = std::result::Result<chronon_native_engine::RawNativeStack, Error>;
 
 enum CapturedNativeState {
@@ -92,22 +90,6 @@ impl SamplingThreadStop {
     }
 }
 
-/// Result of attempting to merge native and Python stacks.
-enum NativeMergeResult {
-    /// Successfully merged into a hybrid stack.
-    Hybrid(Vec<crate::native::HybridFrame>),
-    /// Merge failed or no native unwinder available - original Python frames returned.
-    PythonOnly(Vec<crate::types::frame::FrameInfo>),
-    /// Native/Python stack merge alignment failed — original Python frames returned.
-    MergeFailed(Vec<crate::types::frame::FrameInfo>, MergeAlignmentCause),
-}
-
-enum ProcessedNativeUnwind {
-    Stack(crate::native::NativeStack),
-    FatalTruncation,
-    ReadError,
-}
-
 #[inline]
 fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
     match kind {
@@ -130,14 +112,6 @@ fn sample_error_for_stop_reason(reason: &NativeUnwindStopReason) -> Option<Sampl
         NativeUnwindStopReason::MaxFrames => Some(SampleErrorKind::NativeStackMaxFrames),
         NativeUnwindStopReason::FramehopError(kind) => Some(sample_error_for_framehop(*kind)),
     }
-}
-
-#[inline]
-fn merge_alignment_failure_cause(kind: Option<NativeFramehopErrorKind>) -> MergeAlignmentCause {
-    kind.map_or(
-        MergeAlignmentCause::NativeStackPreparationFailed,
-        MergeAlignmentCause::NativeFramehop,
-    )
 }
 
 fn starting_tstate<P: ProcessMemory, C: ThreadCapture, S>(

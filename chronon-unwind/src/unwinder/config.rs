@@ -91,12 +91,8 @@ pub struct NativeUnwindConfig {
     pub inline_frames: bool,
     /// Maximum number of native frames to unwind before truncating.
     pub max_frames: NonZeroUsize,
-    /// Drop non-eval Python runtime native frames before merge/output.
-    ///
-    /// This preserves the visible output of collectors that hide Python
-    /// runtime frames while avoiding repeated merge and collector work for
-    /// frames that would be filtered later. Eval frames are retained so hybrid
-    /// Python/native alignment remains correct.
+    /// Drop Python runtime activations before symbolization. Hybrid merging
+    /// substitutes mapped activations first.
     pub hide_python_runtime: bool,
     /// Include pure native threads (not registered with Python) in sampling.
     ///

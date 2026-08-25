@@ -21,8 +21,6 @@ pub enum MergeAlignmentCause {
     UnmappedEntryFrame { address: usize },
     #[error("native framehop stopped the unwind before merge alignment")]
     NativeFramehop(#[source] NativeFramehopErrorKind),
-    #[error("native stack preparation failed before merge alignment")]
-    NativeStackPreparationFailed,
 }
 
 #[derive(Debug, thiserror::Error)]

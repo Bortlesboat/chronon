@@ -1,5 +1,5 @@
 use super::*;
-use crate::native::{NativeFrameResolution, NativeSymbol, NativeSymbolFlags, SourceLocation};
+use crate::native::{NativeFrameResolution, NativeSymbol, SourceLocation};
 use chronon_python_engine::LocationInfo;
 
 /// Helper to create a test `FrameInfo`.
@@ -261,7 +261,7 @@ fn leaf_frame_preserves_hybrid_native_frames() {
     };
     let list = FrameList::from_hybrid(vec![
         HybridFrame::Python(make_frame("python", "test.py", 1)),
-        HybridFrame::Native(native),
+        HybridFrame::Native(native.clone()),
     ]);
 
     // WHEN
@@ -279,6 +279,20 @@ fn leaf_frame_preserves_hybrid_native_frames() {
             .last()
             .map(|frame| frame.func_name()),
         Some("syscall: read(/tmp/input)")
+    );
+
+    let native_only = FrameList::from_native(vec![native]);
+    assert_eq!(native_only.len(), 1);
+    assert!(native_only.iter().next().is_none());
+    assert!(native_only.iter_all().all(|frame| frame.is_native()));
+
+    let extended = native_only.with_leaf_frame(FrameInfo::synthetic("syscall: read"));
+    assert_eq!(
+        extended
+            .iter_all()
+            .map(|frame| frame.func_name())
+            .collect::<Vec<_>>(),
+        ["syscall: read", "<unknown>"]
     );
 }
 
@@ -317,7 +331,7 @@ fn test_symbolized_native_frame_ref_methods() {
     let frame = NativeFrame {
         pc: 0x1234,
         resolution: NativeFrameResolution::Symbol(
-            NativeSymbol::with_flags(
+            NativeSymbol::new(
                 "native_func",
                 SourceLocation {
                     file: Some("src/native.rs".into()),
@@ -326,7 +340,6 @@ fn test_symbolized_native_frame_ref_methods() {
                 },
                 "libnative.so",
                 0x10,
-                NativeSymbolFlags::default(),
             )
             .into(),
         ),

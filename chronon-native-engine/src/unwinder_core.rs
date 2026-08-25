@@ -36,91 +36,36 @@ fn trim_native_bootstrap_suffix(frames: &mut Vec<NativeFrame>) {
     let Some(outer_bootstrap) = frames.iter().rposition(|frame| frame.symbol().is_some()) else {
         return;
     };
-    if !frames[outer_bootstrap]
-        .symbol()
-        .is_some_and(|symbol| symbol.is_native_bootstrap)
-    {
+    if !frames[outer_bootstrap].is_native_bootstrap() {
         return;
     }
 
-    if let Some(index) = frames[..outer_bootstrap].iter().rposition(|frame| {
-        !frame
-            .symbol()
-            .is_some_and(|symbol| symbol.is_native_bootstrap)
-    }) {
+    if let Some(index) = frames[..outer_bootstrap]
+        .iter()
+        .rposition(|frame| !frame.is_native_bootstrap())
+    {
         frames.truncate(index + 1);
     }
 }
 
-fn should_hide_symbolized_runtime_frame(hide: bool, symbol: &crate::NativeSymbol) -> bool {
-    hide && symbol.should_ignore && !symbol.is_eval_frame
+#[doc(hidden)]
+/// Receives symbolized frames without an intermediate stack allocation.
+///
+/// `reserve_frames` is called once before `push_frame`. Input indices are
+/// monotonic and contiguous. Inline frames repeat the index of their raw input
+/// frame, and an unresolved input still produces one output frame.
+pub trait SymbolizedNativeFrameSink {
+    fn reserve_frames(&mut self, frame_count: usize);
+    fn push_frame(&mut self, input_index: usize, frame: NativeFrame);
 }
 
-#[derive(Default)]
-struct SymbolizeCounts {
-    resolved: u64,
-    failures: u64,
-}
-
-/// Attach the first symbol from `symbols_rc` to `frame`, updating `counts`.
-/// Returns false when the caller should drop the frame (only possible when `hide` is true).
-fn attach_first_symbol(
-    frame: &mut NativeFrame,
-    symbols_rc: &SymbolsRc,
-    hide: bool,
-    counts: &mut SymbolizeCounts,
-) -> bool {
-    let Some(symbol) = symbols_rc.first() else {
-        counts.failures += 1;
-        return !(hide && frame.is_python_runtime);
-    };
-    counts.resolved += 1;
-    if should_hide_symbolized_runtime_frame(hide, symbol) {
-        return false;
-    }
-    frame.resolution = crate::NativeFrameResolution::Symbol(symbol.clone());
-    true
-}
-
-fn expanded_symbolized_len(frame: &NativeFrame, symbols_rc: &SymbolsRc, hide: bool) -> usize {
-    if symbols_rc.is_empty() {
-        return usize::from(!hide || !frame.is_python_runtime);
-    }
-    if !hide {
-        return symbols_rc.len();
-    }
-    symbols_rc
-        .iter()
-        .filter(|symbol| !should_hide_symbolized_runtime_frame(hide, symbol))
-        .count()
-}
-
-fn push_expanded_symbolized_frames(
-    expanded: &mut Vec<NativeFrame>,
-    frame: NativeFrame,
-    symbols_rc: &SymbolsRc,
-    hide: bool,
-    counts: &mut SymbolizeCounts,
-) {
-    if symbols_rc.is_empty() {
-        counts.failures += 1;
-        if !(hide && frame.is_python_runtime) {
-            expanded.push(frame);
-        }
-        return;
+impl SymbolizedNativeFrameSink for Vec<NativeFrame> {
+    fn reserve_frames(&mut self, frame_count: usize) {
+        self.reserve(frame_count);
     }
 
-    for symbol in symbols_rc.iter() {
-        counts.resolved += 1;
-        if should_hide_symbolized_runtime_frame(hide, symbol) {
-            continue;
-        }
-        expanded.push(NativeFrame {
-            pc: frame.pc,
-            resolution: crate::NativeFrameResolution::Symbol(symbol.clone()),
-            is_python_runtime: frame.is_python_runtime,
-            kind: frame.kind,
-        });
+    fn push_frame(&mut self, _input_index: usize, frame: NativeFrame) {
+        self.push(frame);
     }
 }
 
@@ -158,21 +103,14 @@ pub struct NativeUnwinderCore {
 #[doc(hidden)]
 pub struct NativeStackSymbolizer {
     symbolizer: Box<SymbolizerWrapper>,
-    hide_python_runtime: bool,
     addr_buf: Vec<u64>,
     symbols_buf: Vec<SymbolsRc>,
 }
 
 impl NativeStackSymbolizer {
-    #[must_use]
-    pub fn hides_python_runtime(&self) -> bool {
-        self.hide_python_runtime
-    }
-
-    fn from_wrapper(symbolizer: SymbolizerWrapper, config: NativeConfig) -> Self {
+    fn from_wrapper(symbolizer: SymbolizerWrapper) -> Self {
         Self {
             symbolizer: Box::new(symbolizer),
-            hide_python_runtime: config.hide_python_runtime,
             addr_buf: Vec::new(),
             symbols_buf: Vec::new(),
         }
@@ -209,18 +147,14 @@ impl NativeStackSymbolizer {
         process: chronon_process::LinuxProcess,
         config: NativeConfig,
     ) -> crate::Result<Self> {
-        Ok(Self::from_wrapper(
-            Self::try_make_symbolizer(&process, &config)?,
-            config,
-        ))
+        Ok(Self::from_wrapper(Self::try_make_symbolizer(
+            &process, &config,
+        )?))
     }
 
     #[cfg(not(target_os = "linux"))]
     pub fn new(pid: i32, config: NativeConfig) -> crate::Result<Self> {
-        Ok(Self::from_wrapper(
-            Self::try_make_symbolizer(pid, &config)?,
-            config,
-        ))
+        Ok(Self::from_wrapper(Self::try_make_symbolizer(pid, &config)?))
     }
 
     pub fn set_symbol_modules(&mut self, sym_modules: Vec<SymModule>) {
@@ -247,123 +181,77 @@ impl NativeStackSymbolizer {
         stack: RawNativeStack,
         stats: &mut NativeUnwinderStats,
     ) -> NativeStack {
-        self.symbolize_stack_with_visibility(stack, stats, self.hide_python_runtime)
+        let RawNativeStack {
+            frames,
+            stop_reason,
+        } = stack;
+        let mut output = Vec::new();
+        self.symbolize_frames_into(frames, &mut output, stats);
+        trim_native_bootstrap_suffix(&mut output);
+        NativeStack::new(output, stop_reason)
     }
 
-    /// Preserve Python runtime activations until the hybrid merge has placed
-    /// the corresponding interpreter frames.
-    #[must_use]
-    pub fn symbolize_stack_for_hybrid(
+    /// Symbolize raw frames directly into a caller-owned output.
+    #[doc(hidden)]
+    pub fn symbolize_frames_into(
         &mut self,
-        stack: RawNativeStack,
+        frames: Vec<RawNativeFrame>,
+        sink: &mut impl SymbolizedNativeFrameSink,
         stats: &mut NativeUnwinderStats,
-    ) -> NativeStack {
-        self.symbolize_stack_with_visibility(stack, stats, false)
-    }
-
-    fn symbolize_stack_with_visibility(
-        &mut self,
-        stack: RawNativeStack,
-        stats: &mut NativeUnwinderStats,
-        hide_python_runtime: bool,
-    ) -> NativeStack {
-        let mut frames = Vec::with_capacity(stack.frames.len());
-        let mut stack_pointers = Vec::with_capacity(stack.frames.len());
-        for frame in stack.frames {
-            frames.push(NativeFrame {
-                pc: frame.pc,
-                resolution: crate::NativeFrameResolution::Unknown,
-                is_python_runtime: frame.is_python_runtime,
-                kind: frame.kind,
-            });
-            stack_pointers.push(frame.stack_pointer);
-        }
-
-        stats.record_sample();
-        let (mut frames, mut stack_pointers) =
-            self.symbolize_frames(frames, stack_pointers, hide_python_runtime, stats);
-        trim_native_bootstrap_suffix(&mut frames);
-        stack_pointers.truncate(frames.len());
-        NativeStack::with_stack_pointers(frames, stack_pointers, stack.stop_reason)
-    }
-
-    fn symbolize_frames(
-        &mut self,
-        mut frames: Vec<NativeFrame>,
-        stack_pointers: Vec<u64>,
-        hide_python_runtime: bool,
-        stats: &mut NativeUnwinderStats,
-    ) -> (Vec<NativeFrame>, Vec<u64>) {
+    ) {
         let symbolizer = &mut self.symbolizer;
 
         self.addr_buf.clear();
         self.addr_buf.extend(frames.iter().map(|frame| frame.pc));
 
+        stats.record_sample();
         symbolizer.symbolize_batch_into(&self.addr_buf, &mut self.symbols_buf);
         debug_assert_eq!(self.symbols_buf.len(), frames.len());
-
-        for (frame, symbols) in frames.iter_mut().zip(self.symbols_buf.iter()) {
+        sink.reserve_frames(
+            self.symbols_buf
+                .iter()
+                .map(|symbols| symbols.len().max(1))
+                .sum(),
+        );
+        let mut resolved = 0;
+        let mut failures = 0;
+        for (input_index, (frame, symbols)) in frames
+            .into_iter()
+            .zip(self.symbols_buf.drain(..))
+            .enumerate()
+        {
             if symbols.is_empty() {
-                frame.resolution = symbolizer
+                failures += 1;
+                let resolution = symbolizer
                     .module_for_address(frame.pc)
                     .map_or(crate::NativeFrameResolution::Unknown, |module| {
                         crate::NativeFrameResolution::Module(module)
                     });
-            }
-        }
-
-        let mut counts = SymbolizeCounts::default();
-        let (result, stack_pointers) = if self
-            .symbols_buf
-            .iter()
-            .all(|symbols_rc| symbols_rc.len() <= 1)
-        {
-            let symbols_buf = &self.symbols_buf;
-            let mut idx = 0;
-            let mut retained_stack_pointers = Vec::with_capacity(stack_pointers.len());
-            frames.retain_mut(|frame| {
-                let symbols_rc = &symbols_buf[idx];
-                let stack_pointer = stack_pointers[idx];
-                idx += 1;
-                let retain =
-                    attach_first_symbol(frame, symbols_rc, hide_python_runtime, &mut counts);
-                if retain {
-                    retained_stack_pointers.push(stack_pointer);
-                }
-                retain
-            });
-            (frames, retained_stack_pointers)
-        } else {
-            let expanded_len: usize = frames
-                .iter()
-                .zip(self.symbols_buf.iter())
-                .map(|(frame, symbols_rc)| {
-                    expanded_symbolized_len(frame, symbols_rc, hide_python_runtime)
-                })
-                .sum();
-            let mut expanded = Vec::with_capacity(expanded_len);
-            let mut expanded_stack_pointers = Vec::with_capacity(expanded_len);
-            for ((frame, stack_pointer), symbols_rc) in frames
-                .into_iter()
-                .zip(stack_pointers)
-                .zip(self.symbols_buf.iter())
-            {
-                let before = expanded.len();
-                push_expanded_symbolized_frames(
-                    &mut expanded,
-                    frame,
-                    symbols_rc,
-                    hide_python_runtime,
-                    &mut counts,
+                sink.push_frame(
+                    input_index,
+                    NativeFrame {
+                        pc: frame.pc,
+                        resolution,
+                        is_python_runtime: frame.is_python_runtime,
+                        kind: frame.kind,
+                    },
                 );
-                expanded_stack_pointers
-                    .extend(std::iter::repeat_n(stack_pointer, expanded.len() - before));
+                continue;
             }
-            (expanded, expanded_stack_pointers)
-        };
-
-        stats.record_symbols(counts.resolved, counts.failures);
-        (result, stack_pointers)
+            resolved += symbols.len() as u64;
+            symbols.emit_symbols(|symbol| {
+                sink.push_frame(
+                    input_index,
+                    NativeFrame {
+                        pc: frame.pc,
+                        resolution: crate::NativeFrameResolution::Symbol(symbol),
+                        is_python_runtime: frame.is_python_runtime,
+                        kind: frame.kind,
+                    },
+                );
+            });
+        }
+        stats.record_symbols(resolved, failures);
     }
 }
 
@@ -383,18 +271,22 @@ impl NativeUnwinderCore {
     pub fn process_stack(
         &mut self,
         symbolizer: &mut NativeStackSymbolizer,
-        stack: RawNativeStack,
+        mut stack: RawNativeStack,
     ) -> NativeStack {
+        if self.config.hide_python_runtime {
+            stack.frames.retain(|frame| !frame.is_python_runtime);
+        }
         symbolizer.symbolize_stack(stack, &mut self.stats)
     }
 
-    #[must_use]
-    pub fn process_stack_for_hybrid(
+    #[doc(hidden)]
+    pub fn process_frames_into(
         &mut self,
         symbolizer: &mut NativeStackSymbolizer,
-        stack: RawNativeStack,
-    ) -> NativeStack {
-        symbolizer.symbolize_stack_for_hybrid(stack, &mut self.stats)
+        frames: Vec<RawNativeFrame>,
+        sink: &mut impl SymbolizedNativeFrameSink,
+    ) {
+        symbolizer.symbolize_frames_into(frames, sink, &mut self.stats);
     }
 
     #[must_use]
@@ -683,13 +575,8 @@ mod tests {
     use super::*;
 
     fn frame(is_native_bootstrap: bool) -> NativeFrame {
-        let mut symbol = crate::NativeSymbol::with_flags(
-            "frame",
-            crate::SourceLocation::default(),
-            "module",
-            0,
-            crate::NativeSymbolFlags::default(),
-        );
+        let mut symbol =
+            crate::NativeSymbol::new("frame", crate::SourceLocation::default(), "module", 0);
         symbol.is_native_bootstrap = is_native_bootstrap;
         NativeFrame {
             pc: 0,
@@ -757,6 +644,45 @@ mod tests {
         assert!(stack.frames[0].symbol().is_none());
         assert_eq!(stack.frames[0].module_name(), Some("libexample.so"));
         assert_eq!(stack.frames[0].module_offset(), Some(0x234));
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_filtering_happens_before_symbolization() -> crate::Result<()> {
+        let config = NativeConfig {
+            hide_python_runtime: true,
+            ..NativeConfig::default()
+        };
+        let mut unwinder = NativeUnwinderCore::new(config);
+        let mut symbolizer = NativeStackSymbolizer::new(std::process::id() as i32, config)?;
+        let raw_frame = |pc, stack_pointer, is_python_runtime| RawNativeFrame {
+            pc,
+            stack_pointer,
+            is_python_runtime,
+            kind: Default::default(),
+        };
+
+        let stack = unwinder.process_stack(
+            &mut symbolizer,
+            RawNativeStack {
+                frames: vec![
+                    raw_frame(0x1000, 0x100, false),
+                    raw_frame(0x2000, 0x200, true),
+                    raw_frame(0x3000, 0x300, false),
+                ],
+                stop_reason: NativeUnwindStopReason::Complete,
+            },
+        );
+
+        assert_eq!(
+            stack
+                .frames()
+                .iter()
+                .map(|frame| frame.pc)
+                .collect::<Vec<_>>(),
+            [0x1000, 0x3000]
+        );
+        assert_eq!(unwinder.stats().symbol_failures(), 2);
         Ok(())
     }
 }

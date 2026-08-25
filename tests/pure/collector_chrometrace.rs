@@ -436,7 +436,7 @@ fn test_chrometrace_filter_python_runtime() {
     let mut collector = new_chrometrace_collector(&output_path).with_filter_python_runtime(true);
     let frame_list = FrameList::from_hybrid(vec![
         make_hybrid_python_frame("my_func", "app.py", 10),
-        make_hybrid_native_frame_with_symbol_flags(
+        make_hybrid_native_frame_with_runtime_symbol(
             "_PyEval_EvalFrameDefault",
             "libpython.so",
             Some(100),

@@ -360,30 +360,30 @@ pub(super) fn convert_native_frame(frame: &stackpulse::NativeFrame) -> ChrononNa
 }
 
 fn convert_native_symbol(symbol: &stackpulse::NativeSymbol) -> UnwindNativeSymbol {
-    UnwindNativeSymbol::with_flags(
-        Rc::clone(&symbol.name),
-        UnwindSourceLocation {
-            file: symbol.source.file.clone(),
-            line: symbol.source.line,
-            column: symbol.source.column,
-            function_start_line: symbol.source.function_start_line,
-            function_start_column: symbol.source.function_start_column,
-        },
-        Rc::clone(&symbol.module),
-        symbol.offset,
-        UnwindNativeSymbolFlags {
-            is_eval_frame: symbol.is_eval_frame,
-            is_python_runtime: symbol.should_ignore,
-        },
-    )
+    let source = UnwindSourceLocation {
+        file: symbol.source.file.clone(),
+        line: symbol.source.line,
+        column: symbol.source.column,
+        function_start_line: symbol.source.function_start_line,
+        function_start_column: symbol.source.function_start_column,
+    };
+    if symbol.should_ignore {
+        UnwindNativeSymbol::python_runtime(
+            Rc::clone(&symbol.name),
+            source,
+            Rc::clone(&symbol.module),
+            symbol.offset,
+        )
+    } else {
+        UnwindNativeSymbol::new(
+            Rc::clone(&symbol.name),
+            source,
+            Rc::clone(&symbol.module),
+            symbol.offset,
+        )
+    }
 }
 
 fn kernel_fallback_symbol(pc: u64) -> UnwindNativeSymbol {
-    UnwindNativeSymbol::with_flags(
-        "[kernel]",
-        UnwindSourceLocation::default(),
-        "[kernel]",
-        pc,
-        UnwindNativeSymbolFlags::default(),
-    )
+    UnwindNativeSymbol::new("[kernel]", UnwindSourceLocation::default(), "[kernel]", pc)
 }
