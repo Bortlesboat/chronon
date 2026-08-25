@@ -12,8 +12,22 @@ fn make_frame(name: &str) -> FrameInfo {
     }
 }
 
+fn make_entry_frame(name: &str) -> FrameInfo {
+    FrameInfo {
+        is_entry: true,
+        ..make_frame(name)
+    }
+}
+
 fn addr(val: usize) -> FrameAddr {
     FrameAddr::new(val)
+}
+
+fn frame_names(frames: &[FrameInfo]) -> Vec<&str> {
+    frames
+        .iter()
+        .map(|frame| frame.func_name.as_ref())
+        .collect()
 }
 
 fn tid(val: u64) -> NativeThreadId {
@@ -28,7 +42,145 @@ fn anchor(frame: FrameAddr, sequence: usize) -> FrameCacheAnchor {
 }
 
 fn complete_chain(frames: Vec<FrameInfo>, addrs: Vec<FrameAddr>) -> CompleteChain {
-    CompleteChain::from_parts_for_test(frames, addrs)
+    let group_count = usize::from(!frames.is_empty())
+        + frames.iter().skip(1).filter(|frame| frame.is_entry).count();
+    let entries = (0..group_count)
+        .map(|index| addr(0xE000 + index * 0x100))
+        .collect();
+    CompleteChain::from_parts_with_entries_for_test(frames, addrs, entries)
+}
+
+fn complete_chain_with_entries(
+    frames: Vec<FrameInfo>,
+    addrs: Vec<FrameAddr>,
+    entry_frame_addrs: Vec<FrameAddr>,
+) -> CompleteChain {
+    CompleteChain::from_parts_with_entries_for_test(frames, addrs, entry_frame_addrs)
+}
+
+#[test]
+fn full_hit_preserves_entry_frame_addresses() {
+    let mut cache = FrameCache::default();
+    let entries = vec![addr(0x1800), addr(0x2800)];
+    cache.store_chain_with_anchor(
+        tid(1),
+        ThreadStateAddr::new(0xCAFE),
+        7,
+        complete_chain_with_entries(
+            vec![make_frame("leaf"), make_entry_frame("caller")],
+            vec![addr(0x1000), addr(0x2000)],
+            entries.clone(),
+        ),
+    );
+
+    let (_, cached_entries) = cache
+        .full_candidate_with_entries(
+            tid(1),
+            ThreadStateAddr::new(0xCAFE),
+            addr(0x1000),
+            anchor(addr(0x1000), 7),
+        )
+        .expect("cached chain should match");
+    assert_eq!(cached_entries.as_slice(), entries);
+}
+
+#[test]
+fn partial_hit_preserves_entries_for_every_returned_group() {
+    let mut cache = FrameCache::default();
+    cache.store_chain_with_anchor(
+        tid(1),
+        ThreadStateAddr::new(0xCAFE),
+        0,
+        complete_chain_with_entries(
+            vec![
+                make_frame("leaf"),
+                make_frame("inner"),
+                make_entry_frame("outer"),
+                make_frame("root"),
+            ],
+            vec![addr(0x1000), addr(0x2000), addr(0x3000), addr(0x4000)],
+            vec![addr(0x2800), addr(0x4800)],
+        ),
+    );
+
+    let mut frames = vec![make_frame("live leaf"), make_frame("live inner")];
+    let mut addrs = vec![addr(0x1000), addr(0x2000)];
+    let mut entries = Vec::new();
+    let extended = cache.extend_above_with_entries(
+        tid(1),
+        ThreadStateAddr::new(0xCAFE),
+        anchor(addr(0x2000), 1),
+        FrameCacheExtension {
+            frames: &mut frames,
+            frame_addrs: &mut addrs,
+            entry_frame_addrs: &mut entries,
+        },
+        usize::MAX,
+    );
+
+    assert_eq!(
+        (extended, frame_names(&frames), addrs, entries),
+        (
+            Some(2),
+            vec!["live leaf", "live inner", "outer", "root"],
+            vec![addr(0x1000), addr(0x2000), addr(0x3000), addr(0x4000)],
+            vec![addr(0x2800), addr(0x4800)],
+        )
+    );
+}
+
+#[test]
+fn partial_hit_limits_entries_to_groups_in_the_returned_prefix() {
+    let mut cache = FrameCache::default();
+    cache.store_chain_with_anchor(
+        tid(1),
+        ThreadStateAddr::new(0xCAFE),
+        0,
+        complete_chain_with_entries(
+            vec![
+                make_frame("leaf"),
+                make_frame("anchor"),
+                make_entry_frame("middle"),
+                make_frame("middle caller"),
+                make_entry_frame("omitted outer"),
+                make_frame("omitted root"),
+            ],
+            vec![
+                addr(0x1000),
+                addr(0x2000),
+                addr(0x3000),
+                addr(0x4000),
+                addr(0x5000),
+                addr(0x6000),
+            ],
+            vec![addr(0x2800), addr(0x4800), addr(0x6800)],
+        ),
+    );
+
+    let mut frames = vec![make_frame("live leaf"), make_frame("live anchor")];
+    let mut addrs = vec![addr(0x1000), addr(0x2000)];
+    let mut entries = Vec::new();
+    let extended = cache.extend_above_with_entries(
+        tid(1),
+        ThreadStateAddr::new(0xCAFE),
+        anchor(addr(0x2000), 1),
+        FrameCacheExtension {
+            frames: &mut frames,
+            frame_addrs: &mut addrs,
+            entry_frame_addrs: &mut entries,
+        },
+        4,
+    );
+
+    assert_eq!(
+        (extended, frame_names(&frames), addrs, entries),
+        (
+            Some(2),
+            vec!["live leaf", "live anchor", "middle", "middle caller"],
+            vec![addr(0x1000), addr(0x2000), addr(0x3000), addr(0x4000)],
+            vec![addr(0x2800), addr(0x4800)],
+        )
+    );
 }
 
 fn store(

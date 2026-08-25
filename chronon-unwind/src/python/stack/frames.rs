@@ -19,7 +19,7 @@ pub(crate) use parsing::{validate_frame, FrameSkipReason};
 use crate::types::frame::FrameCacheAnchor;
 use crate::Error;
 #[cfg(test)]
-use cache::read_frame_cache_anchor;
+use cache::{entry_frame_addrs_after_top_refresh, read_frame_cache_anchor};
 #[cfg(test)]
 use chain::FrameChainTermination;
 #[cfg(test)]

@@ -13,7 +13,7 @@ mod tlbc;
 
 pub use code_object::CodeObjectCacheStats;
 pub(crate) use code_object::{CachedCodeMetadata, CodeObjectCache};
-pub(crate) use frame::FrameCache;
+pub(crate) use frame::{FrameCache, FrameCacheExtension};
 pub use frame::{FrameCacheConfig, FrameCacheStats};
 pub(crate) use python::PythonCaches;
 pub use tlbc::TLBCCacheStats;

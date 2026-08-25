@@ -89,6 +89,32 @@ fn make_frame(file: &str, func: &str) -> FrameInfo {
 }
 
 #[test]
+fn discarded_cached_top_group_drops_its_entry_address() {
+    let leaf = make_frame("test.py", "leaf");
+    let mut caller = make_frame("test.py", "caller");
+    caller.is_entry = true;
+    let entries = vec![addr(0x1800), addr(0x2800)];
+
+    let retained = entry_frame_addrs_after_top_refresh(&[leaf, caller], entries.into(), false)
+        .expect("valid cached group metadata");
+
+    assert_eq!(retained.as_slice(), [addr(0x2800)]);
+}
+
+#[test]
+fn discarded_cached_top_frame_keeps_its_group_entry_address() {
+    let leaf = make_frame("test.py", "leaf");
+    let caller = make_frame("test.py", "caller");
+    let entries = vec![addr(0x1800)];
+
+    let retained =
+        entry_frame_addrs_after_top_refresh(&[leaf, caller], entries.clone().into(), false)
+            .expect("valid cached group metadata");
+
+    assert_eq!(retained.as_slice(), entries);
+}
+
+#[test]
 fn import_predicates_match_frozen_importlib() {
     let f = make_frame("<frozen importlib._bootstrap>", "_find_and_load_unlocked");
     assert!(is_find_and_load_unlocked(&f));
@@ -291,9 +317,11 @@ fn test_frame_chain_termination_incomplete() {
         FrameChainTermination::StoppedAtCachedFrame { .. }
     ));
     assert!(term.is_incomplete());
-    assert!(term.seal(Vec::new(), Vec::new()).is_none());
+    assert!(term
+        .seal(Vec::new(), Vec::new(), Vec::new().into())
+        .is_none());
     assert!(FrameChainTermination::FullyWalked
-        .seal(Vec::new(), Vec::new())
+        .seal(Vec::new(), Vec::new(), Vec::new().into())
         .is_some());
 }
 

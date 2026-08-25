@@ -203,6 +203,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::python::stack::frames::CompleteChain;
+use crate::types::frame::EntryFrameAddrs;
 use crate::types::{FrameCacheAnchor, FrameInfo, NativeThreadId};
 use chronon_python_engine::{FrameAddr, ThreadStateAddr};
 use rustc_hash::FxHashSet;
@@ -241,6 +242,13 @@ struct Entry {
     anchor_sequence: usize,
     addrs: Vec<FrameAddr>,
     frames: Rc<Vec<FrameInfo>>,
+    entry_frame_addrs: EntryFrameAddrs,
+}
+
+pub(crate) struct FrameCacheExtension<'a> {
+    pub(crate) frames: &'a mut Vec<FrameInfo>,
+    pub(crate) frame_addrs: &'a mut Vec<FrameAddr>,
+    pub(crate) entry_frame_addrs: &'a mut Vec<FrameAddr>,
 }
 
 fn partial_match_index(entry: &Entry, anchor: FrameCacheAnchor) -> Option<usize> {
@@ -404,6 +412,7 @@ impl FrameCache {
         self.entries.iter().position(std::option::Option::is_none)
     }
 
+    #[cfg(test)]
     pub(crate) fn full_candidate(
         &self,
         thread_id: NativeThreadId,
@@ -411,6 +420,17 @@ impl FrameCache {
         frame_addr: FrameAddr,
         anchor: FrameCacheAnchor,
     ) -> Option<Rc<Vec<FrameInfo>>> {
+        self.full_candidate_with_entries(thread_id, thread_state_addr, frame_addr, anchor)
+            .map(|(frames, _)| frames)
+    }
+
+    pub(crate) fn full_candidate_with_entries(
+        &self,
+        thread_id: NativeThreadId,
+        thread_state_addr: ThreadStateAddr,
+        frame_addr: FrameAddr,
+        anchor: FrameCacheAnchor,
+    ) -> Option<(Rc<Vec<FrameInfo>>, EntryFrameAddrs)> {
         if anchor.frame.is_null() {
             return None;
         }
@@ -420,7 +440,7 @@ impl FrameCache {
             && frame_addr == anchor.frame
             && entry.addrs.first() == Some(&frame_addr)
             && entry.anchor_sequence == anchor.sequence)
-            .then(|| Rc::clone(&entry.frames))
+            .then(|| (Rc::clone(&entry.frames), entry.entry_frame_addrs.clone()))
     }
 
     pub(crate) fn record_full_hit(&mut self, frame_count: usize) {
@@ -444,6 +464,7 @@ impl FrameCache {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn extend_above(
         &mut self,
         thread_id: NativeThreadId,
@@ -451,6 +472,28 @@ impl FrameCache {
         anchor: FrameCacheAnchor,
         frame_info: &mut Vec<FrameInfo>,
         frame_addrs: &mut Vec<FrameAddr>,
+        max_addrs: usize,
+    ) -> Option<usize> {
+        let mut entry_frame_addrs = Vec::new();
+        self.extend_above_with_entries(
+            thread_id,
+            thread_state_addr,
+            anchor,
+            FrameCacheExtension {
+                frames: frame_info,
+                frame_addrs,
+                entry_frame_addrs: &mut entry_frame_addrs,
+            },
+            max_addrs,
+        )
+    }
+
+    pub(crate) fn extend_above_with_entries(
+        &mut self,
+        thread_id: NativeThreadId,
+        thread_state_addr: ThreadStateAddr,
+        anchor: FrameCacheAnchor,
+        output: FrameCacheExtension<'_>,
         max_addrs: usize,
     ) -> Option<usize> {
         if anchor.frame.is_null() {
@@ -467,24 +510,47 @@ impl FrameCache {
         // Skip the matched frame - only trust frames ABOVE it (callers)
         let start_idx = match_idx + 1;
 
+        let remaining_capacity = max_addrs.saturating_sub(output.frame_addrs.len());
+        let frames_to_take = entry
+            .frames
+            .len()
+            .saturating_sub(start_idx)
+            .min(remaining_capacity);
+        let end_idx = start_idx + frames_to_take;
+
+        let completed_groups = entry.frames[..start_idx]
+            .iter()
+            .filter(|frame| frame.is_entry)
+            .count();
+        let represented_groups = 1 + entry.frames[start_idx..end_idx]
+            .iter()
+            .filter(|frame| frame.is_entry)
+            .count();
+        let entry_end = completed_groups.checked_add(represented_groups)?;
+        output.entry_frame_addrs.extend_from_slice(
+            entry
+                .entry_frame_addrs
+                .as_slice()
+                .get(completed_groups..entry_end)?,
+        );
+
         if start_idx >= entry.frames.len() {
             // No frames above the matched one
             return Some(0);
         }
 
-        let remaining_capacity = max_addrs.saturating_sub(frame_addrs.len());
-
         let frames_extended = if remaining_capacity > 0 {
             let frames_to_add = &entry.frames[start_idx..];
-            let frames_to_take = frames_to_add.len().min(remaining_capacity);
-            frame_info.extend(frames_to_add[..frames_to_take].iter().cloned());
+            output
+                .frames
+                .extend(frames_to_add[..frames_to_take].iter().cloned());
             frames_to_take
         } else {
             0
         };
 
         for &addr in entry.addrs[start_idx..].iter().take(frames_extended) {
-            frame_addrs.push(addr);
+            output.frame_addrs.push(addr);
         }
 
         self.stats.partial_hits += 1;
@@ -503,8 +569,15 @@ impl FrameCache {
         anchor_sequence: usize,
         chain: CompleteChain,
     ) -> Rc<Vec<FrameInfo>> {
-        let (frames, addrs) = chain.into_parts();
-        self.store_parts(thread_id, thread_state_addr, anchor_sequence, frames, addrs)
+        let (frames, addrs, entry_frame_addrs) = chain.into_parts();
+        self.store_parts(
+            thread_id,
+            thread_state_addr,
+            anchor_sequence,
+            frames,
+            addrs,
+            entry_frame_addrs,
+        )
     }
 
     fn store_parts(
@@ -514,6 +587,7 @@ impl FrameCache {
         anchor_sequence: usize,
         frames: Vec<FrameInfo>,
         addrs: Vec<FrameAddr>,
+        entry_frame_addrs: EntryFrameAddrs,
     ) -> Rc<Vec<FrameInfo>> {
         let Some(slot_idx) = self.find_or_alloc_slot(thread_id) else {
             return Rc::new(frames);
@@ -537,6 +611,7 @@ impl FrameCache {
             anchor_sequence,
             addrs: clamped_addrs,
             frames: rc.clone(),
+            entry_frame_addrs,
         });
 
         self.slot_index.insert(thread_id, slot_idx);
