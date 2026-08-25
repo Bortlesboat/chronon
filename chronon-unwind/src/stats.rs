@@ -110,10 +110,12 @@ sample_error_kinds! {
     }
 
     "Stack Merging" {
-        /// More Python frame groups than native eval frames during merge
-        MergeTooManyPythonFrames = 60 => "Too many Python frames for native eval slots",
-        /// Fewer Python frame groups than native eval frames during merge
-        MergeTooFewPythonFrames = 61 => "Too few Python frames for native eval slots",
+        /// More Python frame groups than captured entry frames
+        MergeTooManyPythonGroups = 60 => "Too many Python groups for entry frames",
+        /// Fewer Python frame groups than captured entry frames
+        MergeTooFewPythonGroups = 61 => "Too few Python groups for entry frames",
+        /// An entry frame address did not fit a captured native activation
+        MergeUnmappedEntryFrame = 62 => "Entry frame outside captured native stack",
     }
 
     "Thread List" {
@@ -264,27 +266,27 @@ mod tests {
         let stats = SampleErrorStats::default();
         stats.record(SampleErrorKind::FrameChainBroken);
         stats.record(SampleErrorKind::FrameChainBroken);
-        stats.record(SampleErrorKind::MergeTooManyPythonFrames);
+        stats.record(SampleErrorKind::MergeTooManyPythonGroups);
 
         let nonzero: Vec<_> = stats.iter_nonzero().collect();
         assert_eq!(nonzero.len(), 2);
 
         assert!(nonzero.contains(&(SampleErrorKind::FrameChainBroken, 2)));
-        assert!(nonzero.contains(&(SampleErrorKind::MergeTooManyPythonFrames, 1)));
+        assert!(nonzero.contains(&(SampleErrorKind::MergeTooManyPythonGroups, 1)));
     }
 
     #[test]
     fn test_iter_nonzero_preserves_order() {
         let stats = SampleErrorStats::default();
         // Record in reverse order
-        stats.record(SampleErrorKind::MergeTooManyPythonFrames);
+        stats.record(SampleErrorKind::MergeTooManyPythonGroups);
         stats.record(SampleErrorKind::StackChunkInvalidSize);
 
         let nonzero: Vec<_> = stats.iter_nonzero().collect();
 
         // Should be in ALL order, not recording order
         assert_eq!(nonzero[0].0, SampleErrorKind::StackChunkInvalidSize);
-        assert_eq!(nonzero[1].0, SampleErrorKind::MergeTooManyPythonFrames);
+        assert_eq!(nonzero[1].0, SampleErrorKind::MergeTooManyPythonGroups);
     }
 
     // Thread safety (basic verification)

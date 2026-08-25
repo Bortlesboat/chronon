@@ -138,6 +138,20 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         processed
     }
 
+    pub(super) fn process_native_stack_for_hybrid(
+        &mut self,
+        stack: chronon_native_engine::RawNativeStack,
+    ) -> crate::native::ProcessedNativeStack {
+        let mut elapsed = std::time::Duration::ZERO;
+        let timing = self.core.collect_stats.then_some(&mut elapsed);
+        let processed = self
+            .native_unwinder_opt_mut()
+            .expect("native stack captured without a native unwinder")
+            .process_stack_for_hybrid(stack, timing);
+        self.core.stats.phase_timing.symbolization += elapsed;
+        processed
+    }
+
     pub(super) fn process_native_unwind_result(
         &mut self,
         unwind_result: NativeUnwindResult,
@@ -178,7 +192,11 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         &mut self,
         python_frames: Vec<crate::types::frame::FrameInfo>,
         unwind_result: NativeUnwindResult,
+        entry_frame_addrs: &[chronon_python_engine::FrameAddr],
     ) -> NativeMergeResult {
+        let hide_python_runtime = self
+            .native_unwinder_opt_mut()
+            .is_some_and(|unwinder| unwinder.hides_python_runtime());
         match self.process_native_unwind_result(unwind_result) {
             ProcessedNativeUnwind::ReadError => NativeMergeResult::PythonOnly(python_frames),
             ProcessedNativeUnwind::FatalTruncation => NativeMergeResult::MergeFailed(
@@ -190,10 +208,17 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 let merge_result = time_phase!(
                     self.core.collect_stats,
                     self.core.stats.phase_timing.merge,
-                    { crate::native::hybrid::merge_stacks(python_frames, native_stack) }
+                    {
+                        crate::native::hybrid::merge_stacks_by_entry_frames(
+                            python_frames,
+                            native_stack,
+                            entry_frame_addrs,
+                            hide_python_runtime,
+                        )
+                    }
                 );
                 match merge_result {
-                    Ok(stack) => NativeMergeResult::Hybrid(stack),
+                    Ok(success) => NativeMergeResult::Hybrid(success.into_frames()),
                     Err((err, python_frames)) => {
                         tracing::trace!(
                             target: "chronon::unwinder::native",
@@ -219,9 +244,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         &mut self,
         frame_list: FrameList,
         native_stack: NativeUnwindResult,
+        entry_frame_addrs: &[chronon_python_engine::FrameAddr],
     ) -> Result<FrameList> {
         let python_frames = frame_list.into_vec();
-        match self.merge_with_native(python_frames, native_stack) {
+        match self.merge_with_native(python_frames, native_stack, entry_frame_addrs) {
             NativeMergeResult::Hybrid(hybrid) => Ok(FrameList::from_hybrid(hybrid)),
             NativeMergeResult::PythonOnly(frames) => Ok(FrameList::owned(frames)),
             NativeMergeResult::MergeFailed(frames, _) if self.is_core_file() => {

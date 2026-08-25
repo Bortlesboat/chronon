@@ -164,6 +164,11 @@ pub struct NativeStackSymbolizer {
 }
 
 impl NativeStackSymbolizer {
+    #[must_use]
+    pub fn hides_python_runtime(&self) -> bool {
+        self.hide_python_runtime
+    }
+
     fn from_wrapper(symbolizer: SymbolizerWrapper, config: NativeConfig) -> Self {
         Self {
             symbolizer: Box::new(symbolizer),

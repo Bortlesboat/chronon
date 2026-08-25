@@ -92,7 +92,7 @@ impl CoreNativeOnlyUnwinder {
                 continue;
             }
 
-            let frame_list = native_frames_to_frame_list(native_stack.frames);
+            let frame_list = native_frames_to_frame_list(native_stack.into_frames());
 
             if !frame_list.is_empty() {
                 callback(ThreadSample {

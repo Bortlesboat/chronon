@@ -353,9 +353,9 @@ mod tests {
     #[test]
     fn test_map_sample_error_preserves_merge_alignment_cause() {
         let err = chronon_unwind::Error::native_python_merge_alignment_failed(
-            chronon_unwind::MergeAlignmentCause::TooFewPythonFrames {
+            chronon_unwind::MergeAlignmentCause::TooFewPythonGroups {
                 python_groups: 1,
-                eval_frames: 2,
+                entry_frames: 2,
             },
         );
         let mapped = map_sample_error(err);
@@ -366,9 +366,9 @@ mod tests {
                 assert!(matches!(
                     source,
                     chronon_unwind::Error::NativePythonMergeAlignmentFailed {
-                        source: chronon_unwind::MergeAlignmentCause::TooFewPythonFrames {
+                        source: chronon_unwind::MergeAlignmentCause::TooFewPythonGroups {
                             python_groups: 1,
-                            eval_frames: 2,
+                            entry_frames: 2,
                         }
                     }
                 ));

@@ -129,20 +129,27 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 return Ok((unwind_result, None));
             };
             match native_stack {
-                Ok(raw_stack) => match self.process_native_stack(raw_stack) {
+                Ok(raw_stack) => match self.process_native_stack_for_hybrid(raw_stack) {
                     crate::native::ProcessedNativeStack::Deferred(raw_stack) => {
                         self.record_native_unwind_outcome(Ok(raw_stack.stop_reason()));
                         return Ok((unwind_result, Some(raw_stack)));
                     }
                     crate::native::ProcessedNativeStack::Inline(native_stack) => {
                         let python_stack = std::mem::take(&mut thread_info.stack);
-                        thread_info.stack =
-                            self.merge_native_stack(python_stack, Ok(native_stack))?;
+                        thread_info.stack = self.merge_native_stack(
+                            python_stack,
+                            Ok(native_stack),
+                            unwind_result.entry_frame_addrs.as_slice(),
+                        )?;
                     }
                 },
                 Err(error) => {
                     let python_stack = std::mem::take(&mut thread_info.stack);
-                    thread_info.stack = self.merge_native_stack(python_stack, Err(error))?;
+                    thread_info.stack = self.merge_native_stack(
+                        python_stack,
+                        Err(error),
+                        unwind_result.entry_frame_addrs.as_slice(),
+                    )?;
                 }
             }
         }
@@ -209,6 +216,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             let super::OwnedThreadSample {
                 interpreter_id,
                 thread_info,
+                entry_frame_addrs,
                 stop_state,
                 raw_native,
             } = sample;
@@ -225,6 +233,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     thread_id: thread_info.thread_id,
                     status: thread_info.status,
                     frames: &thread_info.stack,
+                    entry_frame_addrs: entry_frame_addrs.as_slice(),
                     raw_native,
                     fatal_native_truncation: if interpreter_id.is_some() {
                         crate::FatalNativeTruncation::FailSample

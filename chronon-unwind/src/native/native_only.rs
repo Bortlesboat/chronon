@@ -45,7 +45,7 @@ fn split_processed_stack(
 ) -> (FrameList, Option<crate::RawNativeStack>) {
     match stack {
         crate::native::ProcessedNativeStack::Inline(stack) => {
-            (native_frames_to_frame_list(stack.frames), None)
+            (native_frames_to_frame_list(stack.into_frames()), None)
         }
         crate::native::ProcessedNativeStack::Deferred(stack) => (FrameList::default(), Some(stack)),
     }
@@ -64,6 +64,7 @@ fn captured_native_thread_sample<'a>(
         thread_id,
         status,
         frames,
+        entry_frame_addrs: &[],
         raw_native,
         fatal_native_truncation: crate::FatalNativeTruncation::KeepPartial,
         incomplete_reason: None,

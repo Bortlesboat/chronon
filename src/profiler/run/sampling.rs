@@ -487,10 +487,13 @@ pub(crate) fn sample_loop<F: SamplingFrontend>(
                     unwinder.get_stats().ok().map_or(0, |stats| {
                         stats
                             .error_stats
-                            .get(chronon_unwind::SampleErrorKind::MergeTooManyPythonFrames)
+                            .get(chronon_unwind::SampleErrorKind::MergeTooManyPythonGroups)
                             + stats
                                 .error_stats
-                                .get(chronon_unwind::SampleErrorKind::MergeTooFewPythonFrames)
+                                .get(chronon_unwind::SampleErrorKind::MergeTooFewPythonGroups)
+                            + stats
+                                .error_stats
+                                .get(chronon_unwind::SampleErrorKind::MergeUnmappedEntryFrame)
                     })
                 } else {
                     deferred_progress.merge_errors

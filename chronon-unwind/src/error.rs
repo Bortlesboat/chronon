@@ -7,16 +7,18 @@ use tracing_error::SpanTrace;
 /// Concrete reasons why native/Python stack merge alignment failed.
 #[derive(Debug, thiserror::Error)]
 pub enum MergeAlignmentCause {
-    #[error("Too many Python frame groups ({python_groups}) for eval frames ({eval_frames})")]
-    TooManyPythonFrames {
+    #[error("too many Python frame groups ({python_groups}) for entry frames ({entry_frames})")]
+    TooManyPythonGroups {
         python_groups: usize,
-        eval_frames: usize,
+        entry_frames: usize,
     },
-    #[error("Too few Python frame groups ({python_groups}) for eval frames ({eval_frames})")]
-    TooFewPythonFrames {
+    #[error("too few Python frame groups ({python_groups}) for entry frames ({entry_frames})")]
+    TooFewPythonGroups {
         python_groups: usize,
-        eval_frames: usize,
+        entry_frames: usize,
     },
+    #[error("entry frame 0x{address:x} is outside the captured native stack")]
+    UnmappedEntryFrame { address: usize },
     #[error("native framehop stopped the unwind before merge alignment")]
     NativeFramehop(#[source] NativeFramehopErrorKind),
     #[error("native stack preparation failed before merge alignment")]
@@ -295,16 +297,16 @@ mod tests {
     #[test]
     fn test_is_native_python_merge_alignment_failed() {
         let err =
-            Error::native_python_merge_alignment_failed(MergeAlignmentCause::TooManyPythonFrames {
+            Error::native_python_merge_alignment_failed(MergeAlignmentCause::TooManyPythonGroups {
                 python_groups: 3,
-                eval_frames: 2,
+                entry_frames: 2,
             });
         assert!(err.is_native_python_merge_alignment_failed());
 
         let wrapped =
-            Error::native_python_merge_alignment_failed(MergeAlignmentCause::TooFewPythonFrames {
+            Error::native_python_merge_alignment_failed(MergeAlignmentCause::TooFewPythonGroups {
                 python_groups: 1,
-                eval_frames: 2,
+                entry_frames: 2,
             })
             .with_context("while merging native and Python frames");
         assert!(wrapped.is_native_python_merge_alignment_failed());

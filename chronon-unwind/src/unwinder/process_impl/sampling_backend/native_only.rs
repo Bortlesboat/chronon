@@ -52,7 +52,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 crate::native::ProcessedNativeStack::Inline(native_stack) => {
                     let frames = match self.process_native_unwind_result(Ok(native_stack)) {
                         ProcessedNativeUnwind::Stack(stack) if !stack.is_empty() => {
-                            crate::native::native_frames_to_frame_list(stack.frames)
+                            crate::native::native_frames_to_frame_list(stack.into_frames())
                         }
                         ProcessedNativeUnwind::Stack(_)
                         | ProcessedNativeUnwind::FatalTruncation
@@ -69,6 +69,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         };
         let sample = OwnedThreadSample {
             interpreter_id: None,
+            entry_frame_addrs: Default::default(),
             stop_state,
             raw_native,
             thread_info: ThreadInfo {

@@ -615,13 +615,12 @@ impl RawNativeStack {
 /// Frames from innermost (top) to outermost (bottom).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeStack {
-    pub frames: Vec<NativeFrame>,
+    pub(crate) frames: Vec<NativeFrame>,
     pub stop_reason: NativeUnwindStopReason,
     pub(crate) stack_pointers: Vec<u64>,
 }
 
 impl NativeStack {
-    #[cfg(test)]
     #[must_use]
     pub fn with_stop_reason(frames: Vec<NativeFrame>, stop_reason: NativeUnwindStopReason) -> Self {
         Self {

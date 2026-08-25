@@ -374,6 +374,7 @@ pub(crate) struct CapturedThreadSample<'a> {
     pub(crate) thread_id: NativeThreadId,
     pub(crate) status: ThreadStatus,
     pub(crate) frames: &'a FrameList,
+    pub(crate) entry_frame_addrs: &'a [chronon_python_engine::FrameAddr],
     pub(crate) raw_native: Option<chronon_native_engine::RawNativeStack>,
     pub(crate) fatal_native_truncation: FatalNativeTruncation,
     pub(crate) incomplete_reason: Option<&'a IncompleteFrameWalkReason>,
