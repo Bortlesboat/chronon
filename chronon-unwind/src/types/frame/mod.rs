@@ -7,6 +7,11 @@ use std::rc::Rc;
 
 #[derive(Clone, Default)]
 pub(crate) struct EntryFrameAddrs {
+    slice: Option<EntryFrameSlice>,
+}
+
+#[derive(Clone)]
+struct EntryFrameSlice {
     values: Rc<[FrameAddr]>,
     start: usize,
 }
@@ -14,23 +19,32 @@ pub(crate) struct EntryFrameAddrs {
 impl EntryFrameAddrs {
     #[must_use]
     pub(crate) fn as_slice(&self) -> &[FrameAddr] {
-        &self.values[self.start..]
+        self.slice
+            .as_ref()
+            .map_or(&[], |slice| &slice.values[slice.start..])
     }
 
     pub(crate) fn drop_first(mut self) -> Option<Self> {
-        if self.start == self.values.len() {
-            return None;
+        let slice = self.slice.as_mut()?;
+        slice.start += 1;
+        if slice.start == slice.values.len() {
+            self.slice = None;
         }
-        self.start += 1;
         Some(self)
     }
 }
 
 impl From<Vec<FrameAddr>> for EntryFrameAddrs {
     fn from(values: Vec<FrameAddr>) -> Self {
-        Self {
-            values: values.into(),
-            start: 0,
+        if values.is_empty() {
+            Self::default()
+        } else {
+            Self {
+                slice: Some(EntryFrameSlice {
+                    values: values.into(),
+                    start: 0,
+                }),
+            }
         }
     }
 }

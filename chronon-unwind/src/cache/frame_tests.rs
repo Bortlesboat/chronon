@@ -1,6 +1,60 @@
 use super::*;
 use crate::types::LocationInfo;
 
+trait FrameCacheTestExt {
+    fn full_candidate(
+        &self,
+        thread_id: NativeThreadId,
+        thread_state_addr: ThreadStateAddr,
+        frame_addr: FrameAddr,
+        anchor: FrameCacheAnchor,
+    ) -> Option<Rc<Vec<FrameInfo>>>;
+
+    fn extend_above(
+        &mut self,
+        thread_id: NativeThreadId,
+        thread_state_addr: ThreadStateAddr,
+        anchor: FrameCacheAnchor,
+        frames: &mut Vec<FrameInfo>,
+        frame_addrs: &mut Vec<FrameAddr>,
+        max_addrs: usize,
+    ) -> Option<usize>;
+}
+
+impl FrameCacheTestExt for FrameCache {
+    fn full_candidate(
+        &self,
+        thread_id: NativeThreadId,
+        thread_state_addr: ThreadStateAddr,
+        frame_addr: FrameAddr,
+        anchor: FrameCacheAnchor,
+    ) -> Option<Rc<Vec<FrameInfo>>> {
+        self.full_candidate_with_entries(thread_id, thread_state_addr, frame_addr, anchor)
+            .map(|(frames, _)| frames)
+    }
+
+    fn extend_above(
+        &mut self,
+        thread_id: NativeThreadId,
+        thread_state_addr: ThreadStateAddr,
+        anchor: FrameCacheAnchor,
+        frames: &mut Vec<FrameInfo>,
+        frame_addrs: &mut Vec<FrameAddr>,
+        max_addrs: usize,
+    ) -> Option<usize> {
+        let candidate = self.partial_candidate(thread_id, thread_state_addr, anchor)?;
+        self.extend_above_with_entries(
+            candidate,
+            FrameCacheExtension {
+                frames,
+                frame_addrs,
+                entry_frame_addrs: None,
+            },
+            max_addrs,
+        )
+    }
+}
+
 fn make_frame(name: &str) -> FrameInfo {
     FrameInfo {
         file_name: "test.py".into(),
@@ -42,12 +96,7 @@ fn anchor(frame: FrameAddr, sequence: usize) -> FrameCacheAnchor {
 }
 
 fn complete_chain(frames: Vec<FrameInfo>, addrs: Vec<FrameAddr>) -> CompleteChain {
-    let group_count = usize::from(!frames.is_empty())
-        + frames.iter().skip(1).filter(|frame| frame.is_entry).count();
-    let entries = (0..group_count)
-        .map(|index| addr(0xE000 + index * 0x100))
-        .collect();
-    CompleteChain::from_parts_with_entries_for_test(frames, addrs, entries)
+    CompleteChain::from_parts_with_entries_for_test(frames, addrs, Vec::new())
 }
 
 fn complete_chain_with_entries(
@@ -106,14 +155,19 @@ fn partial_hit_preserves_entries_for_every_returned_group() {
     let mut frames = vec![make_frame("live leaf"), make_frame("live inner")];
     let mut addrs = vec![addr(0x1000), addr(0x2000)];
     let mut entries = Vec::new();
+    let candidate = cache
+        .partial_candidate(
+            tid(1),
+            ThreadStateAddr::new(0xCAFE),
+            anchor(addr(0x2000), 1),
+        )
+        .expect("cached anchor should match");
     let extended = cache.extend_above_with_entries(
-        tid(1),
-        ThreadStateAddr::new(0xCAFE),
-        anchor(addr(0x2000), 1),
+        candidate,
         FrameCacheExtension {
             frames: &mut frames,
             frame_addrs: &mut addrs,
-            entry_frame_addrs: &mut entries,
+            entry_frame_addrs: Some(&mut entries),
         },
         usize::MAX,
     );
@@ -160,14 +214,19 @@ fn partial_hit_limits_entries_to_groups_in_the_returned_prefix() {
     let mut frames = vec![make_frame("live leaf"), make_frame("live anchor")];
     let mut addrs = vec![addr(0x1000), addr(0x2000)];
     let mut entries = Vec::new();
+    let candidate = cache
+        .partial_candidate(
+            tid(1),
+            ThreadStateAddr::new(0xCAFE),
+            anchor(addr(0x2000), 1),
+        )
+        .expect("cached anchor should match");
     let extended = cache.extend_above_with_entries(
-        tid(1),
-        ThreadStateAddr::new(0xCAFE),
-        anchor(addr(0x2000), 1),
+        candidate,
         FrameCacheExtension {
             frames: &mut frames,
             frame_addrs: &mut addrs,
-            entry_frame_addrs: &mut entries,
+            entry_frame_addrs: Some(&mut entries),
         },
         4,
     );
@@ -179,6 +238,49 @@ fn partial_hit_limits_entries_to_groups_in_the_returned_prefix() {
             vec!["live leaf", "live anchor", "middle", "middle caller"],
             vec![addr(0x1000), addr(0x2000), addr(0x3000), addr(0x4000)],
             vec![addr(0x2800), addr(0x4800)],
+        )
+    );
+}
+
+#[test]
+fn partial_hit_without_entry_metadata_reuses_cached_frames() {
+    let mut cache = FrameCache::default();
+    cache.store_chain_with_anchor(
+        tid(1),
+        ThreadStateAddr::new(0xCAFE),
+        0,
+        complete_chain_with_entries(
+            vec![make_frame("leaf"), make_frame("caller")],
+            vec![addr(0x1000), addr(0x2000)],
+            Vec::new(),
+        ),
+    );
+
+    let mut frames = vec![make_frame("live leaf")];
+    let mut addrs = vec![addr(0x1000)];
+    let candidate = cache
+        .partial_candidate(
+            tid(1),
+            ThreadStateAddr::new(0xCAFE),
+            anchor(addr(0x1000), 0),
+        )
+        .expect("cached anchor should match");
+    let extended = cache.extend_above_with_entries(
+        candidate,
+        FrameCacheExtension {
+            frames: &mut frames,
+            frame_addrs: &mut addrs,
+            entry_frame_addrs: None,
+        },
+        usize::MAX,
+    );
+
+    assert_eq!(
+        (extended, frame_names(&frames), addrs),
+        (
+            Some(1),
+            vec!["live leaf", "caller"],
+            vec![addr(0x1000), addr(0x2000)],
         )
     );
 }
@@ -576,6 +678,22 @@ fn test_store_clamps_addrs_but_keeps_all_frames() {
     assert_eq!(entry.addrs[2], addr(0x3000));
     // Frames are NOT clamped
     assert_eq!(entry.frames.len(), 5);
+
+    let mut extended_frames = Vec::new();
+    let mut extended_addrs = Vec::new();
+    assert_eq!(
+        cache.extend_above(
+            tid(1),
+            ThreadStateAddr::NULL,
+            anchor(addr(0x2000), 1),
+            &mut extended_frames,
+            &mut extended_addrs,
+            10,
+        ),
+        Some(3)
+    );
+    assert_eq!(frame_names(&extended_frames), ["c", "d", "e"]);
+    assert_eq!(extended_addrs, [addr(0x3000)]);
 }
 
 #[test]

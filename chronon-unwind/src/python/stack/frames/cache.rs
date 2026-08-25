@@ -140,7 +140,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         }
 
         let current_frame = parsed.frame_result.ok();
-        let entry_frame_addrs = if self.collect_entry_frames {
+        let entry_frame_addrs = if self.entry_frame_addrs.is_some() {
             let Some(entry_frame_addrs) = entry_frame_addrs_after_top_refresh(
                 &cached_rc,
                 entry_frame_addrs,
@@ -179,19 +179,17 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
     fn extend_from_cache_or_walk(&mut self, walk_resume_addr: FrameAddr) -> Result<bool> {
         let original_ctx = self.ctx;
         let cache_hit = if let Some(anchor) = original_ctx.frame_cache_anchor {
-            let local_candidate = self.unwinder.frame_cache().is_some_and(|cache| {
-                cache.has_partial_candidate(original_ctx.thread_id, self.owner_tstate, anchor)
+            let candidate = self.unwinder.frame_cache().and_then(|cache| {
+                cache.partial_candidate(original_ctx.thread_id, self.owner_tstate, anchor)
             });
-            if local_candidate && self.frame_cache_anchor_matches() {
+            if let Some(candidate) = candidate.filter(|_| self.frame_cache_anchor_matches()) {
                 self.unwinder.frame_cache_mut().and_then(|cache| {
                     cache.extend_above_with_entries(
-                        original_ctx.thread_id,
-                        self.owner_tstate,
-                        anchor,
+                        candidate,
                         FrameCacheExtension {
                             frames: &mut self.frame_info,
                             frame_addrs: &mut self.frame_addrs,
-                            entry_frame_addrs: &mut self.entry_frame_addrs,
+                            entry_frame_addrs: self.entry_frame_addrs.as_mut(),
                         },
                         FRAME_CACHE_MAX_FRAMES,
                     )
@@ -320,7 +318,8 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             let anchor = self.ctx.frame_cache_anchor.ok_or_else(|| {
                 Error::InvalidData("frame cache is enabled without an anchor".to_string())
             })?;
-            let entry_frame_addrs = EntryFrameAddrs::from(self.entry_frame_addrs);
+            let entry_frame_addrs =
+                EntryFrameAddrs::from(self.entry_frame_addrs.unwrap_or_default());
             let chain_result = chain_result
                 .seal(self.frame_info, self.frame_addrs, entry_frame_addrs.clone())
                 .ok_or_else(|| {
@@ -336,7 +335,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         } else {
             Ok((
                 FrameList::owned(self.frame_info),
-                self.entry_frame_addrs.into(),
+                self.entry_frame_addrs.unwrap_or_default().into(),
             ))
         }
     }

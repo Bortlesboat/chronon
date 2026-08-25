@@ -248,16 +248,13 @@ struct Entry {
 pub(crate) struct FrameCacheExtension<'a> {
     pub(crate) frames: &'a mut Vec<FrameInfo>,
     pub(crate) frame_addrs: &'a mut Vec<FrameAddr>,
-    pub(crate) entry_frame_addrs: &'a mut Vec<FrameAddr>,
+    pub(crate) entry_frame_addrs: Option<&'a mut Vec<FrameAddr>>,
 }
 
-fn partial_match_index(entry: &Entry, anchor: FrameCacheAnchor) -> Option<usize> {
-    let match_idx = entry.addrs.iter().position(|&addr| addr == anchor.frame)?;
-    let real_pops = entry.addrs[..match_idx]
-        .iter()
-        .filter(|addr| !addr.is_null())
-        .count();
-    (entry.anchor_sequence.wrapping_add(real_pops) == anchor.sequence).then_some(match_idx)
+#[derive(Clone, Copy)]
+pub(crate) struct PartialCacheCandidate {
+    slot_idx: usize,
+    match_idx: usize,
 }
 
 #[derive(PartialEq)]
@@ -412,18 +409,6 @@ impl FrameCache {
         self.entries.iter().position(std::option::Option::is_none)
     }
 
-    #[cfg(test)]
-    pub(crate) fn full_candidate(
-        &self,
-        thread_id: NativeThreadId,
-        thread_state_addr: ThreadStateAddr,
-        frame_addr: FrameAddr,
-        anchor: FrameCacheAnchor,
-    ) -> Option<Rc<Vec<FrameInfo>>> {
-        self.full_candidate_with_entries(thread_id, thread_state_addr, frame_addr, anchor)
-            .map(|(frames, _)| frames)
-    }
-
     pub(crate) fn full_candidate_with_entries(
         &self,
         thread_id: NativeThreadId,
@@ -448,67 +433,48 @@ impl FrameCache {
         self.stats.frames_from_cache += frame_count.saturating_sub(1) as u64;
     }
 
-    pub(crate) fn has_partial_candidate(
+    pub(crate) fn partial_candidate(
         &self,
         thread_id: NativeThreadId,
         thread_state_addr: ThreadStateAddr,
         anchor: FrameCacheAnchor,
-    ) -> bool {
-        if anchor.frame.is_null() {
-            return false;
-        }
-
-        self.find(thread_id).is_some_and(|entry| {
-            entry.thread_state_addr == thread_state_addr
-                && partial_match_index(entry, anchor).is_some()
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn extend_above(
-        &mut self,
-        thread_id: NativeThreadId,
-        thread_state_addr: ThreadStateAddr,
-        anchor: FrameCacheAnchor,
-        frame_info: &mut Vec<FrameInfo>,
-        frame_addrs: &mut Vec<FrameAddr>,
-        max_addrs: usize,
-    ) -> Option<usize> {
-        let mut entry_frame_addrs = Vec::new();
-        self.extend_above_with_entries(
-            thread_id,
-            thread_state_addr,
-            anchor,
-            FrameCacheExtension {
-                frames: frame_info,
-                frame_addrs,
-                entry_frame_addrs: &mut entry_frame_addrs,
-            },
-            max_addrs,
-        )
-    }
-
-    pub(crate) fn extend_above_with_entries(
-        &mut self,
-        thread_id: NativeThreadId,
-        thread_state_addr: ThreadStateAddr,
-        anchor: FrameCacheAnchor,
-        output: FrameCacheExtension<'_>,
-        max_addrs: usize,
-    ) -> Option<usize> {
+    ) -> Option<PartialCacheCandidate> {
         if anchor.frame.is_null() {
             return None;
         }
 
-        let entry = self.find(thread_id)?;
+        let slot_idx = *self.slot_index.get(&thread_id)?;
+        let entry = self.entries.get(slot_idx)?.as_ref()?;
         if entry.thread_state_addr != thread_state_addr {
             return None;
         }
 
-        let match_idx = partial_match_index(entry, anchor)?;
+        let mut real_pops = 0;
+        for (match_idx, &addr) in entry.addrs.iter().enumerate() {
+            if addr == anchor.frame {
+                return (entry.anchor_sequence.wrapping_add(real_pops) == anchor.sequence)
+                    .then_some(PartialCacheCandidate {
+                        slot_idx,
+                        match_idx,
+                    });
+            }
+            if !addr.is_null() {
+                real_pops += 1;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn extend_above_with_entries(
+        &mut self,
+        candidate: PartialCacheCandidate,
+        output: FrameCacheExtension<'_>,
+        max_addrs: usize,
+    ) -> Option<usize> {
+        let entry = self.entries.get(candidate.slot_idx)?.as_ref()?;
 
         // Skip the matched frame - only trust frames ABOVE it (callers)
-        let start_idx = match_idx + 1;
+        let start_idx = candidate.match_idx + 1;
 
         let remaining_capacity = max_addrs.saturating_sub(output.frame_addrs.len());
         let frames_to_take = entry
@@ -518,44 +484,42 @@ impl FrameCache {
             .min(remaining_capacity);
         let end_idx = start_idx + frames_to_take;
 
-        let completed_groups = entry.frames[..start_idx]
-            .iter()
-            .filter(|frame| frame.is_entry)
-            .count();
-        let represented_groups = 1 + entry.frames[start_idx..end_idx]
-            .iter()
-            .filter(|frame| frame.is_entry)
-            .count();
-        let entry_end = completed_groups.checked_add(represented_groups)?;
-        output.entry_frame_addrs.extend_from_slice(
-            entry
-                .entry_frame_addrs
-                .as_slice()
-                .get(completed_groups..entry_end)?,
-        );
+        if let Some(entry_frame_addrs) = output.entry_frame_addrs {
+            let completed_groups = entry.frames[..start_idx]
+                .iter()
+                .filter(|frame| frame.is_entry)
+                .count();
+            let represented_groups = 1 + entry.frames[start_idx..end_idx]
+                .iter()
+                .filter(|frame| frame.is_entry)
+                .count();
+            let entry_end = completed_groups.checked_add(represented_groups)?;
+            entry_frame_addrs.extend_from_slice(
+                entry
+                    .entry_frame_addrs
+                    .as_slice()
+                    .get(completed_groups..entry_end)?,
+            );
+        }
 
         if start_idx >= entry.frames.len() {
             // No frames above the matched one
             return Some(0);
         }
 
-        let frames_extended = if remaining_capacity > 0 {
-            let frames_to_add = &entry.frames[start_idx..];
-            output
-                .frames
-                .extend(frames_to_add[..frames_to_take].iter().cloned());
-            frames_to_take
-        } else {
-            0
-        };
-
-        for &addr in entry.addrs[start_idx..].iter().take(frames_extended) {
-            output.frame_addrs.push(addr);
-        }
+        output
+            .frames
+            .extend_from_slice(&entry.frames[start_idx..end_idx]);
+        output.frame_addrs.extend(
+            entry.addrs[start_idx..]
+                .iter()
+                .take(frames_to_take)
+                .copied(),
+        );
 
         self.stats.partial_hits += 1;
-        self.stats.frames_from_cache += frames_extended as u64;
-        Some(frames_extended)
+        self.stats.frames_from_cache += frames_to_take as u64;
+        Some(frames_to_take)
     }
 
     pub(crate) fn record_miss(&mut self) {
@@ -620,20 +584,17 @@ impl FrameCache {
     }
 
     fn invalidate_observed_threads(&mut self, seen_thread_ids: &FxHashSet<NativeThreadId>) {
-        let to_remove: Vec<NativeThreadId> = self
-            .entries
-            .iter()
-            .filter_map(|e| e.as_ref())
-            .filter(|e| !seen_thread_ids.contains(&e.thread_id))
-            .map(|e| e.thread_id)
-            .collect();
-
-        for thread_id in to_remove {
-            if let Some(&slot_idx) = self.slot_index.get(&thread_id) {
-                self.entries[slot_idx] = None;
-                self.slot_index.remove(&thread_id);
-                self.stats.stale_invalidations += 1;
+        for slot in &mut self.entries {
+            let Some(entry) = slot else {
+                continue;
+            };
+            if seen_thread_ids.contains(&entry.thread_id) {
+                continue;
             }
+            let thread_id = entry.thread_id;
+            *slot = None;
+            self.slot_index.remove(&thread_id);
+            self.stats.stale_invalidations += 1;
         }
     }
 }

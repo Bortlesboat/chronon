@@ -25,7 +25,7 @@ pub(in crate::python::stack) struct FrameWalker<'a, P: ProcessMemory, C: ThreadC
     pub(super) top_frame_snapshot: Option<FrameSnapshot>,
     pub(super) frame_info: Vec<FrameInfo>,
     pub(super) frame_addrs: Vec<FrameAddr>,
-    pub(super) entry_frame_addrs: Vec<FrameAddr>,
+    pub(super) entry_frame_addrs: Option<Vec<FrameAddr>>,
     frame_addr: FrameAddr,
     prev_frame_addr: FrameAddr,
     next_frame_addr: FrameAddr,
@@ -33,7 +33,6 @@ pub(in crate::python::stack) struct FrameWalker<'a, P: ProcessMemory, C: ThreadC
     frame_count: usize,
     prev_was_native: bool,
     current_group_has_frame: bool,
-    pub(super) collect_entry_frames: bool,
     imports: ImportTracker,
 }
 
@@ -46,7 +45,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         top_frame_snapshot: Option<FrameSnapshot>,
     ) -> Self {
         let imports = ImportTracker::new(unwinder.core.python_config.track_imports);
-        let collect_entry_frames = unwinder.native_enabled();
+        let entry_frame_addrs = unwinder.native_enabled().then(Vec::new);
         Self {
             unwinder,
             chunks,
@@ -55,7 +54,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             top_frame_snapshot,
             frame_info: Vec::new(),
             frame_addrs: Vec::new(),
-            entry_frame_addrs: Vec::new(),
+            entry_frame_addrs,
             frame_addr: ctx.initial_frame,
             prev_frame_addr: FrameAddr::NULL,
             next_frame_addr: FrameAddr::NULL,
@@ -63,7 +62,6 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             frame_count: 0,
             prev_was_native: false,
             current_group_has_frame: false,
-            collect_entry_frames,
             imports,
         }
     }
@@ -107,7 +105,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         Ok((
             FrameList::owned(self.frame_info),
             incomplete_reason,
-            self.entry_frame_addrs.into(),
+            self.entry_frame_addrs.unwrap_or_default().into(),
         ))
     }
 }
@@ -383,11 +381,10 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
                 FrameStep::Recorded => self.prev_was_native = false,
                 FrameStep::Skipped(reason) => {
                     self.prev_was_native = reason == FrameSkipReason::InterpreterOwned;
-                    if self.collect_entry_frames
-                        && self.prev_was_native
-                        && self.current_group_has_frame
-                    {
-                        self.entry_frame_addrs.push(frame_addr);
+                    if self.prev_was_native && self.current_group_has_frame {
+                        if let Some(entry_frame_addrs) = &mut self.entry_frame_addrs {
+                            entry_frame_addrs.push(frame_addr);
+                        }
                         self.current_group_has_frame = false;
                     }
                     debug_log!(
