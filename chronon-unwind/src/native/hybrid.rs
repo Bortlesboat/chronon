@@ -77,31 +77,27 @@ pub enum HybridFrame {
     Native(NativeFrame),
 }
 
-/// Count the number of Python frame groups based on `is_entry` boundaries.
-///
-/// Each group corresponds to one eval frame. The first frame starts a group,
-/// and each frame with `is_entry=true` starts a new group.
 #[inline]
 fn is_synthetic(frame: &FrameInfo) -> bool {
     let name = frame.func_name.as_ref();
     name == "<native>" || name == "<GC>" || name == TRUNCATED_TAIL
 }
 
-fn count_python_groups(frames: &[FrameInfo]) -> usize {
-    let mut groups = 0;
-    let mut first_real = true;
+/// Count Python frame groups and report whether the first frame starts at an entry boundary.
+fn python_group_info(frames: &[FrameInfo]) -> (usize, bool) {
+    let mut frames = frames.iter().filter(|frame| !is_synthetic(frame));
+    let Some(first) = frames.next() else {
+        return (0, false);
+    };
+    (
+        1 + frames.filter(|frame| frame.is_entry).count(),
+        first.is_entry,
+    )
+}
 
-    for frame in frames {
-        if is_synthetic(frame) {
-            continue;
-        }
-        if first_real || frame.is_entry {
-            groups += 1;
-            first_real = false;
-        }
-    }
-
-    groups
+#[inline]
+fn is_eval_frame(frame: &NativeFrame) -> bool {
+    frame.symbol().is_some_and(|symbol| symbol.is_eval_frame)
 }
 
 /// Count the number of eval frames in the native stack.
@@ -109,12 +105,32 @@ fn count_eval_frames(native_stack: &NativeStack) -> usize {
     native_stack
         .frames
         .iter()
-        .filter(|f| f.symbol().is_some_and(|s| s.is_eval_frame))
+        .filter(|frame| is_eval_frame(frame))
         .count()
 }
 
 fn real_python_frames(frames: Vec<FrameInfo>) -> impl Iterator<Item = FrameInfo> {
     frames.into_iter().filter(|frame| !is_synthetic(frame))
+}
+
+fn can_skip_leaf_eval(native_stack: &NativeStack) -> bool {
+    // This can happen during C-to-Python entry: the native stack has entered
+    // the evaluator, but CPython has not linked the new interpreter frame into
+    // tstate->current_frame yet, so the Python walk still starts at its caller.
+    // The caller found exactly one extra native eval. If a complete stack starts
+    // with two adjacent evals, the extra one must be the leaf: Python's frame
+    // chain cannot omit a group from the middle. The second eval therefore
+    // anchors the first visible Python group.
+    // Safe shape: native [extra leaf eval, eval for first Python group, ...]
+    // and Python [first group, ...].
+    // Ambiguous shape: native [eval, C frame, eval, ...] and Python
+    // [first group, ...]. Nothing proves that the first eval is extra.
+    // A truncated stack is ambiguous for the same reason.
+    !native_stack.is_truncated()
+        && native_stack
+            .frames
+            .get(..2)
+            .is_some_and(|frames| frames.iter().all(is_eval_frame))
 }
 
 /// Merge Python and native frames into a hybrid stack.
@@ -162,9 +178,7 @@ pub(crate) fn merge_stacks(
         return Ok(frames);
     }
 
-    // Count Python groups and eval frames to validate before merging
-    let python_groups = count_python_groups(&python_frames);
-    let eval_frames = count_eval_frames(&native_stack);
+    let (python_groups, first_python_is_entry) = python_group_info(&python_frames);
 
     // If all Python frames are synthetic markers, treat as native-only.
     if python_groups == 0 {
@@ -175,6 +189,8 @@ pub(crate) fn merge_stacks(
             .collect();
         return Ok(frames);
     }
+
+    let eval_frames = count_eval_frames(&native_stack);
 
     if python_groups > eval_frames {
         if eval_frames == 0 && native_stack.is_truncated() {
@@ -196,16 +212,20 @@ pub(crate) fn merge_stacks(
         ));
     }
 
-    if python_groups < eval_frames {
-        let fallback = real_python_frames(python_frames).collect();
-        return Err((
-            MergeError::TooFewPythonFrames {
-                python_groups,
-                eval_frames,
-            },
-            fallback,
-        ));
-    }
+    let mut skip_first_eval = match eval_frames - python_groups {
+        0 => false,
+        1 if first_python_is_entry || can_skip_leaf_eval(&native_stack) => true,
+        _ => {
+            let fallback = real_python_frames(python_frames).collect();
+            return Err((
+                MergeError::TooFewPythonFrames {
+                    python_groups,
+                    eval_frames,
+                },
+                fallback,
+            ));
+        }
+    };
 
     // Full merge: insert Python frames at each _PyEval_EvalFrameDefault
     // using is_entry boundaries to determine which Python frames belong to each eval frame
@@ -215,28 +235,16 @@ pub(crate) fn merge_stacks(
     let mut python_drain = real_python_frames(python_frames).peekable();
 
     for native_frame in native_stack.frames {
-        let is_eval = native_frame.symbol().is_some_and(|s| s.is_eval_frame);
+        if is_eval_frame(&native_frame) {
+            if skip_first_eval {
+                skip_first_eval = false;
+                continue;
+            }
 
-        if is_eval {
-            // Insert Python frames until we hit the next is_entry=true frame
-            // The first Python frame for this eval may or may not have is_entry=true
-            // (depends on whether there was a native frame before it in the Python walk)
-
-            // First, add the current Python frame (if any)
-            if let Some(pf) = python_drain.next() {
-                output.push(HybridFrame::Python(pf));
-
-                // Then add subsequent frames until we hit one with is_entry=true
-                // (which belongs to the NEXT eval frame)
-                while let Some(next_pf) = python_drain.peek() {
-                    if next_pf.is_entry {
-                        // This frame belongs to the next eval frame, stop here
-                        break;
-                    }
-                    // Safe: peek() returned Some, so next() must also return Some
-                    if let Some(pf) = python_drain.next() {
-                        output.push(HybridFrame::Python(pf));
-                    }
+            if let Some(frame) = python_drain.next() {
+                output.push(HybridFrame::Python(frame));
+                while let Some(frame) = python_drain.next_if(|frame| !frame.is_entry) {
+                    output.push(HybridFrame::Python(frame));
                 }
             }
             // Don't add the eval frame itself - it's replaced by Python frames

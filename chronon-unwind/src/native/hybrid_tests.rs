@@ -536,13 +536,108 @@ fn test_merge_stacks_consecutive_eval_frames() {
 }
 
 #[test]
-fn test_count_python_groups() {
+fn test_merge_stacks_skips_eval_for_dying_python_frame() {
+    let python_frames = vec![
+        make_python_frame_with_entry("inner", "test.py", 20, true),
+        make_python_frame("outer", "test.py", 10),
+    ];
+    let native_stack = complete_native_stack(vec![
+        make_native_frame("_PyEval_EvalFrameDefault", true),
+        make_native_frame("_PyEval_EvalFrameDefault", true),
+        make_native_frame("main", false),
+    ]);
+
+    let hybrid = merge_stacks(python_frames, native_stack).unwrap();
+
+    assert_eq!(
+        hybrid.iter().map(frame_name).collect::<Vec<_>>(),
+        ["inner", "outer", "main"]
+    );
+}
+
+#[test]
+fn test_merge_stacks_skips_unlinked_leaf_eval() {
+    let python_frames = vec![
+        make_python_frame("first_group", "test.py", 30),
+        make_python_frame_with_entry("second_group", "test.py", 20, true),
+    ];
+    let native_stack = complete_native_stack(vec![
+        make_native_frame("_PyEval_EvalFrameDefault", true),
+        make_native_frame("_PyEval_EvalFrameDefault", true),
+        make_native_frame("c_callback", false),
+        make_native_frame("_PyEval_EvalFrameDefault", true),
+        make_native_frame("main", false),
+    ]);
+
+    let hybrid = merge_stacks(python_frames, native_stack).unwrap();
+
+    assert_eq!(
+        hybrid.iter().map(frame_name).collect::<Vec<_>>(),
+        ["first_group", "c_callback", "second_group", "main"]
+    );
+}
+
+#[test]
+fn test_merge_stacks_rejects_nonadjacent_extra_eval() {
+    let python_frames = vec![make_python_frame("python", "test.py", 20)];
+    let native_stack = complete_native_stack(vec![
+        make_native_frame("_PyEval_EvalFrameDefault", true),
+        make_native_frame("c_callback", false),
+        make_native_frame("_PyEval_EvalFrameDefault", true),
+    ]);
+
+    assert!(matches!(
+        merge_stacks(python_frames, native_stack),
+        Err((MergeError::TooFewPythonFrames { .. }, _))
+    ));
+}
+
+#[test]
+fn test_merge_stacks_rejects_extra_eval_in_truncated_stack() {
+    let python_frames = vec![make_python_frame("python", "test.py", 20)];
+    let native_stack = NativeStack {
+        frames: vec![
+            make_native_frame("_PyEval_EvalFrameDefault", true),
+            make_native_frame("_PyEval_EvalFrameDefault", true),
+        ],
+        stop_reason: NativeUnwindStopReason::FramehopError(
+            crate::native::NativeFramehopErrorKind::DidNotAdvance,
+        ),
+    };
+
+    assert!(matches!(
+        merge_stacks(python_frames, native_stack),
+        Err((MergeError::TooFewPythonFrames { .. }, _))
+    ));
+}
+
+#[test]
+fn test_merge_stacks_rejects_two_extra_eval_frames() {
+    let python_frames = vec![make_python_frame_with_entry("python", "test.py", 20, true)];
+    let native_stack = complete_native_stack(vec![
+        make_native_frame("_PyEval_EvalFrameDefault", true),
+        make_native_frame("_PyEval_EvalFrameDefault", true),
+        make_native_frame("c_callback", false),
+        make_native_frame("_PyEval_EvalFrameDefault", true),
+    ]);
+
+    assert_eq!(
+        merge_stacks(python_frames, native_stack).unwrap_err().0,
+        MergeError::TooFewPythonFrames {
+            python_groups: 1,
+            eval_frames: 3,
+        }
+    );
+}
+
+#[test]
+fn test_python_group_info() {
     // Empty frames = 0 groups
-    assert_eq!(count_python_groups(&[]), 0);
+    assert_eq!(python_group_info(&[]), (0, false));
 
     // Single frame = 1 group
     let frames = vec![make_python_frame("f1", "a.py", 1)];
-    assert_eq!(count_python_groups(&frames), 1);
+    assert_eq!(python_group_info(&frames), (1, false));
 
     // Multiple frames, no is_entry = 1 group
     let frames = vec![
@@ -550,7 +645,7 @@ fn test_count_python_groups() {
         make_python_frame("f2", "a.py", 2),
         make_python_frame("f3", "a.py", 3),
     ];
-    assert_eq!(count_python_groups(&frames), 1);
+    assert_eq!(python_group_info(&frames), (1, false));
 
     // Multiple frames with is_entry = multiple groups
     let frames = vec![
@@ -559,7 +654,7 @@ fn test_count_python_groups() {
         make_python_frame_with_entry("f3", "a.py", 3, true), // New group
         make_python_frame_with_entry("f4", "a.py", 4, false),
     ];
-    assert_eq!(count_python_groups(&frames), 2);
+    assert_eq!(python_group_info(&frames), (2, true));
 
     // First frame's is_entry doesn't add extra group
     let frames = vec![
@@ -567,7 +662,7 @@ fn test_count_python_groups() {
         make_python_frame_with_entry("f2", "a.py", 2, true),
         make_python_frame_with_entry("f3", "a.py", 3, true),
     ];
-    assert_eq!(count_python_groups(&frames), 3);
+    assert_eq!(python_group_info(&frames), (3, true));
 
     // Synthetic markers don't count
     let frames = vec![
@@ -575,7 +670,7 @@ fn test_count_python_groups() {
         make_python_frame(TRUNCATED_TAIL, "", 0),
         make_python_frame("f1", "a.py", 1),
     ];
-    assert_eq!(count_python_groups(&frames), 1);
+    assert_eq!(python_group_info(&frames), (1, false));
 }
 
 #[test]

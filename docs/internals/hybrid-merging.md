@@ -108,10 +108,17 @@ garbage collection. These markers are not real Python function calls and
 must not affect the group count, or the alignment check in the next step
 would fail.
 
+If the first visible Python frame is an entry boundary and the native stack
+contains an extra eval frame, the merger leaves that eval slot empty. This can
+happen when the Python walk skips a dying frame during return.
+
 **3. Validate alignment.**
 
 The number of Python frame groups must equal the number of eval frames. If
-they don't match, the merge cannot proceed safely, with one exception: when
+they don't match, the merge cannot proceed safely, with two exceptions. CPython
+can enter eval before linking its interpreter frame; one extra adjacent leaf
+eval frame in a complete native stack is therefore safe to omit. This entry case
+and the skipped-dying-frame return case are mutually exclusive. The other is when
 the native walk stopped early (a framehop error or the frame limit) before
 reaching *any* eval frame, every Python frame is known to live outward of
 the captured native prefix. Numba and some native extensions trigger this
