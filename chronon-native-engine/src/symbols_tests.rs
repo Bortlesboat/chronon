@@ -223,17 +223,26 @@ fn completed_memory_symbol_recovery_is_not_retried() -> crate::Result<()> {
 #[cfg(target_os = "linux")]
 #[test]
 fn test_mem_sym_table_lookup_covers_ranges() {
-    use crate::linux::elf_loader::MemFuncSym;
-    let mk = |svma_start, size, name: &str| MemFuncSym {
-        svma_start,
-        size,
-        name: name.to_string(),
+    use crate::linux::elf_loader::{MemFuncSym, MemFuncSyms};
+    let mut names = Vec::new();
+    let mut mk = |svma_start, size, name: &str| {
+        let start = u32::try_from(names.len()).expect("test string table fits in u32");
+        names.extend_from_slice(name.as_bytes());
+        let end = u32::try_from(names.len()).expect("test string table fits in u32");
+        MemFuncSym {
+            address: svma_start..svma_start + size,
+            name: start..end,
+        }
     };
-    let table = MemSymTable::build(vec![
+    let funcs = vec![
         mk(0x2000, 0x40, "two"),
         mk(0x1000, 0x80, "one"),
         mk(0x1500, 0, "gap"),
-    ])
+    ];
+    let table = MemSymTable::build(MemFuncSyms {
+        funcs,
+        names: names.into_boxed_slice(),
+    })
     .expect("non-empty table");
 
     assert_eq!(table.lookup(0x1000), Some("one"));
@@ -243,7 +252,11 @@ fn test_mem_sym_table_lookup_covers_ranges() {
     assert_eq!(table.lookup(0x1fff), Some("gap"));
     assert_eq!(table.lookup(0x2010), Some("two"));
     assert_eq!(table.lookup(0x3000), None);
-    assert!(MemSymTable::build(vec![]).is_none());
+    assert!(MemSymTable::build(MemFuncSyms {
+        funcs: Vec::new(),
+        names: Box::default(),
+    })
+    .is_none());
 }
 
 #[cfg(target_os = "linux")]

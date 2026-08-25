@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use super::sampling::SamplingCollector;
 use chronon_formats::collectors::Collector;
 
 use crate::profiler::collector::CollectorFormat;
@@ -36,7 +37,7 @@ impl std::fmt::Display for SnapshotFailure {
 }
 
 pub(crate) fn write_direct_snapshot(
-    collector: &mut dyn Collector,
+    collector: &mut SamplingCollector,
     output: &mut String,
 ) -> std::io::Result<Option<String>> {
     collector.snapshot(output)?;
@@ -52,7 +53,7 @@ pub(crate) fn write_direct_snapshot(
 
 /// Atomically replace a live spool so a merge never reads a partial file.
 pub(crate) fn write_spool_atomic(
-    collector: &mut dyn Collector,
+    collector: &mut SamplingCollector,
     spool: &Path,
 ) -> std::io::Result<()> {
     let tmp = spool.with_extension("part");

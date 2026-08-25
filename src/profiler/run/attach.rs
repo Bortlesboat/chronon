@@ -15,7 +15,7 @@ pub(crate) fn attach_native(
     config: chronon::UnwinderConfig,
 ) -> Result<InitializedAnyUnwinder, NativeAttachError> {
     let unwinder =
-        AnyUnwinder::create_native_only(pid, config).map_err(NativeAttachError::Create)?;
+        AnyUnwinder::create_native_only_deferred(pid, config).map_err(NativeAttachError::Create)?;
     unwinder
         .init(chronon::ThreadSelection::AllThreads)
         .map_err(NativeAttachError::Initialize)

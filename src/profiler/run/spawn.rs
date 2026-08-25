@@ -242,10 +242,11 @@ pub(crate) fn bootstrap_spawn_target<'a>(
             pid,
             "creating native-only unwinder for spawned process"
         );
-        let unwinder = AnyUnwinder::create_native_only(pid, unwinder_config).map_err(|source| {
-            kill_child(&mut child);
-            SpawnBootstrapError::NativeAttach { pid, source }
-        })?;
+        let unwinder =
+            AnyUnwinder::create_native_only_deferred(pid, unwinder_config).map_err(|source| {
+                kill_child(&mut child);
+                SpawnBootstrapError::NativeAttach { pid, source }
+            })?;
         StartupTarget::new(pid, unwinder)
     } else {
         let startup_result = if use_traced_startup {

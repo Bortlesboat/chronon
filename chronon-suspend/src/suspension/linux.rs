@@ -156,8 +156,12 @@ impl ProcessController {
     }
 
     pub fn detach_and_take_root_process_exit(&mut self) -> Result<Option<ProcessExit>> {
-        self.detach_all()?;
+        self.detach()?;
         Ok(self.root_process_exit.take())
+    }
+
+    pub fn detach(&mut self) -> Result<()> {
+        self.detach_all()
     }
 
     fn waitpid_observed_tid(

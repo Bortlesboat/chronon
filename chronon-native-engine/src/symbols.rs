@@ -1115,6 +1115,18 @@ impl SymbolizerWrapper {
         self.rebuild_module_index();
     }
 
+    pub fn reset_modules(&mut self, modules: Vec<SymModule>) {
+        self.image_states.clear();
+        self.resolved_symbols.clear();
+        #[cfg(target_os = "linux")]
+        {
+            self.pending_gsym_builds.clear();
+            self.gsym_build_retry_at = None;
+        }
+        self.modules.clear();
+        self.set_modules(modules);
+    }
+
     fn symbol_map_attempted(&self, path: &Path) -> bool {
         self.image_states
             .get(path)

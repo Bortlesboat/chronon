@@ -523,9 +523,12 @@ pub(super) mod tests {
                 .expect("parse json");
         let thread = &json["threads"][0];
         let samples = &thread["samples"];
-        assert_eq!(samples["length"].as_u64(), Some(3));
-        assert_eq!(samples["stack"][1], serde_json::Value::Null);
-        assert_eq!(samples["weight"], serde_json::json!([1, 0, 1]));
+        assert_eq!(samples["length"].as_u64(), Some(2));
+        assert_eq!(samples["timeDeltas"], serde_json::json!([1, 2]));
+        assert!(samples["stack"].as_array().is_some_and(|stacks| {
+            stacks.len() == 2 && stacks.iter().all(|stack| !stack.is_null())
+        }));
+        assert!(samples["weight"].is_null());
 
         let marker_names = thread["markers"]["name"].as_array().expect("marker names");
         assert!(

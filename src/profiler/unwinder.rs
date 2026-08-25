@@ -53,6 +53,43 @@ macro_rules! dispatch {
 }
 
 impl InitializedAnyUnwinder {
+    pub(crate) fn deferred_native_setup(&self) -> Option<chronon_unwind::DeferredNativeSetup> {
+        match self {
+            InitializedAnyUnwinder::Hybrid(unwinder) => unwinder.deferred_native_setup(),
+            InitializedAnyUnwinder::NativeOnly(unwinder) => Some(unwinder.deferred_native_setup()),
+            InitializedAnyUnwinder::Python(_) => None,
+        }
+    }
+
+    pub(crate) fn capture_deferred_batch(
+        &mut self,
+        state: &mut chronon_unwind::DeferredCaptureState,
+        reuse: chronon_unwind::CapturedSampleBatch,
+    ) -> (chronon_unwind::CapturedSampleBatch, u32, Result<()>) {
+        match self {
+            InitializedAnyUnwinder::Hybrid(unwinder) => {
+                unwinder.capture_deferred_batch(state, reuse)
+            }
+            InitializedAnyUnwinder::NativeOnly(unwinder) => {
+                unwinder.capture_deferred_batch(state, reuse)
+            }
+            InitializedAnyUnwinder::Python(_) => {
+                (reuse, 0, Err(chronon::Error::NativeCaptureDisabled))
+            }
+        }
+    }
+
+    pub(crate) fn record_deferred_symbolization(
+        &mut self,
+        stats: chronon_unwind::NativeProcessorStats,
+    ) {
+        match self {
+            Self::Hybrid(unwinder) => unwinder.record_deferred_symbolization(stats),
+            Self::NativeOnly(unwinder) => unwinder.record_deferred_symbolization(stats),
+            Self::Python(_) => {}
+        }
+    }
+
     #[must_use]
     pub(crate) fn allows_exec_transitions(&self) -> bool {
         matches!(self, InitializedAnyUnwinder::NativeOnly(_))
@@ -69,6 +106,11 @@ impl InitializedAnyUnwinder {
         &mut self,
     ) -> Result<Option<chronon_suspend::ProcessExit>> {
         dispatch!(self, |u| u.detach_and_take_root_process_exit())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn detach(&mut self) -> Result<()> {
+        dispatch!(self, |u| u.detach())
     }
 
     #[cfg(target_os = "linux")]
@@ -106,12 +148,22 @@ impl InitializedAnyUnwinder {
 
 impl AnyUnwinder {
     pub(crate) fn create(pid: i32, config: UnwinderConfig) -> Result<Self> {
+        Self::create_with_hybrid(pid, config, HybridUnwinder::attach_with_config)
+    }
+
+    pub(crate) fn create_deferred(pid: i32, config: UnwinderConfig) -> Result<Self> {
+        Self::create_with_hybrid(pid, config, HybridUnwinder::attach_deferred_with_config)
+    }
+
+    fn create_with_hybrid(
+        pid: i32,
+        config: UnwinderConfig,
+        attach: fn(i32, UnwinderConfig) -> Result<HybridUnwinder>,
+    ) -> Result<Self> {
         if config.native.enabled {
             #[cfg(target_os = "linux")]
             crate::profiler::gsym_cache::start_for(config.native.symbolization_mode, false);
-            Ok(AnyUnwinder::Hybrid(Box::new(
-                HybridUnwinder::attach_with_config(pid, config)?,
-            )))
+            Ok(AnyUnwinder::Hybrid(Box::new(attach(pid, config)?)))
         } else {
             Ok(AnyUnwinder::Python(Box::new(PythonUnwinder::with_config(
                 pid, config,
@@ -124,11 +176,21 @@ impl AnyUnwinder {
     /// # Errors
     /// Returns an error if attaching or creating the native unwinder fails.
     pub(crate) fn create_native_only(pid: i32, config: UnwinderConfig) -> Result<Self> {
+        Self::create_with_native_only(pid, config, NativeOnlyUnwinder::new)
+    }
+
+    pub(crate) fn create_native_only_deferred(pid: i32, config: UnwinderConfig) -> Result<Self> {
+        Self::create_with_native_only(pid, config, NativeOnlyUnwinder::new_deferred)
+    }
+
+    fn create_with_native_only(
+        pid: i32,
+        config: UnwinderConfig,
+        create: fn(i32, UnwinderConfig) -> Result<NativeOnlyUnwinder>,
+    ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         crate::profiler::gsym_cache::start_for(config.native.symbolization_mode, false);
-        Ok(AnyUnwinder::NativeOnly(Box::new(NativeOnlyUnwinder::new(
-            pid, config,
-        )?)))
+        Ok(AnyUnwinder::NativeOnly(Box::new(create(pid, config)?)))
     }
 
     pub(crate) fn init(self, selection: ThreadSelection) -> Result<InitializedAnyUnwinder> {

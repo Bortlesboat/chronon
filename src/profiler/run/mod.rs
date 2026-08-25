@@ -5,6 +5,7 @@ pub(crate) mod control;
 #[cfg(target_os = "linux")]
 mod deferred_samples;
 pub(crate) mod lifecycle;
+pub(crate) mod native_pipeline;
 pub(crate) mod sampling;
 pub(crate) mod session;
 pub(crate) mod snapshot;

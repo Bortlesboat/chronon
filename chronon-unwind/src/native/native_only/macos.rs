@@ -1,12 +1,13 @@
 //! macOS native-only unwinding.
 
 use super::{
-    cpu_state_to_thread_status, native_frames_to_frame_list, native_thread_sample,
-    process_exit_watcher, record_stop_time, NativeOnlyUnwinder,
+    captured_native_thread_sample, cpu_state_to_thread_status, process_exit_watcher,
+    record_stop_time, split_processed_stack, NativeOnlyUnwinder,
 };
+use crate::native::NativeProcessing;
 use crate::{
     time_phase, MacOSLiveCapture, NativeThreadId, NativeUnwinder, ProfilingMode, Result,
-    ThreadSample, ThreadStatus, ThreadStopState, UnwinderConfig, UnwinderStats,
+    ThreadStatus, ThreadStopState, UnwinderConfig, UnwinderStats,
     MACOS_EAGER_MODULE_REFRESH_SAMPLES,
 };
 use chronon_process::capture::{CapturedThreadIdentity, ThreadCapture};
@@ -16,7 +17,11 @@ use std::time::Instant;
 
 #[cfg(target_os = "macos")]
 impl NativeOnlyUnwinder {
-    pub fn new(pid: i32, config: UnwinderConfig) -> Result<Self> {
+    pub(super) fn new_with_processing(
+        pid: i32,
+        config: UnwinderConfig,
+        processing: NativeProcessing,
+    ) -> Result<Self> {
         let UnwinderConfig {
             profiling,
             native,
@@ -26,7 +31,8 @@ impl NativeOnlyUnwinder {
         let process = chronon_process::attach(Pid::from_raw(pid))?;
         let task_port = process.task_port().clone();
         let task = task_port.raw();
-        let native_unwinder = NativeUnwinder::new(pid, task, native.into())?;
+        let native_unwinder =
+            NativeUnwinder::with_task(pid, task, None, native.into(), processing)?;
 
         Ok(Self {
             pid,
@@ -87,10 +93,10 @@ impl NativeOnlyUnwinder {
         ))
     }
 
-    fn symbolize_after_resume(
+    fn process_after_resume(
         &mut self,
-        raw_result: crate::Result<crate::NativeStack>,
-    ) -> Option<crate::NativeStack> {
+        raw_result: crate::Result<chronon_native_engine::RawNativeStack>,
+    ) -> Option<crate::native::ProcessedNativeStack> {
         let raw_stack = match raw_result {
             Ok(stack) => stack,
             Err(e) => {
@@ -103,17 +109,15 @@ impl NativeOnlyUnwinder {
             }
         };
 
-        Some(time_phase!(
-            self.collect_stats,
-            self.stats.phase_timing.symbolization,
-            self.native_unwinder.symbolize_stack(raw_stack)
-        ))
+        let timing = self
+            .collect_stats
+            .then_some(&mut self.stats.phase_timing.symbolization);
+        Some(self.native_unwinder.process_stack(raw_stack, timing))
     }
 
-    /// Sample all threads and invoke the callback for each thread's stack.
-    pub fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
+    pub(super) fn sample_all_threads_impl<F>(&mut self, callback: &mut F) -> Result<()>
     where
-        F: FnMut(ThreadSample<'_>) -> Result<()>,
+        F: FnMut(crate::CapturedThreadSample<'_>) -> Result<()>,
     {
         // Drain any pending events first
         if self.drain_events() {
@@ -207,23 +211,17 @@ impl NativeOnlyUnwinder {
                     continue;
                 }
             };
-            let native_stack = self.symbolize_after_resume(raw_result);
-
-            let Some(native_stack) = native_stack else {
+            let Some(processed) = self.process_after_resume(raw_result) else {
                 continue;
             };
+            let (frame_list, raw_native) = split_processed_stack(processed);
 
-            if native_stack.is_empty() {
-                continue;
-            }
-
-            let frame_list = native_frames_to_frame_list(native_stack.frames);
-
-            if !frame_list.is_empty() {
-                callback(native_thread_sample(
+            if !frame_list.is_empty() || raw_native.is_some() {
+                callback(captured_native_thread_sample(
                     tid,
                     &frame_list,
                     cpu_status,
+                    raw_native,
                     ThreadStopState::None,
                 ))?;
             }

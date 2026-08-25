@@ -570,6 +570,47 @@ pub enum NativeUnwindStopReason {
     FramehopError(NativeFramehopErrorKind),
 }
 
+impl NativeUnwindStopReason {
+    #[must_use]
+    pub fn framehop_error_kind(&self) -> Option<NativeFramehopErrorKind> {
+        match self {
+            Self::FramehopError(kind) => Some(*kind),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        !matches!(self, Self::Complete)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RawNativeFrame {
+    pub(crate) pc: u64,
+    pub(crate) is_python_runtime: bool,
+    pub(crate) kind: NativeFrameKind,
+}
+
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct RawNativeStack {
+    pub(crate) frames: Vec<RawNativeFrame>,
+    pub(crate) stop_reason: NativeUnwindStopReason,
+}
+
+impl RawNativeStack {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    #[must_use]
+    pub fn stop_reason(&self) -> &NativeUnwindStopReason {
+        &self.stop_reason
+    }
+}
+
 /// Frames from innermost (top) to outermost (bottom).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeStack {
@@ -578,6 +619,7 @@ pub struct NativeStack {
 }
 
 impl NativeStack {
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn with_stop_reason(
         frames: Vec<NativeFrame>,
@@ -596,23 +638,17 @@ impl NativeStack {
 
     #[must_use]
     pub fn framehop_error_kind(&self) -> Option<NativeFramehopErrorKind> {
-        match self.stop_reason {
-            NativeUnwindStopReason::FramehopError(kind) => Some(kind),
-            _ => None,
-        }
+        self.stop_reason.framehop_error_kind()
     }
 
     // Exhaustive so new stop reasons must decide whether they truncate
     #[must_use]
     pub fn is_truncated(&self) -> bool {
-        match self.stop_reason {
-            NativeUnwindStopReason::Complete => false,
-            NativeUnwindStopReason::MaxFrames | NativeUnwindStopReason::FramehopError(_) => true,
-        }
+        self.stop_reason.is_truncated()
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub struct NativeUnwinderStats {
     samples_captured: u64,
     frames_unwound: u64,
@@ -624,6 +660,12 @@ pub struct NativeUnwinderStats {
 impl NativeUnwinderStats {
     pub(crate) fn record_sample(&mut self) {
         self.samples_captured += 1;
+    }
+
+    pub(crate) fn record_deferred_symbolization(&mut self, stats: &Self) {
+        self.samples_captured = self.samples_captured.saturating_add(stats.samples_captured);
+        self.symbols_resolved = self.symbols_resolved.saturating_add(stats.symbols_resolved);
+        self.symbol_failures = self.symbol_failures.saturating_add(stats.symbol_failures);
     }
 
     pub(crate) fn record_frames(&mut self, count: u64) {
@@ -676,6 +718,7 @@ impl NativeUnwinderStats {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct NativeConfig {
     pub symbolization_mode: NativeSymbolizationMode,
     pub inline_frames: bool,

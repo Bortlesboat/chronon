@@ -89,13 +89,6 @@ where
 }
 
 #[cfg(target_os = "linux")]
-fn addresses_fit_compact(funcs: &[ElfFunction<'_>]) -> bool {
-    funcs
-        .iter()
-        .all(|function| SymEntry::<u32>::new(function.address.clone(), 0..0).is_some())
-}
-
-#[cfg(target_os = "linux")]
 pub(super) enum SymbolNames {
     Mapped(Mmap),
     Owned(Box<str>),
@@ -133,36 +126,47 @@ pub(super) fn symbol_name_offset(data: &[u8], name: &str) -> Option<Range<u32>> 
 
 #[cfg(target_os = "linux")]
 impl MemSymTable {
-    pub(super) fn build(syms: Vec<crate::linux::elf_loader::MemFuncSym>) -> Option<Self> {
-        Self::from_functions(
-            syms.iter()
-                .map(|symbol| ElfFunction {
-                    address: symbol.svma_start..symbol.svma_start.saturating_add(symbol.size),
-                    name: symbol.name.as_str(),
+    pub(super) fn build(symbols: crate::linux::elf_loader::MemFuncSyms) -> Option<Self> {
+        let crate::linux::elf_loader::MemFuncSyms {
+            funcs,
+            names: source_names,
+        } = symbols;
+        let funcs = funcs
+            .into_iter()
+            .map(|function| {
+                Some(ElfFunction {
+                    address: function.address,
+                    name: std::str::from_utf8(name_bytes(&source_names, &function.name)?).ok()?,
                 })
-                .collect(),
-        )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Self::from_functions(funcs)
     }
 
     fn from_functions(mut funcs: Vec<ElfFunction<'_>>) -> Option<Self> {
-        canonicalize_functions(&mut funcs)?;
-        Self::from_canonical_functions(funcs)
-    }
-
-    fn from_canonical_functions(funcs: Vec<ElfFunction<'_>>) -> Option<Self> {
-        let name_bytes = funcs
-            .iter()
-            .try_fold(0usize, |total, entry| total.checked_add(entry.name.len()))?;
+        canonicalize_address_ranges(
+            &mut funcs,
+            |function| &function.address,
+            |function| &mut function.address,
+            |a, b| a.name.cmp(b.name),
+        )?;
+        let (name_bytes, compact) =
+            funcs
+                .iter()
+                .try_fold((0usize, true), |(name_bytes, compact), function| {
+                    Some((
+                        name_bytes.checked_add(function.name.len())?,
+                        compact && SymEntry::<u32>::new(function.address.clone(), 0..0).is_some(),
+                    ))
+                })?;
         let mut names = String::with_capacity(name_bytes);
-        let entries = if addresses_fit_compact(&funcs) {
-            let entries = copied_entries::<u32>(&funcs, &mut names)?;
-            SymEntries::Compact(entries.into_boxed_slice())
+        let funcs = if compact {
+            SymEntries::Compact(function_entries::<u32>(funcs, &mut names)?.into_boxed_slice())
         } else {
-            let entries = copied_entries::<u64>(&funcs, &mut names)?;
-            SymEntries::Wide(entries.into_boxed_slice())
+            SymEntries::Wide(function_entries::<u64>(funcs, &mut names)?.into_boxed_slice())
         };
         Some(Self {
-            funcs: entries,
+            funcs,
             names: SymbolNames::Owned(names.into_boxed_str()),
         })
     }
@@ -248,16 +252,6 @@ impl MemSymTable {
 }
 
 #[cfg(target_os = "linux")]
-fn canonicalize_functions(funcs: &mut Vec<ElfFunction<'_>>) -> Option<()> {
-    canonicalize_address_ranges(
-        funcs,
-        |entry| &entry.address,
-        |entry| &mut entry.address,
-        |a, b| a.name.cmp(b.name),
-    )
-}
-
-#[cfg(target_os = "linux")]
 fn canonicalize_address_ranges<T, A>(
     entries: &mut Vec<T>,
     address: impl Fn(&T) -> &Range<A>,
@@ -291,7 +285,7 @@ where
 }
 
 #[cfg(target_os = "linux")]
-fn copied_entries<A>(funcs: &[ElfFunction<'_>], names: &mut String) -> Option<Vec<SymEntry<A>>>
+fn function_entries<A>(funcs: Vec<ElfFunction<'_>>, names: &mut String) -> Option<Vec<SymEntry<A>>>
 where
     A: SymAddr + TryFrom<u64>,
 {
@@ -300,10 +294,7 @@ where
         let name_start = u32::try_from(names.len()).ok()?;
         names.push_str(function.name);
         let name_end = u32::try_from(names.len()).ok()?;
-        entries.push(SymEntry::new(
-            function.address.clone(),
-            name_start..name_end,
-        )?);
+        entries.push(SymEntry::new(function.address, name_start..name_end)?);
     }
     Some(entries)
 }
@@ -581,6 +572,9 @@ impl SymbolizerWrapper {
         symbol_tables.extend(disk_symbols);
         let use_mapped_image = backing == MappingBacking::Deleted || !loaded_disk;
         let mapped_symbols = if use_mapped_image {
+            // TODO: Deferred symbolization can reach this after `dlclose`,
+            // `exec`, or process exit removes a deleted mapping. Live memory
+            // recovery cannot resolve those late samples.
             match crate::linux::elf_loader::load_dynamic_symbols_from_memory(
                 &self.process,
                 recovery_header_avma(image_base),

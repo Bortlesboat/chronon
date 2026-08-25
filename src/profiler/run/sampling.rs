@@ -10,6 +10,7 @@ use crate::profiler::run::DeferredSamples;
 use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
 use super::lifecycle::{ProcessWatch, ProcessWatchError};
+use super::native_pipeline::NativePipeline;
 pub(crate) use super::snapshot::{SnapshotError, SnapshotFailure};
 
 const NANOS_PER_SECOND: u64 = 1_000_000_000;
@@ -28,6 +29,7 @@ pub(crate) struct SampleLoopResult {
     pub(crate) successful_attempts: u64,
     pub(crate) total_work_time_secs: f64,
     pub(crate) stop_via_control: bool,
+    pub(crate) dropped_iterations: u64,
 }
 
 impl SampleLoopResult {
@@ -47,6 +49,8 @@ pub(crate) struct SamplingProgress {
     pub(crate) sample_count: u64,
     pub(crate) attempts: u64,
     pub(crate) errors: u64,
+    pub(crate) dropped_iterations: u64,
+    pub(crate) pending_processing: u64,
     pub(crate) thread_count: u32,
     pub(crate) merge_errors: u64,
     pub(crate) tick: usize,
@@ -76,6 +80,8 @@ pub(crate) enum SamplingError {
     ProcessWatch(#[from] ProcessWatchError),
     #[error("could not reset native state after the target exec'd: {0}")]
     ExecReset(#[source] chronon::Error),
+    #[error("native sample processing failed: {0}")]
+    NativeProcessor(#[source] super::native_pipeline::NativePipelineError),
     #[cfg(target_os = "linux")]
     #[error("could not release a delayed thread stop: {0}")]
     ReleaseStop(#[source] chronon::Error),
@@ -88,10 +94,110 @@ pub(crate) trait SamplingFrontend {
     fn snapshot(
         &mut self,
         control: &mut SessionControl,
-        collector: &mut dyn Collector,
+        collector: &mut SamplingCollector,
     ) -> Result<(), SnapshotFailure>;
     fn event(&mut self, event: SamplingEvent);
     fn progress(&mut self, progress: SamplingProgress, timing: &SampleTiming);
+}
+
+pub(crate) enum SamplingCollector {
+    Inline(Box<dyn Collector>),
+    Deferred(NativePipeline),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SamplingFinishError {
+    #[error(transparent)]
+    Inline(#[from] io::Error),
+    #[error(transparent)]
+    Deferred(#[from] super::native_pipeline::NativePipelineError),
+}
+
+pub(crate) enum SampleCollection {
+    Captured(chronon::Result<()>, u32),
+    Dropped(chronon::Result<()>),
+}
+
+impl SamplingCollector {
+    pub(crate) fn snapshot(&mut self, output: &str) -> io::Result<()> {
+        match self {
+            Self::Inline(collector) => collector.snapshot(output),
+            Self::Deferred(pipeline) => pipeline.snapshot(output),
+        }
+    }
+
+    pub(crate) fn supports_snapshot(&self) -> bool {
+        match self {
+            Self::Inline(collector) => collector.supports_snapshot(),
+            Self::Deferred(pipeline) => pipeline.supports_snapshot(),
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        output: &str,
+        has_samples: bool,
+    ) -> Result<super::session::OutputFinalization, SamplingFinishError> {
+        match self {
+            Self::Inline(collector) => collector.finish(output)?,
+            Self::Deferred(pipeline) => pipeline.finish(output)?,
+        }
+        Ok(if has_samples {
+            super::session::OutputFinalization::Written
+        } else {
+            super::session::OutputFinalization::Empty
+        })
+    }
+
+    fn collect_iteration(
+        &mut self,
+        unwinder: &mut InitializedAnyUnwinder,
+        current_timestamp_us: u64,
+        #[cfg(target_os = "linux")] deferred: &mut DeferredSamples,
+    ) -> SampleCollection {
+        match self {
+            Self::Inline(collector) => {
+                let (result, thread_count) = collect_sample_iteration(
+                    unwinder,
+                    collector.as_mut(),
+                    current_timestamp_us,
+                    #[cfg(target_os = "linux")]
+                    deferred,
+                );
+                SampleCollection::Captured(result, thread_count)
+            }
+            Self::Deferred(pipeline) => pipeline.collect_iteration(unwinder, current_timestamp_us),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn clear_deferred(&mut self, inline: &mut DeferredSamples) {
+        match self {
+            Self::Inline(_) => inline.clear(),
+            Self::Deferred(pipeline) => pipeline.clear_deferred(),
+        }
+    }
+
+    fn processor_error(&mut self) -> Option<super::native_pipeline::NativePipelineError> {
+        match self {
+            Self::Inline(_) => None,
+            Self::Deferred(pipeline) => pipeline.take_error(),
+        }
+    }
+
+    pub(crate) fn sample_count(&self) -> u64 {
+        match self {
+            Self::Inline(collector) => collector.sample_count(),
+            Self::Deferred(pipeline) => pipeline.sample_count(),
+        }
+    }
+
+    fn deferred_progress(&self) -> super::native_pipeline::NativePipelineProgress {
+        match self {
+            Self::Inline(_) => super::native_pipeline::NativePipelineProgress::default(),
+            Self::Deferred(pipeline) => pipeline.progress(),
+        }
+    }
 }
 
 pub(crate) struct SampleLoopContext<'a, F> {
@@ -128,6 +234,20 @@ fn collect_sample_iteration(
         Ok(())
     });
     (result, thread_count)
+}
+
+fn check_processor(
+    collector: &mut SamplingCollector,
+    _unwinder: &mut InitializedAnyUnwinder,
+) -> Result<(), SamplingError> {
+    let Some(error) = collector.processor_error() else {
+        return Ok(());
+    };
+    #[cfg(target_os = "linux")]
+    _unwinder
+        .release_outstanding_stops()
+        .map_err(SamplingError::ReleaseStop)?;
+    Err(SamplingError::NativeProcessor(error))
 }
 
 fn current_profile_timestamp(timing: &SampleTiming) -> Result<u64, SamplingError> {
@@ -183,7 +303,7 @@ pub(crate) fn advance_sample_deadline(
 )]
 pub(crate) fn sample_loop<F: SamplingFrontend>(
     unwinder: &mut InitializedAnyUnwinder,
-    collector: &mut dyn Collector,
+    collector: &mut SamplingCollector,
     ctx: SampleLoopContext<'_, F>,
 ) -> Result<SampleLoopResult, SamplingError> {
     let SampleLoopContext {
@@ -233,6 +353,13 @@ pub(crate) fn sample_loop<F: SamplingFrontend>(
                     if !collector.supports_snapshot() {
                         frontend.event(SamplingEvent::SnapshotUnsupported);
                     } else {
+                        #[cfg(target_os = "linux")]
+                        {
+                            collector.clear_deferred(&mut deferred);
+                            unwinder
+                                .release_outstanding_stops()
+                                .map_err(SamplingError::ReleaseStop)?;
+                        }
                         if let Err(failure) = frontend.snapshot(&mut control, collector) {
                             match failure {
                                 SnapshotFailure::RollBack { sequence, .. } => {
@@ -256,7 +383,7 @@ pub(crate) fn sample_loop<F: SamplingFrontend>(
                 SessionCommand::Pause => {
                     #[cfg(target_os = "linux")]
                     if control.collection_enabled() {
-                        deferred.clear();
+                        collector.clear_deferred(&mut deferred);
                     }
                     frontend.event(match control.apply(command) {
                         ControlTransition::Paused => SamplingEvent::Paused,
@@ -303,7 +430,10 @@ pub(crate) fn sample_loop<F: SamplingFrontend>(
             unwinder
                 .handle_exec_transition()
                 .map_err(SamplingError::ExecReset)?;
+            #[cfg(target_os = "linux")]
+            collector.clear_deferred(&mut deferred);
         }
+        check_processor(collector, unwinder)?;
         if !control.collection_enabled() {
             #[cfg(target_os = "linux")]
             unwinder
@@ -317,49 +447,67 @@ pub(crate) fn sample_loop<F: SamplingFrontend>(
 
         let current_timestamp_us = current_profile_timestamp(timing)?;
         let work_start = Instant::now();
-        let (sample_result, thread_count) = collect_sample_iteration(
+        let collection = collector.collect_iteration(
             unwinder,
-            collector,
             current_timestamp_us,
             #[cfg(target_os = "linux")]
             &mut deferred,
         );
         result.total_work_time_secs += work_start.elapsed().as_secs_f64();
         result.total_attempts += 1;
-        if sample_result.is_ok() {
-            result.successful_attempts += 1;
-        }
-        if thread_count > 0 {
-            last_thread_count = thread_count;
-        }
+        let (sample_result, watch_thread_count) = match collection {
+            SampleCollection::Captured(sample_result, thread_count) => {
+                if sample_result.is_ok() {
+                    result.successful_attempts += 1;
+                }
+                if thread_count > 0 {
+                    last_thread_count = thread_count;
+                }
+                (sample_result, thread_count)
+            }
+            SampleCollection::Dropped(sample_result) => {
+                result.dropped_iterations = result.dropped_iterations.saturating_add(1);
+                (sample_result, 1)
+            }
+        };
         if process_watch.should_stop_after_sample_attempt(
             &sample_result,
-            thread_count,
+            watch_thread_count,
             &mut result.error_count,
         ) {
             break;
         }
+        check_processor(collector, unwinder)?;
 
         if wants_progress && last_progress_update.elapsed() >= Duration::from_millis(100) {
             last_progress_update = Instant::now();
-            let merge_errors = show_stats
-                .then(|| unwinder.get_stats().ok())
-                .flatten()
-                .map(|stats| {
-                    stats
-                        .error_stats
-                        .get(chronon_unwind::SampleErrorKind::MergeTooManyPythonFrames)
-                        + stats
+            let deferred_progress = collector.deferred_progress();
+            let merge_errors = if show_stats {
+                if matches!(collector, SamplingCollector::Inline(_)) {
+                    unwinder.get_stats().ok().map_or(0, |stats| {
+                        stats
                             .error_stats
-                            .get(chronon_unwind::SampleErrorKind::MergeTooFewPythonFrames)
-                })
-                .unwrap_or(0);
+                            .get(chronon_unwind::SampleErrorKind::MergeTooManyPythonFrames)
+                            + stats
+                                .error_stats
+                                .get(chronon_unwind::SampleErrorKind::MergeTooFewPythonFrames)
+                    })
+                } else {
+                    deferred_progress.merge_errors
+                }
+            } else {
+                0
+            };
             frontend.progress(
                 SamplingProgress {
                     elapsed_secs: timing.start_time.elapsed().as_secs_f64(),
                     sample_count: collector.sample_count(),
                     attempts: result.total_attempts,
-                    errors: result.error_count,
+                    errors: result
+                        .error_count
+                        .saturating_add(deferred_progress.failed_iterations),
+                    dropped_iterations: result.dropped_iterations,
+                    pending_processing: deferred_progress.pending_iterations,
                     thread_count: last_thread_count,
                     merge_errors,
                     tick: progress_tick,

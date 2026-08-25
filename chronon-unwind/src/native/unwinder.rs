@@ -3,11 +3,32 @@
 //! This wrapper keeps platform module discovery in `chronon-unwind` while
 //! delegating framehop unwinding and symbolization to `chronon-native-engine`.
 
-use crate::native::{NativeConfig, NativeStack, NativeUnwinderStats};
+use crate::native::processor::{
+    CapturedSampleBatch, DeferredCaptureState, DeferredNativeSetup, ModuleTransition,
+};
+use crate::native::{
+    NativeConfig, NativeProcessing, NativeStackSymbolizer, NativeUnwinderStats,
+    ProcessedNativeStack,
+};
 use crate::{Error, Result};
-use chronon_native_engine::{Error as NativeError, ModuleSource, NativeUnwinderCore, SymModule};
+use chronon_native_engine::{
+    Error as NativeError, ModuleSource, NativeUnwinderCore, RawNativeStack, SymModule,
+};
 use chronon_process::capture::CapturedState;
 
+#[doc(hidden)]
+pub struct NativeProcessorSetup {
+    #[cfg(target_os = "linux")]
+    pub(crate) process: chronon_process::LinuxProcess,
+    #[cfg(target_os = "macos")]
+    pub(crate) pid: i32,
+    pub(crate) config: NativeConfig,
+    pub(crate) modules: Vec<SymModule>,
+    pub(crate) collect_stats: bool,
+}
+
+#[cfg(target_os = "linux")]
+use crate::native::NativeStack;
 #[cfg(target_os = "linux")]
 use chronon_process::CapturedRegs;
 
@@ -18,14 +39,14 @@ use chronon_process::process::corefile::SharedLibrary;
 #[cfg(target_os = "linux")]
 use rustc_hash::FxHashSet as HashSet;
 #[cfg(target_os = "linux")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
 use chronon_native_engine::DyldModuleManager;
 #[cfg(target_os = "macos")]
 use mach2::port::mach_port_t;
 
-fn map_native_error(error: NativeError) -> Error {
+pub(super) fn map_native_error(error: NativeError) -> Error {
     Error::NativeUnwind {
         source: Box::new(error),
     }
@@ -51,48 +72,31 @@ pub struct NativeUnwinder {
     lazy_metadata_paths: HashSet<PathBuf>,
 
     core: NativeUnwinderCore,
+    symbolizer: Option<NativeStackSymbolizer>,
+
+    symbol_revision: u64,
+    image_epoch: u64,
+    #[cfg(target_os = "linux")]
+    processor_process: chronon_process::LinuxProcess,
+    #[cfg(target_os = "macos")]
+    processor_pid: i32,
 }
 
 impl NativeUnwinder {
     #[cfg(target_os = "linux")]
-    /// Create a native unwinder for a live Linux process.
-    ///
-    /// # Errors
-    /// Returns an error if initialization fails.
-    pub fn new(pid: i32, config: NativeConfig) -> Result<Self> {
-        Self::with_process(
-            chronon_process::LinuxProcess::without_liveness_check(pid),
-            config,
-        )
-    }
-
-    #[cfg(target_os = "linux")]
-    /// Create a native unwinder that reuses a configured process reader.
-    ///
-    /// # Errors
-    /// Returns an error if initialization fails.
-    pub fn with_process(
-        process: chronon_process::LinuxProcess,
-        config: NativeConfig,
-    ) -> Result<Self> {
-        Self::with_process_and_python_runtime(process, None, config)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn with_process_for_python(
-        process: chronon_process::LinuxProcess,
-        runtime_address: u64,
-        config: NativeConfig,
-    ) -> Result<Self> {
-        Self::with_process_and_python_runtime(process, Some(runtime_address), config)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn with_process_and_python_runtime(
+    pub(crate) fn with_process(
         process: chronon_process::LinuxProcess,
         runtime_address: Option<u64>,
         config: NativeConfig,
+        processing: NativeProcessing,
     ) -> Result<Self> {
+        let symbolizer = match processing {
+            NativeProcessing::Immediate => Some(
+                NativeStackSymbolizer::with_process(process.clone(), config)
+                    .map_err(map_native_error)?,
+            ),
+            NativeProcessing::Deferred => None,
+        };
         Ok(Self {
             module_manager: match runtime_address {
                 Some(runtime_address) => {
@@ -103,42 +107,38 @@ impl NativeUnwinder {
             core_module_loader: None,
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
-            core: NativeUnwinderCore::with_process(process, config).map_err(map_native_error)?,
+            core: NativeUnwinderCore::new(config),
+            symbolizer,
+            symbol_revision: 0,
+            image_epoch: 0,
+            processor_process: process,
         })
     }
 
     #[cfg(target_os = "macos")]
-    /// Create a native unwinder for a live macOS process.
-    ///
-    /// # Errors
-    /// Returns an error if initialization fails.
-    pub fn new(pid: i32, task: mach_port_t, config: NativeConfig) -> Result<Self> {
-        Self::new_macos(DyldModuleManager::new(task, pid), pid, config)
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn new_for_python(
+    pub(crate) fn with_task(
         pid: i32,
         task: mach_port_t,
-        runtime_image_base: u64,
+        runtime_image_base: Option<u64>,
         config: NativeConfig,
+        processing: NativeProcessing,
     ) -> Result<Self> {
-        Self::new_macos(
-            DyldModuleManager::new_for_python(task, pid, runtime_image_base),
-            pid,
-            config,
-        )
-    }
-
-    #[cfg(target_os = "macos")]
-    fn new_macos(
-        module_manager: DyldModuleManager,
-        pid: i32,
-        config: NativeConfig,
-    ) -> Result<Self> {
+        let symbolizer = match processing {
+            NativeProcessing::Immediate => {
+                Some(NativeStackSymbolizer::new(pid, config).map_err(map_native_error)?)
+            }
+            NativeProcessing::Deferred => None,
+        };
         Ok(Self {
-            module_manager,
-            core: NativeUnwinderCore::new(pid, config).map_err(map_native_error)?,
+            module_manager: match runtime_image_base {
+                Some(base) => DyldModuleManager::new_for_python(task, pid, base),
+                None => DyldModuleManager::new(task, pid),
+            },
+            core: NativeUnwinderCore::new(config),
+            symbolizer,
+            symbol_revision: 0,
+            image_epoch: 0,
+            processor_pid: pid,
         })
     }
 
@@ -151,10 +151,13 @@ impl NativeUnwinder {
         let core_loader =
             CoreModuleLoader::from_shared_libs(shared_libs).map_err(map_native_error)?;
 
-        let mut core = NativeUnwinderCore::new(-1, config).map_err(map_native_error)?;
+        let process = chronon_process::LinuxProcess::without_liveness_check(-1);
+        let mut symbolizer = NativeStackSymbolizer::with_process(process.clone(), config)
+            .map_err(map_native_error)?;
+        let mut core = NativeUnwinderCore::new(config);
         let sym_modules: Vec<SymModule> =
             core_loader.modules().iter().map(SymModule::from).collect();
-        core.set_symbol_modules(sym_modules);
+        symbolizer.set_symbol_modules(sym_modules);
         core.replace_framehop_modules(core_loader.build_framehop_modules());
 
         Ok(Self {
@@ -163,6 +166,10 @@ impl NativeUnwinder {
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
             core,
+            symbolizer: Some(symbolizer),
+            symbol_revision: 0,
+            image_epoch: 0,
+            processor_process: process,
         })
     }
 
@@ -179,8 +186,18 @@ impl NativeUnwinder {
     }
 
     fn sync_symbol_modules(&mut self) {
+        if self.symbolizer.is_some() {
+            let sym_modules = self.symbol_modules();
+            if let Some(symbolizer) = &mut self.symbolizer {
+                symbolizer.set_symbol_modules(sym_modules);
+            }
+        }
+        self.symbol_revision = self.symbol_revision.wrapping_add(1);
+    }
+
+    fn symbol_modules(&self) -> Vec<SymModule> {
         #[cfg(target_os = "linux")]
-        let sym_modules: Vec<SymModule> = if let Some(loader) = &self.core_module_loader {
+        let modules = if let Some(loader) = &self.core_module_loader {
             loader.modules().iter().map(SymModule::from).collect()
         } else {
             self.module_manager
@@ -191,14 +208,14 @@ impl NativeUnwinder {
         };
 
         #[cfg(target_os = "macos")]
-        let sym_modules: Vec<SymModule> = self
+        let modules = self
             .module_manager
             .modules()
             .iter()
             .map(SymModule::from)
             .collect();
 
-        self.core.set_symbol_modules(sym_modules);
+        modules
     }
 
     #[cfg(target_os = "linux")]
@@ -213,25 +230,23 @@ impl NativeUnwinder {
     }
 
     #[cfg(target_os = "linux")]
-    fn sync_symbol_modules_for_path(&mut self, path: &Path) {
-        let sym_modules: Box<[SymModule]> = self
-            .module_manager
-            .modules()
-            .iter()
-            .filter(|module| module.path == path)
-            .map(SymModule::from)
-            .collect();
-        self.core.update_symbol_modules_for_path(path, sym_modules);
-    }
-
-    #[cfg(target_os = "linux")]
     fn sync_symbol_modules_for_paths(&mut self, paths: &HashSet<PathBuf>) {
         if paths.is_empty() || self.core_module_loader.is_some() {
             return;
         }
-        for path in paths {
-            self.sync_symbol_modules_for_path(path);
+        if let Some(symbolizer) = &mut self.symbolizer {
+            for path in paths {
+                let modules = self
+                    .module_manager
+                    .modules()
+                    .iter()
+                    .filter(|module| module.path.as_path() == path.as_path())
+                    .map(SymModule::from)
+                    .collect();
+                symbolizer.update_symbol_modules_for_path(path, modules);
+            }
         }
+        self.symbol_revision = self.symbol_revision.wrapping_add(1);
     }
 
     /// Refresh module mappings and rebuild internal unwind/symbol maps if changed.
@@ -252,8 +267,9 @@ impl NativeUnwinder {
                 self.core.remove_framehop_modules_for_paths(&stale_paths);
                 self.rebuild_python_ranges();
             }
-            self.core
-                .invalidate_symbol_paths(stale_paths.iter().map(PathBuf::as_path));
+            if let Some(symbolizer) = &mut self.symbolizer {
+                symbolizer.invalidate_symbol_paths(stale_paths.iter().map(PathBuf::as_path));
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -281,12 +297,58 @@ impl NativeUnwinder {
     /// # Errors
     /// Returns an error if the replacement process mappings cannot be loaded.
     pub fn reset_after_exec(&mut self) -> Result<()> {
+        self.image_epoch = self.image_epoch.wrapping_add(1);
         self.module_manager.reset_after_exec();
         self.core.replace_framehop_modules(Vec::new());
-        self.core.set_symbol_modules(Vec::new());
+        if let Some(symbolizer) = &mut self.symbolizer {
+            symbolizer.reset_symbol_modules(Vec::new());
+        }
         self.python_ranges = Box::default();
         self.lazy_metadata_paths.clear();
         self.refresh_modules()
+    }
+
+    pub(crate) fn deferred_native_setup(&self, collect_stats: bool) -> DeferredNativeSetup {
+        debug_assert!(self.symbolizer.is_none());
+        DeferredNativeSetup::new(
+            NativeProcessorSetup {
+                #[cfg(target_os = "linux")]
+                process: self.processor_process.clone(),
+                #[cfg(target_os = "macos")]
+                pid: self.processor_pid,
+                config: *self.core.config(),
+                modules: self.symbol_modules(),
+                collect_stats,
+            },
+            self.symbol_revision,
+            self.image_epoch,
+        )
+    }
+
+    pub(crate) fn update_deferred_batch(
+        &self,
+        state: &mut DeferredCaptureState,
+        batch: &mut CapturedSampleBatch,
+    ) {
+        let transition = if state.image_epoch != self.image_epoch {
+            Some(ModuleTransition::HardReset(self.symbol_modules()))
+        } else if state.symbol_revision != self.symbol_revision {
+            Some(ModuleTransition::Update(self.symbol_modules()))
+        } else {
+            None
+        };
+        if transition.is_some() {
+            state.symbol_revision = self.symbol_revision;
+            state.image_epoch = self.image_epoch;
+        }
+        batch.module_transition = transition;
+    }
+
+    pub(crate) fn record_deferred_symbolization(
+        &mut self,
+        stats: &crate::native::NativeProcessorStats,
+    ) {
+        self.core.record_deferred_symbolization(&stats.native);
     }
 
     /// Unwind native frames using the platform's captured stack access.
@@ -297,7 +359,10 @@ impl NativeUnwinder {
     ///
     /// # Errors
     /// Returns an error when unwinding fails.
-    pub fn unwind_captured_raw(&mut self, captured: &mut CapturedState) -> Result<NativeStack> {
+    pub fn unwind_captured_raw(
+        &mut self,
+        captured: &mut CapturedState,
+    ) -> Result<chronon_native_engine::RawNativeStack> {
         #[cfg(target_os = "linux")]
         {
             if let Some(ref loader) = self.core_module_loader {
@@ -339,23 +404,49 @@ impl NativeUnwinder {
         }
     }
 
-    /// Symbolize an already-unwound native stack.
-    #[must_use]
-    pub fn symbolize_stack(&mut self, stack: NativeStack) -> NativeStack {
-        self.core.symbolize_stack(stack)
+    pub(crate) fn process_stack(
+        &mut self,
+        stack: RawNativeStack,
+        timing: Option<&mut std::time::Duration>,
+    ) -> ProcessedNativeStack {
+        let Some(symbolizer) = &mut self.symbolizer else {
+            return ProcessedNativeStack::Deferred(stack);
+        };
+        let started = timing.is_some().then(std::time::Instant::now);
+        let processed = ProcessedNativeStack::Inline(self.core.process_stack(symbolizer, stack));
+        if let (Some(timing), Some(started)) = (timing, started) {
+            *timing += started.elapsed();
+        }
+        processed
     }
 
     #[cfg(target_os = "linux")]
     pub fn unwind_with_memory_reader<F, E>(
         &mut self,
         regs: &CapturedRegs,
-        mut read_memory: F,
+        read_memory: F,
     ) -> Result<NativeStack>
     where
         F: FnMut(u64) -> std::result::Result<u64, E>,
     {
+        let raw = self.unwind_with_memory_reader_raw(regs, read_memory)?;
+        match self.process_stack(raw, None) {
+            ProcessedNativeStack::Inline(stack) => Ok(stack),
+            ProcessedNativeStack::Deferred(_) => Err(Error::NativeUnwinderUnavailable),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unwind_with_memory_reader_raw<F, E>(
+        &mut self,
+        regs: &CapturedRegs,
+        mut read_memory: F,
+    ) -> Result<chronon_native_engine::RawNativeStack>
+    where
+        F: FnMut(u64) -> std::result::Result<u64, E>,
+    {
         if let Some(ref loader) = self.core_module_loader {
-            let raw = self
+            return self
                 .core
                 .unwind_with_memory_reader_raw_lazy(
                     regs,
@@ -363,8 +454,7 @@ impl NativeUnwinder {
                     |_| None,
                     |addr| loader.is_python_address(addr),
                 )
-                .map_err(map_native_error)?;
-            return Ok(self.core.symbolize_stack(raw));
+                .map_err(map_native_error);
         }
 
         self.lazy_metadata_paths.clear();
@@ -389,7 +479,7 @@ impl NativeUnwinder {
         let paths = std::mem::take(&mut self.lazy_metadata_paths);
         self.sync_symbol_modules_for_paths(&paths);
         self.lazy_metadata_paths = paths;
-        raw_result.map(|stack| self.symbolize_stack(stack))
+        raw_result
     }
 
     #[cfg(all(

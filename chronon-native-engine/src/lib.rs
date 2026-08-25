@@ -14,7 +14,7 @@
 //! ```rust,ignore
 //! use chronon_suspend::ProcessController;
 //! use chronon_native_engine::{
-//!     LinuxLiveCapture, NativeConfig, NativeUnwinderCore,
+//!     LinuxLiveCapture, NativeConfig, NativeStackSymbolizer, NativeUnwinderCore,
 //! };
 //! use chronon_process::{
 //!     capture::CapturedThreadIdentity, NativeThreadId, ThreadCapture,
@@ -47,9 +47,11 @@
 //! // The is_python_runtime callback marks CPython eval-loop frames so
 //! // chronon-unwind can splice in Python frames later. Pass |_| false
 //! // if you don't care about Python.
-//! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default())?;
+//! let config = NativeConfig::default();
+//! let mut unwinder = NativeUnwinderCore::new(config);
+//! let mut symbolizer = NativeStackSymbolizer::new(pid, config)?;
 //! let raw = unwinder.unwind_captured_raw(&mut captured, |_pc| false)?;
-//! let native_stack = unwinder.symbolize_stack(raw);
+//! let native_stack = unwinder.process_stack(&mut symbolizer, raw);
 //!
 //! // Step 5 — inspect the result.
 //! // NativeStack is ordered innermost (top of stack) to outermost (main).
@@ -97,7 +99,7 @@
 //! [`NativeUnwinderCore::unwind_captured_raw`] walks an existing
 //! [`chronon_process::capture::CapturedState`] and returns the
 //! raw (un-symbolized) stack; pair it with
-//! [`NativeUnwinderCore::symbolize_stack`] to resolve addresses to function
+//! [`NativeUnwinderCore::process_stack`] to resolve addresses to function
 //! names. The caller owns platform sequencing: Linux resumes before this call;
 //! macOS completes the raw walk before resuming because its reader can fall
 //! back to task memory.
@@ -147,8 +149,11 @@ pub use types::{
     unresolved_module_display_name, NativeConfig, NativeFrame, NativeFrameKind,
     NativeFrameResolution, NativeFramehopErrorKind, NativeModule, NativeModuleRef, NativeStack,
     NativeSymbol, NativeSymbolFlags, NativeSymbolRef, NativeSymbolizationMode,
-    NativeUnwindStopReason, NativeUnwinderStats, SourceLocation, UnresolvedFrameIdentity,
+    NativeUnwindStopReason, NativeUnwinderStats, RawNativeStack, SourceLocation,
+    UnresolvedFrameIdentity,
 };
+#[doc(hidden)]
+pub use unwinder_core::NativeStackSymbolizer;
 pub use unwinder_core::NativeUnwinderCore;
 #[cfg(target_os = "linux")]
 pub(crate) use utils::is_python_module;

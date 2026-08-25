@@ -46,6 +46,7 @@ pub(super) struct SamplingCounts {
     pub(super) total_attempts: u64,
     pub(super) successful_count: u64,
     pub(super) failed_count: u64,
+    pub(super) dropped_iterations: u64,
 }
 
 /// Phase timings converted to `f64` seconds for display.
@@ -364,6 +365,7 @@ pub(super) fn sampling_stats_summary_json(stats: &SamplingStatsSummary) -> serde
             "total_attempts": stats.counts.total_attempts,
             "successful_count": stats.counts.successful_count,
             "failed_count": stats.counts.failed_count,
+            "dropped_iterations": stats.counts.dropped_iterations,
         },
         "performance_metrics": {
             "total_work_time_secs": stats.total_work_time_secs,
@@ -420,6 +422,13 @@ pub(super) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
         format!("{}", stats.counts.failed_count),
         Color::Red,
     );
+    if stats.counts.dropped_iterations > 0 {
+        print_stat(
+            "Dropped iterations:",
+            format!("{}", stats.counts.dropped_iterations),
+            Color::Yellow,
+        );
+    }
     if let Some((label, value)) = stats.extra_basic_stat() {
         print_stat(label, value, Color::Magenta);
     }

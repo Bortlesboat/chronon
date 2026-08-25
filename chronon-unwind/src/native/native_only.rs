@@ -11,10 +11,9 @@ mod macos;
 
 use std::time::Instant;
 
-use crate::{FrameList, ThreadSample, ThreadStatus, ThreadStopState};
+use crate::{FrameList, ThreadSample, ThreadStatus};
 use crate::{
-    HybridFrame, NativeThreadId, NativeUnwinder, NativeUnwinderStats, ProfilingMode, Result,
-    UnwinderStats,
+    HybridFrame, NativeUnwinder, NativeUnwinderStats, ProfilingMode, Result, UnwinderStats,
 };
 #[cfg(target_os = "linux")]
 use chronon_process::capture::CapturedState;
@@ -36,27 +35,56 @@ use crate::MacOSLiveCapture;
 use chronon_suspend::ProcessController;
 
 /// Convert native frames into a `FrameList` for the dump pipeline.
-fn native_frames_to_frame_list(frames: Vec<crate::NativeFrame>) -> FrameList {
+pub(crate) fn native_frames_to_frame_list(frames: Vec<crate::NativeFrame>) -> FrameList {
     let hybrid_frames: Vec<HybridFrame> = frames.into_iter().map(HybridFrame::Native).collect();
     FrameList::from_hybrid(hybrid_frames)
 }
 
-fn native_thread_sample<'a>(
-    thread_id: NativeThreadId,
+fn split_processed_stack(
+    stack: crate::native::ProcessedNativeStack,
+) -> (FrameList, Option<crate::RawNativeStack>) {
+    match stack {
+        crate::native::ProcessedNativeStack::Inline(stack) => {
+            (native_frames_to_frame_list(stack.frames), None)
+        }
+        crate::native::ProcessedNativeStack::Deferred(stack) => (FrameList::default(), Some(stack)),
+    }
+}
+
+fn captured_native_thread_sample<'a>(
+    thread_id: crate::NativeThreadId,
     frames: &'a FrameList,
     status: ThreadStatus,
-    stop_state: ThreadStopState,
+    raw_native: Option<crate::RawNativeStack>,
+    stop_state: crate::ThreadStopState,
     #[cfg(target_os = "linux")] syscall: Option<&'a chronon_process::syscall::SampledSyscall>,
-) -> ThreadSample<'a> {
-    ThreadSample {
+) -> crate::CapturedThreadSample<'a> {
+    crate::CapturedThreadSample {
         interpreter_id: None,
         thread_id,
         status,
         frames,
+        raw_native,
+        fatal_native_truncation: crate::FatalNativeTruncation::KeepPartial,
         incomplete_reason: None,
         stop_state,
         #[cfg(target_os = "linux")]
         syscall_description: syscall.and_then(|syscall| syscall.description.as_deref()),
+    }
+}
+
+impl crate::CapturedThreadSample<'_> {
+    fn resolved(&self) -> ThreadSample<'_> {
+        ThreadSample {
+            interpreter_id: self.interpreter_id,
+            thread_id: self.thread_id,
+            status: self.status,
+            frames: self.frames,
+            incomplete_reason: self.incomplete_reason,
+            stop_state: self.stop_state,
+            #[cfg(target_os = "linux")]
+            syscall_description: self.syscall_description,
+        }
     }
 }
 
@@ -120,7 +148,7 @@ pub struct NativeOnlyUnwinder {
 
 #[cfg(target_os = "linux")]
 struct CapturedNativeSample {
-    thread_id: NativeThreadId,
+    thread_id: crate::NativeThreadId,
     state: CapturedState,
     status: ThreadStatus,
     stop_id: u64,
@@ -155,6 +183,54 @@ pub struct NativeOnlyUnwinder {
 }
 
 impl NativeOnlyUnwinder {
+    pub fn new(pid: i32, config: crate::UnwinderConfig) -> Result<Self> {
+        Self::new_with_processing(pid, config, crate::native::NativeProcessing::Immediate)
+    }
+
+    #[doc(hidden)]
+    pub fn new_deferred(pid: i32, config: crate::UnwinderConfig) -> Result<Self> {
+        Self::new_with_processing(pid, config, crate::native::NativeProcessing::Deferred)
+    }
+
+    pub fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
+    where
+        F: FnMut(ThreadSample<'_>) -> Result<()>,
+    {
+        self.sample_all_threads_impl(&mut |sample| callback(sample.resolved()))
+    }
+
+    #[must_use]
+    #[doc(hidden)]
+    pub fn deferred_native_setup(&self) -> crate::native::DeferredNativeSetup {
+        self.native_unwinder
+            .deferred_native_setup(self.collect_stats)
+    }
+
+    #[doc(hidden)]
+    pub fn capture_deferred_batch(
+        &mut self,
+        state: &mut crate::native::DeferredCaptureState,
+        reuse: crate::native::CapturedSampleBatch,
+    ) -> (crate::native::CapturedSampleBatch, u32, Result<()>) {
+        let mut batch = reuse;
+        let outcome = self.sample_all_threads_impl(&mut |sample| {
+            state.push(&mut batch, sample);
+            Ok(())
+        });
+        self.native_unwinder
+            .update_deferred_batch(state, &mut batch);
+        let thread_count = batch.thread_count();
+        (batch, thread_count, outcome)
+    }
+
+    #[doc(hidden)]
+    pub fn record_deferred_symbolization(&mut self, stats: crate::NativeProcessorStats) {
+        self.native_unwinder.record_deferred_symbolization(&stats);
+        if self.collect_stats {
+            stats.record_processing_stats(&mut self.stats);
+        }
+    }
+
     pub fn get_stats(&self) -> Result<&UnwinderStats> {
         get_stats_gated(self.collect_stats, &self.stats)
     }
@@ -168,6 +244,12 @@ impl NativeOnlyUnwinder {
         &mut self,
     ) -> Result<Option<chronon_suspend::ProcessExit>> {
         Ok(self.controller.detach_and_take_root_process_exit()?)
+    }
+
+    /// Detach the process controller while preserving any observed root exit.
+    #[cfg(target_os = "linux")]
+    pub fn detach(&mut self) -> Result<()> {
+        Ok(self.controller.detach()?)
     }
 
     pub fn init(&mut self) -> Result<()> {

@@ -24,7 +24,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         ctx: threads::ThreadSampleContext,
         thread_snapshot: Option<ThreadStateSnapshot>,
         collect_locals: bool,
-    ) -> Result<threads::ThreadUnwindResult> {
+    ) -> Result<(
+        threads::ThreadUnwindResult,
+        Option<chronon_native_engine::RawNativeStack>,
+    )> {
         if !self.needs_thread_suspension() {
             #[cfg(target_os = "linux")]
             let observation = if self.core.syscall_sampler.is_some() {
@@ -68,7 +71,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     }
                 }
             }
-            return Ok(result);
+            return Ok((result, None));
         }
 
         #[cfg(target_os = "linux")]
@@ -123,13 +126,28 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             (native_state, &mut unwind_result.thread_info)
         {
             let Some(native_stack) = self.unwind_native_stack(native_state) else {
-                return Ok(unwind_result);
+                return Ok((unwind_result, None));
             };
-            let python_stack = std::mem::take(&mut thread_info.stack);
-            thread_info.stack = self.merge_native_stack(python_stack, native_stack)?;
+            match native_stack {
+                Ok(raw_stack) => match self.process_native_stack(raw_stack) {
+                    crate::native::ProcessedNativeStack::Deferred(raw_stack) => {
+                        self.record_native_unwind_outcome(Ok(raw_stack.stop_reason()));
+                        return Ok((unwind_result, Some(raw_stack)));
+                    }
+                    crate::native::ProcessedNativeStack::Inline(native_stack) => {
+                        let python_stack = std::mem::take(&mut thread_info.stack);
+                        thread_info.stack =
+                            self.merge_native_stack(python_stack, Ok(native_stack))?;
+                    }
+                },
+                Err(error) => {
+                    let python_stack = std::mem::take(&mut thread_info.stack);
+                    thread_info.stack = self.merge_native_stack(python_stack, Err(error))?;
+                }
+            }
         }
 
-        Ok(unwind_result)
+        Ok((unwind_result, None))
     }
 
     /// Check if thread suspension is needed for unwinding.
@@ -175,5 +193,57 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             };
             emit_nonempty_thread_sample(&sample, &mut callback)
         })
+    }
+
+    #[doc(hidden)]
+    pub fn capture_deferred_batch(
+        &mut self,
+        state: &mut crate::native::DeferredCaptureState,
+        reuse: crate::native::CapturedSampleBatch,
+    ) -> (crate::native::CapturedSampleBatch, u32, Result<()>) {
+        let mut batch = reuse;
+        let outcome = self.sample_threads(false, &mut |event| {
+            let ThreadSampleEvent::Thread(sample) = event else {
+                return Ok(());
+            };
+            let super::OwnedThreadSample {
+                interpreter_id,
+                thread_info,
+                stop_state,
+                raw_native,
+            } = sample;
+            if thread_info.stack.is_empty()
+                && raw_native.is_none()
+                && stop_state == crate::ThreadStopState::None
+            {
+                return Ok(());
+            }
+            state.push(
+                &mut batch,
+                crate::CapturedThreadSample {
+                    interpreter_id,
+                    thread_id: thread_info.thread_id,
+                    status: thread_info.status,
+                    frames: &thread_info.stack,
+                    raw_native,
+                    fatal_native_truncation: if interpreter_id.is_some() {
+                        crate::FatalNativeTruncation::FailSample
+                    } else {
+                        crate::FatalNativeTruncation::DiscardStack
+                    },
+                    incomplete_reason: thread_info.incomplete_reason.as_ref(),
+                    stop_state,
+                    #[cfg(target_os = "linux")]
+                    syscall_description: thread_info
+                        .syscall
+                        .as_ref()
+                        .and_then(|syscall| syscall.description.as_deref()),
+                },
+            );
+            Ok(())
+        });
+        self.update_deferred_batch(state, &mut batch);
+        let thread_count = batch.thread_count();
+        (batch, thread_count, outcome)
     }
 }

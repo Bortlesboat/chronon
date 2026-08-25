@@ -31,14 +31,46 @@ pub(crate) enum CollectorFormat {
     Pyroscope,
 }
 
-pub(crate) struct RunCollectorOptions<'a> {
+pub(crate) struct RunCollectorOptions {
     pub(crate) filters: FrameFilters,
     pub(crate) binary_compression: bool,
     pub(crate) gecko_skip_idle: bool,
     pub(crate) full_filenames: bool,
-    pub(crate) pyroscope: &'a crate::pyroscope::PyroscopeOptions,
+    pub(crate) pyroscope: crate::pyroscope::PyroscopeOptions,
     pub(crate) profiling_mode: chronon::ProfilingMode,
     pub(crate) native_only: bool,
+}
+
+pub(crate) struct OwnedRunCollectorRequest {
+    pub(crate) pid: i32,
+    pub(crate) output: String,
+    pub(crate) formats: Vec<CollectorFormat>,
+    pub(crate) python_version: PythonVersion,
+    pub(crate) start_timestamp_us: u64,
+    pub(crate) sample_interval_us: Option<NonZeroU64>,
+    pub(crate) options: RunCollectorOptions,
+    pub(crate) opcode_format: CollectorFormat,
+    pub(crate) opcodes: bool,
+}
+
+impl OwnedRunCollectorRequest {
+    pub(crate) fn build(self) -> io::Result<(Box<dyn Collector>, Option<String>)> {
+        let opcode_plan = plan_opcode_labels(self.opcode_format, self.python_version, self.opcodes);
+        let context = CollectorContext {
+            pid: self.pid,
+            output: &self.output,
+            python_version: self.python_version,
+            start_timestamp_us: self.start_timestamp_us,
+            sample_interval_us: self.sample_interval_us,
+        };
+        let collector = build_run_collector(
+            &context,
+            self.formats.into_iter(),
+            &self.options,
+            opcode_plan.labels,
+        )?;
+        Ok((collector, opcode_plan.warning))
+    }
 }
 
 fn pyroscope_profile_kind(mode: chronon::ProfilingMode) -> PyroscopeProfileKind {
@@ -307,7 +339,7 @@ fn build_binary_collector(p: BinaryCollectorParams<'_>) -> io::Result<Box<dyn Co
 pub(crate) fn build_run_collector<I>(
     ctx: &CollectorContext,
     formats: I,
-    opts: &RunCollectorOptions<'_>,
+    opts: &RunCollectorOptions,
     opcode_labels: Option<OpcodeLabels>,
 ) -> io::Result<Box<dyn Collector>>
 where

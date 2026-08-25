@@ -50,6 +50,10 @@ impl TrackerGuard {
     }
 
     pub(super) fn shutdown(&mut self) {
+        self.shutdown_while_waiting(|| {});
+    }
+
+    pub(super) fn shutdown_while_waiting(&mut self, mut on_wait: impl FnMut()) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -58,8 +62,12 @@ impl TrackerGuard {
             return;
         };
 
+        while !handle.is_finished() {
+            on_wait();
+            std::thread::sleep(subprocess_tracker::SHUTDOWN_POLL_INTERVAL);
+        }
         match handle.join() {
-            Ok(run) => subprocess_tracker::wait_for_children(self.root_pid, run),
+            Ok(run) => subprocess_tracker::wait_for_children(self.root_pid, run, on_wait),
             Err(_) => {
                 warn_with(
                     CliDiagnostic::warning("The subprocess tracker thread panicked.")

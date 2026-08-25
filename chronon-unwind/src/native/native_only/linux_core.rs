@@ -1,8 +1,6 @@
 //! Linux core-file native-only unwinding.
 
-use super::{
-    get_stats_gated, native_frames_to_frame_list, native_thread_sample, CoreNativeOnlyUnwinder,
-};
+use super::{get_stats_gated, native_frames_to_frame_list, CoreNativeOnlyUnwinder};
 use crate::{
     time_phase, CoreFileCapture, LibDiscoveryMethod, NativeUnwindConfig, NativeUnwinder, Result,
     ThreadSample, ThreadStatus, ThreadStopState, UnwinderStats,
@@ -97,13 +95,15 @@ impl CoreNativeOnlyUnwinder {
             let frame_list = native_frames_to_frame_list(native_stack.frames);
 
             if !frame_list.is_empty() {
-                callback(native_thread_sample(
-                    tid,
-                    &frame_list,
-                    ThreadStatus::UNKNOWN,
-                    ThreadStopState::None,
-                    None,
-                ))?;
+                callback(ThreadSample {
+                    interpreter_id: None,
+                    thread_id: tid,
+                    status: ThreadStatus::UNKNOWN,
+                    frames: &frame_list,
+                    incomplete_reason: None,
+                    stop_state: ThreadStopState::None,
+                    syscall_description: None,
+                })?;
             }
         }
 

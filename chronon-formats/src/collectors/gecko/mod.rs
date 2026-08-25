@@ -359,7 +359,6 @@ impl GeckoCollector {
             timestamp_us,
             stack_idx,
             Self::should_coalesce_idle_sample(status),
-            self.sample_interval_us,
         )?;
         thread.data.sample_len += created_sample;
 

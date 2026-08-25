@@ -189,6 +189,7 @@ fn print_benchmark_results(results: BenchmarkResults, impact: ImpactMetrics) {
             total_attempts: results.total_attempts,
             successful_count: results.sample_count,
             failed_count: results.fail_count,
+            dropped_iterations: 0,
         },
         results.total_work_time,
         impact,

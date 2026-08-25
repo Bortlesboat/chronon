@@ -157,7 +157,12 @@ impl SampleErrorStats {
     /// Record an error occurrence. O(1), zero-allocation.
     #[inline]
     pub fn record(&self, kind: SampleErrorKind) {
-        self.counts[kind as usize].fetch_add(1, Ordering::Relaxed);
+        self.record_count(kind, 1);
+    }
+
+    #[inline]
+    pub(crate) fn record_count(&self, kind: SampleErrorKind, count: u64) {
+        self.counts[kind as usize].fetch_add(count, Ordering::Relaxed);
     }
 
     /// Get count for a specific error kind.

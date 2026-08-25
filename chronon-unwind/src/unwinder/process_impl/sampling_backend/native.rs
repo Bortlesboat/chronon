@@ -3,15 +3,15 @@
 use chronon_process::capture::{CapturedState, ThreadCapture};
 use chronon_process::Process;
 
-use crate::native::NativeFramehopErrorKind;
+use crate::native::{is_fatal_native_truncation, NativeFramehopErrorKind};
 use crate::stats::SampleErrorKind;
 use crate::time_phase;
 use crate::types::frame::FrameList;
 use crate::{Error, MergeAlignmentCause, Result};
 
 use super::super::{
-    is_fatal_native_truncation, merge_alignment_failure_cause, sample_error_for_stop_reason,
-    CapturedNativeState, Initialized, NativeMergeResult, NativeUnwindResult, ProcessedNativeUnwind,
+    merge_alignment_failure_cause, sample_error_for_stop_reason, CapturedNativeState, Initialized,
+    NativeMergeResult, NativeUnwindResult, ProcessedNativeUnwind, RawNativeUnwindResult,
     RemoteUnwinder, SamplingThreadStop, StoppedThreadState,
 };
 
@@ -24,20 +24,22 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
         // macOS may fall back to Mach task-memory reads outside the buffered
         // stack prefix, so raw frame walking must finish before resume.
-        let unwind_result = time_phase!(
+        let native_state = time_phase!(
             self.core.collect_stats,
             self.core.stats.phase_timing.native_unwind,
             {
                 match self.native_unwinder_opt_mut() {
-                    Some(unwinder) => unwinder.unwind_captured_raw(&mut capture),
-                    None => Err(Error::NativeUnwinderUnavailable),
+                    Some(unwinder) => {
+                        CapturedNativeState::RawUnwind(unwinder.unwind_captured_raw(&mut capture))
+                    }
+                    None => CapturedNativeState::RawUnwind(Err(Error::NativeUnwinderUnavailable)),
                 }
             }
         );
 
         self.core.native_capture.recycle(capture);
 
-        state.native_state = Some(CapturedNativeState::RawUnwind(unwind_result));
+        state.native_state = Some(native_state);
     }
 
     /// Resume a thread after unwinding. Must be called even if unwinding failed.
@@ -75,10 +77,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         Ok(None)
     }
 
-    fn unwind_live_native_stack(
+    fn unwind_live_native_stack_raw(
         &mut self,
         mut capture: CapturedState,
-    ) -> Option<NativeUnwindResult> {
+    ) -> Option<RawNativeUnwindResult> {
         let collect_stats = self.core.collect_stats;
         let unwinder = self.native_unwinder_opt_mut()?;
         let raw_result = time_phase!(
@@ -87,78 +89,83 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             unwinder.unwind_captured_raw(&mut capture)
         );
         self.core.native_capture.recycle(capture);
-        Some(raw_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
+        Some(raw_result)
     }
 
-    /// Finalize native frames after resume.
     pub(super) fn unwind_native_stack(
         &mut self,
         captured: CapturedNativeState,
-    ) -> Option<NativeUnwindResult> {
+    ) -> Option<RawNativeUnwindResult> {
         #[cfg(target_os = "macos")]
         {
             match captured {
-                CapturedNativeState::Live(capture) => self.unwind_live_native_stack(capture),
-                CapturedNativeState::RawUnwind(unwind_result) => {
-                    Some(unwind_result.map(|raw_stack| self.symbolize_native_stack(raw_stack)))
-                }
+                CapturedNativeState::Live(capture) => self.unwind_live_native_stack_raw(capture),
+                CapturedNativeState::RawUnwind(unwind_result) => Some(unwind_result),
             }
         }
 
         #[cfg(not(target_os = "macos"))]
         {
             match captured {
-                CapturedNativeState::Live(capture) => self.unwind_live_native_stack(capture),
+                CapturedNativeState::Live(capture) => self.unwind_live_native_stack_raw(capture),
                 #[cfg(target_os = "linux")]
                 CapturedNativeState::Core(mut capture) => {
                     let regs = capture.regs;
                     let mut read_fn = |address| capture.stack.read_u64(address).ok_or(());
                     let collect_stats = self.core.collect_stats;
                     let unwinder = self.native_unwinder_opt_mut()?;
-                    let unwind_result = time_phase!(
+                    Some(time_phase!(
                         collect_stats,
                         self.core.stats.phase_timing.native_unwind,
-                        unwinder.unwind_with_memory_reader(&regs, &mut read_fn)
-                    );
-                    Some(unwind_result)
+                        unwinder.unwind_with_memory_reader_raw(&regs, &mut read_fn)
+                    ))
                 }
             }
         }
     }
 
-    fn symbolize_native_stack(
+    pub(super) fn process_native_stack(
         &mut self,
-        stack: crate::native::NativeStack,
-    ) -> crate::native::NativeStack {
-        let collect_stats = self.core.collect_stats;
-        let Some(unwinder) = self.native_unwinder_opt_mut() else {
-            return stack;
-        };
-        time_phase!(
-            collect_stats,
-            self.core.stats.phase_timing.symbolization,
-            unwinder.symbolize_stack(stack)
-        )
+        stack: chronon_native_engine::RawNativeStack,
+    ) -> crate::native::ProcessedNativeStack {
+        let mut elapsed = std::time::Duration::ZERO;
+        let timing = self.core.collect_stats.then_some(&mut elapsed);
+        let processed = self
+            .native_unwinder_opt_mut()
+            .expect("native stack captured without a native unwinder")
+            .process_stack(stack, timing);
+        self.core.stats.phase_timing.symbolization += elapsed;
+        processed
     }
 
     pub(super) fn process_native_unwind_result(
         &mut self,
         unwind_result: NativeUnwindResult,
     ) -> ProcessedNativeUnwind {
+        self.record_native_unwind_outcome(unwind_result.as_ref().map(|stack| &stack.stop_reason));
         match unwind_result {
-            Err(_) => {
-                self.core
-                    .record_sample_error(SampleErrorKind::NativeStackRead);
-                ProcessedNativeUnwind::ReadError
-            }
+            Err(_) => ProcessedNativeUnwind::ReadError,
             Ok(native_stack) => {
-                if let Some(kind) = sample_error_for_stop_reason(&native_stack.stop_reason) {
-                    self.core.record_sample_error(kind);
-                }
                 if is_fatal_native_truncation(native_stack.framehop_error_kind()) {
                     ProcessedNativeUnwind::FatalTruncation
                 } else {
                     ProcessedNativeUnwind::Stack(native_stack)
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_native_unwind_outcome(
+        &self,
+        result: std::result::Result<&crate::native::NativeUnwindStopReason, &Error>,
+    ) {
+        match result {
+            Err(_) => self
+                .core
+                .record_sample_error(SampleErrorKind::NativeStackRead),
+            Ok(stop_reason) => {
+                if let Some(kind) = sample_error_for_stop_reason(stop_reason) {
+                    self.core.record_sample_error(kind);
                 }
             }
         }

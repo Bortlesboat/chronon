@@ -24,7 +24,7 @@ use crate::profiler::subprocess::{
 use chronon_process::children::ChildProcessMonitor;
 use chronon_process::Pid;
 
-const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CHILD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct TrackerRun {
     children: Vec<(i32, Child)>,
@@ -352,7 +352,7 @@ pub(crate) fn spawn_tracker(
 
 /// Signal all child `chronon` processes to shut down gracefully (SIGINT) and
 /// wait for them to finish writing their output files.
-pub(crate) fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
+pub(crate) fn wait_for_children(root_pid: i32, mut run: TrackerRun, mut on_wait: impl FnMut()) {
     if run.summary.discovered == 0 && run.children.is_empty() {
         return;
     }
@@ -481,7 +481,8 @@ pub(crate) fn wait_for_children(root_pid: i32, mut run: TrackerRun) {
         );
 
         if !pending.is_empty() {
-            std::thread::sleep(CHILD_EXIT_POLL_INTERVAL);
+            on_wait();
+            std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
         }
     }
 

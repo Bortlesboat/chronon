@@ -448,14 +448,16 @@ pub(super) fn load_elf_sections_from_memory(
     })
 }
 
-/// A function symbol recovered from a deleted object's still-mapped `.dynsym`.
 #[cfg(target_os = "linux")]
 pub(crate) struct MemFuncSym {
-    /// Function start in SVMA (link-time address) space.
-    pub(crate) svma_start: u64,
-    /// Function size in bytes (0 when the symbol carried none).
-    pub(crate) size: u64,
-    pub(crate) name: String,
+    pub(crate) address: Range<u64>,
+    pub(crate) name: Range<u32>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct MemFuncSyms {
+    pub(crate) funcs: Vec<MemFuncSym>,
+    pub(crate) names: Box<[u8]>,
 }
 
 /// Recover exported function symbols from a deleted object's mapped `.dynsym`,
@@ -465,13 +467,13 @@ pub(crate) struct MemFuncSym {
 pub(crate) fn load_dynamic_symbols_from_memory(
     process: &chronon_process::LinuxProcess,
     header_avma: u64,
-) -> Result<Vec<MemFuncSym>> {
+) -> Result<MemFuncSyms> {
     use chronon_process::ProcessMemory;
     use goblin::elf::dynamic::{
         Dyn, DT_GNU_HASH, DT_HASH, DT_NULL, DT_STRSZ, DT_STRTAB, DT_SYMTAB,
     };
     use goblin::elf::program_header::PT_DYNAMIC;
-    use goblin::elf::sym::Sym;
+    use goblin::elf::sym::{Sym, Symtab};
     use scroll::ctx::SizeWith;
     use scroll::Pread;
 
@@ -558,7 +560,7 @@ pub(crate) fn load_dynamic_symbols_from_memory(
 
     let syment = Sym::size_with(&ctx) as u64;
     let symtab_bytes = img.read(symtab_avma, syment * sym_count as u64)?;
-    let syms = Sym::parse(&symtab_bytes, 0, sym_count, ctx).map_err(|source| {
+    let syms = Symtab::parse(&symtab_bytes, 0, sym_count, ctx).map_err(|source| {
         elf_recovery_with_source(
             pid,
             "dynamic symbol",
@@ -569,32 +571,40 @@ pub(crate) fn load_dynamic_symbols_from_memory(
 
     let strsz = strsz.unwrap_or(MAX_DYNSTR).min(MAX_DYNSTR);
     let strtab_bytes = img.read(strtab_avma, strsz)?;
-    // `Strtab::parse` builds the index `get_at` searches; `Strtab::new` doesn't.
-    let strtab = Strtab::parse(&strtab_bytes, 0, strtab_bytes.len(), 0x0).map_err(|source| {
-        elf_recovery_with_source(
-            pid,
-            "dynamic symbol",
-            "failed to parse string table",
-            source,
-        )
-    })?;
 
-    let mut out = Vec::new();
-    for sym in &syms {
-        // Defined functions only: SHN_UNDEF imports can't be a sampled frame body.
-        if !sym.is_function() || sym.st_value == 0 || sym.st_shndx == 0 {
-            continue;
-        }
-        let Some(name) = strtab.get_at(sym.st_name).filter(|n| !n.is_empty()) else {
+    let recovered_count = syms
+        .iter()
+        .filter(|sym| dynamic_function_name(sym, &strtab_bytes).is_some())
+        .count();
+    let mut out = Vec::with_capacity(recovered_count);
+    for sym in syms.iter() {
+        let Some(name) = dynamic_function_name(&sym, &strtab_bytes) else {
             continue;
         };
         out.push(MemFuncSym {
-            svma_start: sym.st_value,
-            size: sym.st_size,
-            name: name.to_string(),
+            address: sym.st_value..sym.st_value.saturating_add(sym.st_size),
+            name,
         });
     }
-    Ok(out)
+    Ok(MemFuncSyms {
+        funcs: out,
+        names: strtab_bytes.into_boxed_slice(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn dynamic_function_name(sym: &goblin::elf::sym::Sym, strings: &[u8]) -> Option<Range<u32>> {
+    // Undefined imports cannot be sampled frame bodies.
+    if !sym.is_function() || sym.st_value == 0 || sym.st_shndx == 0 {
+        return None;
+    }
+    let tail = strings.get(sym.st_name..)?;
+    let end = tail.iter().position(|byte| *byte == 0)?;
+    if end == 0 || std::str::from_utf8(&tail[..end]).is_err() {
+        return None;
+    }
+    let start = u32::try_from(sym.st_name).ok()?;
+    Some(start..start.checked_add(u32::try_from(end).ok()?)?)
 }
 
 /// A GNU build ID recovered from memory, with the object's byte order so callers

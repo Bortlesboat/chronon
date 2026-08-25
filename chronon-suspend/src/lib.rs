@@ -15,7 +15,7 @@
 //! ```rust,ignore
 //! use chronon_suspend::ProcessController;
 //! use chronon_native_engine::{
-//!     LinuxLiveCapture, NativeConfig, NativeUnwinderCore,
+//!     LinuxLiveCapture, NativeConfig, NativeStackSymbolizer, NativeUnwinderCore,
 //! };
 //! use chronon_process::{capture::CapturedThreadIdentity, ThreadCapture};
 //! use std::num::NonZeroUsize;
@@ -36,7 +36,9 @@
 //! let capture = LinuxLiveCapture::new(
 //!     NonZeroUsize::new(32 * 1024).unwrap_or(NonZeroUsize::MIN),
 //! );
-//! let mut unwinder = NativeUnwinderCore::new(pid, NativeConfig::default())?;
+//! let config = NativeConfig::default();
+//! let mut unwinder = NativeUnwinderCore::new(config);
+//! let mut symbolizer = NativeStackSymbolizer::new(pid, config)?;
 //!
 //! for &tid_raw in &tids {
 //!     let stopped = ctl.stop_thread_scoped(tid_raw)?;
@@ -49,7 +51,7 @@
 //!         // 5. Resume before any native unwind or symbolization.
 //!         stopped.resume(None)?;
 //!         let raw = unwinder.unwind_captured_raw(&mut captured, |_| false)?;
-//!         let stack = unwinder.symbolize_stack(raw);
+//!         let stack = unwinder.process_stack(&mut symbolizer, raw);
 //!         println!("  {} frames", stack.frames.len());
 //!     }
 //! }

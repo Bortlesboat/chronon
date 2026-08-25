@@ -622,6 +622,19 @@ impl HybridUnwinder {
     /// # Errors
     /// Returns an error if the process cannot be attached to or the Python runtime cannot be found.
     pub fn attach_with_config(pid: libc::pid_t, config: UnwinderConfig) -> Result<Self> {
+        Self::attach_with_processing(pid, config, crate::native::NativeProcessing::Immediate)
+    }
+
+    #[doc(hidden)]
+    pub fn attach_deferred_with_config(pid: libc::pid_t, config: UnwinderConfig) -> Result<Self> {
+        Self::attach_with_processing(pid, config, crate::native::NativeProcessing::Deferred)
+    }
+
+    fn attach_with_processing(
+        pid: libc::pid_t,
+        config: UnwinderConfig,
+        processing: crate::native::NativeProcessing,
+    ) -> Result<Self> {
         use crate::native::NativeUnwinder;
 
         if !config.native.enabled {
@@ -650,18 +663,20 @@ impl HybridUnwinder {
         );
 
         #[cfg(target_os = "linux")]
-        let mut native_unwinder = NativeUnwinder::with_process_for_python(
+        let mut native_unwinder = NativeUnwinder::with_process(
             process,
-            builder.runtime_start_address.as_usize() as u64,
+            Some(builder.runtime_start_address.as_usize() as u64),
             config.native.into(),
+            processing,
         )?;
 
         #[cfg(target_os = "macos")]
-        let mut native_unwinder = NativeUnwinder::new_for_python(
+        let mut native_unwinder = NativeUnwinder::with_task(
             pid,
             builder.handle.task(),
-            builder.runtime_image_base.as_usize() as u64,
+            Some(builder.runtime_image_base.as_usize() as u64),
             config.native.into(),
+            processing,
         )?;
 
         native_unwinder.refresh_modules()?;
@@ -678,6 +693,34 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         self.native_unwinder
             .as_ref()
             .map(crate::native::NativeUnwinder::stats)
+    }
+
+    #[must_use]
+    #[doc(hidden)]
+    pub fn deferred_native_setup(&self) -> Option<crate::native::DeferredNativeSetup> {
+        self.native_unwinder
+            .as_ref()
+            .map(|unwinder| unwinder.deferred_native_setup(self.core.collect_stats))
+    }
+
+    pub(super) fn update_deferred_batch(
+        &self,
+        state: &mut crate::native::DeferredCaptureState,
+        batch: &mut crate::native::CapturedSampleBatch,
+    ) {
+        if let Some(unwinder) = &self.native_unwinder {
+            unwinder.update_deferred_batch(state, batch);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn record_deferred_symbolization(&mut self, stats: crate::NativeProcessorStats) {
+        if let Some(unwinder) = &mut self.native_unwinder {
+            unwinder.record_deferred_symbolization(&stats);
+        }
+        if self.core.collect_stats {
+            stats.record_processing_stats(&mut self.core.stats);
+        }
     }
 
     /// Get a mutable reference to the native unwinder, if available.

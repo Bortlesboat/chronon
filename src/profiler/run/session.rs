@@ -9,7 +9,9 @@ use crate::profiler::bundle::{
     spool_path_for_process, write_manifest, write_process_metadata, BundleConfig, MergeBundle,
     ProcessMetadata,
 };
-use crate::profiler::collector::{self, CollectorContext, CollectorFormat, RunCollectorOptions};
+use crate::profiler::collector::{
+    self, CollectorFormat, OwnedRunCollectorRequest, RunCollectorOptions,
+};
 use crate::profiler::replay::MergeReplayOptions;
 use crate::profiler::run::snapshot::MergeSnapshotter;
 use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
@@ -107,7 +109,17 @@ impl<'a> SessionOutputPlan<'a> {
 
 pub(crate) struct PreparedRunCollector {
     pub(crate) clock: SessionClock,
-    pub(crate) collector: Box<dyn Collector>,
+    pub(crate) collector: PreparedCollector,
+}
+
+pub(crate) enum PreparedCollector {
+    Inline(Box<dyn Collector>),
+    Deferred(
+        Box<(
+            OwnedRunCollectorRequest,
+            chronon_unwind::DeferredNativeSetup,
+        )>,
+    ),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -124,14 +136,14 @@ pub(crate) enum PrepareRunCollectorError {
     clippy::too_many_arguments,
     reason = "session setup requires these independent inputs"
 )]
-pub(crate) fn prepare_run_collector<'a, I>(
+pub(crate) fn prepare_run_collector<I>(
     pid: i32,
     output: &SessionOutputPlan<'_>,
     samples_per_second: Option<NonZeroU64>,
     unwinder: &InitializedAnyUnwinder,
     requested_formats: I,
     primary_format: CollectorFormat,
-    options: impl FnOnce() -> RunCollectorOptions<'a>,
+    options: impl FnOnce() -> RunCollectorOptions,
     opcodes: bool,
     on_warning: &mut impl FnMut(&str),
 ) -> Result<PreparedRunCollector, PrepareRunCollectorError>
@@ -150,46 +162,45 @@ where
             .find(|format| !matches!(format, CollectorFormat::Binary))
             .unwrap_or(primary_format)
     };
-    let opcode_plan = collector::plan_opcode_labels(opcode_format, python_version, opcodes);
-    if let Some(message) = opcode_plan.warning.as_deref() {
-        on_warning(message);
-    }
     let options = options();
 
-    let collector_context = CollectorContext {
+    let formats = if output.merge_root_bundle_dir.is_some() {
+        vec![CollectorFormat::Binary]
+    } else {
+        requested_formats.collect()
+    };
+
+    let request = OwnedRunCollectorRequest {
         pid,
-        output: output.collector_output(),
+        output: output.collector_output().to_owned(),
+        formats,
         python_version,
         start_timestamp_us: clock.start_timestamp_us,
         sample_interval_us: clock.sample_interval_us,
+        options,
+        opcode_format,
+        opcodes,
     };
-    let collector = if output.merge_root_bundle_dir.is_some() {
-        collector::build_run_collector(
-            &collector_context,
-            std::iter::once(CollectorFormat::Binary),
-            &options,
-            opcode_plan.labels,
-        )
+    let collector = if let Some(setup) = unwinder.deferred_native_setup() {
+        PreparedCollector::Deferred(Box::new((request, setup)))
     } else {
-        collector::build_run_collector(
-            &collector_context,
-            requested_formats,
-            &options,
-            opcode_plan.labels,
-        )
-    }
-    .map_err(PrepareRunCollectorError::Collector)?;
+        let (collector, warning) = request
+            .build()
+            .map_err(PrepareRunCollectorError::Collector)?;
+        if let Some(message) = warning.as_deref() {
+            on_warning(message);
+        }
+        PreparedCollector::Inline(collector)
+    };
 
     Ok(PreparedRunCollector { clock, collector })
 }
 
 pub(crate) fn install_capture_metadata(
-    prepared: &mut PreparedRunCollector,
     output: &SessionOutputPlan<'_>,
     pid: i32,
     capture_metadata: &CaptureMetadata,
 ) -> Result<(), BundleProcessMetadataError> {
-    prepared.collector.set_capture_metadata(capture_metadata);
     let Some(bundle) = output.bundle else {
         return Ok(());
     };
@@ -225,19 +236,6 @@ pub(crate) fn merge_replay_options(
 pub(crate) enum OutputFinalization {
     Written,
     Empty,
-}
-
-pub(crate) fn finish_output(
-    collector: Box<dyn Collector>,
-    output: &str,
-    has_samples: bool,
-) -> std::io::Result<OutputFinalization> {
-    collector.finish(output)?;
-    Ok(if has_samples {
-        OutputFinalization::Written
-    } else {
-        OutputFinalization::Empty
-    })
 }
 
 pub(crate) fn prepare_merge_bundle(bundle_dir: &Path) -> std::io::Result<()> {

@@ -11,8 +11,6 @@ use std::time::Duration;
 
 use colored::Colorize;
 
-use chronon_formats::collectors::Collector;
-
 use crate::cli::commands::replay::{bundle_replay_diagnostic, CliMergeProgress};
 use crate::cli::control_transport::{self as control, ControlChannel, ControlCommand};
 use crate::cli::output::{
@@ -26,8 +24,8 @@ use crate::profiler::run::lifecycle::ProcessWatchError;
 #[cfg(test)]
 use crate::profiler::run::sampling::advance_sample_deadline;
 use crate::profiler::run::sampling::{
-    self as profiler_sampling, SamplingError, SamplingEvent, SamplingFrontend, SamplingProgress,
-    SnapshotError, SnapshotFailure,
+    self as profiler_sampling, SamplingCollector, SamplingError, SamplingEvent, SamplingFrontend,
+    SamplingProgress, SnapshotError, SnapshotFailure,
 };
 pub(super) use crate::profiler::run::sampling::{SampleLoopResult, SampleTiming};
 use crate::profiler::run::snapshot::{write_direct_snapshot, write_spool_atomic, MergeSnapshotter};
@@ -184,7 +182,7 @@ fn write_timing_segment<W: Write>(
 
 /// Refresh this process's live spool, fan out, then let the root merge.
 struct SnapshotMergeContext<'a> {
-    collector: &'a mut dyn Collector,
+    collector: &'a mut SamplingCollector,
     spool: &'a std::path::Path,
     root: Option<&'a MergeSnapshotter>,
     child_control_dir: Option<&'a std::path::Path>,
@@ -366,7 +364,7 @@ impl SamplingFrontend for CliSamplingFrontend<'_> {
     fn snapshot(
         &mut self,
         session_control: &mut crate::profiler::run::control::SessionControl,
-        collector: &mut dyn Collector,
+        collector: &mut SamplingCollector,
     ) -> Result<(), SnapshotFailure> {
         let command = self
             .pending_command
@@ -529,7 +527,7 @@ impl SamplingFrontend for CliSamplingFrontend<'_> {
 
 pub(super) fn sample_loop(
     unwinder: &mut InitializedAnyUnwinder,
-    collector: &mut dyn Collector,
+    collector: &mut SamplingCollector,
     ctx: SampleLoopContext<'_>,
 ) -> Result<SampleLoopResult, CliDiagnostic> {
     let SampleLoopContext {
@@ -595,6 +593,11 @@ fn sampling_error_diagnostic(error: SamplingError) -> CliDiagnostic {
             CliDiagnostic::error("Chronon couldn't reset native state after the target exec'd.")
                 .cause(cause.to_string())
                 .fix("Restart the profiling session for the replacement process image.")
+        }
+        SamplingError::NativeProcessor(cause) => {
+            CliDiagnostic::error("Chronon lost the native sample processor.")
+                .cause(cause.to_string())
+                .fix("Check the output destination and retry.")
         }
         #[cfg(target_os = "linux")]
         SamplingError::ReleaseStop(cause) => {
@@ -667,6 +670,26 @@ fn maybe_print_progress(timing: &SampleTiming, progress: SamplingProgress, show_
             progress.errors,
         );
         let _ = write!(stderr, " ({error_pct:.1}%)");
+
+        if progress.dropped_iterations > 0 {
+            let _ = write_labeled_segment(
+                &mut stderr,
+                colorize,
+                "dropped iterations",
+                ProgressStyle::Yellow,
+                progress.dropped_iterations,
+            );
+        }
+
+        if progress.pending_processing > 0 {
+            let _ = write_labeled_segment(
+                &mut stderr,
+                colorize,
+                "pending processing",
+                ProgressStyle::Yellow,
+                progress.pending_processing,
+            );
+        }
 
         if progress.merge_errors > 0 {
             let _ = write_labeled_segment(

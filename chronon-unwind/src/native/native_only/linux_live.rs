@@ -1,12 +1,13 @@
 //! Live Linux native-only unwinding.
 
 use super::{
-    cpu_state_to_thread_status, native_frames_to_frame_list, native_thread_sample,
-    process_exit_watcher, record_stop_time, CapturedNativeSample, NativeOnlyUnwinder,
+    captured_native_thread_sample, cpu_state_to_thread_status, process_exit_watcher,
+    record_stop_time, split_processed_stack, CapturedNativeSample, NativeOnlyUnwinder,
 };
+use crate::native::NativeProcessing;
 use crate::{
     time_phase, FrameList, LinuxLiveCapture, NativeThreadId, NativeUnwinder, ProfilingMode, Result,
-    ThreadSample, ThreadStatus, ThreadStopState, UnwinderConfig, UnwinderStats,
+    ThreadStatus, ThreadStopState, UnwinderConfig, UnwinderStats,
 };
 use chronon_process::capture::{CapturedThreadIdentity, ThreadCapture};
 use chronon_process::Pid;
@@ -15,7 +16,11 @@ use std::time::Instant;
 
 #[cfg(target_os = "linux")]
 impl NativeOnlyUnwinder {
-    pub fn new(pid: i32, config: UnwinderConfig) -> Result<Self> {
+    pub(super) fn new_with_processing(
+        pid: i32,
+        config: UnwinderConfig,
+        processing: NativeProcessing,
+    ) -> Result<Self> {
         let UnwinderConfig {
             profiling,
             native,
@@ -25,7 +30,8 @@ impl NativeOnlyUnwinder {
         } = config;
         let capture_syscalls = profiling.capture_syscalls;
         let process = chronon_process::LinuxProcess::with_options(pid, attach)?;
-        let native_unwinder = NativeUnwinder::with_process(process.clone(), native.into())?;
+        let native_unwinder =
+            NativeUnwinder::with_process(process.clone(), None, native.into(), processing)?;
         let capture = LinuxLiveCapture::with_process(process.clone(), native.stack_size.get())
             .with_syscall_capture(capture_syscalls);
         let syscall_sampler = capture_syscalls
@@ -109,10 +115,9 @@ impl NativeOnlyUnwinder {
         }
     }
 
-    /// Sample all threads and invoke the callback for each thread's stack.
-    pub fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
+    pub(super) fn sample_all_threads_impl<F>(&mut self, callback: &mut F) -> Result<()>
     where
-        F: FnMut(ThreadSample<'_>) -> Result<()>,
+        F: FnMut(crate::CapturedThreadSample<'_>) -> Result<()>,
     {
         // Drain any pending events first
         if self.drain_events() {
@@ -176,10 +181,11 @@ impl NativeOnlyUnwinder {
                             .as_ref()
                             .map(|sampler| sampler.finish(observation, None, false))
                     });
-                    if let Err(error) = callback(native_thread_sample(
+                    if let Err(error) = callback(captured_native_thread_sample(
                         tid,
                         &FrameList::default(),
                         cpu_status,
+                        None,
                         ThreadStopState::Pending(stop_id),
                         fallback.as_ref(),
                     )) {
@@ -243,10 +249,11 @@ impl NativeOnlyUnwinder {
                         error = %error,
                         "failed to capture native thread state"
                     );
-                    if let Err(callback_error) = callback(native_thread_sample(
+                    if let Err(callback_error) = callback(captured_native_thread_sample(
                         tid,
                         &FrameList::default(),
                         cpu_status,
+                        None,
                         ThreadStopState::Completed(stop_id),
                         sampled_syscall.as_ref(),
                     )) {
@@ -274,15 +281,14 @@ impl NativeOnlyUnwinder {
                 self.native_unwinder.unwind_captured_raw(&mut captured)
             );
             self.capture.recycle(captured);
-            let frame_list = match raw_result {
-                Ok(raw_stack) => {
-                    let native_stack = time_phase!(
-                        self.collect_stats,
-                        self.stats.phase_timing.symbolization,
-                        self.native_unwinder.symbolize_stack(raw_stack)
-                    );
-                    native_frames_to_frame_list(native_stack.frames)
-                }
+            let (frame_list, raw_native) = match raw_result {
+                Ok(raw_stack) => split_processed_stack(
+                    self.native_unwinder.process_stack(
+                        raw_stack,
+                        self.collect_stats
+                            .then_some(&mut self.stats.phase_timing.symbolization),
+                    ),
+                ),
                 Err(e) => {
                     tracing::trace!(
                         target: "chronon::unwinder::native",
@@ -290,13 +296,14 @@ impl NativeOnlyUnwinder {
                         error = %e,
                         "unwind failed"
                     );
-                    FrameList::default()
+                    (FrameList::default(), None)
                 }
             };
-            if let Err(error) = callback(native_thread_sample(
+            if let Err(error) = callback(captured_native_thread_sample(
                 tid,
                 &frame_list,
                 status,
+                raw_native,
                 ThreadStopState::Completed(stop_id),
                 syscall.as_ref(),
             )) {

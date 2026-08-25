@@ -1,9 +1,10 @@
 //! Core native unwinding engine independent from module-discovery backends.
 
+use crate::types::RawNativeFrame;
 use crate::FramehopSectionData;
 use crate::{
-    NativeConfig, NativeFrame, NativeStack, NativeUnwindStopReason, NativeUnwinderStats, SymModule,
-    SymbolizerWrapper, SymbolsRc,
+    NativeConfig, NativeFrame, NativeStack, NativeUnwindStopReason, NativeUnwinderStats,
+    RawNativeStack, SymModule, SymbolizerWrapper, SymbolsRc,
 };
 use chronon_process::capture::CapturedState;
 use chronon_process::CapturedRegs;
@@ -143,8 +144,6 @@ type FramehopUnwindRegs = <FramehopUnwinder as Unwinder>::UnwindRegs;
 
 /// Core native unwinder that operates on captured state and pluggable module metadata.
 pub struct NativeUnwinderCore {
-    symbolizer: Box<SymbolizerWrapper>,
-
     unwinder: FramehopUnwinder,
     caches: Box<[FramehopCache]>,
 
@@ -154,11 +153,26 @@ pub struct NativeUnwinderCore {
     /// `None` is used by callers that always full-replace (macOS, core)
     /// and never need selective removal by path.
     tracked_modules: Vec<(Option<Arc<PathBuf>>, u64)>,
+}
+
+#[doc(hidden)]
+pub struct NativeStackSymbolizer {
+    symbolizer: Box<SymbolizerWrapper>,
+    hide_python_runtime: bool,
     addr_buf: Vec<u64>,
     symbols_buf: Vec<SymbolsRc>,
 }
 
-impl NativeUnwinderCore {
+impl NativeStackSymbolizer {
+    fn from_wrapper(symbolizer: SymbolizerWrapper, config: NativeConfig) -> Self {
+        Self {
+            symbolizer: Box::new(symbolizer),
+            hide_python_runtime: config.hide_python_runtime,
+            addr_buf: Vec::new(),
+            symbols_buf: Vec::new(),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     fn try_make_symbolizer(
         process: &chronon_process::LinuxProcess,
@@ -190,34 +204,146 @@ impl NativeUnwinderCore {
         process: chronon_process::LinuxProcess,
         config: NativeConfig,
     ) -> crate::Result<Self> {
-        let symbolizer = Box::new(Self::try_make_symbolizer(&process, &config)?);
-
-        Ok(Self {
-            symbolizer,
-            unwinder: FramehopUnwinder::new(),
-            caches: make_framehop_caches(),
+        Ok(Self::from_wrapper(
+            Self::try_make_symbolizer(&process, &config)?,
             config,
-            stats: NativeUnwinderStats::default(),
-            tracked_modules: Vec::new(),
-            addr_buf: Vec::new(),
-            symbols_buf: Vec::new(),
-        })
+        ))
     }
 
     #[cfg(not(target_os = "linux"))]
     pub fn new(pid: i32, config: NativeConfig) -> crate::Result<Self> {
-        let symbolizer = Box::new(Self::try_make_symbolizer(pid, &config)?);
+        Ok(Self::from_wrapper(
+            Self::try_make_symbolizer(pid, &config)?,
+            config,
+        ))
+    }
 
-        Ok(Self {
-            symbolizer,
+    pub fn set_symbol_modules(&mut self, sym_modules: Vec<SymModule>) {
+        self.symbolizer.set_modules(sym_modules);
+    }
+
+    pub fn reset_symbol_modules(&mut self, sym_modules: Vec<SymModule>) {
+        self.symbolizer.reset_modules(sym_modules);
+    }
+
+    pub fn update_symbol_modules_for_path(&mut self, path: &Path, sym_modules: Box<[SymModule]>) {
+        self.symbolizer.update_modules_for_path(path, sym_modules);
+    }
+
+    /// Discard all cached symbolization state for the supplied module paths.
+    pub fn invalidate_symbol_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
+        self.symbolizer.invalidate_paths(paths);
+    }
+
+    /// Symbolize an already-unwound native stack.
+    #[must_use]
+    pub fn symbolize_stack(
+        &mut self,
+        stack: RawNativeStack,
+        stats: &mut NativeUnwinderStats,
+    ) -> NativeStack {
+        let frames = stack
+            .frames
+            .into_iter()
+            .map(|frame| NativeFrame {
+                pc: frame.pc,
+                resolution: crate::NativeFrameResolution::Unknown,
+                is_python_runtime: frame.is_python_runtime,
+                kind: frame.kind,
+            })
+            .collect();
+        stats.record_sample();
+        let mut frames = self.symbolize_frames(frames, stats);
+        trim_native_bootstrap_suffix(&mut frames);
+        NativeStack {
+            frames,
+            stop_reason: stack.stop_reason,
+        }
+    }
+
+    fn symbolize_frames(
+        &mut self,
+        mut frames: Vec<NativeFrame>,
+        stats: &mut NativeUnwinderStats,
+    ) -> Vec<NativeFrame> {
+        let symbolizer = &mut self.symbolizer;
+        let hide_python_runtime = self.hide_python_runtime;
+
+        self.addr_buf.clear();
+        self.addr_buf.extend(frames.iter().map(|frame| frame.pc));
+
+        symbolizer.symbolize_batch_into(&self.addr_buf, &mut self.symbols_buf);
+        debug_assert_eq!(self.symbols_buf.len(), frames.len());
+
+        for (frame, symbols) in frames.iter_mut().zip(self.symbols_buf.iter()) {
+            if symbols.is_empty() {
+                frame.resolution = symbolizer
+                    .module_for_address(frame.pc)
+                    .map_or(crate::NativeFrameResolution::Unknown, |module| {
+                        crate::NativeFrameResolution::Module(module)
+                    });
+            }
+        }
+
+        let mut counts = SymbolizeCounts::default();
+        let result = if self
+            .symbols_buf
+            .iter()
+            .all(|symbols_rc| symbols_rc.len() <= 1)
+        {
+            let symbols_buf = &self.symbols_buf;
+            let mut idx = 0;
+            frames.retain_mut(|frame| {
+                let symbols_rc = &symbols_buf[idx];
+                idx += 1;
+                attach_first_symbol(frame, symbols_rc, hide_python_runtime, &mut counts)
+            });
+            frames
+        } else {
+            let expanded_len: usize = frames
+                .iter()
+                .zip(self.symbols_buf.iter())
+                .map(|(frame, symbols_rc)| {
+                    expanded_symbolized_len(frame, symbols_rc, hide_python_runtime)
+                })
+                .sum();
+            let mut expanded = Vec::with_capacity(expanded_len);
+            for (frame, symbols_rc) in frames.into_iter().zip(self.symbols_buf.iter()) {
+                push_expanded_symbolized_frames(
+                    &mut expanded,
+                    frame,
+                    symbols_rc,
+                    hide_python_runtime,
+                    &mut counts,
+                );
+            }
+            expanded
+        };
+
+        stats.record_symbols(counts.resolved, counts.failures);
+        result
+    }
+}
+
+impl NativeUnwinderCore {
+    #[must_use]
+    pub fn new(config: NativeConfig) -> Self {
+        Self {
             unwinder: FramehopUnwinder::new(),
             caches: make_framehop_caches(),
             config,
             stats: NativeUnwinderStats::default(),
             tracked_modules: Vec::new(),
-            addr_buf: Vec::new(),
-            symbols_buf: Vec::new(),
-        })
+        }
+    }
+
+    #[must_use]
+    pub fn process_stack(
+        &mut self,
+        symbolizer: &mut NativeStackSymbolizer,
+        stack: RawNativeStack,
+    ) -> NativeStack {
+        symbolizer.symbolize_stack(stack, &mut self.stats)
     }
 
     #[must_use]
@@ -235,17 +361,8 @@ impl NativeUnwinderCore {
         self.stats.record_module_refresh();
     }
 
-    pub fn set_symbol_modules(&mut self, sym_modules: Vec<SymModule>) {
-        self.symbolizer.set_modules(sym_modules);
-    }
-
-    pub fn update_symbol_modules_for_path(&mut self, path: &Path, sym_modules: Box<[SymModule]>) {
-        self.symbolizer.update_modules_for_path(path, sym_modules);
-    }
-
-    /// Discard all cached symbolization state for the supplied module paths.
-    pub fn invalidate_symbol_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
-        self.symbolizer.invalidate_paths(paths);
+    pub fn record_deferred_symbolization(&mut self, stats: &NativeUnwinderStats) {
+        self.stats.record_deferred_symbolization(stats);
     }
 
     /// Clear all framehop modules then add `modules`. Used by macOS and
@@ -259,12 +376,6 @@ impl NativeUnwinderCore {
         for module in modules {
             self.tracked_modules.push((None, module.avma_range().start));
             self.unwinder.add_module(module);
-        }
-    }
-
-    fn clear_framehop_modules(&mut self) {
-        for (_, start) in self.tracked_modules.drain(..) {
-            self.unwinder.remove_module(start);
         }
     }
 
@@ -290,6 +401,12 @@ impl NativeUnwinderCore {
         }
     }
 
+    fn clear_framehop_modules(&mut self) {
+        for (_, start) in self.tracked_modules.drain(..) {
+            self.unwinder.remove_module(start);
+        }
+    }
+
     fn add_framehop_modules_for_path(
         &mut self,
         path: PathBuf,
@@ -303,15 +420,11 @@ impl NativeUnwinderCore {
         }
     }
 
-    /// Unwind an existing register and stack capture without symbolization.
-    ///
-    /// # Errors
-    /// Returns an error when register conversion fails for the host architecture.
     pub fn unwind_captured_raw<F>(
         &mut self,
         captured: &mut CapturedState,
         is_python_runtime: F,
-    ) -> crate::Result<NativeStack>
+    ) -> crate::Result<RawNativeStack>
     where
         F: FnMut(u64) -> bool,
     {
@@ -323,7 +436,7 @@ impl NativeUnwinderCore {
         captured: &mut CapturedState,
         inject_modules: M,
         is_python_runtime: F,
-    ) -> crate::Result<NativeStack>
+    ) -> crate::Result<RawNativeStack>
     where
         M: FnMut(u64) -> Option<InjectedModules>,
         F: FnMut(u64) -> bool,
@@ -344,7 +457,7 @@ impl NativeUnwinderCore {
         read_fn: &mut R,
         mut inject_modules: M,
         mut is_python_runtime: F,
-    ) -> crate::Result<NativeStack>
+    ) -> crate::Result<RawNativeStack>
     where
         R: FnMut(u64) -> std::result::Result<u64, E>,
         M: FnMut(u64) -> Option<InjectedModules>,
@@ -369,7 +482,7 @@ impl NativeUnwinderCore {
         read_fn: &mut R,
         inject_modules: &mut M,
         is_python_runtime: &mut F,
-    ) -> NativeStack
+    ) -> RawNativeStack
     where
         R: FnMut(u64) -> std::result::Result<u64, E>,
         M: FnMut(u64) -> Option<InjectedModules>,
@@ -390,9 +503,8 @@ impl NativeUnwinderCore {
             if let Some((path, modules)) = inject_modules(addr) {
                 self.add_framehop_modules_for_path(path, modules);
             }
-            frames.push(NativeFrame {
+            frames.push(RawNativeFrame {
                 pc: addr,
-                resolution: crate::NativeFrameResolution::Unknown,
                 is_python_runtime: is_python_runtime(addr),
                 kind: Default::default(),
             });
@@ -426,16 +538,10 @@ impl NativeUnwinderCore {
         }
 
         self.stats.record_frames(frames.len() as u64);
-        NativeStack::with_stop_reason(frames, stop_reason)
-    }
-
-    /// Symbolize an already-unwound native stack.
-    #[must_use]
-    pub fn symbolize_stack(&mut self, mut stack: NativeStack) -> NativeStack {
-        stack.frames = self.symbolize_frames(stack.frames);
-        trim_native_bootstrap_suffix(&mut stack.frames);
-        self.stats.record_sample();
-        stack
+        RawNativeStack {
+            frames,
+            stop_reason,
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -470,67 +576,6 @@ impl NativeUnwinderCore {
                 actual: "x86_64",
             }),
         }
-    }
-
-    fn symbolize_frames(&mut self, mut frames: Vec<NativeFrame>) -> Vec<NativeFrame> {
-        let symbolizer = &mut self.symbolizer;
-        let hide_python_runtime = self.config.hide_python_runtime;
-
-        self.addr_buf.clear();
-        self.addr_buf.extend(frames.iter().map(|frame| frame.pc));
-
-        symbolizer.symbolize_batch_into(&self.addr_buf, &mut self.symbols_buf);
-        debug_assert_eq!(self.symbols_buf.len(), frames.len());
-
-        for (frame, symbols) in frames.iter_mut().zip(self.symbols_buf.iter()) {
-            if symbols.is_empty() {
-                frame.resolution = symbolizer
-                    .module_for_address(frame.pc)
-                    .map_or(crate::NativeFrameResolution::Unknown, |module| {
-                        crate::NativeFrameResolution::Module(module)
-                    });
-            }
-        }
-
-        let mut counts = SymbolizeCounts::default();
-        let result = if self
-            .symbols_buf
-            .iter()
-            .all(|symbols_rc| symbols_rc.len() <= 1)
-        {
-            let symbols_buf = &self.symbols_buf;
-            let mut idx = 0;
-            // `retain_mut` is a pass-through when `hide_python_runtime` is false
-            // because `attach_first_symbol` only returns false under that flag.
-            frames.retain_mut(|frame| {
-                let symbols_rc = &symbols_buf[idx];
-                idx += 1;
-                attach_first_symbol(frame, symbols_rc, hide_python_runtime, &mut counts)
-            });
-            frames
-        } else {
-            let expanded_len: usize = frames
-                .iter()
-                .zip(self.symbols_buf.iter())
-                .map(|(frame, symbols_rc)| {
-                    expanded_symbolized_len(frame, symbols_rc, hide_python_runtime)
-                })
-                .sum();
-            let mut expanded = Vec::with_capacity(expanded_len);
-            for (frame, symbols_rc) in frames.into_iter().zip(self.symbols_buf.iter()) {
-                push_expanded_symbolized_frames(
-                    &mut expanded,
-                    frame,
-                    symbols_rc,
-                    hide_python_runtime,
-                    &mut counts,
-                );
-            }
-            expanded
-        };
-
-        self.stats.record_symbols(counts.resolved, counts.failures);
-        result
     }
 }
 
@@ -633,8 +678,9 @@ mod tests {
             symbolization_mode: crate::NativeSymbolizationMode::Dynsym,
             ..NativeConfig::default()
         };
-        let mut unwinder = NativeUnwinderCore::new(std::process::id() as i32, config)?;
-        unwinder.set_symbol_modules(vec![SymModule::new(
+        let mut unwinder = NativeUnwinderCore::new(config);
+        let mut symbolizer = NativeStackSymbolizer::new(std::process::id() as i32, config)?;
+        symbolizer.set_symbol_modules(vec![SymModule::new(
             PathBuf::from("/tmp/libexample.so"),
             0x1000..0x2000,
             Some((0x1000, 0)),
@@ -642,17 +688,22 @@ mod tests {
             false,
         )]);
 
-        let frames = unwinder.symbolize_frames(vec![NativeFrame {
-            pc: 0x1234,
-            resolution: crate::NativeFrameResolution::Unknown,
-            is_python_runtime: false,
-            kind: Default::default(),
-        }]);
+        let stack = unwinder.process_stack(
+            &mut symbolizer,
+            RawNativeStack {
+                frames: vec![RawNativeFrame {
+                    pc: 0x1234,
+                    is_python_runtime: false,
+                    kind: Default::default(),
+                }],
+                stop_reason: NativeUnwindStopReason::Complete,
+            },
+        );
 
-        assert_eq!(frames.len(), 1);
-        assert!(frames[0].symbol().is_none());
-        assert_eq!(frames[0].module_name(), Some("libexample.so"));
-        assert_eq!(frames[0].module_offset(), Some(0x234));
+        assert_eq!(stack.frames.len(), 1);
+        assert!(stack.frames[0].symbol().is_none());
+        assert_eq!(stack.frames[0].module_name(), Some("libexample.so"));
+        assert_eq!(stack.frames[0].module_offset(), Some(0x234));
         Ok(())
     }
 }

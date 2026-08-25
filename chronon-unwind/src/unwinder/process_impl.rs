@@ -33,11 +33,12 @@ use chronon_python_engine::{
 };
 
 type NativeUnwindResult = std::result::Result<crate::native::NativeStack, Error>;
+type RawNativeUnwindResult = std::result::Result<chronon_native_engine::RawNativeStack, Error>;
 
 enum CapturedNativeState {
     Live(CapturedState),
     #[cfg(target_os = "macos")]
-    RawUnwind(NativeUnwindResult),
+    RawUnwind(RawNativeUnwindResult),
     #[cfg(target_os = "linux")]
     Core(chronon_process::capture::CapturedState),
 }
@@ -131,11 +132,6 @@ fn sample_error_for_stop_reason(reason: &NativeUnwindStopReason) -> Option<Sampl
 }
 
 #[inline]
-fn is_fatal_native_truncation(kind: Option<NativeFramehopErrorKind>) -> bool {
-    matches!(kind, Some(NativeFramehopErrorKind::CouldNotReadStack))
-}
-
-#[inline]
 fn merge_alignment_failure_cause(kind: Option<NativeFramehopErrorKind>) -> MergeAlignmentCause {
     kind.map_or(
         MergeAlignmentCause::NativeStackPreparationFailed,
@@ -179,6 +175,7 @@ struct OwnedThreadSample {
     interpreter_id: Option<i64>,
     thread_info: ThreadInfo,
     stop_state: crate::ThreadStopState,
+    raw_native: Option<chronon_native_engine::RawNativeStack>,
 }
 
 // Keeping thread samples inline avoids a heap allocation on every sampled thread.
@@ -371,6 +368,15 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         Ok(controller.detach_and_take_root_process_exit()?)
     }
 
+    /// Detach the process controller while preserving any observed root exit.
+    #[cfg(target_os = "linux")]
+    pub fn detach(&mut self) -> Result<()> {
+        if let Some(controller) = self.core.process_controller.as_mut() {
+            controller.detach()?;
+        }
+        Ok(())
+    }
+
     /// Nonblockingly resume stops already requested by this unwinder.
     #[cfg(target_os = "linux")]
     pub fn release_outstanding_stops(&mut self) -> Result<()> {
@@ -553,12 +559,15 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             {
                 let thread_snapshot =
                     take_matching_thread_snapshot(&mut thread_snapshot, tstate_addr);
-                let threads::ThreadUnwindResult {
-                    thread_info,
-                    traversed_thread_id,
-                    next_tstate,
-                    stop_state,
-                } = self.unwind_thread_complete(
+                let (
+                    threads::ThreadUnwindResult {
+                        thread_info,
+                        traversed_thread_id,
+                        next_tstate,
+                        stop_state,
+                    },
+                    raw_native,
+                ) = self.unwind_thread_complete(
                     thread_sample_context(state, tstate_addr),
                     thread_snapshot,
                     collect_locals,
@@ -573,6 +582,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         interpreter_id: Some(state.interpreter_id),
                         thread_info,
                         stop_state,
+                        raw_native,
                     }))?;
                 }
 

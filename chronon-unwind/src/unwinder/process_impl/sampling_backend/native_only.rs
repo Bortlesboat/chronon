@@ -40,28 +40,37 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         #[cfg(target_os = "macos")]
         self.unwind_native_while_stopped(&mut state);
 
-        let stack = match self
+        let native_result = self
             .finish_thread_unwind(state)?
-            .and_then(|state| self.unwind_native_stack(state))
-            .map(|r| self.process_native_unwind_result(r))
-        {
-            Some(ProcessedNativeUnwind::Stack(stack)) if !stack.is_empty() => {
-                FrameList::from_hybrid(
-                    stack
-                        .frames
-                        .into_iter()
-                        .map(crate::native::HybridFrame::Native)
-                        .collect(),
-                )
+            .and_then(|state| self.unwind_native_stack(state));
+        let (stack, raw_native) = match native_result {
+            Some(Ok(raw_stack)) => match self.process_native_stack(raw_stack) {
+                crate::native::ProcessedNativeStack::Deferred(raw_stack) => {
+                    self.record_native_unwind_outcome(Ok(raw_stack.stop_reason()));
+                    (FrameList::default(), Some(raw_stack))
+                }
+                crate::native::ProcessedNativeStack::Inline(native_stack) => {
+                    let frames = match self.process_native_unwind_result(Ok(native_stack)) {
+                        ProcessedNativeUnwind::Stack(stack) if !stack.is_empty() => {
+                            crate::native::native_frames_to_frame_list(stack.frames)
+                        }
+                        ProcessedNativeUnwind::Stack(_)
+                        | ProcessedNativeUnwind::FatalTruncation
+                        | ProcessedNativeUnwind::ReadError => FrameList::default(),
+                    };
+                    (frames, None)
+                }
+            },
+            Some(Err(error)) => {
+                self.process_native_unwind_result(Err(error));
+                (FrameList::default(), None)
             }
-            Some(ProcessedNativeUnwind::Stack(_))
-            | Some(ProcessedNativeUnwind::FatalTruncation)
-            | Some(ProcessedNativeUnwind::ReadError)
-            | None => FrameList::default(),
+            None => (FrameList::default(), None),
         };
         let sample = OwnedThreadSample {
             interpreter_id: None,
             stop_state,
+            raw_native,
             thread_info: ThreadInfo {
                 thread_id: tid,
                 status,
@@ -73,6 +82,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             },
         };
         let report = !sample.thread_info.stack.is_empty()
+            || sample.raw_native.is_some()
             || sample.stop_state != crate::ThreadStopState::None;
         Ok(report.then_some(sample))
     }
@@ -163,7 +173,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 #[cfg(not(target_os = "linux"))]
                 let sample = self.unwind_native_only_thread(tid, status)?;
                 if let Some(sample) = sample {
-                    if !sample.thread_info.stack.is_empty() {
+                    if !sample.thread_info.stack.is_empty() || sample.raw_native.is_some() {
                         self.core.caches.observe_thread(tid);
                     }
                     callback(ThreadSampleEvent::Thread(sample))?;

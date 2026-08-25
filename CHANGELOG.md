@@ -14,6 +14,13 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 - `--native` and `--native-only` hide terminal process and thread bootstrap
   frames.
 
+### Fixed
+
+- Native symbol resolution and profile output now run outside the sampling loop,
+  so slow debug-file lookups no longer interrupt sample collection.
+- Gecko profiles no longer contain synthetic empty samples inferred from timestamp
+  gaps.
+
 ## 0.13.1 - 2026-08-21
 
 ### Added

@@ -31,6 +31,7 @@ fn counts(total_attempts: u64, successful_count: u64, failed_count: u64) -> Samp
         total_attempts,
         successful_count,
         failed_count,
+        dropped_iterations: 0,
     }
 }
 

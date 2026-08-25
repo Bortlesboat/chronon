@@ -87,43 +87,18 @@ impl GeckoThread {
         timestamp_us: u64,
         stack_idx: Option<StackIdx>,
         can_merge: bool,
-        sample_interval_us: u64,
     ) -> io::Result<usize> {
         if self.spool.is_none() {
             self.spool = Some(spool_dir.create_spool(format!("{thread_key}.samples"))?);
-        }
-
-        let mut created = 0;
-        if let Some(previous_us) = self.last_timestamp_us {
-            let gap_start_us = previous_us.saturating_add(sample_interval_us);
-            let gap_end_us = timestamp_us.saturating_sub(sample_interval_us);
-            if gap_start_us <= gap_end_us {
-                created += usize::from(self.push_record(
-                    gap_start_us.saturating_sub(previous_us),
-                    None,
-                    0,
-                    false,
-                )?);
-                self.last_timestamp_us = Some(gap_start_us);
-
-                if gap_end_us > gap_start_us {
-                    created += usize::from(self.push_record(
-                        gap_end_us.saturating_sub(gap_start_us),
-                        None,
-                        0,
-                        false,
-                    )?);
-                    self.last_timestamp_us = Some(gap_end_us);
-                }
-            }
         }
 
         let delta_us = self.last_timestamp_us.map_or(timestamp_us, |previous_us| {
             timestamp_us.saturating_sub(previous_us)
         });
         self.last_timestamp_us = Some(timestamp_us);
-        created += usize::from(self.push_record(delta_us, stack_idx, 1, can_merge)?);
-        Ok(created)
+        Ok(usize::from(
+            self.push_record(delta_us, stack_idx, 1, can_merge)?,
+        ))
     }
 
     fn push_record(
