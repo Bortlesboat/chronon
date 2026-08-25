@@ -417,19 +417,11 @@ Python executes your code, not the code itself. By default, Chronon
 filters them out during [hybrid merging](hybrid-merging.md), replacing
 them with the corresponding Python frames.
 
-The symbolizer tags every module as either "Python runtime" or "not
-Python runtime" by checking whether its filename matches `python` or
-`libpythonX.Y`. When a symbol comes from a Python runtime module, it
-is marked with `should_ignore = true`, which downstream processing uses
-to suppress it from the merged output. The `--show-python-runtime` flag
-disables this filtering, showing all interpreter frames alongside the
-Python frames.
-
-The symbolizer also detects **eval loop frames** by name-matching
-against `_PyEval_EvalFrameDefault` and CPython 3.13+'s `_TAIL_CALL_*`
-stub names. These are the anchor points where
-[hybrid merging](hybrid-merging.md) splices Python frames into the
-native stack.
+The native unwinder tags every activation as either "Python runtime" or "not
+Python runtime" from its owning module. Hybrid merging uses that tag to remove
+unmatched interpreter activations before symbolization. The
+`--show-python-runtime` flag keeps them. Perf-replay symbols carry the same tag
+as `is_python_runtime`.
 
 ### Native bootstrap filtering
 
