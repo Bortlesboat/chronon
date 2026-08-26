@@ -233,6 +233,19 @@ pub(crate) fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result
     wait_for_signals(stream, &[expected])
 }
 
+/// Spawn a Python fixture from a `{port}` script template and wait until ready.
+pub(crate) fn spawn_ready_python_fixture(
+    script_template: &str,
+    ready_signal: &[u8],
+) -> Result<(PythonFixture, TcpStream), String> {
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = script_template.replace("{port}", &port.to_string());
+    let fixture = PythonFixture::spawn_script(&script);
+    let mut stream = accept_with_timeout(&listener)?;
+    wait_for_signal(&mut stream, ready_signal)?;
+    Ok((fixture, stream))
+}
+
 /// # Errors
 /// Returns an error if not all expected signals are received within the timeout.
 pub(crate) fn wait_for_signals(

@@ -10,7 +10,8 @@ use chronon::{
 use chronon_unwind::ThreadInfo;
 
 pub(crate) use crate::common::{
-    accept_with_timeout, create_server_socket_ephemeral, retry_with_backoff, PythonFixture,
+    accept_with_timeout, create_server_socket_ephemeral, retry_with_backoff,
+    spawn_ready_python_fixture, wait_for_signal, wait_for_signals, PythonFixture,
 };
 
 #[path = "../common/rust_hybrid_fixture.rs"]
@@ -125,114 +126,6 @@ pub(crate) fn supports_exception_detection() -> bool {
         ])
         .output();
     matches!(output, Ok(o) if o.status.success())
-}
-
-/// Wait for a specific signal from the socket
-pub(crate) fn wait_for_signal(stream: &mut TcpStream, expected: &[u8]) -> Result<Vec<u8>, String> {
-    stream
-        .set_read_timeout(Some(SHORT_TIMEOUT))
-        .map_err(|e| format!("Failed to set timeout: {e}"))?;
-
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-
-    loop {
-        if buffer.windows(expected.len()).any(|w| w == expected) {
-            return Ok(buffer);
-        }
-
-        match stream.read(&mut chunk) {
-            Ok(0) => {
-                return Err(format!(
-                    "Connection closed before receiving expected signal. Expected: {:?}, Got: {:?}",
-                    String::from_utf8_lossy(expected),
-                    String::from_utf8_lossy(&buffer[buffer.len().saturating_sub(200)..])
-                ));
-            }
-            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-            Err(ref e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(format!(
-                    "Timeout waiting for signal. Expected: {:?}, Got: {:?}",
-                    String::from_utf8_lossy(expected),
-                    String::from_utf8_lossy(&buffer[buffer.len().saturating_sub(200)..])
-                ));
-            }
-            Err(e) => return Err(format!("Read error: {e}")),
-        }
-    }
-}
-
-/// Wait for multiple signals from the socket
-pub(crate) fn wait_for_signals(
-    stream: &mut TcpStream,
-    expected: &[&[u8]],
-) -> Result<Vec<u8>, String> {
-    stream
-        .set_read_timeout(Some(SHORT_TIMEOUT))
-        .map_err(|e| format!("Failed to set timeout: {e}"))?;
-
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 4096];
-
-    loop {
-        let all_found = expected
-            .iter()
-            .all(|sig| buffer.windows(sig.len()).any(|w| w == *sig));
-        if all_found {
-            return Ok(buffer);
-        }
-
-        match stream.read(&mut chunk) {
-            Ok(0) => {
-                return Err(format!(
-                    "Connection closed before receiving all signals. Expected: {:?}, Got: {:?}",
-                    expected
-                        .iter()
-                        .map(|s| String::from_utf8_lossy(s))
-                        .collect::<Vec<_>>(),
-                    String::from_utf8_lossy(&buffer[buffer.len().saturating_sub(200)..])
-                ));
-            }
-            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-            Err(ref e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                return Err(format!(
-                    "Timeout waiting for signals. Expected: {:?}, Got: {:?}",
-                    expected
-                        .iter()
-                        .map(|s| String::from_utf8_lossy(s))
-                        .collect::<Vec<_>>(),
-                    String::from_utf8_lossy(&buffer[buffer.len().saturating_sub(200)..])
-                ));
-            }
-            Err(e) => return Err(format!("Read error: {e}")),
-        }
-    }
-}
-
-/// Spawn a Python fixture from a script template and wait for a readiness signal.
-///
-/// The template must contain `{port}`, which is replaced with an ephemeral bound port.
-/// Returns the fixture and the connected stream.
-pub(crate) fn spawn_ready_python_fixture(
-    script_template: &str,
-    ready_signal: &[u8],
-) -> Result<(PythonFixture, TcpStream), String> {
-    let (listener, port) = create_server_socket_ephemeral();
-    let script = script_template.replace("{port}", &port.to_string());
-    let fixture = PythonFixture::spawn_script(&script);
-    let mut stream = accept_with_timeout(&listener)?;
-    wait_for_signal(&mut stream, ready_signal)?;
-    Ok((fixture, stream))
 }
 
 /// Create a `PythonUnwinder` with retry logic
