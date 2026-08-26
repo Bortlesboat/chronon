@@ -1062,3 +1062,299 @@ sock.recv(16)
         .expect("sampler must stay healthy after thread churn");
     stream.write_all(b"k2").expect("Write failed");
 }
+
+/// Assert the phase invariant for one sweep of the generator test: no
+/// function from `forbidden` may appear anywhere (those frames cannot exist
+/// in this phase, so a sighting is stale cached data), and any frame
+/// directly below `gen_fn` must come from this phase's call tree.
+///
+/// Live sampling can skip an unparseable frame, so `gen_fn` may appear above
+/// any ancestor from the same phase. Cache-disabled sampling has the same shape.
+fn assert_gen_phase(
+    trace: &[InterpreterResult],
+    allowed_parents: &[&str],
+    forbidden: &[&str],
+    sightings: &mut usize,
+) {
+    for interp in trace {
+        for thread in &interp.threads {
+            let funcs = func_names(&thread.stack);
+            for banned in forbidden {
+                assert!(
+                    !funcs.contains(banned),
+                    "'{banned}' cannot be live in this phase; \
+                     stale cached frames served. Got: {funcs:?}"
+                );
+            }
+            if let Some(pos) = funcs.iter().position(|f| *f == "gen_fn") {
+                *sightings += 1;
+                if let Some(parent) = funcs.get(pos + 1) {
+                    assert!(
+                        allowed_parents.contains(parent),
+                        "generator frame served with a wrong caller below it \
+                         (allowed {allowed_parents:?}). Got: {funcs:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// One deterministic sweep at a sync point: the target thread is blocked in
+/// `recv`, so a single walk suffices; retry only transient errors briefly.
+fn sample_single_sweep(unwinder: &mut InitializedPythonUnwinder) -> Vec<InterpreterResult> {
+    poll_with_backoff(4, || unwinder.get_stack_trace().ok()).expect("sample at a frozen sync point")
+}
+
+/// The YIELD_VALUE seq-bump leg, deterministically: a generator blocks at a
+/// sync point inside its body and is resumed alternately by `func_a` and
+/// `func_b`. Every yield unlinks the generator frame and every return hops
+/// the bookmark down (gen, caller) with two seq bumps, so the next sample's
+/// classify must count those pops exactly; a mishandled bump would splice
+/// the previous resume's [gen_fn, other_caller, ...] prefix over the live
+/// one. The stack is frozen at each sync, so the caller below `gen_fn` is
+/// exact, with no live-sampling races. See the KNOWN DEFECT note at the end for
+/// why the resumes currently classify as misses instead of reuses.
+#[test]
+fn test_generator_resumed_from_two_callers() {
+    // GIVEN
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = format!(
+        r#"
+import socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def sync(msg):
+    sock.sendall(msg)
+    sock.recv(16)
+
+def gen_fn():
+    while True:
+        sync(b"in_gen")
+        yield
+
+g = gen_fn()
+
+def func_a():
+    next(g)
+
+def func_b():
+    next(g)
+
+def cycle():
+    for _ in range(4):
+        func_a()
+        func_b()
+
+def main():
+    cycle()
+
+main()
+sync(b"finished")
+"#
+    );
+    let fixture = PythonFixture::spawn_script(&script);
+    let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
+    let Some(mut unwinder) = attach_cached(fixture.pid()) else {
+        return;
+    };
+    let (hits_before, partials_before, misses_before) = {
+        let stats = unwinder
+            .frame_cache_stats()
+            .expect("frame cache must be enabled");
+        (stats.hits, stats.partial_hits, stats.misses)
+    };
+
+    // WHEN
+    // Eight resumes alternate callers while sampling is frozen at the sync point.
+    for resume in 0..8 {
+        let (expected, forbidden) = if resume % 2 == 0 {
+            ("func_a", "func_b")
+        } else {
+            ("func_b", "func_a")
+        };
+        wait_for_signal(&mut stream, b"in_gen")
+            .unwrap_or_else(|e| panic!("resume {resume}: missing in_gen sync: {e}"));
+        let trace = sample_single_sweep(&mut unwinder);
+        let mut found = false;
+        for interp in &trace {
+            for thread in &interp.threads {
+                let funcs = func_names(&thread.stack);
+                let Some(pos) = funcs.iter().position(|f| *f == "gen_fn") else {
+                    continue;
+                };
+                found = true;
+                assert_eq!(
+                    funcs.get(pos + 1).copied(),
+                    Some(expected),
+                    "resume {resume}: generator frame must sit directly on \
+                     '{expected}'. Got: {funcs:?}"
+                );
+                assert!(
+                    !funcs.contains(&forbidden),
+                    "resume {resume}: '{forbidden}' is not on the live stack; \
+                     stale cached frames served. Got: {funcs:?}"
+                );
+                assert_has_funcs!(funcs, "cycle", "main");
+            }
+        }
+        assert!(found, "resume {resume}: no sampled stack contains gen_fn");
+        stream.write_all(b"ack").expect("Write failed");
+    }
+    wait_for_signal(&mut stream, b"finished").expect("missing finished sync");
+    stream.write_all(b"done").expect("Write failed");
+
+    // THEN
+    // Every resume was classified (walk or reuse), and none of them
+    // served a stale caller (asserted per-resume above).
+    //
+    // KNOWN DEFECT (2026-08-25, CPython v3.15.0rc1): the reuse leg can never
+    // engage across a generator yield today, so these 8 samples classify as
+    // 1x no_anchor + 7x seq_moved with zero hits/partial_hits. On resume,
+    // `_PyEval_EvalFrameDefault` repoints the gen frame's `previous` at its
+    // C-stack `_PyEntryFrame entry` shim (ceval.c:1237,1270-72), and
+    // YIELD_VALUE's `_PyThreadState_UpdateLastProfiledFrame(tstate,
+    // gen_frame, gen_frame->previous)` (bytecodes.c:1870) therefore parks
+    // the bookmark on that C-stack address. The shim is popped by returning
+    // from the C activation without a seq-bumping path, so the anchor freezes on
+    // a dead address until the next store re-anchors it, and the next yield
+    // kills it again. Correctness holds (SeqMoved forces a clean full walk);
+    // only the reuse rate is lost. This assert stays valid if that leg is
+    // ever fixed (the samples would classify as hits/partials instead).
+    let stats = unwinder
+        .frame_cache_stats()
+        .expect("frame cache must be enabled");
+    let classified = (stats.hits + stats.partial_hits + stats.misses)
+        - (hits_before + partials_before + misses_before);
+    assert!(
+        classified >= 8,
+        "expected all 8 frozen-stack samples to reach classification, got {classified} \
+         (stats: {stats:?})"
+    );
+}
+
+/// The same generator alternation at full speed: phase A resumes only from
+/// `caller_a`, phase B only from `caller_b`, with the sampler free-running.
+/// The phases are strictly ordered over the socket, so the other phase's
+/// functions cannot legitimately appear in any sample. Any sighting is
+/// stale cached data. The churn itself must surface in the cache stats as
+/// either serves or refused stores (`top_moved`), never as bleed.
+#[test]
+fn test_generator_resume_churn_no_stale_caller() {
+    // GIVEN
+    let script = r#"
+import socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def gen_fn():
+    x = 0
+    while True:
+        for _ in range(50):
+            x += 1
+        yield x
+
+g = gen_fn()
+
+def caller_a():
+    next(g)
+
+def caller_b():
+    next(g)
+
+def drive_a():
+    for _ in range(1000000):
+        caller_a()
+
+def drive_b():
+    for _ in range(1000000):
+        caller_b()
+
+sock.sendall(b"phase_a\n")
+sock.recv(16)
+drive_a()
+sock.sendall(b"a_done\n")
+sock.recv(16)
+drive_b()
+sock.sendall(b"b_done\n")
+sock.recv(16)
+"#;
+    let (fixture, mut stream) = spawn_ready_python_fixture(script, b"phase_a\n")
+        .expect("generator churn worker never became ready");
+    let Some(mut unwinder) = attach_cached(fixture.pid()) else {
+        return;
+    };
+    let mut buffer = Vec::new();
+
+    // WHEN
+    // Phase A resumes the generator only from caller_a.
+    stream.write_all(b"go").expect("Write failed");
+    let mut gen_a_sightings = 0usize;
+    sample_until_marker(
+        &mut stream,
+        &mut unwinder,
+        &mut buffer,
+        b"a_done\n",
+        |trace| {
+            assert_gen_phase(
+                trace,
+                &["caller_a", "drive_a", "<module>"],
+                &["caller_b", "drive_b"],
+                &mut gen_a_sightings,
+            );
+        },
+    );
+    stream.write_all(b"k1").expect("Write failed");
+
+    // WHEN
+    // Phase B resumes the same generator only from caller_b.
+    let (served_before_b, top_moved_before_b) = {
+        let stats = unwinder
+            .frame_cache_stats()
+            .expect("frame cache must be enabled");
+        (
+            stats.hits + stats.partial_hits,
+            stats.cause(chronon::MissCause::TopMoved),
+        )
+    };
+    let mut gen_b_sightings = 0usize;
+    sample_until_marker(
+        &mut stream,
+        &mut unwinder,
+        &mut buffer,
+        b"b_done\n",
+        |trace| {
+            assert_gen_phase(
+                trace,
+                &["caller_b", "drive_b", "<module>"],
+                &["caller_a", "drive_a"],
+                &mut gen_b_sightings,
+            );
+        },
+    );
+    stream.write_all(b"k2").expect("Write failed");
+
+    // THEN
+    assert!(
+        gen_a_sightings >= 3,
+        "phase A assertions vacuous: saw gen_fn only {gen_a_sightings} times"
+    );
+    assert!(
+        gen_b_sightings >= 3,
+        "phase B assertions vacuous: saw gen_fn only {gen_b_sightings} times"
+    );
+    let stats = unwinder
+        .frame_cache_stats()
+        .expect("frame cache must be enabled");
+    assert!(
+        stats.hits + stats.partial_hits > served_before_b
+            || stats.cause(chronon::MissCause::TopMoved) > top_moved_before_b,
+        "phase B left no trace in the cache stats: neither serves \
+         ({served_before_b} -> {}) nor top-moved refusals ({top_moved_before_b} -> {})",
+        stats.hits + stats.partial_hits,
+        stats.cause(chronon::MissCause::TopMoved)
+    );
+}
