@@ -368,11 +368,11 @@ implies `--native-symbols full`) or set `CHRONON_WITH_GSYM=true` to build missin
 niceness 19 converts one file at a time, verifies it, and publishes it to the
 per-user cache. Running symbolizers check for new files between batches.
 
-`CHRONON_GSYM_CACHE_DIR` selects the cache at runtime. The standard build bakes
-in `/usr/lib/debug`; custom builds can replace it with
-`CHRONON_DEFAULT_GSYM_CACHE_DIR`. If no build-time default is present, Chronon
-uses `$XDG_CACHE_HOME/chronon/gsym` (or `~/.cache/chronon/gsym`). Existing cache
-entries are read even when generation is disabled.
+`CHRONON_GSYM_CACHE_DIR` selects the cache at runtime. Custom builds can set
+`CHRONON_DEFAULT_GSYM_CACHE_DIR`. Without either override, Chronon uses
+`$XDG_CACHE_HOME/chronon/gsym` (or `~/.cache/chronon/gsym`). Chronon searches
+debug roots for existing sidecars separately from the managed cache. Existing
+cache entries are read even when generation is disabled.
 
 **2. Local `.build-id` directories.** If debug info packages are
 installed, Chronon finds them automatically by matching the Build ID

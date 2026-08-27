@@ -240,10 +240,10 @@ integer at the start of each batch and evicts matching DWARF results after it
 changes. The next lookup maps an open cache file, which remains valid if pruning
 unlinks it.
 
-The cache root follows this priority chain: `CHRONON_GSYM_CACHE_DIR` at runtime,
-`CHRONON_DEFAULT_GSYM_CACHE_DIR` baked in at build time, then the XDG cache
-location. The standard build sets the build-time default to
-`/usr/lib/debug`, matching the organization-specific debug root.
+Chronon chooses the cache root in this order: `CHRONON_GSYM_CACHE_DIR` at
+runtime, `CHRONON_DEFAULT_GSYM_CACHE_DIR` at build time, then the XDG cache.
+Standard builds use XDG. Chronon still checks configured debug roots for GSYM
+sidecars before the managed cache.
 
 If no usable GSYM file exists, Chronon uses the **wholesym** crate. wholesym is
 also the symbolization backend on macOS. Its symbol manager handles binary

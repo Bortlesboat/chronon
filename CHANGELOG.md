@@ -13,6 +13,8 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 - `--native` and `--native-only` hide terminal process and thread bootstrap
   frames.
+- Generated GSYM files now use the per-user XDG cache by default. Chronon still
+  checks configured debug roots for existing GSYM sidecars.
 
 ### Fixed
 

@@ -613,7 +613,7 @@ chronon replay profile.bin --format stackcollapse --opcodes -o profile.folded
 | `DEBUGINFOD_URLS` | Space-separated list of debuginfod server URLs for symbol resolution |
 | `CHRONON_DEBUG_DIRS` | Colon-separated roots to search for GSYM sidecars and `.build-id` debug files |
 | `CHRONON_DEBUGINFOD_CACHE_DIR` | Directory for caching downloaded debuginfod files |
-| `CHRONON_GSYM_CACHE_DIR` | Override the generated GSYM cache root (built-in default: `/usr/lib/debug`) |
+| `CHRONON_GSYM_CACHE_DIR` | Override the generated GSYM cache root (default: the XDG cache directory) |
 | `CHRONON_WITH_GSYM` | Set to `true` to generate missing GSYM files in the background; existing files are read regardless |
 | `CHRONON_MEMORY_READER` | Linux process-memory reader: `process-vm-readv` (default) or `proc-mem`. See [below](#memory-reader) |
 | `CHRONON_PYROSCOPE_BASIC_AUTH` | Pyroscope credentials as `USER:PASSWORD` |
