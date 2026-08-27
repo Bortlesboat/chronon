@@ -9,19 +9,38 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+## 0.14.1 - 2026-08-28
+
 ### Changed
 
-- `--native` and `--native-only` hide terminal process and thread bootstrap
-  frames.
-- Generated GSYM files now use the per-user XDG cache by default. Chronon still
-  checks configured debug roots for existing GSYM sidecars.
+- Native and hybrid profiles now omit low-level operating-system and C-runtime
+  startup functions from the bottom of stacks, making application code easier
+  to read.
+- On Linux, GSYM files generated to translate native addresses into function
+  and source names are now stored in the current user's cache
+  (`$XDG_CACHE_HOME/chronon/gsym`, or `~/.cache/chronon/gsym` by default)
+  instead of a build-specific shared directory. Chronon still finds existing
+  GSYM files in configured debug directories.
+
+### Performance
+
+- Profiling Python workloads with repeated call stacks now uses less profiler
+  CPU and reads the target process's memory less often. A steady-stack benchmark
+  captured 24% more samples with 17% fewer instructions and 25% fewer memory
+  reads; a benchmark with changing stacks improved by about 23%, with no
+  increase in memory use.
+- Native and hybrid profiling now continues collecting samples while Chronon
+  loads large symbol and debug files or writes profile output, reducing gaps in
+  recordings.
 
 ### Fixed
 
-- Native symbol resolution and profile output now run outside the sampling loop,
-  so slow debug-file lookups no longer interrupt sample collection.
-- Gecko profiles no longer contain synthetic empty samples inferred from timestamp
-  gaps.
+- Hybrid profiles no longer lose otherwise valid samples during the brief
+  moments when CPython enters or returns from a Python function. Python and
+  native frames are also combined correctly when the CPython binary has
+  stripped or renamed native symbols.
+- Firefox Profiler (Gecko) output now represents time between collected samples
+  as a gap instead of inserting synthetic empty samples.
 
 ## 0.13.1 - 2026-08-21
 
