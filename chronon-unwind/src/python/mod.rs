@@ -13,6 +13,7 @@ pub(crate) mod stack {
     //!
     //! This module provides frame walking and thread iteration for collecting
     //! Python stack traces from remote processes.
+    pub(crate) mod bookmark;
     pub(crate) mod frames;
     pub(crate) mod prefetch;
     pub(crate) mod threads;

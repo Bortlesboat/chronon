@@ -3,7 +3,6 @@
 //! `PyCodeObject` contains function name, filename, and linetable (PEP 626 format).
 //! In free-threaded Python, each thread may have its own bytecode copy via `co_tlbc`.
 
-use crate::cache::CachedCodeMetadata;
 use crate::stats::SampleErrorKind;
 use crate::unwinder::RemoteUnwinder;
 use crate::ProcessMemory;
@@ -11,6 +10,7 @@ use crate::{Error, ErrorContext, Result};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
 use chronon_process::RemoteAddress;
+use chronon_python_engine::intern::{CodeId, CodeMeta};
 use chronon_python_engine::objects::code::parse_linetable;
 use chronon_python_engine::objects::remote::{RemoteCodeObject, TlbcArrayError};
 use chronon_python_engine::objects::{read_py_bytes_raw, read_py_unicode_raw};
@@ -123,13 +123,13 @@ fn nul_tainted_field(qualname: &str, filename: &str) -> Option<&'static str> {
     }
 }
 
-fn get_or_read_adaptive_code_address<P: ProcessMemory, C: ThreadCapture, S>(
+fn code_id_for<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     cache_key: CodeObjectAddr,
     real_address: CodeObjectAddr,
-) -> Result<RemoteAddress> {
-    if let Some(cached) = unwinder.code_object_cache_mut().get(cache_key) {
-        return Ok(cached.addr_code_adaptive);
+) -> Result<CodeId> {
+    if let Some(id) = unwinder.core.caches.code_table_mut().lookup(cache_key) {
+        return Ok(id);
     }
 
     let code_object = RemoteCodeObject::read(
@@ -203,35 +203,18 @@ fn get_or_read_adaptive_code_address<P: ProcessMemory, C: ThreadCapture, S>(
 
     let first_lineno = code_object.firstlineno()?;
     let addr_code_adaptive = code_object.addr_code_adaptive()?;
-    let basename_start = chronon_process::basename_start(&file);
-
-    let new_meta = CachedCodeMetadata {
-        func_name: func.into(),
-        file_name: file.into(),
-        basename_start,
+    let (interner, code_table) = unwinder.core.caches.intern_state_mut();
+    let file_name = interner.intern(&file);
+    let meta = CodeMeta {
+        func_name: interner.intern(&func),
+        file_name,
+        basename_start: u32::try_from(chronon_process::basename_start(&file)).unwrap_or(u32::MAX),
         first_lineno,
         linetable: linetable.into(),
         addr_code_adaptive,
     };
 
-    unwinder.code_object_cache_mut().insert(cache_key, new_meta);
-
-    Ok(addr_code_adaptive)
-}
-
-fn cached_code_metadata<P: ProcessMemory, C: ThreadCapture, S>(
-    unwinder: &RemoteUnwinder<P, C, S>,
-    address: CodeObjectAddr,
-) -> Result<&CachedCodeMetadata> {
-    unwinder
-        .code_object_cache()
-        .peek_metadata(address)
-        .ok_or_else(|| {
-            Error::InvalidData(format!(
-                "code metadata missing from cache for 0x{:x}",
-                address.as_usize()
-            ))
-        })
+    Ok(code_table.insert(cache_key, meta))
 }
 
 /// Calculate the bytecode address offset for line table lookup.
@@ -290,12 +273,18 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
     // In free-threaded builds, code object addresses have low bit set as immortal flag
     let real_address = unwinder.core.runtime.normalize_code_addr(address);
 
-    let addr_code_adaptive = get_or_read_adaptive_code_address(unwinder, address, real_address)
-        .inspect_err(|_| {
-            unwinder
-                .core
-                .record_sample_error(SampleErrorKind::CodeObjectReadFailure);
-        })?;
+    let code_id = code_id_for(unwinder, address, real_address).inspect_err(|_| {
+        unwinder
+            .core
+            .record_sample_error(SampleErrorKind::CodeObjectReadFailure);
+    })?;
+    let addr_code_adaptive = unwinder
+        .core
+        .caches
+        .code_table()
+        .meta(code_id)
+        .expect("code id came from this table")
+        .addr_code_adaptive;
 
     // Calculate bytecode offset for line table lookup (division by 2 converts byte offset
     // to instruction offset since Python 3.11+ uses 16-bit instruction words)
@@ -320,16 +309,21 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
     let addrq_usize = addrq as usize;
 
     let location = if let Some(cached_info) = unwinder
-        .code_object_cache()
-        .get_location(address, addrq_usize)
+        .core
+        .caches
+        .code_table()
+        .get_location(code_id, addrq_usize)
     {
         *cached_info
     } else {
         let mut info = LocationInfo::default();
-        let ok = {
-            let meta = cached_code_metadata(unwinder, address)?;
-            parse_linetable(addrq_usize, &meta.linetable, meta.first_lineno, &mut info)
-        };
+        let meta = unwinder
+            .core
+            .caches
+            .code_table()
+            .meta(code_id)
+            .expect("code id came from this table");
+        let ok = parse_linetable(addrq_usize, &meta.linetable, meta.first_lineno, &mut info);
         debug_log!(
             "Line table parse result",
             "parse_code_object: parse_linetable {}",
@@ -344,8 +338,10 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
         }
 
         unwinder
-            .code_object_cache_mut()
-            .insert_location(address, addrq_usize, info);
+            .core
+            .caches
+            .code_table_mut()
+            .insert_location(code_id, addrq_usize, info);
 
         info
     };
@@ -363,14 +359,24 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
         None
     };
 
-    let meta = cached_code_metadata(unwinder, address)?;
+    let interner = unwinder.core.caches.interner();
+    let meta = unwinder
+        .core
+        .caches
+        .code_table()
+        .meta(code_id)
+        .expect("code id came from this table");
     let tuple = FrameInfo {
-        file_name: meta.file_name.clone(),
+        file_name: interner
+            .resolve_rc(meta.file_name)
+            .expect("code metadata symbols came from this interner"),
         location,
-        func_name: meta.func_name.clone(),
+        func_name: interner
+            .resolve_rc(meta.func_name)
+            .expect("code metadata symbols came from this interner"),
         opcode: opcode_obj,
         entry_frame: Default::default(),
-        basename_start: u32::try_from(meta.basename_start).unwrap_or(u32::MAX),
+        basename_start: meta.basename_start,
     };
 
     debug_log!(

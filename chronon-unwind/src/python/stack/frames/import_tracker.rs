@@ -1,9 +1,10 @@
+use crate::cache::FrameWalkBuffer;
 use crate::unwinder::RemoteUnwinder;
 use crate::ProcessMemory;
 use chronon_process::capture::ThreadCapture;
 use chronon_process::RemoteAddress;
 use chronon_python_engine::objects::read_py_unicode_raw;
-use chronon_python_engine::{FrameAddr, FrameInfo};
+use chronon_python_engine::FrameInfo;
 
 const MAX_IMPORT_NAME_LEN: usize = 256;
 const FROZEN_IMPORTLIB_BOOTSTRAP: &str = "<frozen importlib._bootstrap>";
@@ -38,16 +39,14 @@ impl ImportTracker {
         unwinder: &RemoteUnwinder<P, C, S>,
         frame: &FrameInfo,
         localsplus0: RemoteAddress,
-        max_addrs: usize,
-        frame_info: &mut Vec<FrameInfo>,
-        frame_addrs: &mut Vec<FrameAddr>,
+        buffer: &mut FrameWalkBuffer,
     ) {
         if !self.enabled {
             return;
         }
 
         if is_find_and_load_unlocked(frame) {
-            self.flush(max_addrs, frame_info, frame_addrs);
+            self.flush(buffer);
             if !localsplus0.is_null() {
                 if let Ok(name) = read_py_unicode_raw(
                     &unwinder.core.handle,
@@ -59,24 +58,17 @@ impl ImportTracker {
                 }
             }
         } else if !is_in_frozen_importlib_bootstrap(frame) {
-            self.flush(max_addrs, frame_info, frame_addrs);
+            self.flush(buffer);
         }
     }
 
-    pub(super) fn flush(
-        &mut self,
-        max_addrs: usize,
-        frame_info: &mut Vec<FrameInfo>,
-        frame_addrs: &mut Vec<FrameAddr>,
-    ) {
+    pub(super) fn flush(&mut self, buffer: &mut FrameWalkBuffer) {
         if !self.enabled {
             return;
         }
         if let Some(name) = self.pending_name.take() {
-            frame_info.push(FrameInfo::synthetic(&format!("<import {name}>")));
-            if frame_addrs.len() < max_addrs {
-                frame_addrs.push(FrameAddr::NULL);
-            }
+            let frame = FrameInfo::synthetic(&format!("<import {name}>"));
+            buffer.push_synthetic(frame);
         }
     }
 

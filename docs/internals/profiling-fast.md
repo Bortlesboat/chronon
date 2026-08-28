@@ -16,6 +16,17 @@ This page explains every optimization layer, from bottom to top.
 For the user-facing impact of these mechanics, see
 [Guide: Profiling Modes](../guide/concepts.md#profiling-modes-and-thread-state).
 
+Chronon uses several independent optimizations while unwinding Python:
+
+| Mechanism | Reused across samples | Work avoided |
+| --- | --- | --- |
+| Stack-chunk copy | No | Per-frame remote reads within one walk |
+| Frame cache | Per Python thread state | Walking and rebuilding unchanged callers |
+| Code-object cache | Per code-object address/generation | Parsing metadata for frames that were walked |
+| Location cache | Per code object and bytecode offset | Re-decoding compressed line tables |
+| TLBC cache | Per code object and TLBC generation | Finding free-threaded bytecode copies |
+| String interner | Session-wide | Duplicate function-name and filename allocations |
+
 ---
 
 ## Stack chunks
@@ -115,22 +126,24 @@ This is one of the rare places where Chronon doesn't just *read* the
 target's memory - it **writes** to it. The mechanism is a frame address and
 sequence counter in each thread's state, called `last_profiled_frame` and
 `last_profiled_frame_seq`. Together they work like a bookmark left between
-the pages of a book. The surrounding
-sampling flow is described in [Sampling Python](sampling-python.md).
+the pages of a book. The surrounding sampling flow is described in
+[Sampling Python](sampling-python.md).
 
-Here's the protocol. After Chronon finishes sampling a thread, it
-writes the address of that thread's top frame into
-`tstate->last_profiled_frame` - essentially saying "I last saw this
-thread executing here." Now the profiler goes away and the thread
-continues running. Functions return. New functions are called. The
-stack changes. But CPython's eval loop is aware of the bookmark: every
-time a frame is popped off the stack, CPython checks whether the frame
-being popped is the one the bookmark points to. If it is, CPython
-moves the bookmark down to the parent frame - the frame that called
-the one being destroyed. This way, even as the stack shrinks, the
-bookmark always points to a frame that's still alive. It slides down
-the stack automatically, tracking the boundary between "what the
-profiler last saw" and "what's new."
+Here's the protocol. On the first sample Chronon writes the thread's top
+frame to `tstate->last_profiled_frame`. On later samples, when the top has
+changed, it writes the new top **before reading that frame or copying the
+stack chunks**. This ordering ensures CPython cannot return through the new
+top in the gap between Chronon's stack read and bookmark write.
+
+When the profiler lets the process continue, functions return and new
+functions are called. CPython's eval loop is aware of the bookmark: every
+time a frame is popped off the stack, CPython checks whether the frame being
+popped is the one the bookmark points to. If it is, CPython moves the
+bookmark down to the parent frame - the frame that called the one being
+destroyed. On ordinary eval-loop returns this keeps the bookmark on a live
+caller. Some generator and entry-shim transitions can temporarily leave it on
+a frame that is no longer usable, which is why Chronon treats the bookmark as
+a candidate boundary and validates it against live frame data before reuse.
 
 ```
     After sampling        qux() returns         baz() returns
@@ -159,13 +172,15 @@ skips the check, and the mechanism costs nothing - zero overhead for
 unprofiled processes.
 
 On the next sample, Chronon reads back `current_frame` and the bookmark pair.
-Comparing both the address and sequence with the cached anchor tells the
-profiler what happened to the stack and produces one of three outcomes:
+Comparing the bookmark address and sequence with the cached slot selects one
+of three paths.
 
-**Full hit** - `current_frame == last_profiled_frame` and the sequence is
-unchanged. The stack has not popped past the cached top frame, so the entire
-cached stack is still valid. If functions return and new calls reuse the same
-address, the changed sequence prevents a false hit.
+### Unchanged-top fast path
+
+`current_frame == last_profiled_frame` and the sequence still matches the
+cached slot. The stack has not popped past the bookmarked top frame, so its
+cached callers are candidates for reuse. If functions return and new calls
+reuse the same address, the changed sequence prevents a false match.
 
 ```
     Sample N (cached)            Sample N+1 (current)
@@ -178,30 +193,33 @@ address, the changed sequence prevents a false hit.
     qux()   @ 0x1000  ◄ bookmark qux()   @ 0x1000  ◄ current_frame
 ```
 
-The bookmark matches the current frame, so this is a full hit. Chronon
-revalidates the live bookmark pair and re-reads `qux()` to get its current line
-number. The thread may have advanced to a different line within the same
-function, but the remaining frames come from the cache.
+The bookmark matches the current frame. When the ordered initial prefetch
+captured fresh `qux()` bytes and the later thread-state snapshot still names
+that frame, no dedicated bookmark read or stack-chunk copy is needed. If that
+optional prefetch was unavailable, Chronon rereads the bookmark and top before
+accepting the tail. Either way, `qux()` is parsed fresh because it may have
+advanced to another line; only its callers come from the cache.
 
-**Partial hit** - `last_profiled_frame` doesn't match the current top, but
-Chronon finds it deeper in the cached address list and the sequence advanced by
-the expected number of real frame pops. This means the cached callers below the
-bookmark are unchanged.
+### Changed-top reuse
+
+`last_profiled_frame` does not match the current top, but Chronon finds it in
+the old cached address list and the sequence advanced by the expected number
+of real frame pops. Chronon bookmarks the new top before reading it, walks
+through the old bookmark, and validates the fresh/cached boundary.
 
 ```
     Sample N (cached)            Sample N+1 (current)
     ─────────────────            ────────────────────
 
     main()  @ 0x5000             main()  @ 0x5000  ┐
-    foo()   @ 0x4000             foo()   @ 0x4000  ├ from cache
-    bar()   @ 0x3000  ◄ bookmark bar()   @ 0x3000  ┘ ◄ bookmark found
+    foo()   @ 0x4000             foo()   @ 0x4000  ┘ from cache
+    bar()   @ 0x3000  ◄ bookmark bar()   @ 0x3000    ◄ reread bookmark
                                  new1()  @ 0x2000  ┐
                                  new2()  @ 0x1000  ┘ read from memory
 ```
 
-The bookmark is found deeper in the stack, so this is a partial hit.
-Chronon reads `new2` and `new1` from memory and reuses `foo` and
-`main` from cache.
+The bookmark is found deeper in the old stack. Chronon reads `new2`, `new1`,
+and `bar` from memory, then reuses `foo` and `main` from the cache.
 
 There's a subtlety here: `bar()` itself is **not** reused from cache
 even though it appears in both samples. Why? Because when Chronon last
@@ -216,16 +234,27 @@ haven't moved. Callers are frozen at their call sites and are always
 safe to reuse. Chronon revalidates the bookmark pair before accepting the
 cached tail.
 
-**Miss** - `last_profiled_frame` is not found anywhere in the current
-stack. The call path changed completely - perhaps the thread finished
-one request and started an entirely different one. The cache can't
-help. Full walk required.
+The public counters use a slightly different distinction. `hits` means no real
+frame preceded the bookmark in the old cached slot; new live calls may still
+sit above that bookmark. `partial_hits` means one or more real cached frames
+popped before the bookmark match. These accounting names do not determine
+whether the unchanged-top I/O fast path was available.
 
-Each cache slot stores the list of frame addresses (for lookup) and the
-parsed frame data (shared via reference counting for zero-copy hits).
-Default capacity: 32 threads, 1024 addresses. Stale entries for dead
-threads are purged every 1024 samples (~1/sec at 1000 Hz) to prevent
-incorrect hits on recycled thread IDs.
+### Cache miss
+
+The local lookup cannot propose a caller tail. This includes a null bookmark,
+no slot for the thread state, no matching bookmark in the old slot, or an
+inconsistent sequence. Chronon bookmarks the current top when necessary, walks
+the full stack, validates it, and stores it when capacity permits.
+
+Each cache slot stores the list of frame addresses (for lookup), their raw
+caller links and walked depths (for validation and limits), and the parsed
+frame data (shared via reference counting on stable hits). The default holds
+32 thread-state slots and up to 2048 emitted frames per slot. Slots are
+evicted only under pressure, and slots used in the current or immediately
+previous sampling sweep are protected from eviction to avoid thrashing.
+Fresh CPython thread states start with a null bookmark, so a recycled thread-
+state address cannot validate an old slot before Chronon replaces it.
 
 ---
 
@@ -396,52 +425,26 @@ Without careful design, cache hits still require copying frame data.
 A 50-frame stack with a cached tail of 45 frames would mean duplicating
 45 frame structs just to return them to the collector.
 
-Chronon avoids this by reference-counting the cached frame data. On a
-**full cache hit**, the entire cached stack is shared - the "copy" is a
-single atomic increment, not a data copy. On a **partial hit**, the
-newly read frames are stored separately and the unchanged tail points
-to the existing cached data. String fields (function names, filenames)
-are also reference-counted, so even individual frames share their
-string data rather than duplicating it.
+Chronon avoids this by reference-counting cached frame data. On a stable
+**unchanged-top hit**, the fresh active frame is combined with a shared caller
+chain. The first stable hit may clone the slot once to create that shared
+snapshot; later hits only increment its reference count. When the updated chain
+fits, a partial hit splices the fresh prefix into the slot for future samples.
+The current result copies the retained `FrameInfo`s because creating a shared
+snapshot that the next splice would invalidate is more expensive. String fields
+inside those frames remain reference-counted.
 
 ---
 
 ## Putting it all together
 
-Here is the full flow for a single thread sample, showing how all the
-optimizations interact:
-
-```mermaid
-flowchart TD
-    start(["Sample thread T"]) --> read["Read current frame\nand frame-cache anchor"]
-    read --> cache{"Frame cache\nlookup"}
-
-    cache -->|Full hit| reread["Revalidate bookmark pair\nand re-read top frame"]
-    reread --> done
-
-    cache -->|Partial hit| chunks_p["Copy stack chunks"]
-    chunks_p --> walk_new["Walk new frames only"]
-    walk_new --> validate["Revalidate frame-cache anchor"]
-    validate --> tail["Append cached tail"]
-    tail --> code
-
-    cache -->|Miss| chunks_m["Copy stack chunks"]
-    chunks_m --> walk_all["Walk all frames"]
-    walk_all --> code
-
-    code{"Code object\ncache"} -->|Hit| loc
-    code -->|Miss| read_co["Read from remote"] --> loc
-
-    loc{"Location\ncache"} -->|Hit| store
-    loc -->|Miss| parse["Parse linetable"] --> store
-
-    store["Store in frame cache"] --> done(["Done"])
-```
+Cached callers bypass the code-object and location caches because they are
+already parsed. Fresh frames still use both caches.
 
 Chronon tracks hit rates for all caches and reports them at the end of
-profiling. The frame cache reports hits, partial hits, misses, frames
-served from cache, and stale invalidations. The code object cache
-reports hits, misses, and generation invalidations. The TLBC cache
+profiling. The frame cache reports hits, partial hits, miss causes, frames
+served from cache, evictions, refused stores, and overflows. The code object
+cache reports hits, misses, and generation invalidations. The TLBC cache
 reports hits, misses, invalidations, and stale removals.
 
 High frame cache hit rates (> 90%) are typical for production workloads

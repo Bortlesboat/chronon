@@ -20,47 +20,6 @@ fn make_frame(func: &str, file: &str, line: i32) -> FrameInfo {
 }
 
 #[test]
-fn test_frame_list_from_cache() {
-    let cached = Rc::new(vec![
-        make_frame("cached1", "cache.py", 1),
-        make_frame("cached2", "cache.py", 2),
-    ]);
-    let list = FrameList::from_cache(Rc::clone(&cached));
-
-    // Should have length of cached vec
-    assert_eq!(list.len(), 2);
-    assert!(!list.is_empty());
-}
-
-#[test]
-fn test_frame_list_chain() {
-    let fresh_frames = vec![make_frame("fresh1", "new.py", 10)];
-    let cached = Rc::new(vec![
-        make_frame("cached1", "cache.py", 1),
-        make_frame("cached2", "cache.py", 2),
-        make_frame("cached3", "cache.py", 3),
-    ]);
-
-    let list = FrameList::chain(fresh_frames, Rc::clone(&cached), 1);
-
-    // fresh (1) + cached[1..] (2) = 3
-    assert_eq!(list.len(), 3);
-}
-
-#[test]
-fn test_frame_list_len_chain() {
-    let fresh = vec![make_frame("fresh", "new.py", 1)];
-    let cached = Rc::new(vec![
-        make_frame("cached1", "cache.py", 1),
-        make_frame("cached2", "cache.py", 2),
-    ]);
-
-    let list = FrameList::chain(fresh, cached, 0);
-    // 1 fresh + 2 cached = 3
-    assert_eq!(list.len(), 3);
-}
-
-#[test]
 fn test_frame_list_len_chain_with_offset() {
     let fresh = vec![make_frame("fresh", "new.py", 1)];
     let cached = Rc::new(vec![
@@ -104,40 +63,6 @@ fn test_frame_list_iter_chain() {
     // Chain iterator yields fresh first, then cached
     let names: Vec<&str> = list.iter().map(|f| f.func_name.as_ref()).collect();
     assert_eq!(names, vec!["fresh1", "fresh2", "cached1", "cached2"]);
-}
-
-#[test]
-fn test_frame_list_iter_size_hint() {
-    let fresh = vec![make_frame("f1", "new.py", 1)];
-    let cached = Rc::new(vec![
-        make_frame("c1", "cache.py", 1),
-        make_frame("c2", "cache.py", 2),
-    ]);
-
-    let list = FrameList::chain(fresh, cached, 0);
-    let iter = list.iter();
-
-    let (lo, hi) = iter.size_hint();
-    assert_eq!(lo, 3);
-    assert_eq!(hi, Some(3));
-}
-
-#[test]
-fn test_frame_list_iter_double_ended() {
-    let fresh = vec![make_frame("fresh", "new.py", 1)];
-    let cached = Rc::new(vec![
-        make_frame("cached1", "cache.py", 10),
-        make_frame("cached2", "cache.py", 20),
-    ]);
-
-    let list = FrameList::chain(fresh, cached, 0);
-    let mut iter = list.iter();
-
-    // next_back should yield from cached first (in reverse)
-    assert_eq!(iter.next_back().unwrap().func_name.as_ref(), "cached2");
-    assert_eq!(iter.next_back().unwrap().func_name.as_ref(), "cached1");
-    assert_eq!(iter.next_back().unwrap().func_name.as_ref(), "fresh");
-    assert!(iter.next_back().is_none());
 }
 
 #[test]

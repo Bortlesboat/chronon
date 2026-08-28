@@ -5,19 +5,19 @@
 
 use bitflags::bitflags;
 
-use crate::python::stack::frames::{copy_stack_chunks, FrameWalker};
+use crate::python::stack::frames::{
+    collect_frames, CollectedFrames, FrameReuseInput, FrameWalkContext,
+};
+use crate::python::stack::prefetch::read_frame_then_tstate;
 use crate::python::stack::prefetch::{FrameReadBuffer, FrameSnapshot, ThreadStateSnapshot};
 use crate::stats::SampleErrorKind;
-use crate::types::FrameWalkContext;
 use crate::unwinder::RemoteUnwinder;
 use crate::{Error, ErrorContext, ProcessMemory, ProfilingMode, Result};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
 use chronon_process::state::CpuState;
-use chronon_process::{NativeThreadId, RemoteAddress, RemoteRead, StructOffset};
-use chronon_python_engine::constants::{
-    FRAME_CACHE_MAX_FRAMES, SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE,
-};
+use chronon_process::{NativeThreadId, RemoteAddress, StructOffset};
+use chronon_python_engine::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
 use chronon_python_engine::objects::remote::RemoteThreadState;
 use chronon_python_engine::{
     read_interpreters_head, FrameAddr, InterpreterStateAddr, PythonThreadId,
@@ -439,18 +439,6 @@ fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
     Ok(status)
 }
 
-/// Per-thread inputs for `collect_frames_for_thread`.
-struct CollectFramesContext {
-    current_tstate: ThreadStateAddr,
-    frame_addr: FrameAddr,
-    base_frame_addr: FrameAddr,
-    gc_frame: FrameAddr,
-    frame_cache_anchor: Option<crate::types::FrameCacheAnchor>,
-    frame_snapshot: Option<FrameSnapshot>,
-    tid: NativeThreadId,
-    interp_matches: bool,
-}
-
 struct ThreadStateRead {
     state: RemoteThreadState,
     frame_snapshot: Option<FrameSnapshot>,
@@ -473,24 +461,22 @@ fn read_thread_state_for_sample<P: ProcessMemory, C: ThreadCapture, S>(
 
     let thread_state_read = unwinder.core.thread_state_read_spec;
     let read_len = thread_state_read.byte_len();
-    let predicted_frame = if unwinder.is_frame_cache_enabled() {
-        unwinder
-            .frame_cache()
-            .and_then(|cache| cache.predicted_top_frame(current_tstate))
-    } else {
-        None
-    };
+    // Saved `[A, B, C]` predicts top A. Read A before the thread-state snapshot;
+    // if `current_frame` still says A, the cache hit needs no later frame read.
+    let predicted_frame = unwinder
+        .frame_cache()
+        .and_then(|cache| cache.predicted_top_frame(current_tstate));
 
     if let Some(frame_addr) = predicted_frame {
         let mut thread_buffer = [0u8; SIZEOF_THREAD_STATE];
         let mut frame_buffer = [0u8; SIZEOF_INTERP_FRAME];
-        let read_result = {
-            let mut reads = [
-                RemoteRead::new(current_tstate.as_remote(), &mut thread_buffer[..read_len]),
-                RemoteRead::new(frame_addr.as_remote(), &mut frame_buffer),
-            ];
-            unwinder.core.handle.read_vectored(&mut reads)
-        };
+        let read_result = read_frame_then_tstate(
+            &unwinder.core.handle,
+            frame_addr,
+            &mut frame_buffer,
+            current_tstate,
+            &mut thread_buffer[..read_len],
+        );
 
         if read_result.is_ok() {
             unwinder
@@ -529,141 +515,31 @@ fn read_thread_state_for_sample<P: ProcessMemory, C: ThreadCapture, S>(
     })
 }
 
-/// Collect frames for a thread, handling cache/uncached branching and error recovery.
-///
-fn collect_frames_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
-    unwinder: &mut RemoteUnwinder<P, C, S>,
-    ctx: CollectFramesContext,
-) -> Result<(
-    crate::types::FrameList,
-    Option<crate::IncompleteFrameWalkReason>,
-)> {
-    let CollectFramesContext {
-        current_tstate,
-        frame_addr,
-        base_frame_addr,
-        gc_frame,
-        frame_cache_anchor,
-        frame_snapshot,
-        tid,
-        interp_matches,
-    } = ctx;
-
-    let cache_enabled = unwinder.is_frame_cache_enabled();
-    let last_profiled_frame_offset = if cache_enabled {
-        Some(
-            unwinder
-                .core
-                .debug_offsets
-                .thread_state
-                .last_profiled_frame
-                .ok_or_else(|| {
-                    Error::InvalidData(
-                        "frame cache requires a last_profiled_frame offset".to_string(),
-                    )
-                })?,
-        )
-    } else {
-        None
-    };
-    let chunks = if cache_enabled {
-        Vec::new()
-    } else {
-        copy_stack_chunks(unwinder, current_tstate).with_context(|| {
-            format!(
-                "failed to copy stack chunks for thread {} at 0x{:x}",
-                tid,
-                current_tstate.as_usize()
-            )
-        })?
-    };
-
-    let walk_ctx = FrameWalkContext {
-        initial_frame: frame_addr,
-        base_frame: base_frame_addr,
-        gc_frame,
-        frame_cache_anchor,
-        thread_id: tid,
-        max_addrs: FRAME_CACHE_MAX_FRAMES,
-    };
-
-    let (frame_list, incomplete_reason) = if cache_enabled {
-        match FrameWalker::new(unwinder, walk_ctx, chunks, current_tstate, frame_snapshot).collect()
-        {
-            Ok(fl) => (fl, None),
-            Err(e) => {
-                let lpf_addr = current_tstate
-                    .as_remote()
-                    .checked_offset(last_profiled_frame_offset.ok_or_else(|| {
-                        Error::InvalidData(
-                            "frame cache requires a last_profiled_frame offset".to_string(),
-                        )
-                    })?)
-                    .ok_or_else(|| {
-                        Error::InvalidData("last_profiled_frame address overflow".to_string())
-                    })?;
-                let zero: usize = 0;
-                if interp_matches {
-                    if let Err(write_err) =
-                        unwinder.core.handle.write(lpf_addr, &zero.to_ne_bytes())
-                    {
-                        tracing::warn!(
-                            tid = %tid,
-                            error = %write_err,
-                            "failed to reset last_profiled_frame after frame walk error; frame cache may be stale"
-                        );
-                    }
-                }
-                return Err(e.with_context(format!(
-                    "failed to collect frames for thread {} at 0x{:x}",
-                    tid,
-                    current_tstate.as_usize()
-                )));
-            }
-        }
-    } else {
-        match FrameWalker::new(unwinder, walk_ctx, chunks, current_tstate, frame_snapshot)
-            .collect_uncached_with_status()
-        {
-            Ok((fl, reason)) => (fl, reason),
-            Err(e) => {
-                return Err(e.with_context(format!(
-                    "failed to collect frames for thread {} at 0x{:x}",
-                    tid,
-                    current_tstate.as_usize()
-                )));
-            }
-        }
-    };
-
-    if cache_enabled {
-        let lpf_addr = current_tstate
-            .as_remote()
-            .checked_offset(last_profiled_frame_offset.ok_or_else(|| {
-                Error::InvalidData("frame cache requires a last_profiled_frame offset".to_string())
-            })?)
-            .ok_or_else(|| {
-                Error::InvalidData("last_profiled_frame address overflow".to_string())
-            })?;
-        let previous_frame = frame_cache_anchor
-            .ok_or_else(|| Error::InvalidData("frame cache requires an anchor".to_string()))?
-            .frame;
-        if interp_matches && frame_addr != previous_frame {
-            if let Err(write_err) = unwinder
-                .core
-                .handle
-                .write(lpf_addr, &frame_addr.as_usize().to_ne_bytes())
-            {
-                tracing::warn!(
-                    tid = %tid,
-                    error = %write_err,
-                    "failed to update last_profiled_frame; frame cache may be stale on next sample"
-                );
-            }
-        }
+/// Refuse cache reuse if this thread-state address now belongs to another
+/// interpreter. A bookmark write through a recycled address could touch an
+/// unrelated thread.
+#[inline(always)]
+fn frame_reuse_input_for_thread_state<P: ProcessMemory, C: ThreadCapture, S>(
+    unwinder: &RemoteUnwinder<P, C, S>,
+    state: &RemoteThreadState,
+    expected_interpreter: InterpreterStateAddr,
+) -> Result<Option<FrameReuseInput>> {
+    if state.interp()? != expected_interpreter {
+        return Ok(None);
     }
-
-    Ok((frame_list, incomplete_reason))
+    let Some(offsets) = unwinder.frame_cache_offsets() else {
+        return Ok(None);
+    };
+    let sequence = state
+        .last_profiled_frame_seq()?
+        .ok_or_else(|| Error::InvalidData("frame cache requires a sequence value".to_string()))?;
+    Ok(Some(FrameReuseInput {
+        offsets,
+        bookmark: crate::cache::FrameBookmark {
+            frame: state.last_profiled_frame()?,
+            sequence,
+        },
+    }))
 }
 
 /// Unwind the stack for a single thread.
@@ -713,10 +589,10 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
             stop_state: crate::ThreadStopState::None,
         });
     };
-    let interp_matches = ts.interp()? == ctx.interp_addr;
-
     debug_log!("Thread ID", "unwind_stack_for_thread: tid = {}", tid);
 
+    // Decide whether this thread belongs in the sample before touching its
+    // frame chain.
     let status = detect_thread_status(unwinder, &ts, &ctx, tid, cpu_state_override)?;
 
     debug_log!(
@@ -750,6 +626,8 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
         });
     }
 
+    // A pending stop cannot be sampled safely. Return the thread identity and
+    // status without a Python stack.
     if skip_frame_walk {
         return Ok(ThreadUnwindResult {
             thread_info: Some(ThreadInfo {
@@ -767,6 +645,8 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
         });
     }
 
+    // From here the thread is included, so collect its Python frames and
+    // optional locals.
     let frame_addr = ts.current_frame()?;
 
     debug_log!(
@@ -777,31 +657,34 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
 
     let base_frame_addr = ts.base_frame()?;
 
-    let frame_cache_anchor = if unwinder.is_frame_cache_enabled() {
-        Some(crate::types::FrameCacheAnchor {
-            frame: ts.last_profiled_frame()?,
-            sequence: ts.last_profiled_frame_seq()?.ok_or_else(|| {
-                Error::InvalidData("frame cache requires a sequence value".to_string())
-            })?,
-        })
-    } else {
-        None
+    let frame_reuse_input = frame_reuse_input_for_thread_state(unwinder, &ts, ctx.interp_addr)?;
+
+    let collected_frames = collect_frames(
+        unwinder,
+        FrameWalkContext {
+            initial_frame: frame_addr,
+            base_frame: base_frame_addr,
+            gc_frame,
+            thread_id: tid,
+        },
+        current_tstate,
+        frame_snapshot,
+        frame_reuse_input,
+    )
+    .map_err(|error| {
+        error.with_context(format!(
+            "failed to collect frames for thread {} at 0x{:x}",
+            tid,
+            current_tstate.as_usize()
+        ))
+    })?;
+    let (frame_list, incomplete_reason) = match collected_frames {
+        CollectedFrames::Complete(frames) => (frames, None),
+        CollectedFrames::Incomplete { frames, reason } => (frames, Some(reason)),
     };
 
-    let (frame_list, incomplete_reason) = collect_frames_for_thread(
-        unwinder,
-        CollectFramesContext {
-            current_tstate,
-            frame_addr,
-            base_frame_addr,
-            gc_frame,
-            frame_cache_anchor,
-            frame_snapshot,
-            tid,
-            interp_matches,
-        },
-    )?;
-
+    // Locals use the live top. Synthetic frames do not count toward the
+    // expected Python depth.
     let python_frame_locals = unwinder
         .core
         .python_config

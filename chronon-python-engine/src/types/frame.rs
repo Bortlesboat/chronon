@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use chronon_process::{NativeThreadId, RemoteAddress};
+use chronon_process::RemoteAddress;
 
 use super::address::FrameAddr;
 
@@ -187,26 +187,6 @@ pub struct StackChunkInfo {
 
 /// Stack chunk list - just a Vec of chunks.
 pub type StackChunkList = Vec<StackChunkInfo>;
-
-/// Frame-cache marker read from a Python thread state.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct FrameCacheAnchor {
-    pub frame: FrameAddr,
-    pub sequence: usize,
-}
-
-/// Context for walking a frame chain.
-///
-/// All fields are public for struct literal construction.
-#[derive(Clone, Copy)]
-pub struct FrameWalkContext {
-    pub initial_frame: FrameAddr,
-    pub base_frame: FrameAddr,
-    pub gc_frame: FrameAddr,
-    pub frame_cache_anchor: Option<FrameCacheAnchor>,
-    pub thread_id: NativeThreadId,
-    pub max_addrs: usize,
-}
 
 #[cfg(test)]
 mod tests {

@@ -118,11 +118,19 @@ impl InitializedAnyUnwinder {
         dispatch!(self, |u| u.release_outstanding_stops())
     }
 
-    /// Code-object cache statistics, when Python unwinding is active.
-    pub(crate) fn code_object_cache_stats(&self) -> Option<&chronon::CodeObjectCacheStats> {
+    /// Code-table statistics, when Python unwinding is active.
+    pub(crate) fn code_table_stats(&self) -> Option<&chronon::CodeTableStats> {
         match self {
-            InitializedAnyUnwinder::Python(u) => Some(u.code_object_cache_stats()),
-            InitializedAnyUnwinder::Hybrid(u) => Some(u.code_object_cache_stats()),
+            InitializedAnyUnwinder::Python(u) => Some(u.code_table_stats()),
+            InitializedAnyUnwinder::Hybrid(u) => Some(u.code_table_stats()),
+            InitializedAnyUnwinder::NativeOnly(_) => None,
+        }
+    }
+
+    pub(crate) fn interner_stats(&self) -> Option<&chronon::InternerStats> {
+        match self {
+            InitializedAnyUnwinder::Python(u) => Some(u.interner_stats()),
+            InitializedAnyUnwinder::Hybrid(u) => Some(u.interner_stats()),
             InitializedAnyUnwinder::NativeOnly(_) => None,
         }
     }

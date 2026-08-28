@@ -8,6 +8,39 @@ use chronon_python_engine::objects::remote::{
 use chronon_python_engine::offsets::PyDebugOffsets;
 use chronon_python_engine::{FrameAddr, ThreadStateAddr};
 
+/// Read the predicted frame before the thread state that validates it.
+pub(crate) fn read_frame_then_tstate<P: crate::ProcessMemory>(
+    process: &P,
+    frame: FrameAddr,
+    frame_buffer: &mut [u8],
+    tstate: ThreadStateAddr,
+    thread_buffer: &mut [u8],
+) -> Result<()> {
+    use chronon_process::RemoteRead;
+    Ok(process.read_vectored(&mut [
+        RemoteRead::new(frame.as_remote(), frame_buffer),
+        RemoteRead::new(tstate.as_remote(), thread_buffer),
+    ])?)
+}
+
+/// Read the predicted frame and interpreter before the validating thread state.
+pub(crate) fn read_frame_then_interp_then_tstate<P: crate::ProcessMemory>(
+    process: &P,
+    frame: FrameAddr,
+    frame_buffer: &mut [u8],
+    interp: chronon_process::RemoteAddress,
+    interp_buffer: &mut [u8],
+    tstate: ThreadStateAddr,
+    thread_buffer: &mut [u8],
+) -> Result<()> {
+    use chronon_process::RemoteRead;
+    Ok(process.read_vectored(&mut [
+        RemoteRead::new(frame.as_remote(), frame_buffer),
+        RemoteRead::new(interp, interp_buffer),
+        RemoteRead::new(tstate.as_remote(), thread_buffer),
+    ])?)
+}
+
 /// Bytes for a predicted frame read, paired with the address they came from.
 pub(crate) struct FrameReadBuffer {
     addr: FrameAddr,

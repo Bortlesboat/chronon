@@ -23,4 +23,3 @@ pub(crate) const SIZEOF_GC_RUNTIME_STATE: usize = 512;
 
 pub(crate) const MAX_PYLONG_DIGITS: usize = 10_000;
 pub const INTERP_STATE_BUFFER_SIZE: usize = 8192;
-pub const FRAME_CACHE_MAX_FRAMES: usize = 1024;

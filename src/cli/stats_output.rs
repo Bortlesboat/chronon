@@ -328,23 +328,22 @@ fn percentage_bar(pct: f64) -> String {
     )
 }
 
-fn print_phase_breakdown_stat(
-    label: &str,
-    secs: f64,
+fn print_breakdown_stat(
+    label_text: &str,
+    detail_text: &str,
     pct: f64,
     label_width: usize,
     detail_width: usize,
+    detail_color: Color,
 ) {
     let pct_color = percentage_bar_color(pct);
     let bar = percentage_bar(pct);
-    let label_text = format!("{label}:");
-    let detail_text = format!("{secs:.3} seconds ({pct:.1}% of work)");
 
     statusprint!(
         "  {} {} {}",
         "\u{25cf}".cyan(),
         format!("{label_text:<label_width$}").cyan(),
-        format!("{detail_text:<detail_width$}").yellow(),
+        format!("{detail_text:<detail_width$}").color(detail_color),
     );
 
     for c in bar.chars() {
@@ -355,6 +354,23 @@ fn print_phase_breakdown_stat(
         }
     }
     statusln!();
+}
+
+fn print_phase_breakdown_stat(
+    label: &str,
+    secs: f64,
+    pct: f64,
+    label_width: usize,
+    detail_width: usize,
+) {
+    print_breakdown_stat(
+        &format!("{label}:"),
+        &format!("{secs:.3} seconds ({pct:.1}% of work)"),
+        pct,
+        label_width,
+        detail_width,
+        Color::Yellow,
+    );
 }
 
 pub(super) fn sampling_stats_summary_json(stats: &SamplingStatsSummary) -> serde_json::Value {
@@ -518,6 +534,11 @@ pub(super) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
 enum UnwinderStatValue {
     Count(u64),
     Ratio(f64),
+    CountBreakdown {
+        count: u64,
+        total: u64,
+        total_label: &'static str,
+    },
 }
 
 impl UnwinderStatValue {
@@ -525,6 +546,7 @@ impl UnwinderStatValue {
         match self {
             Self::Count(value) => json!(value),
             Self::Ratio(value) => json!(value),
+            Self::CountBreakdown { count, .. } => json!(count),
         }
     }
 
@@ -532,6 +554,18 @@ impl UnwinderStatValue {
         match self {
             Self::Count(value) => value.to_string(),
             Self::Ratio(value) => format!("{:.1}%", value * 100.0),
+            Self::CountBreakdown {
+                count,
+                total,
+                total_label,
+            } => format!("{count} ({:.1}% {total_label})", percent(*count, *total)),
+        }
+    }
+
+    fn breakdown_percentage(&self) -> Option<f64> {
+        match self {
+            Self::CountBreakdown { count, total, .. } => Some(percent(*count, *total)),
+            Self::Count(_) | Self::Ratio(_) => None,
         }
     }
 }
@@ -561,6 +595,26 @@ impl UnwinderStatRow {
             color,
         }
     }
+
+    fn count_breakdown(
+        key: &'static str,
+        label: &'static str,
+        count: u64,
+        total: u64,
+        total_label: &'static str,
+        color: Color,
+    ) -> Self {
+        Self {
+            key,
+            label,
+            value: UnwinderStatValue::CountBreakdown {
+                count,
+                total,
+                total_label,
+            },
+            color,
+        }
+    }
 }
 
 macro_rules! stat_rows {
@@ -577,6 +631,20 @@ struct UnwinderStatSection {
     rows: Vec<UnwinderStatRow>,
 }
 
+const fn miss_cause_label(cause: chronon::MissCause) -> &'static str {
+    match cause {
+        chronon::MissCause::NoAnchor => "Misses: no anchor:",
+        chronon::MissCause::NoSlot => "Misses: no slot:",
+        chronon::MissCause::SeqMoved => "Misses: stack changed:",
+        chronon::MissCause::AnchorRaced => "Misses: anchor raced:",
+        chronon::MissCause::StopParentMismatch => "Misses: parent mismatch:",
+        chronon::MissCause::StopNotReached => "Misses: anchor not in chain:",
+        chronon::MissCause::TopMoved => "Misses: top frame moved:",
+        chronon::MissCause::Unproven => "Misses: unproven (write/read failed):",
+        chronon::MissCause::WalkIncomplete => "Misses: incomplete walk:",
+    }
+}
+
 pub(super) struct UnwinderStatsSummary {
     total_samples: u64,
     memory_reads: u64,
@@ -589,40 +657,70 @@ impl UnwinderStatsSummary {
     pub(super) fn new(unwinder: &InitializedAnyUnwinder, stats: &chronon::UnwinderStats) -> Self {
         let frame_cache = unwinder.frame_cache_stats().map(|stats| {
             let attempts = stats.hits + stats.partial_hits + stats.misses;
+            let mut rows = stat_rows![
+                count("hits", "Cache hits:", stats.hits, Green),
+                count("partial_hits", "Partial hits:", stats.partial_hits, Yellow),
+                count("misses", "Cache misses:", stats.misses, Red),
+                ratio(
+                    "hit_rate",
+                    "Hit rate:",
+                    fraction(stats.hits, attempts),
+                    Green
+                ),
+                count(
+                    "frames_from_cache",
+                    "Frames served from cache:",
+                    stats.frames_from_cache,
+                    Magenta
+                ),
+            ];
+            rows.extend(chronon::MissCause::ALL.iter().map(|&cause| {
+                UnwinderStatRow::count_breakdown(
+                    cause.key(),
+                    miss_cause_label(cause),
+                    stats.cause(cause),
+                    stats.misses,
+                    "of misses",
+                    Color::Red,
+                )
+            }));
+            rows.extend(stat_rows![
+                count("evictions", "Slot evictions:", stats.evictions, Yellow),
+                count(
+                    "evict_refused",
+                    "Stores refused (recent slots):",
+                    stats.evict_refused,
+                    Yellow
+                ),
+                count(
+                    "overflows",
+                    "Stores refused (overflow):",
+                    stats.overflows,
+                    Yellow
+                ),
+            ]);
             UnwinderStatSection {
                 key: "frame_cache",
                 title: "Frame Cache:",
-                rows: stat_rows![
-                    count("hits", "Cache hits:", stats.hits, Green),
-                    count("partial_hits", "Partial hits:", stats.partial_hits, Yellow),
-                    count("misses", "Cache misses:", stats.misses, Red),
-                    ratio(
-                        "hit_rate",
-                        "Hit rate:",
-                        fraction(stats.hits, attempts),
-                        Green
-                    ),
-                    count(
-                        "frames_from_cache",
-                        "Frames served from cache:",
-                        stats.frames_from_cache,
-                        Magenta
-                    ),
-                    count(
-                        "stale_invalidations",
-                        "Stale invalidations:",
-                        stats.stale_invalidations,
-                        Yellow
-                    ),
-                ],
+                rows,
             }
         });
 
-        let mut sections = Vec::with_capacity(3);
-        if let Some(cache) = unwinder.code_object_cache_stats() {
+        let mut sections = Vec::with_capacity(4);
+        if let Some(interner) = unwinder.interner_stats() {
             sections.push(UnwinderStatSection {
-                key: "code_object_cache",
-                title: "Code Object Cache:",
+                key: "interner",
+                title: "String Interner:",
+                rows: stat_rows![
+                    count("interned", "Strings interned:", interner.interned, Green),
+                    count("hits", "Lookups served:", interner.hits, Green),
+                ],
+            });
+        }
+        if let Some(cache) = unwinder.code_table_stats() {
+            sections.push(UnwinderStatSection {
+                key: "code_table",
+                title: "Code Table:",
                 rows: stat_rows![
                     count("hits", "Cache hits:", cache.hits, Green),
                     count("misses", "Cache misses:", cache.misses, Red),
@@ -779,8 +877,34 @@ pub(super) fn print_unwinder_stats_summary(summary: &UnwinderStatsSummary) {
 }
 
 fn print_unwinder_stat_rows(section: &UnwinderStatSection) {
+    let breakdown_label_width = section
+        .rows
+        .iter()
+        .filter(|row| row.value.breakdown_percentage().is_some())
+        .map(|row| row.label.len())
+        .max()
+        .unwrap_or_default();
+    let breakdown_detail_width = section
+        .rows
+        .iter()
+        .filter(|row| row.value.breakdown_percentage().is_some())
+        .map(|row| row.value.display().len())
+        .max()
+        .unwrap_or_default();
+
     for row in &section.rows {
-        print_stat(row.label, row.value.display(), row.color);
+        if let Some(pct) = row.value.breakdown_percentage() {
+            print_breakdown_stat(
+                row.label,
+                &row.value.display(),
+                pct,
+                breakdown_label_width,
+                breakdown_detail_width,
+                row.color,
+            );
+        } else {
+            print_stat(row.label, row.value.display(), row.color);
+        }
     }
 }
 

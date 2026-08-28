@@ -1,20 +1,17 @@
-//! Caches that reduce repeated remote-memory work during unwinding.
+//! Cached state used while unwinding.
 //!
-//! Repeated sampling revisits the same code objects and often the same Python
-//! frame chains. This module keeps the caches that make that fast:
-//! `frame.rs` reuses previously seen stacks, `code_object.rs` memoizes parsed
-//! code-object metadata, and `tlbc.rs` caches thread-local bytecode copies for
-//! free-threaded Python runtimes.
+//! `frame_store.rs` keeps caller chains, `CodeTable` keeps parsed code-object
+//! metadata, and `tlbc.rs` maps free-threaded bytecode copies.
 
-mod code_object;
-mod frame;
+mod frame_store;
 mod python;
 mod tlbc;
 
-pub use code_object::CodeObjectCacheStats;
-pub(crate) use code_object::{CachedCodeMetadata, CodeObjectCache};
-pub(crate) use frame::{FrameCache, FrameCacheExtension};
-pub use frame::{FrameCacheConfig, FrameCacheStats};
+pub use chronon_python_engine::intern::{CodeTableStats, InternerStats};
+pub(crate) use frame_store::{
+    CacheLookup, CachedTailCandidate, FrameBookmark, FrameCache, FrameWalkBuffer,
+};
+pub use frame_store::{FrameCacheConfig, FrameCacheStats, MissCause};
 pub(crate) use python::PythonCaches;
 pub use tlbc::TLBCCacheStats;
 pub(crate) use tlbc::{TLBCCache, TLBCCacheEntry, MAX_TLBC_SIZE};

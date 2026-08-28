@@ -90,6 +90,14 @@ fn unwinder_summary_json_preserves_cache_schema() {
             rows: vec![
                 super::UnwinderStatRow::count("hits", "Cache hits:", 8, colored::Color::Green),
                 super::UnwinderStatRow::ratio("hit_rate", "Hit rate:", 0.8, colored::Color::Green),
+                super::UnwinderStatRow::count_breakdown(
+                    "top_moved",
+                    "Misses: top frame moved:",
+                    2,
+                    10,
+                    "of misses",
+                    colored::Color::Red,
+                ),
             ],
         }),
         sections: Vec::new(),
@@ -98,6 +106,7 @@ fn unwinder_summary_json_preserves_cache_schema() {
     let value = super::unwinder_stats_summary_json(&summary);
 
     assert_eq!(value["frame_cache"]["hits"], 8);
+    assert_eq!(value["frame_cache"]["top_moved"], 2);
     assert!(value["frame_cache"].get("hit_rate").is_none());
 }
 

@@ -1,65 +1,10 @@
 use super::*;
 use crate::types::frame::{StackChunkInfo, StackChunkList};
-use chronon_process::{RemoteAddress, StructOffset};
+use chronon_process::RemoteAddress;
 use chronon_python_engine::offsets::STACK_CHUNK_DATA_OFFSET;
-use chronon_test_support::MockProcess;
 
 fn addr(val: usize) -> FrameAddr {
     FrameAddr::new(val)
-}
-
-#[test]
-fn live_frame_cache_anchor_read_observes_sequence_change() {
-    let process = MockProcess::new(1);
-    let tstate = ThreadStateAddr::new(0x1_000);
-    let frame_offset = StructOffset::new(0x20);
-    let sequence_offset = StructOffset::new(0x20 + std::mem::size_of::<usize>());
-    process.set_value(0x1_020, [0x2_000_usize, 17]);
-
-    let (original, reads) =
-        read_frame_cache_anchor(&process, tstate, frame_offset, sequence_offset)
-            .expect("read original anchor");
-    process.set_value(0x1_020, [0x2_000_usize, 18]);
-    let (changed, _) = read_frame_cache_anchor(&process, tstate, frame_offset, sequence_offset)
-        .expect("read changed anchor");
-
-    assert_eq!(reads, 1);
-    assert_eq!(
-        original,
-        FrameCacheAnchor {
-            frame: FrameAddr::new(0x2_000),
-            sequence: 17,
-        }
-    );
-    assert_eq!(
-        changed,
-        FrameCacheAnchor {
-            frame: FrameAddr::new(0x2_000),
-            sequence: 18,
-        }
-    );
-}
-
-#[test]
-fn live_frame_cache_anchor_read_supports_split_offsets() {
-    let process = MockProcess::new(1);
-    let tstate = ThreadStateAddr::new(0x1_000);
-    let frame_offset = StructOffset::new(0x20);
-    let sequence_offset = StructOffset::new(0x80);
-    process.set_value(0x1_020, 0x2_000_usize);
-    process.set_value(0x1_080, 17_usize);
-
-    let (anchor, reads) = read_frame_cache_anchor(&process, tstate, frame_offset, sequence_offset)
-        .expect("read split anchor");
-
-    assert_eq!(
-        anchor,
-        FrameCacheAnchor {
-            frame: FrameAddr::new(0x2_000),
-            sequence: 17,
-        }
-    );
-    assert_eq!(reads, 2);
 }
 
 /// Create a test stack chunk with specified parameters
@@ -88,56 +33,6 @@ fn make_frame(file: &str, func: &str) -> FrameInfo {
     }
 }
 
-fn frame_with_entry(file: &str, func: &str, address: usize) -> FrameInfo {
-    FrameInfo {
-        entry_frame: chronon_python_engine::EntryFrameState::complete(addr(address)),
-        ..make_frame(file, func)
-    }
-}
-
-#[test]
-fn refreshed_cached_top_keeps_its_group_entry_address() {
-    let cached = std::rc::Rc::new(vec![frame_with_entry("test.py", "leaf", 0x1800)]);
-
-    let refreshed = refresh_cached_top(cached, Some(make_frame("test.py", "leaf"))).into_vec();
-
-    assert_eq!(refreshed, vec![frame_with_entry("test.py", "leaf", 0x1800)]);
-}
-
-#[test]
-fn discarded_cached_top_group_drops_its_entry_address() {
-    let cached = std::rc::Rc::new(vec![
-        frame_with_entry("test.py", "leaf", 0x1800),
-        frame_with_entry("test.py", "caller", 0x2800),
-    ]);
-
-    let retained = refresh_cached_top(cached, None).into_vec();
-
-    assert_eq!(
-        retained,
-        vec![frame_with_entry("test.py", "caller", 0x2800)]
-    );
-}
-
-#[test]
-fn discarded_cached_top_frame_moves_its_group_entry_address() {
-    let cached = std::rc::Rc::new(vec![
-        frame_with_entry("test.py", "leaf", 0x1800),
-        FrameInfo::synthetic("<import package>"),
-        make_frame("test.py", "caller"),
-    ]);
-
-    let retained = refresh_cached_top(cached, None).into_vec();
-
-    assert_eq!(
-        retained,
-        vec![
-            FrameInfo::synthetic("<import package>"),
-            frame_with_entry("test.py", "caller", 0x1800),
-        ]
-    );
-}
-
 #[test]
 fn import_predicates_match_frozen_importlib() {
     let f = make_frame("<frozen importlib._bootstrap>", "_find_and_load_unlocked");
@@ -158,11 +53,9 @@ fn import_tracker_disabled_is_a_noop() {
     let mut tracker = ImportTracker::new(false);
     // Even with a queued name, a disabled tracker should never emit anything.
     tracker.pending_name = Some("foo".into());
-    let mut info = Vec::new();
-    let mut addrs = Vec::new();
-    tracker.flush(64, &mut info, &mut addrs);
-    assert!(info.is_empty());
-    assert!(addrs.is_empty());
+    let mut buffer = crate::cache::FrameWalkBuffer::default();
+    tracker.flush(&mut buffer);
+    assert!(buffer.frames.is_empty());
 }
 
 #[test]
@@ -170,32 +63,17 @@ fn import_tracker_flush_emits_synthetic_with_module_name() {
     let mut tracker = ImportTracker::new(true);
     tracker.pending_name = Some("foo.bar".into());
 
-    let mut info = Vec::new();
-    let mut addrs = Vec::new();
-    tracker.flush(64, &mut info, &mut addrs);
+    let mut buffer = crate::cache::FrameWalkBuffer::with_link_capacity(1);
+    tracker.flush(&mut buffer);
 
-    assert_eq!(info.len(), 1);
-    assert_eq!(info[0].func_name.as_ref(), "<import foo.bar>");
-    assert!(info[0].is_synthetic());
-    assert_eq!(addrs, vec![FrameAddr::NULL]);
+    assert_eq!(buffer.frames.len(), 1);
+    assert_eq!(buffer.frames[0].func_name.as_ref(), "<import foo.bar>");
+    assert!(buffer.frames[0].is_synthetic());
 
     // Pending should be cleared after a flush so a second call is a no-op.
-    let info_len = info.len();
-    tracker.flush(64, &mut info, &mut addrs);
-    assert_eq!(info.len(), info_len);
-}
-
-#[test]
-fn import_tracker_flush_respects_max_addrs() {
-    let mut tracker = ImportTracker::new(true);
-    tracker.pending_name = Some("os".into());
-
-    let mut info = Vec::new();
-    let mut addrs = vec![FrameAddr::new(0x1); 4];
-    // addrs is already at the cap; info still grows but addrs must not.
-    tracker.flush(4, &mut info, &mut addrs);
-    assert_eq!(info.len(), 1);
-    assert_eq!(addrs.len(), 4);
+    let frame_count = buffer.frames.len();
+    tracker.flush(&mut buffer);
+    assert_eq!(buffer.frames.len(), frame_count);
 }
 
 #[test]
@@ -327,24 +205,6 @@ fn test_find_frame_in_chunks_last_byte() {
     let slice = result.unwrap();
     assert_eq!(slice.len(), 1);
     assert_eq!(slice[0], 0xFF);
-}
-
-#[test]
-fn test_frame_chain_termination_incomplete() {
-    let term = FrameChainTermination::IncompleteWalk {
-        expected_base: addr(0x9000),
-        got: addr(0x1000),
-    };
-
-    assert!(!matches!(
-        term,
-        FrameChainTermination::StoppedAtCachedFrame { .. }
-    ));
-    assert!(term.is_incomplete());
-    assert!(term.seal(Vec::new(), Vec::new()).is_none());
-    assert!(FrameChainTermination::FullyWalked
-        .seal(Vec::new(), Vec::new())
-        .is_some());
 }
 
 #[test]

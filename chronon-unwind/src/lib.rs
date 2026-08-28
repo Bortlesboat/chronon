@@ -277,7 +277,9 @@ mod unwinder;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native;
 
-pub use cache::{CodeObjectCacheStats, FrameCacheConfig, FrameCacheStats, TLBCCacheStats};
+pub use cache::{
+    CodeTableStats, FrameCacheConfig, FrameCacheStats, InternerStats, MissCause, TLBCCacheStats,
+};
 
 pub use chronon_python_engine::LocalRenderMode;
 pub use chronon_python_engine::{FrameInfo, LocationInfo};

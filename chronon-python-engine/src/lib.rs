@@ -113,6 +113,7 @@
 mod buffer;
 pub mod constants;
 mod error;
+pub mod intern;
 pub mod objects;
 pub mod offsets;
 pub mod runtime;
@@ -135,8 +136,7 @@ pub use types::address::{
     CodeObjectAddr, FrameAddr, InterpreterStateAddr, PythonThreadId, ThreadStateAddr,
 };
 pub use types::frame::{
-    EntryFrameState, FrameCacheAnchor, FrameInfo, FrameWalkContext, LocationInfo, StackChunkInfo,
-    StackChunkList, SYNTHETIC_FILENAME,
+    EntryFrameState, FrameInfo, LocationInfo, StackChunkInfo, StackChunkList, SYNTHETIC_FILENAME,
 };
 pub use types::tlbc::TLBCIndex;
 

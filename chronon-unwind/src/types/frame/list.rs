@@ -7,13 +7,6 @@ use std::rc::Rc;
 use crate::native::{HybridFrame, NativeFrame, UnresolvedFrameIdentity};
 use chronon_python_engine::FrameInfo;
 
-#[inline]
-fn add_size_hints(a: (usize, Option<usize>), b: (usize, Option<usize>)) -> (usize, Option<usize>) {
-    let lo = a.0 + b.0;
-    let hi = a.1.zip(b.1).map(|(x, y)| x + y);
-    (lo, hi)
-}
-
 fn prepend<T: Clone>(head: T, tail: &[T]) -> Vec<T> {
     std::iter::once(head).chain(tail.iter().cloned()).collect()
 }
@@ -136,19 +129,6 @@ impl FrameList {
         }
     }
 
-    /// Wrap shared frames without copying them.
-    #[inline]
-    #[must_use]
-    pub(crate) fn from_cache(cached: Rc<Vec<FrameInfo>>) -> Self {
-        FrameList {
-            inner: FrameListInner::Cached {
-                fresh: Vec::new(),
-                tail: cached,
-                start_idx: 0,
-            },
-        }
-    }
-
     /// Create a frame list with fresh frames and a shared tail.
     ///
     /// # Panics
@@ -256,19 +236,16 @@ impl FrameList {
     #[inline]
     #[must_use]
     pub(crate) fn iter(&self) -> FrameListIter<'_> {
-        match &self.inner {
-            FrameListInner::Owned(v) => FrameListIter::Owned(v.iter()),
+        FrameListIter(match &self.inner {
+            FrameListInner::Owned(v) => FrameListIterInner::Owned(v.iter()),
             FrameListInner::Cached {
                 fresh,
                 tail,
                 start_idx,
-            } => FrameListIter::Cached {
-                fresh_iter: fresh.iter(),
-                cached_iter: tail[*start_idx..].iter(),
-            },
-            FrameListInner::Hybrid(h) => FrameListIter::Hybrid(h.iter()),
-            FrameListInner::Native(_) => FrameListIter::Native,
-        }
+            } => FrameListIterInner::Cached(fresh.iter().chain(tail[*start_idx..].iter())),
+            FrameListInner::Hybrid(h) => FrameListIterInner::Hybrid(h.iter()),
+            FrameListInner::Native(_) => FrameListIterInner::Native,
+        })
     }
 
     /// Iterate over all frames (Python + Native) in stack order (top to bottom).
@@ -284,11 +261,7 @@ impl FrameList {
                 fresh,
                 tail,
                 start_idx,
-            } => FrameListAllStackIter::Cached {
-                fresh_iter: fresh.iter(),
-                cached_iter: tail[*start_idx..].iter(),
-                in_fresh: true,
-            },
+            } => FrameListAllStackIter::Cached(fresh.iter().chain(tail[*start_idx..].iter())),
             FrameListInner::Hybrid(h) => FrameListAllStackIter::Hybrid(h.iter()),
             FrameListInner::Native(n) => FrameListAllStackIter::Native(n.iter()),
         }
@@ -342,12 +315,11 @@ impl Default for FrameList {
 }
 
 /// Iterator over Python frames in a `FrameList` (stack order: top to bottom).
-pub enum FrameListIter<'a> {
+pub struct FrameListIter<'a>(FrameListIterInner<'a>);
+
+enum FrameListIterInner<'a> {
     Owned(std::slice::Iter<'a, FrameInfo>),
-    Cached {
-        fresh_iter: std::slice::Iter<'a, FrameInfo>,
-        cached_iter: std::slice::Iter<'a, FrameInfo>,
-    },
+    Cached(std::iter::Chain<std::slice::Iter<'a, FrameInfo>, std::slice::Iter<'a, FrameInfo>>),
     Hybrid(std::slice::Iter<'a, HybridFrame>),
     Native,
 }
@@ -356,13 +328,10 @@ impl<'a> Iterator for FrameListIter<'a> {
     type Item = &'a FrameInfo;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            FrameListIter::Owned(iter) => iter.next(),
-            FrameListIter::Cached {
-                fresh_iter,
-                cached_iter,
-            } => fresh_iter.next().or_else(|| cached_iter.next()),
-            FrameListIter::Hybrid(iter) => {
+        match &mut self.0 {
+            FrameListIterInner::Owned(iter) => iter.next(),
+            FrameListIterInner::Cached(iter) => iter.next(),
+            FrameListIterInner::Hybrid(iter) => {
                 // Skip native frames, only return Python frames
                 loop {
                     match iter.next()? {
@@ -371,23 +340,20 @@ impl<'a> Iterator for FrameListIter<'a> {
                     }
                 }
             }
-            FrameListIter::Native => None,
+            FrameListIterInner::Native => None,
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        match self {
-            FrameListIter::Owned(iter) => iter.size_hint(),
-            FrameListIter::Cached {
-                fresh_iter,
-                cached_iter,
-            } => add_size_hints(fresh_iter.size_hint(), cached_iter.size_hint()),
-            FrameListIter::Hybrid(iter) => {
+        match &self.0 {
+            FrameListIterInner::Owned(iter) => iter.size_hint(),
+            FrameListIterInner::Cached(iter) => iter.size_hint(),
+            FrameListIterInner::Hybrid(iter) => {
                 // Can't know exact count without iterating (some may be native)
                 let (_, hi) = iter.size_hint();
                 (0, hi)
             }
-            FrameListIter::Native => (0, Some(0)),
+            FrameListIterInner::Native => (0, Some(0)),
         }
     }
 }
@@ -403,13 +369,10 @@ impl<'a> IntoIterator for &'a FrameList {
 
 impl DoubleEndedIterator for FrameListIter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        match self {
-            FrameListIter::Owned(iter) => iter.next_back(),
-            FrameListIter::Cached {
-                fresh_iter,
-                cached_iter,
-            } => cached_iter.next_back().or_else(|| fresh_iter.next_back()),
-            FrameListIter::Hybrid(iter) => {
+        match &mut self.0 {
+            FrameListIterInner::Owned(iter) => iter.next_back(),
+            FrameListIterInner::Cached(iter) => iter.next_back(),
+            FrameListIterInner::Hybrid(iter) => {
                 // Skip native frames, only return Python frames
                 loop {
                     match iter.next_back()? {
@@ -418,7 +381,7 @@ impl DoubleEndedIterator for FrameListIter<'_> {
                     }
                 }
             }
-            FrameListIter::Native => None,
+            FrameListIterInner::Native => None,
         }
     }
 }
@@ -426,11 +389,7 @@ impl DoubleEndedIterator for FrameListIter<'_> {
 /// Iterator over all frames (Python + Native) in stack order (top to bottom).
 enum FrameListAllStackIter<'a> {
     Owned(std::slice::Iter<'a, FrameInfo>),
-    Cached {
-        fresh_iter: std::slice::Iter<'a, FrameInfo>,
-        cached_iter: std::slice::Iter<'a, FrameInfo>,
-        in_fresh: bool,
-    },
+    Cached(std::iter::Chain<std::slice::Iter<'a, FrameInfo>, std::slice::Iter<'a, FrameInfo>>),
     Hybrid(std::slice::Iter<'a, HybridFrame>),
     Native(std::slice::Iter<'a, NativeFrame>),
 }
@@ -441,19 +400,7 @@ impl<'a> Iterator for FrameListAllStackIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             FrameListAllStackIter::Owned(iter) => iter.next().map(FrameRef::Python),
-            FrameListAllStackIter::Cached {
-                fresh_iter,
-                cached_iter,
-                in_fresh,
-            } => {
-                if *in_fresh {
-                    if let Some(frame) = fresh_iter.next() {
-                        return Some(FrameRef::Python(frame));
-                    }
-                    *in_fresh = false;
-                }
-                cached_iter.next().map(FrameRef::Python)
-            }
+            FrameListAllStackIter::Cached(iter) => iter.next().map(FrameRef::Python),
             FrameListAllStackIter::Hybrid(iter) => iter.next().map(|f| match f {
                 HybridFrame::Python(pf) => FrameRef::Python(pf),
                 HybridFrame::Native(nf) => FrameRef::Native(nf),
@@ -465,11 +412,7 @@ impl<'a> Iterator for FrameListAllStackIter<'a> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
             FrameListAllStackIter::Owned(iter) => iter.size_hint(),
-            FrameListAllStackIter::Cached {
-                fresh_iter,
-                cached_iter,
-                ..
-            } => add_size_hints(fresh_iter.size_hint(), cached_iter.size_hint()),
+            FrameListAllStackIter::Cached(iter) => iter.size_hint(),
             FrameListAllStackIter::Hybrid(iter) => iter.size_hint(),
             FrameListAllStackIter::Native(iter) => iter.size_hint(),
         }
@@ -480,14 +423,7 @@ impl<'a> DoubleEndedIterator for FrameListAllStackIter<'a> {
     fn next_back(&mut self) -> Option<Self::Item> {
         match self {
             FrameListAllStackIter::Owned(iter) => iter.next_back().map(FrameRef::Python),
-            FrameListAllStackIter::Cached {
-                fresh_iter,
-                cached_iter,
-                ..
-            } => cached_iter
-                .next_back()
-                .or_else(|| fresh_iter.next_back())
-                .map(FrameRef::Python),
+            FrameListAllStackIter::Cached(iter) => iter.next_back().map(FrameRef::Python),
             FrameListAllStackIter::Hybrid(iter) => iter.next_back().map(|frame| match frame {
                 HybridFrame::Python(frame) => FrameRef::Python(frame),
                 HybridFrame::Native(frame) => FrameRef::Native(frame),

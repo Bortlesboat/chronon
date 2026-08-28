@@ -13,7 +13,9 @@ use super::remote::{Initialized, RemoteUnwinder, Uninitialized};
 #[cfg(test)]
 use crate::native::NativeFramehopErrorKind;
 use crate::native::NativeUnwindStopReason;
-use crate::python::stack::prefetch::{FrameReadBuffer, ThreadStateSnapshot};
+use crate::python::stack::prefetch::{
+    read_frame_then_interp_then_tstate, FrameReadBuffer, ThreadStateSnapshot,
+};
 use crate::python::stack::threads;
 use crate::stats::{sample_error_for_framehop, SampleErrorKind};
 #[cfg(test)]
@@ -237,7 +239,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
             self.disable_frame_cache();
         }
 
-        if self.is_frame_cache_enabled() {
+        if self.frame_cache_offsets().is_some() {
             chronon_python_engine::clear_last_profiled_frames(
                 &self.core.handle,
                 self.core.interpreter_addr,
@@ -615,14 +617,12 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         &self,
         addr: InterpreterStateAddr,
     ) -> Option<(ThreadStateAddr, Option<FrameAddr>)> {
-        if !self.is_frame_cache_enabled() || self.needs_thread_suspension() {
+        if self.needs_thread_suspension() {
             return None;
         }
 
         let predicted_tstate = self.predicted_tstate_for_interpreter(addr)?;
-        let predicted_frame = self
-            .frame_cache()
-            .and_then(|cache| cache.predicted_top_frame(predicted_tstate));
+        let predicted_frame = self.frame_cache()?.predicted_top_frame(predicted_tstate);
         Some((predicted_tstate, predicted_frame))
     }
 
@@ -641,17 +641,16 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
         if let Some(frame_addr) = predicted_frame {
             let mut frame_buffer = [0u8; SIZEOF_INTERP_FRAME];
-            let read_succeeded = {
-                let mut reads = [
-                    RemoteRead::new(addr.as_remote(), &mut interpreter_buffer[..read_size]),
-                    RemoteRead::new(
-                        predicted_tstate.as_remote(),
-                        &mut thread_buffer[..thread_read_len],
-                    ),
-                    RemoteRead::new(frame_addr.as_remote(), &mut frame_buffer),
-                ];
-                self.core.handle.read_vectored(&mut reads).is_ok()
-            };
+            let read_succeeded = read_frame_then_interp_then_tstate(
+                &self.core.handle,
+                frame_addr,
+                &mut frame_buffer,
+                addr.as_remote(),
+                &mut interpreter_buffer[..read_size],
+                predicted_tstate,
+                &mut thread_buffer[..thread_read_len],
+            )
+            .is_ok();
             if read_succeeded {
                 self.core.record_memory_reads(
                     3,

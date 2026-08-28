@@ -2,8 +2,6 @@
 
 mod list;
 
-pub(crate) use chronon_python_engine::{EntryFrameState, FrameInfo, LocationInfo};
-pub(crate) use chronon_python_engine::{
-    FrameCacheAnchor, FrameWalkContext, StackChunkInfo, StackChunkList,
-};
+pub(crate) use chronon_python_engine::{EntryFrameState, FrameInfo};
+pub(crate) use chronon_python_engine::{StackChunkInfo, StackChunkList};
 pub use list::{FrameList, FrameListIter, FrameRef};

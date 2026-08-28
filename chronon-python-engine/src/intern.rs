@@ -1,0 +1,377 @@
+//! Session-wide interning for strings and Python code metadata.
+//!
+//! String handles remain stable for the session. Code IDs are valid only until
+//! CPython's generation counter changes, when code metadata and cached locations
+//! are cleared because code-object addresses can be reused.
+
+use std::num::NonZeroU64;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use chronon_process::RemoteAddress;
+use rustc_hash::{FxBuildHasher, FxHashMap};
+
+use crate::types::address::CodeObjectAddr;
+use crate::types::frame::LocationInfo;
+
+static NEXT_OWNER_ID: AtomicU32 = AtomicU32::new(1);
+
+#[inline]
+fn next_owner_id() -> u32 {
+    NEXT_OWNER_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .expect("intern table identity space exhausted")
+}
+
+#[inline]
+fn handle_from_index(owner: u32, index: usize) -> NonZeroU64 {
+    let one_based = u32::try_from(index + 1).expect("handle index space exhausted");
+    let raw = (u64::from(owner) << 32) | u64::from(one_based);
+    NonZeroU64::new(raw).expect("one-based handle index is nonzero")
+}
+
+/// Handle to an interned string. The private high bits identify the owning
+/// [`Interner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(transparent)]
+pub struct Sym(NonZeroU64);
+
+impl Sym {
+    #[inline]
+    fn from_index(owner: u32, index: usize) -> Self {
+        Self(handle_from_index(owner, index))
+    }
+
+    #[inline]
+    #[must_use]
+    fn owner(self) -> u32 {
+        (self.0.get() >> 32) as u32
+    }
+
+    #[inline]
+    #[must_use]
+    fn index(self) -> usize {
+        (self.0.get() as u32) as usize - 1
+    }
+}
+
+/// Handle to interned code-object metadata. The private high bits identify
+/// the owning [`CodeTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(transparent)]
+pub struct CodeId(NonZeroU64);
+
+impl CodeId {
+    #[inline]
+    fn from_index(owner: u32, index: usize) -> Self {
+        Self(handle_from_index(owner, index))
+    }
+
+    #[inline]
+    #[must_use]
+    fn owner(self) -> u32 {
+        (self.0.get() >> 32) as u32
+    }
+
+    #[inline]
+    #[must_use]
+    fn index(self) -> usize {
+        (self.0.get() as u32) as usize - 1
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct InternerStats {
+    /// Strings newly interned (allocations).
+    pub interned: u64,
+    /// `intern` calls answered from the table.
+    pub hits: u64,
+}
+
+/// Append-only string interner.
+pub struct Interner {
+    owner: u32,
+    strings: Vec<Rc<str>>,
+    by_content: FxHashMap<Rc<str>, Sym>,
+    stats: InternerStats,
+}
+
+impl Interner {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            owner: next_owner_id(),
+            strings: Vec::with_capacity(1024),
+            by_content: FxHashMap::with_capacity_and_hasher(1024, FxBuildHasher),
+            stats: InternerStats::default(),
+        }
+    }
+
+    /// Intern `s`, returning its stable handle.
+    pub fn intern(&mut self, s: &str) -> Sym {
+        if let Some(&sym) = self.by_content.get(s) {
+            self.stats.hits += 1;
+            return sym;
+        }
+        let sym = Sym::from_index(self.owner, self.strings.len());
+        let string: Rc<str> = Rc::from(s);
+        self.by_content.insert(Rc::clone(&string), sym);
+        self.strings.push(string);
+        self.stats.interned += 1;
+        sym
+    }
+
+    /// Clone the stored `Rc<str>` without copying the string bytes.
+    #[inline]
+    #[must_use]
+    pub fn resolve_rc(&self, sym: Sym) -> Option<Rc<str>> {
+        (sym.owner() == self.owner).then(|| Rc::clone(&self.strings[sym.index()]))
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> &InternerStats {
+        &self.stats
+    }
+}
+
+impl Default for Interner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Interned metadata for one Python code object.
+#[derive(Debug, PartialEq)]
+pub struct CodeMeta {
+    pub func_name: Sym,
+    pub file_name: Sym,
+    /// Offset where the basename starts in the resolved `file_name`.
+    pub basename_start: u32,
+    pub first_lineno: i32,
+    pub linetable: Rc<[u8]>,
+    pub addr_code_adaptive: RemoteAddress,
+}
+
+#[derive(Debug, Default)]
+pub struct CodeTableStats {
+    pub hits: u64,
+    pub misses: u64,
+    /// Wholesale address-map flushes triggered by CPython's generation counter.
+    pub invalidations: u64,
+}
+
+/// Code-object metadata keyed by remote address.
+pub struct CodeTable {
+    owner: u32,
+    metas: Vec<CodeMeta>,
+    by_addr: FxHashMap<CodeObjectAddr, CodeId>,
+    location_cache: FxHashMap<(CodeId, usize), LocationInfo>,
+    generation: u64,
+    stats: CodeTableStats,
+}
+
+impl Default for CodeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CodeTable {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            owner: next_owner_id(),
+            metas: Vec::with_capacity(1024),
+            by_addr: FxHashMap::with_capacity_and_hasher(1024, FxBuildHasher),
+            location_cache: FxHashMap::with_capacity_and_hasher(1024, FxBuildHasher),
+            generation: 0,
+            stats: CodeTableStats::default(),
+        }
+    }
+
+    #[must_use]
+    pub fn lookup(&mut self, addr: CodeObjectAddr) -> Option<CodeId> {
+        match self.by_addr.get(&addr) {
+            Some(&id) => {
+                self.stats.hits += 1;
+                Some(id)
+            }
+            None => {
+                self.stats.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// Intern metadata for `addr`.
+    pub fn insert(&mut self, addr: CodeObjectAddr, meta: CodeMeta) -> CodeId {
+        let id = CodeId::from_index(self.owner, self.metas.len());
+        self.metas.push(meta);
+        self.by_addr.insert(addr, id);
+        id
+    }
+
+    /// Resolve an id minted by this table.
+    #[inline]
+    #[must_use]
+    pub fn meta(&self, id: CodeId) -> Option<&CodeMeta> {
+        self.owns(id).then(|| &self.metas[id.index()])
+    }
+
+    #[inline]
+    fn owns(&self, id: CodeId) -> bool {
+        id.owner() == self.owner && id.index() < self.metas.len()
+    }
+
+    /// Flush address-keyed state and reclaim code metadata if CPython's
+    /// generation counter moved.
+    pub fn check_generation(&mut self, new_generation: u64) {
+        if new_generation == self.generation {
+            return;
+        }
+        self.generation = new_generation;
+        self.owner = next_owner_id();
+        self.by_addr.clear();
+        self.location_cache.clear();
+        self.metas.clear();
+        self.stats.invalidations += 1;
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn get_location(&self, code_id: CodeId, bytecode_offset: usize) -> Option<&LocationInfo> {
+        if !self.owns(code_id) {
+            return None;
+        }
+        self.location_cache.get(&(code_id, bytecode_offset))
+    }
+
+    #[inline]
+    pub fn insert_location(&mut self, code_id: CodeId, bytecode_offset: usize, info: LocationInfo) {
+        if self.owns(code_id) {
+            self.location_cache.insert((code_id, bytecode_offset), info);
+        }
+    }
+
+    #[must_use]
+    pub fn stats(&self) -> &CodeTableStats {
+        &self.stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intern_dedupes_and_resolves() {
+        let mut interner = Interner::new();
+        let a = interner.intern("foo.py");
+        let b = interner.intern("foo.py");
+        let c = interner.intern("bar.py");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(interner.resolve_rc(a).as_deref(), Some("foo.py"));
+        assert_eq!(interner.resolve_rc(c).as_deref(), Some("bar.py"));
+        assert_eq!(interner.stats().interned, 2);
+        assert_eq!(interner.stats().hits, 1);
+    }
+
+    #[test]
+    fn resolve_rc_shares_the_allocation() {
+        let mut interner = Interner::new();
+        let sym = interner.intern("shared");
+        let first = interner.resolve_rc(sym).expect("same interner");
+        let second = interner.resolve_rc(sym).expect("same interner");
+        assert!(Rc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn foreign_symbols_are_rejected_even_when_the_index_exists() {
+        let mut first = Interner::new();
+        let foreign = first.intern("first");
+        let mut second = Interner::new();
+        let local = second.intern("second");
+
+        assert_eq!(foreign.index(), local.index());
+        assert_eq!(second.resolve_rc(foreign), None);
+    }
+
+    fn meta(interner: &mut Interner, func: &str, file: &str) -> CodeMeta {
+        CodeMeta {
+            func_name: interner.intern(func),
+            file_name: interner.intern(file),
+            basename_start: 0,
+            first_lineno: 1,
+            linetable: Rc::from([]),
+            addr_code_adaptive: RemoteAddress::NULL,
+        }
+    }
+
+    #[test]
+    fn code_table_roundtrip_and_generation_flush() {
+        let mut interner = Interner::new();
+        let mut table = CodeTable::new();
+        let addr = CodeObjectAddr::new(0x1000);
+
+        assert_eq!(table.lookup(addr), None);
+        let id = table.insert(addr, meta(&mut interner, "func", "file.py"));
+        assert_eq!(table.lookup(addr), Some(id));
+        assert_eq!(
+            table.meta(id).map(|meta| meta.func_name),
+            Some(interner.intern("func"))
+        );
+
+        table.check_generation(1);
+        assert_eq!(table.meta(id), None);
+        assert_eq!(table.lookup(addr), None);
+        let invalidations = table.stats().invalidations;
+        table.check_generation(1);
+        assert_eq!(table.stats().invalidations, invalidations);
+
+        let id2 = table.insert(addr, meta(&mut interner, "func", "file.py"));
+        assert_ne!(id2, id);
+        assert_eq!(
+            table.meta(id2).map(|meta| meta.func_name),
+            Some(interner.intern("func"))
+        );
+    }
+
+    #[test]
+    fn foreign_code_ids_are_rejected_even_when_the_index_exists() {
+        let mut interner = Interner::new();
+        let mut first = CodeTable::new();
+        let foreign = first.insert(
+            CodeObjectAddr::new(0x1000),
+            meta(&mut interner, "first", "first.py"),
+        );
+        let mut second = CodeTable::new();
+        let local = second.insert(
+            CodeObjectAddr::new(0x2000),
+            meta(&mut interner, "second", "second.py"),
+        );
+
+        assert_eq!(foreign.index(), local.index());
+        assert_eq!(second.meta(foreign), None);
+        second.insert_location(foreign, 0, LocationInfo::default());
+        assert_eq!(second.get_location(foreign, 0), None);
+    }
+
+    #[test]
+    fn location_cache_flushes_with_generation() {
+        let mut table = CodeTable::new();
+        let addr = CodeObjectAddr::new(0x1000);
+        let mut interner = Interner::new();
+        let code_id = table.insert(addr, meta(&mut interner, "func", "file.py"));
+        let info = LocationInfo {
+            lineno: 7,
+            end_lineno: 7,
+            column: 0,
+            end_column: 4,
+        };
+        table.insert_location(code_id, 42, info);
+        assert_eq!(table.get_location(code_id, 42), Some(&info));
+        table.check_generation(9);
+        assert_eq!(table.get_location(code_id, 42), None);
+    }
+}

@@ -2,9 +2,9 @@
 
 use super::config::ThreadSelection;
 use crate::cache::{
-    CodeObjectCache, CodeObjectCacheStats, FrameCache, FrameCacheStats, PythonCaches, TLBCCache,
-    TLBCCacheStats,
+    CodeTableStats, FrameCache, FrameCacheStats, PythonCaches, TLBCCache, TLBCCacheStats,
 };
+use crate::python::stack::bookmark::BookmarkOffsets;
 use crate::stats::SampleErrorKind;
 use crate::ProcessMemory;
 use crate::{Error, ErrorContext, Result};
@@ -82,6 +82,11 @@ pub(crate) struct UnwinderCore<P: ProcessMemory, C: ThreadCapture> {
     /// Callers take ownership via `std::mem::take`, use it, then return it.
     pub(crate) interpreter_scratch: Vec<u8>,
 
+    /// Reusable frame-walk buffer. Successful frames move into the sample;
+    /// address, parent, and depth allocations return when the walker drops.
+    pub(crate) frame_walk_buffer: crate::cache::FrameWalkBuffer,
+    pub(crate) gc_synthetic_frame: chronon_python_engine::FrameInfo,
+
     #[cfg(target_os = "macos")]
     native_sample_count: u64,
 
@@ -145,8 +150,13 @@ impl<P: ProcessMemory, C: ThreadCapture> UnwinderCore<P, C> {
         config: UnwinderConfig,
         native_capture: C,
     ) -> Result<Self> {
-        let mut caches = PythonCaches::new(runtime);
-        caches.configure_frame_cache(config.python.frame_cache);
+        let frame_cache_config = config.python.frame_cache.filter(|_| {
+            debug_offsets.thread_state.last_profiled_frame.is_some()
+                && debug_offsets.thread_state.last_profiled_frame_seq.is_some()
+        });
+        let link_capacity = frame_cache_config.map_or(0, |_| 256);
+        let caches = PythonCaches::new(runtime, frame_cache_config);
+        let gc_synthetic_frame = chronon_python_engine::FrameInfo::synthetic("<GC>");
         #[cfg(target_os = "linux")]
         let syscall_sampler = config
             .profiling
@@ -177,6 +187,8 @@ impl<P: ProcessMemory, C: ThreadCapture> UnwinderCore<P, C> {
             interpreter_scratch: Vec::with_capacity(
                 chronon_python_engine::constants::INTERP_STATE_BUFFER_SIZE,
             ),
+            frame_walk_buffer: crate::cache::FrameWalkBuffer::with_link_capacity(link_capacity),
+            gc_synthetic_frame,
             #[cfg(target_os = "macos")]
             native_sample_count: 0,
             #[cfg(target_os = "macos")]
@@ -873,22 +885,25 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         Ok(())
     }
 
-    pub(crate) fn is_frame_cache_enabled(&self) -> bool {
-        // The sequence is required to distinguish a live frame from a later
-        // frame that reuses the same interpreter-frame address.
-        self.core.caches.frame_cache_enabled()
-            && self
+    fn bookmark_offsets(&self) -> Option<BookmarkOffsets> {
+        Some(BookmarkOffsets {
+            frame: self.core.debug_offsets.thread_state.last_profiled_frame?,
+            sequence: self
                 .core
                 .debug_offsets
                 .thread_state
-                .last_profiled_frame
-                .is_some()
-            && self
-                .core
-                .debug_offsets
-                .thread_state
-                .last_profiled_frame_seq
-                .is_some()
+                .last_profiled_frame_seq?,
+        })
+    }
+
+    #[must_use]
+    pub fn supports_frame_cache(&self) -> bool {
+        self.bookmark_offsets().is_some()
+    }
+
+    pub(crate) fn frame_cache_offsets(&self) -> Option<BookmarkOffsets> {
+        self.core.caches.frame_cache()?;
+        self.bookmark_offsets()
     }
 
     pub(crate) fn disable_frame_cache(&mut self) {
@@ -931,8 +946,12 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         self.core.caches.forget_tstate(interp_addr);
     }
 
-    pub fn code_object_cache_stats(&self) -> &CodeObjectCacheStats {
-        self.core.caches.code_objects().stats()
+    pub fn code_table_stats(&self) -> &CodeTableStats {
+        self.core.caches.code_table().stats()
+    }
+
+    pub fn interner_stats(&self) -> &chronon_python_engine::intern::InternerStats {
+        self.core.caches.interner().stats()
     }
 
     #[must_use]
@@ -955,14 +974,6 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
             self.core.debug_offsets.minor_version(),
             self.core.debug_offsets.micro_version(),
         )
-    }
-
-    pub(crate) fn code_object_cache_mut(&mut self) -> &mut CodeObjectCache {
-        self.core.caches.code_objects_mut()
-    }
-
-    pub(crate) fn code_object_cache(&self) -> &CodeObjectCache {
-        self.core.caches.code_objects()
     }
 
     pub fn tlbc_cache_stats(&self) -> Option<&TLBCCacheStats> {
