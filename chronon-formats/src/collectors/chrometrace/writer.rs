@@ -148,7 +148,7 @@ pub(super) struct TraceWriter {
     start_timestamp_us: u64,
     next_track_uuid: u64,
     frame_iid_base: u64,
-    interned_frame_count: usize,
+    emitted_frames: Vec<bool>,
     described_processes: LruCache<i32, ()>,
     full_filenames: bool,
 }
@@ -162,7 +162,7 @@ impl TraceWriter {
             start_timestamp_us,
             next_track_uuid: 1,
             frame_iid_base: 0,
-            interned_frame_count: 0,
+            emitted_frames: Vec::new(),
             described_processes: LruCache::new(process_capacity),
             full_filenames: false,
         };
@@ -324,9 +324,9 @@ impl TraceWriter {
     pub(super) fn reset_incremental_state(&mut self) -> io::Result<()> {
         self.frame_iid_base = self
             .frame_iid_base
-            .checked_add(self.interned_frame_count as u64)
+            .checked_add(self.emitted_frames.len() as u64)
             .ok_or_else(|| io::Error::other("trace frame IID space exhausted"))?;
-        self.interned_frame_count = 0;
+        self.emitted_frames.clear();
         self.stream.write_packet(&incremental_state_packet())
     }
 
@@ -402,8 +402,10 @@ impl TraceWriter {
         let global_frame_index = self.frame_iid_base + u64::from(frame_index);
         let name_iid = global_frame_index + 1;
         let frame_position = frame_index as usize;
-        let first_use = frame_position >= self.interned_frame_count;
-        debug_assert!(!first_use || frame_position == self.interned_frame_count);
+        let first_use = self
+            .emitted_frames
+            .get(frame_position)
+            .is_none_or(|emitted| !emitted);
         let mut interned = first_use.then(InternedData::new);
 
         if let Some(data) = interned.as_mut() {
@@ -471,7 +473,10 @@ impl TraceWriter {
         self.write_event(timestamp_us, event, interned)?;
 
         if first_use {
-            self.interned_frame_count += 1;
+            if self.emitted_frames.len() <= frame_position {
+                self.emitted_frames.resize(frame_position + 1, false);
+            }
+            self.emitted_frames[frame_position] = true;
         }
         Ok(())
     }

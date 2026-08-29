@@ -486,7 +486,8 @@ mod tests {
     }
 
     fn render_trace(path: &Path, prepared: bool) -> Vec<u8> {
-        let user_stack = native_stack("work", false);
+        let user_stack = native_stack("work", false)
+            .with_leaf_frame(FrameInfo::synthetic("syscall: read(/tmp/input)"));
         let filtered_stack = native_stack("runtime", true);
         let samples = [
             (
@@ -578,6 +579,23 @@ mod tests {
             .collect::<HashSet<_>>();
         assert!(names.contains("<HAS GIL>"));
         assert!(names.contains("<NO GIL>"));
+    }
+
+    #[test]
+    fn chrometrace_emits_the_syscall_frame_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let trace =
+            Trace::parse_from_bytes(&render_trace(&temp.path().join("syscall.pftrace"), false))
+                .unwrap();
+        let syscall_names = trace
+            .packet
+            .iter()
+            .filter_map(|packet| packet.interned_data.as_ref())
+            .flat_map(|data| &data.event_names)
+            .filter(|event| event.name.as_deref() == Some("syscall: read(/tmp/input)"))
+            .count();
+
+        assert_eq!(syscall_names, 1);
     }
 
     #[test]
