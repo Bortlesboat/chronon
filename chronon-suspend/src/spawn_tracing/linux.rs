@@ -4,7 +4,7 @@
 //! The session detaches cleanly on drop, forcing a stop first when needed.
 
 use super::{
-    is_benign_detach_error, stop_tracee_for_cleanup, terminal_process_exit, wait_for_startup_stop,
+    is_benign_detach_error, stop_tracee_for_detach, terminal_process_exit, wait_for_startup_stop,
     ProcessExit, Result, SpawnTraceConfig, SpawnTraceError, SpawnTraceEvent,
 };
 use nix::sys::ptrace;
@@ -248,7 +248,7 @@ fn detach_tracee(pid: Pid, detach_stop_timeout: Duration) -> Result<Option<Proce
             );
         }
     }
-    let recovered_exit = stop_tracee_for_cleanup(
+    let recovered_exit = stop_tracee_for_detach(
         pid,
         Instant::now() + detach_stop_timeout,
         startup_wait_flags(),

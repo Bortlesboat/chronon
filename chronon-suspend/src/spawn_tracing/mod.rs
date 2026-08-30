@@ -192,7 +192,27 @@ fn wait_for_startup_stop(
     }
 }
 
-fn stop_tracee_for_cleanup(
+fn signal_process(
+    pid: Pid,
+    signal: libc::c_int,
+    step: &'static str,
+) -> Result<Option<ProcessExit>> {
+    // SAFETY: `pid` identifies the child managed by this trace session, and
+    // `signal` is one of the platform signal constants.
+    let ret = unsafe { libc::kill(pid.as_raw(), signal) };
+    if ret == 0 {
+        return Ok(None);
+    }
+
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(Some(ProcessExit::Disappeared));
+    }
+    Err(SpawnTraceError::operation(step, err))
+}
+
+#[cfg(target_os = "linux")]
+fn stop_tracee_for_detach(
     pid: Pid,
     deadline: Instant,
     wait_flags: WaitPidFlag,
@@ -203,7 +223,7 @@ fn stop_tracee_for_cleanup(
             tracing::trace!(
                 target: "chronon::ptrace::startup",
                 pid = pid.as_raw(),
-                "startup cleanup found tracee already stopped"
+                "startup tracee already stopped for detach"
             );
             return Ok(None);
         }
@@ -220,23 +240,13 @@ fn stop_tracee_for_cleanup(
         }
     }
 
-    // SAFETY: `pid` is the traced child managed by this session. We only send
-    // SIGSTOP to force a trace-stop before detach cleanup.
     tracing::trace!(
         target: "chronon::ptrace::startup",
         pid = pid.as_raw(),
-        "startup forcing tracee stop for cleanup"
+        "startup forcing tracee stop before detach"
     );
-    let ret = unsafe { libc::kill(pid.as_raw(), libc::SIGSTOP) };
-    if ret != 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(Some(ProcessExit::Disappeared));
-        }
-        return Err(SpawnTraceError::operation(
-            "kill(SIGSTOP) before trace detach",
-            err,
-        ));
+    if let Some(exit) = signal_process(pid, libc::SIGSTOP, "kill(SIGSTOP) before trace detach")? {
+        return Ok(Some(exit));
     }
 
     wait_for_startup_stop(
@@ -351,22 +361,22 @@ mod tests {
             .expect("release initial trace stop");
 
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut saw_exec = false;
         while Instant::now() < deadline {
             match session.poll_event().expect("poll traced exec chain") {
                 SpawnTraceEvent::Exec => {
-                    saw_exec = true;
-                    break;
+                    session
+                        .detach_and_take_exit()
+                        .expect("detach traced exec chain");
+                    return;
                 }
-                SpawnTraceEvent::ProcessGone(_) => break,
+                SpawnTraceEvent::ProcessGone(exit) => {
+                    panic!("root exited before the second exec was reported: {exit:?}")
+                }
                 SpawnTraceEvent::Idle => thread::sleep(Duration::from_millis(1)),
             }
         }
 
-        session
-            .detach_and_take_exit()
-            .expect("detach traced exec chain");
-        assert!(saw_exec, "root exec was not reported after startup release");
+        panic!("root exec was not reported within 2 seconds");
     }
 
     #[cfg(target_os = "macos")]
