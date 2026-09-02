@@ -3,8 +3,6 @@
 //! Threads are linked from `interpreter->threads.head`. For CPU profiling,
 //! we query the shared `chronon_process::state` backend for OS thread state.
 
-use bitflags::bitflags;
-
 use crate::python::stack::frames::{
     collect_frames, CollectedFrames, FrameReuseInput, FrameWalkContext,
 };
@@ -16,6 +14,7 @@ use crate::{Error, ErrorContext, ProcessMemory, ProfilingMode, Result};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
 use chronon_process::state::CpuState;
+pub use chronon_process::{ActivityRank, ThreadStatus};
 use chronon_process::{NativeThreadId, RemoteAddress, StructOffset};
 use chronon_python_engine::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
 use chronon_python_engine::objects::remote::RemoteThreadState;
@@ -23,67 +22,6 @@ use chronon_python_engine::{
     read_interpreters_head, FrameAddr, InterpreterStateAddr, PythonThreadId,
     RemoteInterpreterStateReadSpec, ThreadStateAddr,
 };
-
-bitflags! {
-    /// Thread status flags indicating various runtime states.
-    ///
-    /// These flags can be combined to represent multiple simultaneous states.
-    /// Flag order matches the canonical Python _remote_debugging module.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-    pub struct ThreadStatus: u32 {
-        const HAS_GIL = 1 << 0;
-        const ON_CPU = 1 << 1;
-        const UNKNOWN = 1 << 2;
-        const GIL_REQUESTED = 1 << 3;
-        const HAS_EXCEPTION = 1 << 4;
-        const IN_GC = 1 << 5;
-    }
-}
-
-impl ThreadStatus {
-    #[must_use]
-    pub fn should_skip(&self, mode: ProfilingMode) -> bool {
-        match mode {
-            ProfilingMode::Cpu => !self.contains(ThreadStatus::ON_CPU),
-            ProfilingMode::Gil => !self.contains(ThreadStatus::HAS_GIL),
-            ProfilingMode::Exception => !self.contains(ThreadStatus::HAS_EXCEPTION),
-            ProfilingMode::Wall | ProfilingMode::All => false,
-        }
-    }
-
-    /// Coarse activity classification for sorting threads in `chronon dump`
-    /// so the interesting thread surfaces first under `| head`. `IN_GC` is a
-    /// global flag and `UNKNOWN` carries no signal, so both fall through to
-    /// `Idle`.
-    #[must_use]
-    pub fn activity_rank(&self) -> ActivityRank {
-        if self.contains(ThreadStatus::HAS_GIL) {
-            ActivityRank::HasGil
-        } else if self.contains(ThreadStatus::ON_CPU) {
-            ActivityRank::OnCpu
-        } else if self.contains(ThreadStatus::GIL_REQUESTED) {
-            ActivityRank::GilRequested
-        } else if self.contains(ThreadStatus::HAS_EXCEPTION) {
-            ActivityRank::HasException
-        } else {
-            ActivityRank::Idle
-        }
-    }
-}
-
-/// Relative activity of a thread, used as a sort key in `chronon dump`.
-///
-/// Variants are declared in ascending order of activity, so the derived `Ord`
-/// makes `Reverse(rank)` put the most-active thread first. Do not reorder
-/// without updating callers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ActivityRank {
-    Idle,
-    HasException,
-    GilRequested,
-    OnCpu,
-    HasGil,
-}
 
 /// Context for sampling a thread's stack. All fields public for struct literal construction.
 pub(crate) struct ThreadSampleContext {
@@ -326,15 +264,6 @@ pub(crate) fn get_native_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
     let state = chronon_process::state::thread_cpu_state(unwinder.core.handle.pid(), thread_handle);
     tracing::trace!(name: "Thread CPU state", %thread_handle, ?state, "Thread CPU state");
     state
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn get_thread_status(
-    _unwinder: &RemoteUnwinder,
-    _tid: NativeThreadId,
-    _python_thread_id: PythonThreadId,
-) -> CpuState {
-    CpuState::Unknown
 }
 
 #[derive(Debug)]

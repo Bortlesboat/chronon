@@ -208,12 +208,11 @@ pub fn has_extended_code_object_generation(offsets: &PyDebugOffsets) -> bool {
     offsets.minor_version() == 12 && offsets.interpreter_state.code_object_generation.is_some()
 }
 
-/// Read the patched 3.12 code-object generation counter directly.
-pub fn read_code_object_generation<P: ProcessMemory>(
-    process: &P,
+/// Address of the patched 3.12 code-object generation counter.
+pub fn code_object_generation_address(
     interp_addr: InterpreterStateAddr,
     offsets: &PyDebugOffsets,
-) -> PythonResult<u64> {
+) -> PythonResult<chronon_process::RemoteAddress> {
     let generation_offset = offsets
         .interpreter_state
         .code_object_generation
@@ -222,7 +221,16 @@ pub fn read_code_object_generation<P: ProcessMemory>(
                 "Python 3.12 code-object generation offset is unavailable".to_string(),
             )
         })?;
-    let address = crate::types::checked_remote_offset(interp_addr.as_remote(), generation_offset)?;
+    crate::types::checked_remote_offset(interp_addr.as_remote(), generation_offset)
+}
+
+/// Read the patched 3.12 code-object generation counter directly.
+pub fn read_code_object_generation<P: ProcessMemory>(
+    process: &P,
+    interp_addr: InterpreterStateAddr,
+    offsets: &PyDebugOffsets,
+) -> PythonResult<u64> {
+    let address = code_object_generation_address(interp_addr, offsets)?;
     process.read_u64(address).with_context(|| {
         format!(
             "failed to read the Python 3.12 code-object generation counter from interpreter at 0x{:x}",

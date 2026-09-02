@@ -1,6 +1,6 @@
 //! CLI Integration Tests for chronon
 //!
-//! These tests verify the CLI commands (`run`, `dump`, `benchmark`) work correctly
+//! These tests verify the CLI commands (`run`, `dump`, `replay`) work correctly
 //! with real Python processes. Uses socket-based synchronization.
 //!
 //! ## Running Tests
@@ -2272,127 +2272,8 @@ import slow_init
     }
 }
 
-mod benchmark_command {
+mod run_stats_command {
     use super::*;
-
-    #[test]
-    fn test_benchmark_basic_output() {
-        let (fixture, _stream) = setup_python_with_socket(30);
-
-        let output = run_chronon(&["benchmark", &fixture.pid().to_string(), "-d", "1"]);
-
-        assert_chronon_success(&output, "Benchmark");
-        assert_output_contains_any(
-            &output,
-            &["benchmark", "sample", "rate", "/s"],
-            "Benchmark results",
-        );
-    }
-
-    #[test]
-    fn test_benchmark_threads_all() {
-        let (fixture, _stream) = setup_python_with_socket(30);
-        let output = run_chronon(&[
-            "benchmark",
-            &fixture.pid().to_string(),
-            "-d",
-            "1",
-            "--threads",
-            "all",
-        ]);
-        assert_chronon_success(&output, "Benchmark --threads all");
-        assert_output_contains_any(
-            &output,
-            &["sample", "/s"],
-            "Benchmark should report sampling rate",
-        );
-    }
-
-    #[test]
-    fn test_benchmark_threads_main() {
-        let (fixture, _stream) = setup_python_with_socket(30);
-        let output = run_chronon(&[
-            "benchmark",
-            &fixture.pid().to_string(),
-            "-d",
-            "1",
-            "--threads",
-            "main",
-        ]);
-        assert_chronon_success(&output, "Benchmark --threads main");
-        assert_output_contains_any(
-            &output,
-            &["sample", "/s"],
-            "Benchmark should report sampling rate",
-        );
-    }
-
-    #[test]
-    fn test_benchmark_no_cache() {
-        let (fixture, _stream) = setup_python_with_socket(30);
-        let output = run_chronon(&[
-            "benchmark",
-            &fixture.pid().to_string(),
-            "-d",
-            "1",
-            "--no-cache",
-        ]);
-        assert_chronon_success(&output, "Benchmark --no-cache");
-        assert_output_contains_any(
-            &output,
-            &["sample", "/s"],
-            "Benchmark should report sampling rate",
-        );
-    }
-
-    #[test]
-    fn test_benchmark_show_stats() {
-        let (fixture, _stream) = setup_python_with_socket(30);
-        let output = run_chronon(&[
-            "benchmark",
-            &fixture.pid().to_string(),
-            "-d",
-            "1",
-            "--show-stats",
-        ]);
-        assert_chronon_success(&output, "Benchmark --show-stats");
-        assert_output_contains_any(
-            &output,
-            &["sample", "/s"],
-            "Benchmark should report sampling rate",
-        );
-        assert_output_contains_any(
-            &output,
-            &[
-                "unwinder statistics",
-                "failed sample statistics",
-                "frame cache",
-            ],
-            "show-stats should display unwinder/error statistics sections",
-        );
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .to_lowercase();
-        assert!(
-            combined.contains("target stopped % of runtime"),
-            "benchmark stats should include target stopped percentage.\nGot: {combined}"
-        );
-        assert!(
-            combined.contains("profiler work breakdown"),
-            "benchmark stats should include the profiler work breakdown.\nGot: {combined}"
-        );
-        assert!(
-            combined.contains("python unwind"),
-            "benchmark stats should include the python unwind phase.\nGot: {combined}"
-        );
-        assert!(
-            combined.contains("sample errors:"),
-            "failed-sample stats should preserve the sample-errors label.\nGot: {combined}"
-        );
-    }
 
     #[test]
     fn test_run_show_stats_includes_unwinder_and_error_sections() {
@@ -2420,7 +2301,7 @@ mod benchmark_command {
         .to_lowercase();
         assert!(
             combined.contains("profiling statistics"),
-            "run --show-stats should include the benchmark-style profiling summary.\nGot: {combined}"
+            "run --show-stats should include the profiling summary.\nGot: {combined}"
         );
         assert!(
             combined.contains("basic statistics"),
@@ -2536,32 +2417,6 @@ mod benchmark_command {
                 "Unwinder Statistics",
             ],
             "quiet should suppress the summary and stats even when --show-stats is passed",
-        );
-    }
-
-    #[test]
-    fn test_benchmark_hidden_from_top_level_help() {
-        let output = run_chronon(&["--help"]);
-        assert_chronon_success(&output, "Top-level --help");
-        let combined = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        )
-        .to_lowercase();
-
-        assert!(
-            !combined.contains("benchmark"),
-            "benchmark command should be hidden from top-level help.\nGot: {combined}"
-        );
-    }
-
-    #[test]
-    fn test_benchmark_invalid_pid() {
-        let output = run_chronon(&["benchmark", "999999999", "-d", "1"]);
-        assert!(
-            !output.status.success(),
-            "Benchmark should fail for invalid PID"
         );
     }
 }

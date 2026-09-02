@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
-use chronon_unwind::{FrameList, FrameRef};
+use chronon_process::{FrameList, FrameRef};
 
 use super::capture::{write_capture_metadata_json, CaptureMetadata, ProcessNames};
 use super::frame_intern::{FrameInternTable, FrameMetadata, PythonFramePolicy};
@@ -123,6 +123,7 @@ pub struct SpeedscopeCollector {
     sample_count: u64,
     sample_buf: Vec<u32>,
     filters: FrameFilters,
+    preprocessor: super::stacks::FramePreprocessor,
     opcode_labels: Option<Rc<OpcodeLabels>>,
     full_filenames: bool,
     capture_metadata: CaptureMetadata,
@@ -156,6 +157,7 @@ impl SpeedscopeCollector {
             sample_count: 0,
             sample_buf: Vec::with_capacity(64),
             filters: FrameFilters::default(),
+            preprocessor: super::stacks::FramePreprocessor::default(),
             opcode_labels: None,
             full_filenames: false,
             capture_metadata: CaptureMetadata::default(),
@@ -208,7 +210,7 @@ impl SpeedscopeCollector {
         self.sample_buf.reserve(lower_bound);
 
         for frame_ref in frames {
-            if self.filters.skip_frame(&frame_ref) {
+            if self.preprocessor.skip_frame(self.filters, &frame_ref) {
                 continue;
             }
             let idx = self.frames.intern_ref(frame_ref)?;
@@ -445,7 +447,7 @@ impl Collector for SpeedscopeCollector {
         thread_id: u64,
         _timestamp_us: u64,
         frame_list: &FrameList,
-        _status: chronon_unwind::ThreadStatus,
+        _status: chronon_process::ThreadStatus,
     ) -> io::Result<()> {
         self.record_frame_list_samples(process_id, thread_id, 1, frame_list)
     }

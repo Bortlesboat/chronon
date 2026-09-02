@@ -1,13 +1,13 @@
 //! Integration tests for `BinaryCollector`.
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon::HybridFrame;
 use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
 use chronon_formats::collectors::{
     BinaryCollector, Collector, PreparedReplay, PreparedSampleBatch, SampleRun,
 };
-use chronon_unwind::ThreadStatus;
-use chronon_unwind::{FrameInfo, FrameList, LocationInfo};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use chronon_process::HybridFrame;
+use chronon_process::ThreadStatus;
+use chronon_process::{FrameInfo, FrameList, LocationInfo};
 
 use crate::collector_common::*;
 mod binary_collector {

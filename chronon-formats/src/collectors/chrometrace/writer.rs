@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::num::NonZeroUsize;
 
-use chronon_unwind::ThreadStatus;
+use chronon_process::ThreadStatus;
 use lru::LruCache;
 use perfetto_protos::builtin_clock::BuiltinClock;
 use perfetto_protos::chrome_trace_event::{chrome_metadata, ChromeEventBundle, ChromeMetadata};

@@ -13,7 +13,7 @@ use chronon_formats::collectors::binary_format::{
     FrameKind, LendingIterator, ProfileFramePosition, ProfileProcessId, ProfileReader,
     ProfileWriter, StatusFlags, WriteOptions,
 };
-use chronon_unwind::NativeThreadId;
+use chronon_process::NativeThreadId;
 
 const TEST_PROCESS_ID: u32 = 1;
 

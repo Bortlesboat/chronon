@@ -267,19 +267,6 @@ fn attach_and_locate_runtime(
     Ok((Process::Linux(process), runtime_address))
 }
 
-/// Attach to `pid` and locate its `PyRuntime`, returning both.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn attach_and_locate_runtime(
-    pid: libc::pid_t,
-    _config: &UnwinderConfig,
-) -> Result<(Process, usize)> {
-    use crate::python::runtime::search::get_py_runtime_address;
-
-    let runtime_address = get_py_runtime_address(pid)?;
-    let process = chronon_process::attach(chronon_process::Pid::from_raw(pid))?;
-    Ok((process, runtime_address))
-}
-
 impl UnwinderBuilder {
     fn build(
         self,
@@ -323,7 +310,7 @@ impl UnwinderBuilder {
     }
 
     fn from_pid_with_config(pid: libc::pid_t, config: &UnwinderConfig) -> Result<Self> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         let _ = config;
         #[cfg(target_os = "macos")]
         use chronon_python_engine::runtime::locate_py_runtime;
@@ -339,10 +326,6 @@ impl UnwinderBuilder {
         let runtime_start_address = runtime_location.address();
         #[cfg(target_os = "macos")]
         let process = chronon_process::attach(chronon_process::Pid::from_raw(pid))?;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let (process, runtime_start_address_raw) = attach_and_locate_runtime(pid, config)?;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let runtime_start_address = RemoteAddress::new(runtime_start_address_raw);
         tracing::trace!(
             target: "chronon::unwinder::attach",
             pid = pid,

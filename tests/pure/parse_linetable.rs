@@ -19,8 +19,8 @@
 //! by entries with line deltas (codes 10-14), but short forms (0-9) just
 //! use the current `computed_line` without modifying it.
 
+use chronon_process::LocationInfo;
 use chronon_python_engine::objects::code::parse_linetable;
-use chronon_unwind::LocationInfo;
 
 /// Helper to create a first byte with given code and length.
 /// First byte format: bits 7-3 = code, bits 2-0 = (length-1)

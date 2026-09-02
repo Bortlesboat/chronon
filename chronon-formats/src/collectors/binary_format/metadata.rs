@@ -20,10 +20,7 @@ use std::io::{Read, Take};
 use crate::collectors::capture::{CaptureMetadata, ProcessCaptureInfo};
 
 use super::error::{Error, Result};
-use super::tables::{
-    decode_u32_from_reader, read_exact_or_eof, read_string_from_reader,
-    write_length_prefixed_string,
-};
+use super::tables::{read_string, read_u8, write_length_prefixed_string};
 use super::varint;
 
 /// Current metadata section format version.
@@ -85,26 +82,16 @@ pub(super) fn write_capture_metadata(
     Ok(buf.len() - start)
 }
 
-fn read_lpstr<R: Read>(reader: &mut Take<R>) -> Result<String> {
-    let len = decode_u32_from_reader(reader)?;
-    if u64::from(len) > reader.limit() {
-        return Err(Error::UnexpectedEof);
-    }
-    read_string_from_reader(reader, len)
-}
-
 fn read_optstr<R: Read>(reader: &mut Take<R>) -> Result<Option<String>> {
-    let mut present = [0u8; 1];
-    read_exact_or_eof(reader, &mut present)?;
-    match present[0] {
+    match read_u8(reader)? {
         0 => Ok(None),
-        1 => Ok(Some(read_lpstr(reader)?)),
+        1 => Ok(Some(read_string(reader)?)),
         byte => Err(Error::InvalidEncoding { byte }),
     }
 }
 
 fn read_labels<R: Read>(reader: &mut Take<R>) -> Result<BTreeMap<String, String>> {
-    let count = decode_u32_from_reader(reader)?;
+    let count = varint::decode_u32_reader(reader)?;
     if u64::from(count) > reader.limit() / MIN_LABEL_BYTES {
         return Err(Error::InvalidLayout(
             "metadata label count exceeds section size",
@@ -112,8 +99,8 @@ fn read_labels<R: Read>(reader: &mut Take<R>) -> Result<BTreeMap<String, String>
     }
     let mut labels = BTreeMap::new();
     for _ in 0..count {
-        let key = read_lpstr(reader)?;
-        let value = read_lpstr(reader)?;
+        let key = read_string(reader)?;
+        let value = read_string(reader)?;
         labels.insert(key, value);
     }
     Ok(labels)
@@ -125,15 +112,13 @@ fn read_labels<R: Read>(reader: &mut Take<R>) -> Result<BTreeMap<String, String>
 /// Returns an error if the section version is unsupported, a count exceeds the
 /// section bounds, a string is not valid UTF-8, or the data is truncated.
 pub(super) fn read_capture_metadata<R: Read>(reader: &mut Take<R>) -> Result<CaptureMetadata> {
-    let mut section_version = [0u8; 1];
-    read_exact_or_eof(reader, &mut section_version)?;
-    if section_version[0] != SECTION_VERSION {
+    if read_u8(reader)? != SECTION_VERSION {
         return Err(Error::InvalidLayout("unsupported metadata section version"));
     }
 
     let profiler_version = read_optstr(reader)?;
 
-    let process_count = decode_u32_from_reader(reader)?;
+    let process_count = varint::decode_u32_reader(reader)?;
     if u64::from(process_count) > reader.limit() / MIN_PROCESS_BYTES {
         return Err(Error::InvalidLayout(
             "metadata process count exceeds section size",
@@ -144,7 +129,7 @@ pub(super) fn read_capture_metadata<R: Read>(reader: &mut Take<R>) -> Result<Cap
         .try_reserve_exact(process_count as usize)
         .map_err(|_| Error::ResourceLimit("metadata processes"))?;
     for _ in 0..process_count {
-        let pid = decode_u32_from_reader(reader)?;
+        let pid = varint::decode_u32_reader(reader)?;
         let host = read_optstr(reader)?;
         let user = read_optstr(reader)?;
         let command_line = read_optstr(reader)?;
@@ -198,6 +183,14 @@ mod tests {
 
         let decoded = decode(&buf).unwrap();
         assert_eq!(decoded, metadata);
+    }
+
+    #[test]
+    fn metadata_does_not_buffer_declared_section_size() {
+        let encoded = [SECTION_VERSION, 0, 0];
+        let mut reader = encoded.as_slice().take(u64::MAX);
+        let decoded = read_capture_metadata(&mut reader).expect("minimal metadata");
+        assert_eq!(decoded, CaptureMetadata::default());
     }
 
     #[test]

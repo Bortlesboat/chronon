@@ -6,8 +6,8 @@
 
 use std::fmt;
 use std::io::{IsTerminal, Write};
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use colored::Colorize;
 
@@ -17,18 +17,20 @@ use crate::cli::output::{
     internal_subprocess_profiler_active, mark_progress_line_active, progress_ui_enabled,
     snapshot_write_error_diagnostic, symbols, warn_with, write_status_line, CliDiagnostic,
 };
-use crate::cli::unwinder::InitializedAnyUnwinder;
+use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
-use crate::profiler::run::control::SessionCommand;
-use crate::profiler::run::lifecycle::ProcessWatchError;
+use crate::profiler::run::control::{ControlTransition, SessionCommand, SessionControl};
+use crate::profiler::run::lifecycle::{ProcessWatch, ProcessWatchError};
 #[cfg(test)]
 use crate::profiler::run::sampling::advance_sample_deadline;
 use crate::profiler::run::sampling::{
-    self as profiler_sampling, SamplingCollector, SamplingError, SamplingEvent, SamplingFrontend,
+    self as profiler_sampling, SampleCollection, SamplingCollector, SamplingError,
     SamplingProgress, SnapshotError, SnapshotFailure,
 };
 pub(super) use crate::profiler::run::sampling::{SampleLoopResult, SampleTiming};
 use crate::profiler::run::snapshot::{write_direct_snapshot, write_spool_atomic, MergeSnapshotter};
+#[cfg(target_os = "linux")]
+use crate::profiler::run::DeferredSamples;
 
 /// Borrowed references the sampling loop needs from its caller.
 pub(super) struct SampleLoopContext<'a> {
@@ -58,6 +60,15 @@ const STATUS_DOT: &str = "●";
 const ANSI_RESET: &str = "\x1b[0m";
 const KHZ_DISPLAY_THRESHOLD: f64 = 999.95;
 const MHZ_DISPLAY_THRESHOLD: f64 = 999_999.5;
+const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+fn control_poll_due(next_poll: &mut Option<Instant>, now: Instant) -> bool {
+    if next_poll.is_some_and(|deadline| now < deadline) {
+        return false;
+    }
+    *next_poll = Some(now + CONTROL_POLL_INTERVAL);
+    true
+}
 
 #[derive(Clone, Copy)]
 enum ProgressStyle {
@@ -329,6 +340,7 @@ fn fan_out_snapshot(child_control_dir: Option<&std::path::Path>, reply_path: Str
 
 struct CliSamplingFrontend<'a> {
     control: Option<&'a mut ControlChannel>,
+    next_control_poll: Option<Instant>,
     snapshot: SnapshotSink<'a>,
     child_control_dir: Option<&'a std::path::Path>,
     pending_command: Option<ControlCommand>,
@@ -336,19 +348,30 @@ struct CliSamplingFrontend<'a> {
     show_stats: bool,
 }
 
-impl SamplingFrontend for CliSamplingFrontend<'_> {
-    fn initialize(&mut self) {
-        self.interactive = std::io::stderr().is_terminal() && progress_ui_enabled();
-    }
+#[derive(Clone, Copy)]
+enum SamplingEvent {
+    Interrupted,
+    Paused,
+    PauseUnchanged,
+    Resumed,
+    ResumeUnchanged,
+    Stopped,
+    SnapshotUnsupported,
+    SnapshotSequenceExhausted,
+}
 
+impl CliSamplingFrontend<'_> {
     fn wants_progress(&self) -> bool {
         self.interactive
     }
 
-    fn poll_command(&mut self) -> std::io::Result<Option<SessionCommand>> {
+    fn poll_command(&mut self, now: Instant) -> std::io::Result<Option<SessionCommand>> {
         let Some(control) = self.control.as_deref_mut() else {
             return Ok(None);
         };
+        if !control_poll_due(&mut self.next_control_poll, now) {
+            return Ok(None);
+        }
         let Some(command) = control.try_recv()? else {
             return Ok(None);
         };
@@ -525,6 +548,10 @@ impl SamplingFrontend for CliSamplingFrontend<'_> {
     }
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "sampling timing and control form one state machine"
+)]
 pub(super) fn sample_loop(
     unwinder: &mut InitializedAnyUnwinder,
     collector: &mut SamplingCollector,
@@ -543,26 +570,226 @@ pub(super) fn sample_loop(
     } = ctx;
     let mut frontend = CliSamplingFrontend {
         control,
+        next_control_poll: None,
         snapshot,
         child_control_dir,
         pending_command: None,
-        interactive: false,
+        interactive: std::io::stderr().is_terminal() && progress_ui_enabled(),
         show_stats,
     };
-    profiler_sampling::sample_loop(
-        unwinder,
-        collector,
-        profiler_sampling::SampleLoopContext {
-            timing,
-            running,
-            show_stats,
-            #[cfg(target_os = "linux")]
-            defer_weighted_samples,
-            attach,
-            frontend: &mut frontend,
-        },
-    )
-    .map_err(sampling_error_diagnostic)
+    let mut run = || -> Result<SampleLoopResult, SamplingError> {
+        let mut result = SampleLoopResult::default();
+        let mut last_progress_update = Instant::now();
+        let mut progress_tick = 0usize;
+        let mut last_thread_count = 0u32;
+        let mut session_control = SessionControl::default();
+        let wants_progress = frontend.wants_progress();
+        let mut process_watch =
+            ProcessWatch::with_options(unwinder.pid(), unwinder.allows_exec_transitions(), attach);
+        #[cfg(target_os = "linux")]
+        let sample_interval_us = timing
+            .sample_interval
+            .and_then(|interval| u64::try_from(interval.as_micros()).ok());
+        #[cfg(target_os = "linux")]
+        let mut deferred =
+            DeferredSamples::new(unwinder.pid(), sample_interval_us, defer_weighted_samples);
+        let mut next_sample_deadline = timing.sample_interval.map(|_| timing.start_time);
+
+        loop {
+            if timing
+                .end_duration
+                .is_some_and(|duration| timing.start_time.elapsed() >= duration)
+            {
+                tracing::debug!(target: "chronon::session", "sample_loop exit: duration limit reached");
+                break;
+            }
+            if !running.load(Ordering::SeqCst) {
+                tracing::debug!(target: "chronon::session", "sample_loop exit: interrupted");
+                frontend.event(SamplingEvent::Interrupted);
+                break;
+            }
+
+            if let Some(command) = frontend
+                .poll_command(Instant::now())
+                .map_err(SamplingError::Control)?
+            {
+                match command {
+                    SessionCommand::Snapshot => {
+                        if !collector.supports_snapshot() {
+                            frontend.event(SamplingEvent::SnapshotUnsupported);
+                        } else {
+                            #[cfg(target_os = "linux")]
+                            {
+                                collector.clear_deferred(&mut deferred);
+                                unwinder
+                                    .release_outstanding_stops()
+                                    .map_err(SamplingError::ReleaseStop)?;
+                            }
+                            if let Err(failure) = frontend.snapshot(&mut session_control, collector)
+                            {
+                                match failure {
+                                    SnapshotFailure::RollBack { sequence, .. } => {
+                                        session_control.rollback_snapshot(sequence);
+                                    }
+                                    SnapshotFailure::SequenceExhausted => {
+                                        frontend.event(SamplingEvent::SnapshotSequenceExhausted);
+                                    }
+                                    SnapshotFailure::Preserve(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    SessionCommand::Resume => {
+                        frontend.event(match session_control.apply(command) {
+                            ControlTransition::Resumed => SamplingEvent::Resumed,
+                            ControlTransition::AlreadyRunning => SamplingEvent::ResumeUnchanged,
+                            _ => unreachable!("resume command returned a non-resume transition"),
+                        });
+                    }
+                    SessionCommand::Pause => {
+                        #[cfg(target_os = "linux")]
+                        if session_control.collection_enabled() {
+                            collector.clear_deferred(&mut deferred);
+                        }
+                        frontend.event(match session_control.apply(command) {
+                            ControlTransition::Paused => SamplingEvent::Paused,
+                            ControlTransition::AlreadyPaused => SamplingEvent::PauseUnchanged,
+                            _ => unreachable!("pause command returned a non-pause transition"),
+                        });
+                    }
+                    SessionCommand::Stop => {
+                        let _ = session_control.apply(command);
+                        tracing::debug!(target: "chronon::control", "sample_loop exit: stop via control channel");
+                        frontend.event(SamplingEvent::Stopped);
+                        result.stop_via_control = true;
+                        break;
+                    }
+                }
+            }
+
+            let mut check_authoritative_exit = |tag: &str| -> bool {
+                if process_watch.poll_authoritative_exit() {
+                    tracing::debug!(
+                        target: "chronon::session",
+                        "sample_loop exit [{tag}]: authoritative watcher confirmed process gone (pid={})",
+                        unwinder.pid()
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if check_authoritative_exit("pre-sleep") {
+                break;
+            }
+            if let (Some(interval), Some(deadline)) = (timing.sample_interval, next_sample_deadline)
+            {
+                profiler_sampling::wait_until_deadline(deadline);
+                next_sample_deadline = Some(profiler_sampling::advance_sample_deadline(
+                    deadline,
+                    Instant::now(),
+                    interval,
+                ));
+                if check_authoritative_exit("post-sleep") {
+                    break;
+                }
+            }
+
+            if process_watch.check_exec_transition()? {
+                unwinder
+                    .handle_exec_transition()
+                    .map_err(SamplingError::ExecReset)?;
+                #[cfg(target_os = "linux")]
+                collector.clear_deferred(&mut deferred);
+            }
+            profiler_sampling::check_processor(collector, unwinder)?;
+            if !session_control.collection_enabled() {
+                #[cfg(target_os = "linux")]
+                unwinder
+                    .release_outstanding_stops()
+                    .map_err(SamplingError::ReleaseStop)?;
+                if process_watch.should_stop_while_paused() {
+                    break;
+                }
+                continue;
+            }
+
+            let current_timestamp_us = profiler_sampling::current_profile_timestamp(timing)?;
+            let work_start = Instant::now();
+            let collection = collector.collect_iteration(
+                unwinder,
+                current_timestamp_us,
+                #[cfg(target_os = "linux")]
+                &mut deferred,
+            );
+            result.total_work_time_secs += work_start.elapsed().as_secs_f64();
+            result.total_attempts += 1;
+            let (sample_result, watch_thread_count) = match collection {
+                SampleCollection::Captured(sample_result, thread_count) => {
+                    if sample_result.is_ok() {
+                        result.successful_attempts += 1;
+                    }
+                    if thread_count > 0 {
+                        last_thread_count = thread_count;
+                    }
+                    (sample_result, thread_count)
+                }
+                SampleCollection::Dropped(sample_result) => {
+                    result.dropped_iterations = result.dropped_iterations.saturating_add(1);
+                    (sample_result, 1)
+                }
+            };
+            if process_watch.should_stop_after_sample_attempt(
+                &sample_result,
+                watch_thread_count,
+                &mut result.error_count,
+            ) {
+                break;
+            }
+            profiler_sampling::check_processor(collector, unwinder)?;
+
+            if wants_progress && last_progress_update.elapsed() >= Duration::from_millis(100) {
+                last_progress_update = Instant::now();
+                let deferred_progress = collector.deferred_progress();
+                let merge_errors = if show_stats {
+                    if matches!(collector, SamplingCollector::Inline(_)) {
+                        unwinder.get_stats().ok().map_or(0, |stats| {
+                            stats
+                                .error_stats
+                                .get(chronon_unwind::SampleErrorKind::MergeMissingEntryFrame)
+                                + stats
+                                    .error_stats
+                                    .get(chronon_unwind::SampleErrorKind::MergeUnmappedEntryFrame)
+                        })
+                    } else {
+                        deferred_progress.merge_errors
+                    }
+                } else {
+                    0
+                };
+                frontend.progress(
+                    SamplingProgress {
+                        elapsed_secs: timing.start_time.elapsed().as_secs_f64(),
+                        sample_count: collector.sample_count(),
+                        attempts: result.total_attempts,
+                        errors: result
+                            .error_count
+                            .saturating_add(deferred_progress.failed_iterations),
+                        dropped_iterations: result.dropped_iterations,
+                        pending_processing: deferred_progress.pending_iterations,
+                        thread_count: last_thread_count,
+                        merge_errors,
+                        tick: progress_tick,
+                    },
+                    timing,
+                );
+                progress_tick = progress_tick.wrapping_add(1);
+            }
+        }
+        Ok(result)
+    };
+    run().map_err(sampling_error_diagnostic)
 }
 
 fn sampling_error_diagnostic(error: SamplingError) -> CliDiagnostic {
@@ -709,7 +936,42 @@ fn maybe_print_progress(timing: &SampleTiming, progress: SamplingProgress, show_
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{advance_sample_deadline, SampleRateDisplay};
+    use super::{
+        advance_sample_deadline, control_poll_due, CliSamplingFrontend, SampleRateDisplay,
+        SnapshotSink, CONTROL_POLL_INTERVAL,
+    };
+
+    #[test]
+    fn absent_control_channel_does_not_schedule_polling() {
+        let mut frontend = CliSamplingFrontend {
+            control: None,
+            next_control_poll: None,
+            snapshot: SnapshotSink::Direct { output_base: "" },
+            child_control_dir: None,
+            pending_command: None,
+            interactive: false,
+            show_stats: false,
+        };
+
+        assert!(frontend.poll_command(Instant::now()).unwrap().is_none());
+        assert!(frontend.next_control_poll.is_none());
+    }
+
+    #[test]
+    fn control_poll_is_rate_limited() {
+        let now = Instant::now();
+        let mut next_poll = None;
+
+        assert!(control_poll_due(&mut next_poll, now));
+        assert!(!control_poll_due(
+            &mut next_poll,
+            now + CONTROL_POLL_INTERVAL - Duration::from_nanos(1)
+        ));
+        assert!(control_poll_due(
+            &mut next_poll,
+            now + CONTROL_POLL_INTERVAL
+        ));
+    }
 
     #[test]
     fn advance_sample_deadline_moves_to_next_interval_after_small_overshoot() {

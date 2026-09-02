@@ -2,7 +2,7 @@ use std::io;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chronon_unwind::{FrameList, ThreadStatus};
+use chronon_process::{FrameList, ThreadStatus};
 
 use super::thread_key::ThreadKey;
 #[cfg(feature = "chrometrace")]
@@ -472,7 +472,7 @@ macro_rules! impl_count_replay_strategy {
             fn prepare_stack(
                 &mut self,
                 _state: &mut Self::State,
-                frame_list: &chronon_unwind::FrameList,
+                frame_list: &chronon_process::FrameList,
             ) -> std::io::Result<Option<Self::Stack>> {
                 Ok(self.stack_counts.prepare_frame_list(
                     frame_list,
@@ -502,7 +502,7 @@ pub(super) use impl_count_replay_strategy;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon_unwind::{FrameInfo, LocationInfo};
+    use chronon_process::{FrameInfo, LocationInfo};
 
     fn frame_list() -> FrameList {
         FrameList::owned(vec![FrameInfo {

@@ -2,8 +2,8 @@
 
 use std::io;
 
-use chronon_unwind::FrameList;
-use chronon_unwind::ThreadStatus;
+use chronon_process::FrameList;
+use chronon_process::ThreadStatus;
 
 use super::{Collector, OpcodeLabels, SampleRun};
 

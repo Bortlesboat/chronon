@@ -4,8 +4,8 @@ use std::sync::Arc;
 use prost::Message as _;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use chronon_unwind::{FrameInfo, FrameRef};
-use chronon_unwind::{NativeFrame, NativeSymbol};
+use chronon_process::{FrameInfo, FrameRef};
+use chronon_process::{NativeFrame, NativeSymbol};
 
 use crate::collectors::frame_key::{
     intern_frame as intern_frame_key, FrameKeyRef, FrameKeyTable, StringHashCache,
@@ -258,6 +258,7 @@ impl StringTable {
 
 pub(super) struct FrameInterner {
     filters: FrameFilters,
+    preprocessor: crate::collectors::stacks::FramePreprocessor,
     full_filenames: bool,
     ids: FrameKeyTable,
     string_hashes: StringHashCache,
@@ -268,6 +269,7 @@ impl FrameInterner {
     pub(super) fn new(filters: FrameFilters, full_filenames: bool) -> Self {
         Self {
             filters,
+            preprocessor: crate::collectors::stacks::FramePreprocessor::default(),
             full_filenames,
             ids: FrameKeyTable::new(),
             string_hashes: StringHashCache::default(),
@@ -282,7 +284,7 @@ impl FrameInterner {
     ) -> bool {
         stack.clear();
         for frame in frames {
-            if self.filters.skip_frame(&frame) {
+            if self.preprocessor.skip_frame(self.filters, &frame) {
                 continue;
             }
             let id = self.intern_frame(&frame);
@@ -372,7 +374,7 @@ fn arc_display_path(value: &str, basename: usize, full: bool) -> Arc<str> {
 
 #[cfg(test)]
 mod tests {
-    use chronon_unwind::{FrameList, LocationInfo};
+    use chronon_process::{FrameList, LocationInfo};
 
     use super::super::config::PyroscopeProfileKind;
     use super::super::proto::Profile;

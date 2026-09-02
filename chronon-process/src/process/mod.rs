@@ -322,16 +322,6 @@ pub fn environment_variables(pid: i32, names: &[&str]) -> Result<Vec<Result<Opti
     macos::environment_variables(pid, names)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn environment_variables(_pid: i32, names: &[&str]) -> Result<Vec<Result<Option<String>>>> {
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    Err(Error::RuntimeError(
-        "reading target environment variables is unsupported on this platform".to_string(),
-    ))
-}
-
 /// Read the command line of a live process, or `None` if it is gone, has an
 /// empty command line, or the platform is unsupported.
 #[must_use]
@@ -343,11 +333,6 @@ pub fn command_line(pid: i32) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         macos::command_line(pid)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
     }
 }
 
@@ -363,11 +348,6 @@ pub fn executable_path(pid: i32) -> Result<Option<std::path::PathBuf>> {
     #[cfg(target_os = "macos")]
     {
         macos::executable_path(pid)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        Ok(None)
     }
 }
 
@@ -389,7 +369,7 @@ pub fn process_owner(pid: i32) -> Option<String> {
             .filter(|name| !name.is_empty());
         Some(name.unwrap_or_else(|| uid.to_string()))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = pid;
         None

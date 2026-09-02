@@ -8,7 +8,7 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
 
-use chronon_unwind::NativeThreadId;
+use chronon_process::NativeThreadId;
 use rustc_hash::FxHashMap;
 
 use super::copy_string;

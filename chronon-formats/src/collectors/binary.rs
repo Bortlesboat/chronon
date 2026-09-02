@@ -11,7 +11,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::rc::Rc;
 
-use chronon_unwind::{FrameList, FrameRef, NativeFrameKind, UnresolvedFrameIdentity};
+use chronon_process::{FrameList, FrameRef, NativeFrameKind, UnresolvedFrameIdentity};
 use lru::LruCache;
 
 use super::binary_format::{
@@ -21,7 +21,7 @@ use super::binary_format::{
 use super::capture::CaptureMetadata;
 use super::output_fs::TemporaryFileGuard;
 use super::prepared_replay::ReplayStrategy;
-use super::stacks::{FrameFilters, ImportlibFrameCache};
+use super::stacks::{FrameFilters, FramePreprocessor};
 use super::thread_key::ThreadKey;
 
 use super::{Collector, ReplaySampleInfo, SampleInterval, SampleRun};
@@ -159,15 +159,57 @@ impl StackCache {
         }
     }
 
-    fn pop(&mut self, owner: &ThreadKey) -> Option<CachedStack> {
+    #[cfg(test)]
+    fn remove(&mut self, owner: &ThreadKey) -> Option<CachedStack> {
         let stack = self.entries.pop(owner)?;
         self.release(&stack);
         Some(stack)
     }
 
+    fn update(
+        &mut self,
+        owner: ThreadKey,
+        update: impl FnOnce(&mut CachedStack) -> BinaryResult<()>,
+    ) -> BinaryResult<()> {
+        let Some(stack) = self.entries.get_mut(&owner) else {
+            let mut stack = CachedStack::default();
+            update(&mut stack)?;
+            self.insert(owner, stack);
+            return Ok(());
+        };
+
+        let previous_slots = stack.frames.capacity();
+        let result = update(stack);
+        let current_slots = stack.frames.capacity();
+        let should_remove =
+            result.is_err() || stack.frames.is_empty() || current_slots > self.max_frame_slots;
+
+        if should_remove {
+            let removed = self.entries.pop(&owner);
+            debug_assert!(removed.is_some());
+            self.release_slots(previous_slots);
+            return result;
+        }
+
+        self.release_slots(previous_slots);
+        self.retained_frame_slots += current_slots;
+        while self.retained_frame_slots > self.max_frame_slots {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                self.retained_frame_slots = 0;
+                break;
+            };
+            self.release(&evicted);
+        }
+        result
+    }
+
     fn release(&mut self, stack: &CachedStack) {
-        debug_assert!(self.retained_frame_slots >= stack.frames.capacity());
-        self.retained_frame_slots -= stack.frames.capacity();
+        self.release_slots(stack.frames.capacity());
+    }
+
+    fn release_slots(&mut self, frame_slots: usize) {
+        debug_assert!(self.retained_frame_slots >= frame_slots);
+        self.retained_frame_slots -= frame_slots;
     }
 
     fn insert(&mut self, owner: ThreadKey, stack: CachedStack) {
@@ -201,7 +243,7 @@ pub struct BinaryCollector {
     writer: ProfileWriter<BufWriter<File>>,
     frame_indices: Vec<u32>,
     filters: FrameFilters,
-    importlib_cache: ImportlibFrameCache,
+    preprocessor: FramePreprocessor,
     stack_cache: StackCache,
     guard: TemporaryFileGuard,
 }
@@ -235,7 +277,7 @@ impl BinaryCollector {
             writer,
             frame_indices: Vec::with_capacity(128),
             filters: FrameFilters::default(),
-            importlib_cache: ImportlibFrameCache::default(),
+            preprocessor: FramePreprocessor::default(),
             stack_cache: StackCache::new(),
             guard,
         })
@@ -254,57 +296,82 @@ impl BinaryCollector {
         status: StatusFlags,
     ) -> BinaryResult<()> {
         self.frame_indices.clear();
-        let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
+        let thread_id = chronon_process::NativeThreadId::try_from(thread_id)
             .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
         let process_id = ProfileProcessId::try_from(process_id)?;
         let owner = ThreadKey::from_profile_ids(thread_id, process_id);
-        let mut cached_stack = self.stack_cache.pop(&owner).unwrap_or_default();
-        self.update_cached_stack(&mut cached_stack, frame_list)?;
+        let Self {
+            writer,
+            frame_indices,
+            filters,
+            preprocessor,
+            stack_cache,
+            ..
+        } = self;
+        stack_cache.update(owner, |cached_stack| {
+            Self::update_cached_stack(
+                writer,
+                frame_indices,
+                *filters,
+                preprocessor,
+                cached_stack,
+                frame_list,
+            )
+        })?;
 
-        if self.frame_indices.is_empty() {
+        if frame_indices.is_empty() {
             return Ok(());
         }
 
-        self.stack_cache.insert(owner, cached_stack);
         Self::write_interned_sample(
-            &mut self.writer,
+            writer,
             thread_id,
             process_id,
             timestamp_us,
             status,
-            &self.frame_indices,
+            frame_indices,
         )
     }
 
     fn intern_replay_frame_list(&mut self, frame_list: &FrameList) -> BinaryResult<bool> {
         self.frame_indices.clear();
         let mut cached_stack = CachedStack::default();
-        self.update_cached_stack(&mut cached_stack, frame_list)?;
+        Self::update_cached_stack(
+            &mut self.writer,
+            &mut self.frame_indices,
+            self.filters,
+            &mut self.preprocessor,
+            &mut cached_stack,
+            frame_list,
+        )?;
         Ok(!self.frame_indices.is_empty())
     }
 
     #[inline]
     fn update_cached_stack(
-        &mut self,
+        writer: &mut ProfileWriter<BufWriter<File>>,
+        frame_indices: &mut Vec<u32>,
+        filters: FrameFilters,
+        preprocessor: &mut FramePreprocessor,
         cached_stack: &mut CachedStack,
         frame_list: &FrameList,
     ) -> BinaryResult<()> {
-        let mut rebuilding = cached_stack.filters.python_runtime != self.filters.python_runtime
-            || cached_stack.filters.importlib != self.filters.importlib;
+        let mut rebuilding = cached_stack.filters.python_runtime != filters.python_runtime
+            || cached_stack.filters.importlib != filters.importlib;
         if rebuilding {
             cached_stack.frames.clear();
         }
 
         let mut frame_index = 0;
         for frame in frame_list.iter_all_flamegraph_order() {
-            if self.importlib_cache.skip_frame(self.filters, &frame) {
+            if preprocessor.skip_frame(filters, &frame) {
                 continue;
             }
 
             if !rebuilding {
                 if let Some(cached) = cached_stack.frames.get(frame_index) {
                     if cached.matches(&frame)? {
-                        self.frame_indices.push(cached.index);
+                        frame_indices.push(cached.index);
                         frame_index += 1;
                         continue;
                     }
@@ -313,26 +380,29 @@ impl BinaryCollector {
                 rebuilding = true;
             }
 
-            let (position, index) = self.intern_frame(&frame)?;
+            let (position, index) = Self::intern_frame(writer, &frame)?;
             cached_stack.frames.push(CachedFrame {
                 key: CachedFrameKey::from_frame(&frame),
                 position,
                 index,
             });
-            self.frame_indices.push(index);
+            frame_indices.push(index);
             frame_index += 1;
         }
 
         cached_stack.frames.truncate(frame_index);
-        cached_stack.filters = self.filters;
+        cached_stack.filters = filters;
         Ok(())
     }
 
     #[inline]
-    fn intern_frame(&mut self, frame: &FrameRef<'_>) -> BinaryResult<(ProfileFramePosition, u32)> {
+    fn intern_frame(
+        writer: &mut ProfileWriter<BufWriter<File>>,
+        frame: &FrameRef<'_>,
+    ) -> BinaryResult<(ProfileFramePosition, u32)> {
         let position = frame_position(frame)?;
         let index = match frame {
-            FrameRef::Python(frame) => self.writer.intern_frame_with_opcode(
+            FrameRef::Python(frame) => writer.intern_frame_with_opcode(
                 frame.file_name.as_ref(),
                 frame.func_name.as_ref(),
                 frame.location.lineno,
@@ -348,7 +418,7 @@ impl BinaryCollector {
                     NativeFrameKind::Native => FrameKind::Native,
                     NativeFrameKind::Kernel => FrameKind::Kernel,
                 };
-                self.writer.intern_frame_with_position_and_kind(
+                writer.intern_frame_with_position_and_kind(
                     file_name,
                     display_name.as_ref(),
                     position,
@@ -361,7 +431,7 @@ impl BinaryCollector {
 
     fn write_interned_sample(
         writer: &mut ProfileWriter<BufWriter<File>>,
-        thread_id: chronon_unwind::NativeThreadId,
+        thread_id: chronon_process::NativeThreadId,
         process_id: ProfileProcessId,
         timestamp_us: u64,
         status: StatusFlags,
@@ -396,7 +466,7 @@ impl ReplayStrategy for BinaryCollector {
         frame_indices: &Self::Stack,
         samples: &[ReplaySampleInfo],
     ) -> BinaryResult<()> {
-        let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
+        let thread_id = chronon_process::NativeThreadId::try_from(thread_id)
             .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
         let process_id = ProfileProcessId::try_from(process_id)?;
         for sample in samples {
@@ -420,7 +490,7 @@ impl Collector for BinaryCollector {
         thread_id: u64,
         timestamp_us: u64,
         frame_list: &FrameList,
-        status: chronon_unwind::ThreadStatus,
+        status: chronon_process::ThreadStatus,
     ) -> std::io::Result<()> {
         self.write_frame_list(
             process_id,
@@ -452,7 +522,7 @@ impl Collector for BinaryCollector {
         if self.frame_indices.is_empty() {
             return Ok(());
         }
-        let thread_id = chronon_unwind::NativeThreadId::try_from(thread_id)
+        let thread_id = chronon_process::NativeThreadId::try_from(thread_id)
             .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;
         let process_id = ProfileProcessId::try_from(process_id)?;
         for index in 1..run.count {
@@ -518,18 +588,45 @@ mod tests {
         cache.insert(first, stack_with_capacity(3));
         cache.insert(second, stack_with_capacity(3));
 
-        assert!(cache.pop(&first).is_none());
-        assert!(cache.pop(&second).is_some());
+        assert!(cache.remove(&first).is_none());
+        assert!(cache.remove(&second).is_some());
         assert_eq!(cache.retained_frame_slots, 0);
 
         cache.insert(first, stack_with_capacity(5));
-        assert!(cache.pop(&first).is_none());
+        assert!(cache.remove(&first).is_none());
 
         let mut entry_limited = StackCache::with_limits(NonZeroUsize::MIN, 8);
         entry_limited.insert(first, stack_with_capacity(3));
         entry_limited.insert(second, stack_with_capacity(3));
-        assert!(entry_limited.pop(&first).is_none());
-        assert!(entry_limited.pop(&second).is_some());
+        assert!(entry_limited.remove(&first).is_none());
+        assert!(entry_limited.remove(&second).is_some());
         assert_eq!(entry_limited.retained_frame_slots, 0);
+    }
+
+    #[test]
+    fn stack_cache_removes_grown_updates_using_tracked_capacity() {
+        let owner = ThreadKey::new(1, 1);
+        let mut cache = StackCache::with_limits(NonZeroUsize::MIN, 16);
+        cache.insert(owner, stack_with_capacity(2));
+
+        let error = cache
+            .update(owner, |stack| {
+                stack.frames.reserve_exact(8);
+                Err(BinaryError::IntegerOverflow("test update"))
+            })
+            .expect_err("grown update should fail");
+        assert!(matches!(error, BinaryError::IntegerOverflow("test update")));
+        assert_eq!(cache.retained_frame_slots, 0);
+        assert!(cache.remove(&owner).is_none());
+
+        cache.insert(owner, stack_with_capacity(2));
+        cache
+            .update(owner, |stack| {
+                stack.frames.reserve_exact(32);
+                Ok(())
+            })
+            .expect("oversized update should be discarded without failing");
+        assert_eq!(cache.retained_frame_slots, 0);
+        assert!(cache.remove(&owner).is_none());
     }
 }

@@ -3,17 +3,11 @@
 //! String table: sequential length-prefixed UTF-8 strings.
 //! Frame table: sequential (`file_idx`, `func_idx`, lineno) tuples as varints.
 
-use std::io::{self, Read};
+use std::io::{Read, Take};
 
 use super::error::{Error, Result};
 use super::types::{FrameKind, ProfileFrame, ProfileFramePosition};
 use super::varint;
-
-// Varint encoding constants
-const VARINT_DATA_MASK: u8 = 0x7F; // Mask for extracting 7 data bits
-const VARINT_CONTINUATION_BIT: u8 = 0x80; // Continuation bit
-const VARINT_SHIFT_BITS: u32 = 7; // Bits to shift per byte
-const MAX_VARINT_SHIFT: u32 = 64; // Maximum shift before overflow
 
 fn validate_table_count(count: u32, available_bytes: u64, minimum_entry_size: u64) -> Result<()> {
     if u64::from(count) > available_bytes / minimum_entry_size {
@@ -41,55 +35,40 @@ fn encoded_i32_len(value: i32) -> usize {
     encoded_u32_len(zigzag)
 }
 
-pub(super) fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
-    reader.read_exact(buf).map_err(|e| {
-        if e.kind() == io::ErrorKind::UnexpectedEof {
+fn decode_i32_reader<R: Read>(reader: &mut R) -> Result<i32> {
+    let zigzag = varint::decode_u32_reader(reader)?;
+    Ok(((zigzag >> 1) as i32) ^ -((zigzag & 1) as i32))
+}
+
+pub(super) fn read_exact_or_eof<R: Read>(reader: &mut R, bytes: &mut [u8]) -> Result<()> {
+    reader.read_exact(bytes).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
             Error::UnexpectedEof
         } else {
-            Error::Io(e)
+            Error::Io(error)
         }
     })
 }
 
-pub(super) fn decode_u32_from_reader<R: Read>(reader: &mut R) -> Result<u32> {
-    let mut result: u64 = 0;
-    let mut shift = 0;
-    let mut one = [0u8; 1];
-
-    loop {
-        if let Err(e) = reader.read_exact(&mut one) {
-            return if e.kind() == io::ErrorKind::UnexpectedEof {
-                Err(Error::InvalidVarint)
-            } else {
-                Err(Error::Io(e))
-            };
-        }
-
-        let byte = one[0];
-        let payload = u64::from(byte & VARINT_DATA_MASK);
-        if shift == 63 && payload > 1 {
-            return Err(Error::InvalidVarint);
-        }
-        result |= payload << shift;
-
-        if (byte & VARINT_CONTINUATION_BIT) == 0 {
-            if result > u64::from(u32::MAX) {
-                return Err(Error::InvalidVarint);
-            }
-            // Validated above: result <= u32::MAX
-            return Ok(result as u32);
-        }
-
-        shift += VARINT_SHIFT_BITS;
-        if shift >= MAX_VARINT_SHIFT {
-            return Err(Error::InvalidVarint);
-        }
-    }
+pub(super) fn read_u8<R: Read>(reader: &mut R) -> Result<u8> {
+    let mut byte = [0];
+    read_exact_or_eof(reader, &mut byte)?;
+    Ok(byte[0])
 }
 
-fn decode_i32_from_reader<R: Read>(reader: &mut R) -> Result<i32> {
-    let zigzag = decode_u32_from_reader(reader)?;
-    Ok(((zigzag >> 1) as i32) ^ -((zigzag & 1) as i32))
+pub(super) fn read_string<R: Read>(reader: &mut Take<R>) -> Result<String> {
+    let len = varint::decode_u32_reader(reader)?;
+    if u64::from(len) > reader.limit() {
+        return Err(Error::UnexpectedEof);
+    }
+    let len = usize::try_from(len).map_err(|_| Error::ResourceLimit("string byte length"))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| Error::ResourceLimit("string byte length"))?;
+    bytes.resize(len, 0);
+    read_exact_or_eof(reader, &mut bytes)?;
+    String::from_utf8(bytes).map_err(Error::InvalidOwnedUtf8)
 }
 
 pub(super) fn read_string_table_from_bounded_reader<R: Read>(
@@ -99,33 +78,9 @@ pub(super) fn read_string_table_from_bounded_reader<R: Read>(
     validate_table_count(count, reader.limit(), 1)?;
     let mut strings = table_vec(count)?;
     for _ in 0..count {
-        let len = decode_u32_from_reader(reader)?;
-        if u64::from(len) > reader.limit() {
-            return Err(Error::UnexpectedEof);
-        }
-        let string = read_string_from_reader(reader, len)?;
-        strings.push(string);
+        strings.push(read_string(reader)?);
     }
     Ok(strings)
-}
-
-pub(super) fn read_string_from_reader<R: Read>(reader: &mut R, len: u32) -> Result<String> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(
-            usize::try_from(len).map_err(|_| Error::ResourceLimit("string byte length"))?,
-        )
-        .map_err(|_| Error::ResourceLimit("string byte length"))?;
-    let mut remaining = u64::from(len);
-    let mut chunk = [0; 64 * 1024];
-    while remaining > 0 {
-        let read_len = usize::try_from(remaining.min(chunk.len() as u64))
-            .map_err(|_| Error::ResourceLimit("string byte length"))?;
-        read_exact_or_eof(reader, &mut chunk[..read_len])?;
-        bytes.extend_from_slice(&chunk[..read_len]);
-        remaining -= read_len as u64;
-    }
-    String::from_utf8(bytes).map_err(Error::InvalidOwnedUtf8)
 }
 
 /// Write strings to a buffer as a string table.
@@ -238,20 +193,14 @@ fn read_frame_table_entries_into<R: Read>(
     mut frames: Vec<ProfileFrame>,
 ) -> Result<Vec<ProfileFrame>> {
     for _ in 0..count {
-        let file_name_idx = decode_u32_from_reader(reader)?;
-        let func_name_idx = decode_u32_from_reader(reader)?;
-        let lineno = decode_i32_from_reader(reader)?;
-        let end_lineno_delta = decode_i32_from_reader(reader)?;
-        let column = decode_i32_from_reader(reader)?;
-        let end_column_delta = decode_i32_from_reader(reader)?;
-
-        let mut opcode_buf = [0u8; 1];
-        read_exact_or_eof(reader, &mut opcode_buf)?;
-        let opcode_byte = opcode_buf[0];
-
-        let mut kind_buf = [0u8; 1];
-        read_exact_or_eof(reader, &mut kind_buf)?;
-        let kind = decode_frame_kind(kind_buf[0])?;
+        let file_name_idx = varint::decode_u32_reader(reader)?;
+        let func_name_idx = varint::decode_u32_reader(reader)?;
+        let lineno = decode_i32_reader(reader)?;
+        let end_lineno_delta = decode_i32_reader(reader)?;
+        let column = decode_i32_reader(reader)?;
+        let end_column_delta = decode_i32_reader(reader)?;
+        let opcode_byte = read_u8(reader)?;
+        let kind = decode_frame_kind(read_u8(reader)?)?;
 
         let frame = ProfileFrame::with_position_and_kind(
             file_name_idx,
@@ -366,6 +315,19 @@ mod tests {
     fn read_frame_table(data: &[u8], count: u32) -> Result<Vec<ProfileFrame>> {
         let mut reader = data.take(data.len() as u64);
         read_frame_table_from_bounded_reader(&mut reader, count)
+    }
+
+    #[test]
+    fn empty_tables_do_not_buffer_declared_section_size() {
+        let mut strings = std::io::empty().take(u64::MAX);
+        assert!(read_string_table_from_bounded_reader(&mut strings, 0)
+            .expect("empty string table")
+            .is_empty());
+
+        let mut frames = std::io::empty().take(u64::MAX);
+        assert!(read_frame_table_from_bounded_reader(&mut frames, 0)
+            .expect("empty frame table")
+            .is_empty());
     }
 
     fn python_frame(

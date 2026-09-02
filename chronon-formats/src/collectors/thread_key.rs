@@ -8,7 +8,7 @@ pub(super) struct ThreadKey(pub(super) u128);
 
 impl ThreadKey {
     pub(super) fn from_profile_ids(
-        thread_id: chronon_unwind::NativeThreadId,
+        thread_id: chronon_process::NativeThreadId,
         process_id: crate::collectors::binary_format::ProfileProcessId,
     ) -> Self {
         Self::from_wire(process_id.as_u32(), thread_id.as_u64())

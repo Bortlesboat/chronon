@@ -1,3 +1,5 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 //! Profile output formats and sample collectors.
 //!
 //! After `chronon-unwind` captures stack traces, this crate transforms them

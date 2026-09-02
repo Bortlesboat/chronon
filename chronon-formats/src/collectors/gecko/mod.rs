@@ -52,8 +52,8 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use chronon_unwind::FrameList;
-use chronon_unwind::ThreadStatus;
+use chronon_process::FrameList;
+use chronon_process::ThreadStatus;
 
 use super::capture::{write_capture_metadata_json, CaptureMetadata, ProcessNames};
 use super::json::{write_escaped_json, Separator};
@@ -133,9 +133,6 @@ fn platform_info() -> (&'static str, &'static str) {
     let platform = "Linux";
     #[cfg(target_os = "macos")]
     let platform = "Darwin";
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let platform = "Unknown";
-
     (arch, platform)
 }
 
@@ -189,6 +186,7 @@ pub struct GeckoCollector {
     sample_count: u64,
     options: GeckoOptions,
     filters: FrameFilters,
+    preprocessor: super::stacks::FramePreprocessor,
     opcode_labels: Option<Rc<OpcodeLabels>>,
     capture_metadata: CaptureMetadata,
     process_names: ProcessNames,
@@ -223,6 +221,7 @@ impl GeckoCollector {
             sample_count: 0,
             options,
             filters: FrameFilters::default(),
+            preprocessor: super::stacks::FramePreprocessor::default(),
             opcode_labels: None,
             capture_metadata: CaptureMetadata::default(),
             process_names: ProcessNames::default(),

@@ -7,9 +7,9 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use bitflags::bitflags;
-use chronon_unwind::NativeThreadId;
-use chronon_unwind::ThreadStatus as UnwindThreadStatus;
-use chronon_unwind::SYNTHETIC_FILENAME;
+use chronon_process::NativeThreadId;
+use chronon_process::ThreadStatus as UnwindThreadStatus;
+use chronon_process::SYNTHETIC_FILENAME;
 
 use super::encoding::DecodedSample;
 use super::error::{Error, Result};
@@ -117,9 +117,9 @@ bitflags! {
 
 const _: () = assert!(UnwindThreadStatus::all().bits() == StatusFlags::all().bits() as u32);
 
-impl From<chronon_unwind::ThreadStatus> for StatusFlags {
+impl From<chronon_process::ThreadStatus> for StatusFlags {
     #[inline]
-    fn from(status: chronon_unwind::ThreadStatus) -> Self {
+    fn from(status: chronon_process::ThreadStatus) -> Self {
         StatusFlags::from_bits_truncate(status.bits() as u8)
     }
 }

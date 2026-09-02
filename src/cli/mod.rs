@@ -20,7 +20,6 @@ pub(crate) mod stats_output;
 #[cfg(target_os = "linux")]
 mod syscall;
 pub(crate) mod telemetry;
-pub(crate) mod unwinder;
 pub(crate) mod value_render;
 
 pub(crate) use crate::profiler::PythonVersion;
@@ -28,7 +27,6 @@ pub(crate) use args::{DumpArgs, ReplayArgs, RunArgs};
 pub(crate) use config::CaptureOptions;
 pub(crate) use enums::{
     CoreLibMethod, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod, StatsFormat,
-    ThreadMode,
 };
 pub(crate) use labels::{LabelFromEnv, ProfileLabel};
 
@@ -36,8 +34,6 @@ use std::num::NonZeroUsize;
 
 use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Parser, Subcommand};
-
-use args::BenchmarkArgs;
 
 #[derive(Debug, thiserror::Error)]
 enum IntegerArgumentError {
@@ -201,18 +197,6 @@ Examples:
     ///   chronon replay profile.bin -f stackcollapse --opcodes   # synthetic opcode frames
     #[command(verbatim_doc_comment)]
     Replay(ReplayArgs),
-
-    /// Measure raw sampling throughput
-    #[command(
-        hide = true,
-        after_help = "\
-Examples:
-  chronon benchmark 1234                  Benchmark for 10s (default)
-  chronon benchmark 1234 -d 60            Benchmark for 60 seconds
-  chronon benchmark 1234 --native         Benchmark with native unwinding
-  chronon benchmark 1234 --show-stats     Show detailed error breakdown"
-    )]
-    Benchmark(BenchmarkArgs),
 }
 
 #[cfg(test)]

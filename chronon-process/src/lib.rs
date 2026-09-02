@@ -1,3 +1,5 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 //! Process memory, register types, and thread-capture contracts.
 //!
 //! This is the foundation crate for chronon. It provides:
@@ -122,6 +124,7 @@ mod error;
 #[cfg(target_os = "linux")]
 pub mod proc_maps;
 pub mod process;
+mod python;
 pub mod state;
 #[cfg(target_os = "linux")]
 pub mod syscall;
@@ -129,6 +132,7 @@ mod types;
 
 pub use capture::ThreadCapture;
 pub use error::{
+    error_chain, is_permission_denied, is_process_gone, is_self_ptrace_denied, os_error_code,
     Error, ErrorContext, MemoryOperation, ObjectFormat, PermissionDeniedCause, Result,
 };
 pub use nix::unistd::Pid;
@@ -136,10 +140,21 @@ pub use process::{
     attach, command_line, environment_variables, executable_path, process_owner, Process,
     ProcessAttachOptions, ProcessMemory, RemoteRead,
 };
+pub use python::{is_python_executable_name, is_python_module, lib_name_matches_libpython};
 #[cfg(target_os = "macos")]
 pub use types::address::LibprocThreadHandle;
 pub use types::address::{NativeThreadId, RemoteAddress, StructOffset};
+pub use types::frame::{EntryFrameState, FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
+pub use types::native::{
+    unresolved_module_display_name, NativeConfig, NativeFrame, NativeFrameKind,
+    NativeFrameResolution, NativeFramehopErrorKind, NativeModule, NativeModuleBase,
+    NativeModuleRef, NativeStack, NativeSymbol, NativeSymbolPath, NativeSymbolRef,
+    NativeSymbolizationMode, NativeUnwindStopReason, NativeUnwinderStats, RawNativeFrame,
+    RawNativeStack, SourceLocation, UnresolvedFrameIdentity,
+};
 pub use types::registers::{Aarch64Regs, CapturedRegs, X86_64Regs};
+pub use types::sample::{ActivityRank, ProfilingMode, ThreadStatus};
+pub use types::stack::{FrameList, FrameListIter, FrameRef, HybridFrame};
 
 /// Index of the basename within a path string, or 0 if no `/` is present.
 #[inline]

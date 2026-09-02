@@ -27,7 +27,7 @@ fn warn_dump_issue(issue: crate::profiler::dump::SyscallIssue) {
     crate::cli::syscall::warn_dump_issue(issue);
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn warn_dump_issue(_issue: crate::profiler::dump::SyscallIssue) {}
 
 /// Whether a live-process dump is the user's explicit target or a descendant
@@ -162,7 +162,7 @@ fn warn_if_unstable(
 fn dump_python_runtime_diagnostics_for_failure(pid: i32) {
     #[cfg(target_os = "linux")]
     chronon_python_engine::runtime::dump_runtime_search_diagnostics(pid, "PyRuntime", "python");
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = pid;
     }

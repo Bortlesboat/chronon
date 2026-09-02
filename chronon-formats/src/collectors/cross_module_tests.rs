@@ -298,7 +298,7 @@ mod tests {
                 &mut table,
                 &mut cache,
                 &FrameKeyRef::NativeUnresolved(
-                    chronon_unwind::UnresolvedFrameIdentity::ModuleOffset {
+                    chronon_process::UnresolvedFrameIdentity::ModuleOffset {
                         module: InternedString::from_rc(module),
                         offset: 0x234,
                     },

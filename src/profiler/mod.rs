@@ -1,6 +1,5 @@
 //! Executable workflows shared independently of command-line presentation.
 
-pub(crate) mod benchmark;
 pub(crate) mod bundle;
 pub(crate) mod collector;
 pub(crate) mod dump;

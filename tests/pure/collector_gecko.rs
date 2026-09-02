@@ -1,9 +1,9 @@
 //! Integration tests for `GeckoCollector`.
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon::FrameList;
 use chronon_formats::collectors::{Collector, GeckoCollector, GeckoOptions};
-use chronon_unwind::ThreadStatus;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use chronon_process::FrameList;
+use chronon_process::ThreadStatus;
 
 use crate::collector_common::*;
 mod gecko_collector {

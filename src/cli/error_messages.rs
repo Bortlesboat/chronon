@@ -37,13 +37,6 @@ const PERMISSION_GUIDANCE: PermissionGuidance = PermissionGuidance {
     help: "Retry with `sudo -E chronon ...`. If the target is Apple's system Python, install Python from python.org, Homebrew, or pyenv instead.",
 };
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const PERMISSION_GUIDANCE: PermissionGuidance = PermissionGuidance {
-    context: "The operating system blocked Chronon from inspecting the target process.",
-    details: &["Chronon needs permission to read the target process's memory before it can collect stack traces."],
-    help: "Retry with elevated privileges or adjust the OS policy that controls process tracing.",
-};
-
 /// Return the shared permission guidance for the current platform.
 #[must_use]
 pub(crate) fn permission_guidance() -> &'static PermissionGuidance {

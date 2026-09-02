@@ -5,10 +5,10 @@ use std::rc::Rc;
 
 use tempfile::{NamedTempFile, TempDir};
 
-use chronon::{FrameInfo, FrameList, LocationInfo, ThreadStatus};
 use chronon_formats::collectors::{CaptureMetadata, Collector, ProcessCaptureInfo};
+use chronon_process::{FrameInfo, FrameList, LocationInfo, ThreadStatus};
 
-pub(crate) use crate::common::read_json_file;
+pub(crate) use chronon_test_support::read_json_file;
 
 pub(crate) fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
     FrameInfo {
@@ -154,8 +154,8 @@ where
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon::{HybridFrame, NativeFrame};
-use chronon_unwind::{NativeFrameResolution, NativeSymbol, SourceLocation};
+use chronon_process::{HybridFrame, NativeFrame};
+use chronon_process::{NativeFrameResolution, NativeSymbol, SourceLocation};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn make_hybrid_python_frame(func: &str, file: &str, lineno: i32) -> HybridFrame {

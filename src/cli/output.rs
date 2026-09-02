@@ -501,84 +501,22 @@ struct PermissionChainInfo {
 }
 
 fn os_error_code(err: &(dyn Error + 'static)) -> Option<i32> {
-    let mut current = Some(err);
-    while let Some(error) = current {
-        if let Some(error) = error.downcast_ref::<ChrononError>() {
-            if let Some(code) = error.os_error_code() {
-                return Some(code);
-            }
-        }
-        if let Some(error) = error.downcast_ref::<chronon_process::Error>() {
-            if let Some(code) = error.os_error_code() {
-                return Some(code);
-            }
-        }
-        current = next_error_in_domain_chain(error);
-    }
-    None
+    chronon_process::os_error_code(err)
 }
 
 fn is_permission_denied(err: &(dyn Error + 'static)) -> bool {
-    let mut current = Some(err);
-    while let Some(error) = current {
-        if error
-            .downcast_ref::<ChrononError>()
-            .is_some_and(ChrononError::is_permission_denied)
-            || error
-                .downcast_ref::<chronon_process::Error>()
-                .is_some_and(chronon_process::Error::is_permission_denied)
-            || error
-                .downcast_ref::<chronon_python_engine::Error>()
-                .is_some_and(chronon_python_engine::Error::is_permission_denied)
-        {
-            return true;
-        }
-        current = next_error_in_domain_chain(error);
-    }
-    false
+    chronon_process::is_permission_denied(err)
 }
 
 fn is_not_python(err: &(dyn Error + 'static)) -> bool {
-    let mut current = Some(err);
-    while let Some(error) = current {
-        if error
+    chronon_process::error_chain(err).any(|error| {
+        error
             .downcast_ref::<ChrononError>()
-            .is_some_and(ChrononError::is_not_python)
+            .is_some_and(|error| matches!(error, ChrononError::NotPython(_)))
             || error
                 .downcast_ref::<chronon_python_engine::Error>()
-                .is_some_and(chronon_python_engine::Error::is_not_python)
-        {
-            return true;
-        }
-        current = next_error_in_domain_chain(error);
-    }
-    false
-}
-
-fn next_error_in_domain_chain<'a>(
-    error: &'a (dyn Error + 'static),
-) -> Option<&'a (dyn Error + 'static)> {
-    if let Some(error) = error.downcast_ref::<ChrononError>() {
-        return match error {
-            ChrononError::Process(source) => Some(source),
-            ChrononError::Suspend(source) => Some(source),
-            ChrononError::Python(source) => Some(source),
-            _ => error.source(),
-        };
-    }
-    if let Some(error) = error.downcast_ref::<chronon_suspend::Error>() {
-        return match error {
-            chronon_suspend::Error::Process(source) => Some(source),
-            _ => error.source(),
-        };
-    }
-    if let Some(error) = error.downcast_ref::<chronon_python_engine::Error>() {
-        return match error {
-            chronon_python_engine::Error::Process(source) => Some(source),
-            _ => error.source(),
-        };
-    }
-    error.source()
+                .is_some_and(|error| matches!(error, chronon_python_engine::Error::NotPython(_)))
+    })
 }
 
 fn walk_permission_chain(err: &(dyn Error + 'static)) -> PermissionChainInfo {
@@ -631,7 +569,7 @@ fn walk_permission_chain(err: &(dyn Error + 'static)) -> PermissionChainInfo {
                 }
             }
         }
-        current = next_error_in_domain_chain(source);
+        current = source.source();
     }
 
     let detail = os_detail.or(permission_detail).unwrap_or_else(|| {

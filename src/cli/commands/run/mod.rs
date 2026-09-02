@@ -389,7 +389,7 @@ fn path_is_on_nfs(path: &str) -> bool {
     matches!(statfs(path), Ok(fs) if fs.filesystem_type() == NFS_SUPER_MAGIC)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn path_is_on_nfs(_path: &str) -> bool {
     false
 }

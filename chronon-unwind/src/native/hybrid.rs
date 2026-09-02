@@ -14,11 +14,7 @@ use chronon_python_engine::FrameAddr;
 
 const TRUNCATED_TAIL: &str = "<truncated tail>";
 
-#[derive(Debug, Clone)]
-pub enum HybridFrame {
-    Python(FrameInfo),
-    Native(NativeFrame),
-}
+pub use chronon_process::HybridFrame;
 
 fn into_python_frame(mut frame: FrameInfo) -> HybridFrame {
     frame.entry_frame = EntryFrameState::NONE;
@@ -173,7 +169,8 @@ fn validate_entry_frame_mapping(
 ) -> std::result::Result<EntryFrameMapping, FrameAddr> {
     let entry_addresses = python_frames
         .iter()
-        .filter_map(|frame| frame.entry_frame.address());
+        .filter_map(|frame| frame.entry_frame.address())
+        .map(|address| FrameAddr::new(address.as_usize()));
     let mut mapped_frame_indices = Vec::new();
     for slot in EntryFrameSlotIter::new(native_stack.frames(), entry_addresses) {
         match slot {

@@ -386,7 +386,6 @@ version = "0.14.1"
 dependencies = [
  "bytemuck",
  "chronon-process",
- "chronon-python-engine",
  "crc32fast",
  "flate2",
  "framehop 0.16.0 (git+https://github.com/pablogsal/framehop?rev=127c1322bc8e07acb065e6a0bd341d118b6f1e9d)",
@@ -429,6 +428,7 @@ dependencies = [
 name = "chronon-process"
 version = "0.14.1"
 dependencies = [
+ "bitflags",
  "bytemuck",
  "goblin",
  "libc",
@@ -500,13 +500,15 @@ dependencies = [
  "chronon-process",
  "libc",
  "mach2",
+ "perfetto_protos",
+ "protobuf",
+ "serde_json",
 ]
 
 [[package]]
 name = "chronon-unwind"
 version = "0.14.1"
 dependencies = [
- "bitflags",
  "chronon-native-engine",
  "chronon-process",
  "chronon-python-engine",

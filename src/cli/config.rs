@@ -1,7 +1,7 @@
 //! Post-parse runtime config built from clap arg structs.
 //!
 //! [`CaptureOptions`] is the consolidated form of every profiling flag that
-//! `run`, `dump`, and `benchmark` need; each command builds its own via the
+//! `run` and `dump` need; each command builds its own via the
 //! `for_*` constructors.
 
 use super::args::{BaseProfileArgs, NativeTuningArgs, PythonAwareArgs, RunCaptureArgs};
@@ -264,12 +264,6 @@ impl CaptureOptions {
         self.unwinder.profiling.blocking
     }
 
-    #[cfg(target_os = "linux")]
-    #[must_use]
-    pub(crate) fn memory_reader(self) -> chronon::LinuxMemoryReader {
-        self.unwinder.attach.memory_reader()
-    }
-
     #[must_use]
     pub(crate) fn attach_options(self) -> chronon_process::ProcessAttachOptions {
         self.unwinder.attach
@@ -306,11 +300,6 @@ impl CaptureOptions {
     }
 
     #[must_use]
-    pub(super) fn collect_stats(self) -> bool {
-        self.unwinder.collect_stats
-    }
-
-    #[must_use]
     pub(super) fn hide_importlib(self) -> bool {
         self.unwinder.python.track_imports
     }
@@ -331,7 +320,7 @@ impl CaptureOptions {
         } else {
             CaptureEngine::Direct
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         let engine = CaptureEngine::Direct;
         let native_enabled = args.base.native || args.python.native_only;
         let stack_mode = if args.python.native_only {
@@ -424,35 +413,6 @@ impl CaptureOptions {
             },
         );
         capture.unwinder.python.locals = locals_mode;
-        capture
-    }
-
-    #[must_use]
-    pub(super) fn for_benchmark(
-        base: BaseProfileArgs,
-        cache_frames: bool,
-        collect_stats: bool,
-    ) -> Self {
-        let mut capture = Self {
-            stack_mode: if base.native {
-                StackMode::Hybrid
-            } else {
-                StackMode::Python
-            },
-            ..Self::default()
-        };
-        capture.unwinder.native.enabled = base.native;
-        capture.unwinder.native.hide_python_runtime = base.native;
-        #[cfg(target_os = "linux")]
-        {
-            capture.generate_gsym = base.native && gsym_generation_from_env();
-        }
-        capture.unwinder.profiling.blocking = base.blocking;
-        capture.unwinder.python.frame_cache = cache_frames.then(chronon::FrameCacheConfig::default);
-        // Benchmark measures raw sampling throughput, so skip import tracking
-        // even though run and dump enable it by default.
-        capture.unwinder.python.track_imports = false;
-        capture.unwinder.collect_stats = collect_stats;
         capture
     }
 

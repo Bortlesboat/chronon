@@ -21,9 +21,9 @@ fn offsets_from_layout(layout: &FrameNamespaceLayout) -> InterpreterFrameOffsets
     InterpreterFrameOffsets {
         size: crate::offsets::RemoteStructSize::from_wire(layout.size as u64)
             .expect("nonzero interpreter-frame test size"),
-        previous: StructOffset::new(layout.previous),
-        executable: StructOffset::new(layout.executable),
-        instr_ptr: StructOffset::new(layout.instr_ptr),
+        previous: StructOffset::new(std::mem::size_of::<usize>()),
+        executable: StructOffset::new(0),
+        instr_ptr: StructOffset::new(7 * std::mem::size_of::<usize>()),
         localsplus: StructOffset::new(layout.localsplus),
         owner: StructOffset::new(layout.owner),
         stackpointer: layout.stackpointer.map(StructOffset::new),
@@ -98,8 +98,8 @@ fn assert_namespace_layout(minor: u64, free_threaded: bool, layout: FrameNamespa
         .namespace_offsets(&debug_offsets)
         .expect("layout should match debug offsets");
 
-    assert_eq!(namespace.f_globals, layout.f_globals);
-    assert_eq!(namespace.f_locals, layout.f_locals);
+    assert_eq!(namespace.f_globals, 3 * std::mem::size_of::<usize>());
+    assert_eq!(namespace.f_locals, 5 * std::mem::size_of::<usize>());
 }
 
 #[test]

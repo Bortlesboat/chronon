@@ -48,9 +48,9 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     .as_ref()
                     .map(|sampler| (tid, sampler.finish(observation, None, false)))
             });
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
             let cpu_state = None;
-            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            #[cfg_attr(target_os = "macos", allow(unused_mut))]
             let mut result = time_phase!(
                 self.core.collect_stats,
                 self.core.stats.phase_timing.python_unwind,
@@ -78,7 +78,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let cpu_state = (!self.core.profiling_config.capture_syscalls)
             .then(|| self.precompute_cpu_state(ctx.tstate_addr))
             .flatten();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         let cpu_state = self.precompute_cpu_state(ctx.tstate_addr);
         let mut state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
         let stop_state = state.stop.state();

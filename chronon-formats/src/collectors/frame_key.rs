@@ -3,8 +3,8 @@
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::rc::Rc;
 
-use chronon_unwind::FrameInfo;
-use chronon_unwind::{NativeFrame, NativeSymbol, UnresolvedFrameIdentity};
+use chronon_process::FrameInfo;
+use chronon_process::{NativeFrame, NativeSymbol, UnresolvedFrameIdentity};
 use hashbrown::hash_table::Entry;
 use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};

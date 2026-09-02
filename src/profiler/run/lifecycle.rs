@@ -515,7 +515,7 @@ pub(crate) fn reap_child(child: &mut Child) {
             ),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     if let Err(error) = child.wait() {
         tracing::warn!(target: "chronon::session", pid = child.id(), %error, "failed to reap profiled child");
     }

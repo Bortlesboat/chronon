@@ -19,6 +19,7 @@ memmap2.workspace = true
 goblin.workspace = true
 scroll.workspace = true
 bytemuck.workspace = true
+bitflags = "2.4"
 tracing.workspace = true
 tracing-error = "0.2"
 memchr.workspace = true

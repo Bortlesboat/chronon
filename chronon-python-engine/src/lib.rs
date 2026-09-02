@@ -1,3 +1,5 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 //! CPython runtime introspection: discovery, version detection, and remote
 //! object reading for live processes and Linux core files.
 //!
@@ -163,7 +165,7 @@ pub fn is_python_process_with_options(
         classify_python_runtime(runtime::get_py_runtime_address_with_process(&process))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = options;
         is_python_process(pid)

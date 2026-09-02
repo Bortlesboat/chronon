@@ -20,9 +20,9 @@ use crate::cli::output::{
     detected_unsupported_python_runtime, ensure_process_exists, fatal_with,
     internal_subprocess_profiler_active, symbols, target_pid_diagnostic,
 };
-use crate::cli::unwinder::InitializedAnyUnwinder;
 use crate::profiler::run::attach::{attach_native, NativeAttachError};
 use crate::profiler::subprocess::{SUBPROCESS_EXIT_ATTACH_FAILED, SUBPROCESS_EXIT_TARGET_GONE};
+use crate::profiler::unwinder::InitializedAnyUnwinder;
 use crate::subprocess_tracker::log_subprocess_warning;
 
 use super::config::ensure_native_only_mode_valid;

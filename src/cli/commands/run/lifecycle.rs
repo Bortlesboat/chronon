@@ -13,9 +13,9 @@ use std::sync::Arc;
 use crate::cli::output::{
     internal_subprocess_profiler_active, warn_with, write_status_line, CliDiagnostic,
 };
-use crate::cli::unwinder::InitializedAnyUnwinder;
 use crate::cli::{OutputFormat, ProfileMode};
 use crate::profiler::bundle::ensure_bundle_dir;
+use crate::profiler::unwinder::InitializedAnyUnwinder;
 use crate::subprocess_tracker;
 
 use super::RunConfig;

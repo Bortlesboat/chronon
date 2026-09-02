@@ -25,7 +25,7 @@ pub(super) fn dispatch_dump(
     lib_method: &CoreLibMethod,
     opts: &DumpOptions,
 ) -> io::Result<()> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     let _ = lib_method;
     let config = opts.capture.to_unwinder_config(ProfilingMode::All);
 
@@ -148,7 +148,7 @@ pub(super) fn dispatch_dump(
                 }
             }
 
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
             {
                 fatal_with(
                     CliDiagnostic::error("Core-file analysis is only supported on Linux.")

@@ -104,7 +104,6 @@ fn command_fields(command: &Commands) -> Option<Fields> {
             cmd: "replay",
             body: replay_body(args),
         }),
-        Commands::Benchmark(_) => None,
     }
 }
 

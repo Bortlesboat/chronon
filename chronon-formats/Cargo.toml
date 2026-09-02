@@ -16,7 +16,6 @@ workspace = true
 bitflags = "2.4"
 bytes = { version = "1", optional = true }
 chronon-process = { path = "../chronon-process" }
-chronon-unwind = { path = "../chronon-unwind" }
 fastrand = { version = "2", optional = true }
 flate2 = { version = "1", optional = true }
 hashbrown = "0.15"
@@ -53,5 +52,6 @@ pyroscope = [
 ]
 
 [dev-dependencies]
+chronon-unwind = { path = "../chronon-unwind" }
 serde_json = "1.0"
 tempfile.workspace = true

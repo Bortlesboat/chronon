@@ -68,8 +68,14 @@ fn failed_sample_stats_json_reports_overview_and_errors() {
 #[test]
 fn sampling_summary_json_emits_raw_stop_time_and_derived_metrics() {
     // Stop time (8s) exceeds wall time (4s); the JSON reports the raw value.
-    let summary =
-        SamplingStatsSummary::benchmark("Benchmark", 4.0, counts(10, 8, 2), 1.0, impact(8.0));
+    let summary = SamplingStatsSummary::profiling_run(
+        "Profiling Statistics",
+        4.0,
+        counts(10, 8, 2),
+        8,
+        1.0,
+        impact(8.0),
+    );
     let value = sampling_stats_summary_json(&summary);
 
     assert_eq!(value["impact"]["target_stop_time_secs"], 8.0);
@@ -129,18 +135,6 @@ fn profiling_run_uses_attempt_success_rate() {
 }
 
 #[test]
-fn benchmark_uses_collected_samples_for_rate() {
-    let summary =
-        SamplingStatsSummary::benchmark("Benchmark", 10.0, counts(10, 8, 2), 5.0, impact(1.0));
-
-    assert_eq!(summary.success_label(), "Successful samples:");
-    assert_eq!(summary.failure_label(), "Failed samples:");
-    assert_eq!(summary.sample_count_for_rate(), 8);
-    assert_eq!(summary.extra_basic_stat(), None);
-    assert_eq!(summary.success_rate(), 80.0);
-}
-
-#[test]
 fn profiling_run_sample_rate_uses_collected_thread_samples() {
     let summary = SamplingStatsSummary::profiling_run(
         "Profiling Statistics",
@@ -177,24 +171,42 @@ fn profiling_run_still_reports_collected_records_separately() {
 
 #[test]
 fn target_stopped_pct_is_based_on_wall_time() {
-    let summary =
-        SamplingStatsSummary::benchmark("Benchmark", 4.0, counts(10, 8, 2), 1.0, impact(0.5));
+    let summary = SamplingStatsSummary::profiling_run(
+        "Profiling Statistics",
+        4.0,
+        counts(10, 8, 2),
+        8,
+        1.0,
+        impact(0.5),
+    );
 
     assert_eq!(summary.target_stopped_pct(), 12.5);
 }
 
 #[test]
 fn target_stopped_pct_is_zero_when_wall_time_is_zero() {
-    let summary =
-        SamplingStatsSummary::benchmark("Benchmark", 0.0, counts(10, 8, 2), 1.0, impact(0.5));
+    let summary = SamplingStatsSummary::profiling_run(
+        "Profiling Statistics",
+        0.0,
+        counts(10, 8, 2),
+        8,
+        1.0,
+        impact(0.5),
+    );
 
     assert_eq!(summary.target_stopped_pct(), 0.0);
 }
 
 #[test]
 fn estimated_slowdown_uses_unstopped_runtime_baseline() {
-    let summary =
-        SamplingStatsSummary::benchmark("Benchmark", 4.0, counts(10, 8, 2), 1.0, impact(1.0));
+    let summary = SamplingStatsSummary::profiling_run(
+        "Profiling Statistics",
+        4.0,
+        counts(10, 8, 2),
+        8,
+        1.0,
+        impact(1.0),
+    );
 
     assert_eq!(summary.estimated_slowdown_multiplier(), Some(4.0 / 3.0));
     assert_eq!(summary.estimated_slowdown_pct().map(f64::round), Some(33.0));
@@ -202,23 +214,41 @@ fn estimated_slowdown_uses_unstopped_runtime_baseline() {
 
 #[test]
 fn estimated_slowdown_display_includes_pct_and_multiplier() {
-    let summary =
-        SamplingStatsSummary::benchmark("Benchmark", 10.0, counts(10, 8, 2), 1.0, impact(1.0));
+    let summary = SamplingStatsSummary::profiling_run(
+        "Profiling Statistics",
+        10.0,
+        counts(10, 8, 2),
+        8,
+        1.0,
+        impact(1.0),
+    );
 
     assert_eq!(summary.estimated_slowdown_display(), "11.1% slower (1.11x)");
 }
 
 #[test]
 fn estimated_slowdown_display_when_stop_exceeds_wall_time() {
-    let summary =
-        SamplingStatsSummary::benchmark("Benchmark", 5.0, counts(10, 8, 2), 1.0, impact(5.0));
+    let summary = SamplingStatsSummary::profiling_run(
+        "Profiling Statistics",
+        5.0,
+        counts(10, 8, 2),
+        8,
+        1.0,
+        impact(5.0),
+    );
     assert_eq!(
         summary.estimated_slowdown_display(),
         "N/A (cumulative thread stop time equals wall time)"
     );
 
-    let summary =
-        SamplingStatsSummary::benchmark("Benchmark", 5.0, counts(10, 8, 2), 1.0, impact(8.0));
+    let summary = SamplingStatsSummary::profiling_run(
+        "Profiling Statistics",
+        5.0,
+        counts(10, 8, 2),
+        8,
+        1.0,
+        impact(8.0),
+    );
     assert_eq!(
         summary.estimated_slowdown_display(),
         "N/A (cumulative thread stop time equals wall time)"

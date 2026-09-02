@@ -29,11 +29,11 @@ impl MergeAlignmentCause {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error(transparent)]
+    #[error("{0}")]
     Process(#[from] chronon_process::Error),
-    #[error(transparent)]
+    #[error("{0}")]
     Suspend(#[from] chronon_suspend::Error),
-    #[error(transparent)]
+    #[error("{0}")]
     Python(#[from] chronon_python_engine::Error),
 
     #[error("invalid CPython debug offsets cookie")]
@@ -118,112 +118,31 @@ impl Error {
 
     #[must_use]
     pub fn is_process_gone(&self) -> bool {
-        walk_chain(self).any(|error| {
-            error
-                .downcast_ref::<Self>()
-                .is_some_and(|error| match error {
-                    Self::Process(source) => source.is_process_gone(),
-                    Self::Suspend(chronon_suspend::Error::Process(source)) => {
-                        source.is_process_gone()
-                    }
-                    Self::Suspend(chronon_suspend::Error::ThreadNotFound { .. }) => true,
-                    Self::Python(source) => source.is_process_gone(),
-                    _ => false,
-                })
-                || error
-                    .downcast_ref::<chronon_process::Error>()
-                    .is_some_and(chronon_process::Error::is_process_gone)
-                || error
+        chronon_process::is_process_gone(self)
+            || chronon_process::error_chain(self).any(|error| {
+                error
                     .downcast_ref::<chronon_suspend::Error>()
-                    .is_some_and(|error| {
-                        matches!(error, chronon_suspend::Error::ThreadNotFound { .. })
-                    })
-                || error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.raw_os_error() == Some(libc::ESRCH))
-        })
+                    .is_some_and(chronon_suspend::Error::is_process_gone)
+            })
     }
 
     #[must_use]
     pub fn is_permission_denied(&self) -> bool {
-        walk_chain(self).any(|error| {
-            error
-                .downcast_ref::<Self>()
-                .is_some_and(|error| match error {
-                    Self::Process(source) => source.is_permission_denied(),
-                    Self::Suspend(chronon_suspend::Error::Process(source)) => {
-                        source.is_permission_denied()
-                    }
-                    Self::Python(source) => source.is_permission_denied(),
-                    _ => false,
-                })
-                || error
-                    .downcast_ref::<chronon_process::Error>()
-                    .is_some_and(chronon_process::Error::is_permission_denied)
-                || error
-                    .downcast_ref::<chronon_native_engine::Error>()
-                    .is_some_and(chronon_native_engine::Error::is_permission_denied)
-                || error
-                    .downcast_ref::<chronon_python_engine::Error>()
-                    .is_some_and(chronon_python_engine::Error::is_permission_denied)
-                || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                    matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
-                })
-        })
+        chronon_process::is_permission_denied(self)
     }
 
     #[must_use]
     pub fn is_self_ptrace_denied(&self) -> bool {
-        walk_chain(self).any(|error| {
-            error
-                .downcast_ref::<Self>()
-                .is_some_and(|error| match error {
-                    Self::Process(source) => source.is_self_ptrace_denied(),
-                    Self::Suspend(chronon_suspend::Error::Process(source)) => {
-                        source.is_self_ptrace_denied()
-                    }
-                    Self::Python(chronon_python_engine::Error::Process(source)) => {
-                        source.is_self_ptrace_denied()
-                    }
-                    _ => false,
-                })
-                || error
-                    .downcast_ref::<chronon_process::Error>()
-                    .is_some_and(chronon_process::Error::is_self_ptrace_denied)
-        })
+        chronon_process::is_self_ptrace_denied(self)
     }
 
     pub fn os_error_code(&self) -> Option<i32> {
-        walk_chain(self).find_map(|error| {
-            error
-                .downcast_ref::<Self>()
-                .and_then(|error| match error {
-                    Self::Process(source) => source.os_error_code(),
-                    Self::Suspend(source) => source.os_error_code(),
-                    Self::Python(source) => source.os_error_code(),
-                    _ => None,
-                })
-                .or_else(|| {
-                    error
-                        .downcast_ref::<chronon_process::Error>()
-                        .and_then(chronon_process::Error::os_error_code)
-                })
-                .or_else(|| {
-                    error
-                        .downcast_ref::<chronon_native_engine::Error>()
-                        .and_then(chronon_native_engine::Error::os_error_code)
-                })
-                .or_else(|| {
-                    error
-                        .downcast_ref::<std::io::Error>()
-                        .and_then(std::io::Error::raw_os_error)
-                })
-        })
+        chronon_process::os_error_code(self)
     }
 
     #[must_use]
     pub fn is_native_python_merge_alignment_failed(&self) -> bool {
-        walk_chain(self).any(|error| {
+        chronon_process::error_chain(self).any(|error| {
             error.is::<Self>()
                 && error.downcast_ref::<Self>().is_some_and(|error| {
                     matches!(error, Self::NativePythonMergeAlignmentFailed { .. })
@@ -233,7 +152,7 @@ impl Error {
 
     #[must_use]
     pub fn is_not_python(&self) -> bool {
-        walk_chain(self).any(|error| {
+        chronon_process::error_chain(self).any(|error| {
             error
                 .downcast_ref::<Self>()
                 .is_some_and(|error| match error {
@@ -249,7 +168,7 @@ impl Error {
 
     #[must_use]
     pub fn unsupported_python_version(&self) -> Option<(u32, u32)> {
-        walk_chain(self).find_map(|error| {
+        chronon_process::error_chain(self).find_map(|error| {
             if let Some(Self::UnsupportedPythonVersion { major, minor }) = error.downcast_ref() {
                 Some((*major, *minor))
             } else {
@@ -270,31 +189,39 @@ impl fmt::Display for SpanTraceSuffix<'_> {
     }
 }
 
-fn walk_chain<'a>(error: &'a (dyn StdError + 'static)) -> ErrorChain<'a> {
-    ErrorChain(Some(error))
-}
-
 impl From<std::io::Error> for Error {
     fn from(error: std::io::Error) -> Self {
         chronon_process::Error::Io(error).into()
     }
 }
 
-struct ErrorChain<'a>(Option<&'a (dyn StdError + 'static)>);
-
-impl<'a> Iterator for ErrorChain<'a> {
-    type Item = &'a (dyn StdError + 'static);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let current = self.0?;
-        self.0 = current.source();
-        Some(current)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_engine_wrappers_preserve_process_classification() {
+        let process = chronon_process::Error::MemoryRead {
+            address: 0x1234,
+            size: 8,
+            source: std::io::Error::from_raw_os_error(libc::ESRCH),
+        };
+        let error = Error::from(chronon_python_engine::Error::from(process))
+            .with_context("while unwinding Python");
+
+        assert!(error.is_process_gone());
+        assert_eq!(error.os_error_code(), Some(libc::ESRCH));
+        assert!(chronon_process::error_chain(&error)
+            .any(|source| source.is::<chronon_process::Error>()));
+    }
+
+    #[test]
+    fn suspend_thread_not_found_remains_process_gone() {
+        let error = Error::from(chronon_suspend::Error::ThreadNotFound {
+            tid: chronon_process::NativeThreadId::try_from(42_u64).unwrap(),
+        });
+        assert!(error.is_process_gone());
+    }
 
     #[test]
     fn test_is_native_python_merge_alignment_failed() {

@@ -243,12 +243,6 @@ pub fn get_py_runtime_address(pid: i32) -> Result<usize> {
     {
         locate_py_runtime(pid).map(|location| location.address().as_usize())
     }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        Err(Error::RuntimeSearchUnsupported)
-    }
 }
 
 /// Find a Python runtime and its exact loaded image.

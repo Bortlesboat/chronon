@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chronon_formats::collectors::sidecar_path;
+use serde::{Deserialize, Serialize};
 
 const BUNDLE_SUFFIX: &str = "chronon.d";
-const MANIFEST_FILENAME: &str = "merge-session.meta";
+const MANIFEST_FILENAME: &str = "merge-session.json";
 const PROCESS_METADATA_SUFFIX: &str = "process.meta";
 
 /// How a profiling run participates in subprocess profile merging.
@@ -88,9 +89,10 @@ pub(crate) struct ProcessMetadata {
     pub(crate) display_name: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MergeManifestProcess {
     pub(crate) pid: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) display_name: Option<String>,
     pub(crate) spool: String,
 }
@@ -105,11 +107,13 @@ impl MergeManifestProcess {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct MergeManifest {
     pub(crate) version: u32,
     created_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     final_output: Option<String>,
+    #[serde(default)]
     pub(crate) processes: Vec<MergeManifestProcess>,
 }
 
@@ -294,7 +298,7 @@ pub(crate) fn read_process_metadata(spool_path: &Path) -> io::Result<Option<Proc
     for line in contents.lines() {
         let (key, value) = split_kv(line);
         match key {
-            "pid" => pid = Some(parse_field("pid", value)?),
+            "pid" => pid = Some(parse_metadata_field("pid", value)?),
             "name" => display_name = Some(value.to_string()),
             _ => {}
         }
@@ -306,22 +310,10 @@ pub(crate) fn read_process_metadata(spool_path: &Path) -> io::Result<Option<Proc
 
 pub(crate) fn write_manifest(bundle_dir: &Path, manifest: &MergeManifest) -> io::Result<()> {
     let mut writer = BufWriter::new(File::create(manifest_path(bundle_dir))?);
-    writeln!(writer, "version {}", manifest.version)?;
-    writeln!(writer, "created_at_unix_ms {}", manifest.created_at_unix_ms)?;
-    if let Some(output) = manifest.final_output.as_deref() {
-        writeln!(writer, "final_output {}", sanitize_inline(output))?;
-    }
-    for process in &manifest.processes {
-        write!(writer, "process {} {}", process.pid, process.spool)?;
-        if let Some(name) = process
-            .display_name
-            .as_deref()
-            .filter(|name| !name.is_empty())
-        {
-            write!(writer, " {}", sanitize_inline(name))?;
-        }
-        writeln!(writer)?;
-    }
+    let stored = manifest.sanitized_for_storage();
+    serde_json::to_writer_pretty(&mut writer, &stored)
+        .map_err(|error| manifest_json_error("could not serialize merge manifest", error))?;
+    writeln!(writer)?;
     writer.flush()
 }
 
@@ -330,33 +322,22 @@ fn read_manifest(bundle_dir: &Path) -> io::Result<Option<MergeManifest>> {
         return Ok(None);
     };
 
-    let mut version: Option<u32> = None;
-    let mut created_at_unix_ms: Option<u64> = None;
-    let mut final_output: Option<String> = None;
-    let mut processes: Vec<MergeManifestProcess> = Vec::new();
+    serde_json::from_str(&contents)
+        .map(Some)
+        .map_err(|error| manifest_json_error("invalid merge manifest JSON", error))
+}
 
-    for line in contents.lines() {
-        let (key, value) = split_kv(line);
-        match key {
-            "version" => version = Some(parse_field("version", value)?),
-            "created_at_unix_ms" => {
-                created_at_unix_ms = Some(parse_field("created_at_unix_ms", value)?);
-            }
-            "final_output" => final_output = Some(value.to_string()),
-            "process" => processes.push(parse_process_line(value)?),
-            _ => {}
-        }
-    }
+#[derive(Debug, thiserror::Error)]
+#[error("{context}: {source}")]
+struct ManifestJsonError {
+    context: &'static str,
+    #[source]
+    source: serde_json::Error,
+}
 
-    let version = version.ok_or_else(|| io::Error::other("manifest missing 'version'"))?;
-    let created_at_unix_ms = created_at_unix_ms
-        .ok_or_else(|| io::Error::other("manifest missing 'created_at_unix_ms'"))?;
-    Ok(Some(MergeManifest {
-        version,
-        created_at_unix_ms,
-        final_output,
-        processes,
-    }))
+fn manifest_json_error(context: &'static str, source: serde_json::Error) -> io::Error {
+    let kind = source.io_error_kind().unwrap_or(io::ErrorKind::InvalidData);
+    io::Error::new(kind, ManifestJsonError { context, source })
 }
 
 fn split_kv(line: &str) -> (&str, &str) {
@@ -373,14 +354,14 @@ fn read_optional_to_string(path: &Path) -> io::Result<Option<String>> {
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid value for '{field}': {value:?}: {source}")]
-struct ManifestFieldParseError<E> {
+struct MetadataFieldParseError<E> {
     field: String,
     value: String,
     #[source]
     source: E,
 }
 
-fn parse_field<T>(field: &str, value: &str) -> io::Result<T>
+fn parse_metadata_field<T>(field: &str, value: &str) -> io::Result<T>
 where
     T: std::str::FromStr,
     T::Err: std::error::Error + Send + Sync + 'static,
@@ -388,7 +369,7 @@ where
     value.parse::<T>().map_err(|source| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            ManifestFieldParseError {
+            MetadataFieldParseError {
                 field: field.to_string(),
                 value: value.to_string(),
                 source,
@@ -397,33 +378,37 @@ where
     })
 }
 
-fn parse_process_line(value: &str) -> io::Result<MergeManifestProcess> {
-    let mut parts = value.splitn(3, ' ');
-    let pid_str = parts
-        .next()
-        .ok_or_else(|| io::Error::other("manifest 'process' line missing pid"))?;
-    let spool = parts
-        .next()
-        .ok_or_else(|| io::Error::other("manifest 'process' line missing spool"))?;
-    if spool.is_empty() {
-        return Err(io::Error::other("manifest 'process' line has empty spool"));
-    }
-    let display_name = parts
-        .next()
-        .map(str::to_string)
-        .filter(|name| !name.is_empty());
-    Ok(MergeManifestProcess {
-        pid: parse_field("pid", pid_str)?,
-        spool: spool.to_string(),
-        display_name,
-    })
-}
-
 fn sanitize_inline(value: &str) -> Cow<'_, str> {
     if value.contains(['\n', '\r']) {
         Cow::Owned(value.replace(['\n', '\r'], " "))
     } else {
         Cow::Borrowed(value)
+    }
+}
+
+impl MergeManifest {
+    fn sanitized_for_storage(&self) -> Self {
+        Self {
+            version: self.version,
+            created_at_unix_ms: self.created_at_unix_ms,
+            final_output: self
+                .final_output
+                .as_deref()
+                .map(|output| sanitize_inline(output).into_owned()),
+            processes: self
+                .processes
+                .iter()
+                .map(|process| MergeManifestProcess {
+                    pid: process.pid,
+                    display_name: process
+                        .display_name
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .map(|name| sanitize_inline(name).into_owned()),
+                    spool: process.spool.clone(),
+                })
+                .collect(),
+        }
     }
 }
 
@@ -532,6 +517,11 @@ mod tests {
         };
         write_manifest(&bundle_dir, &expected).expect("write manifest");
 
+        let encoded = std::fs::read_to_string(manifest_path(&bundle_dir)).expect("read JSON");
+        let json: serde_json::Value = serde_json::from_str(&encoded).expect("valid JSON manifest");
+        assert_eq!(json["version"], 1);
+        assert_eq!(json["processes"].as_array().map(Vec::len), Some(2));
+
         let actual = MergeBundle::load(&bundle_dir).expect("load bundle");
         assert_eq!(actual.dir, bundle_dir);
         assert_eq!(actual.manifest, expected);
@@ -586,6 +576,34 @@ mod tests {
         assert_eq!(
             actual.processes[0].display_name.as_deref(),
             Some("name with newlines"),
+        );
+    }
+
+    #[test]
+    fn malformed_manifest_reports_json_context() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::write(manifest_path(dir.path()), r#"{"version": 1,"#)
+            .expect("write malformed manifest");
+
+        let error = read_manifest(dir.path()).expect_err("malformed manifest should fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("invalid merge manifest JSON"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn manifest_requires_version_and_creation_time() {
+        let dir = TempDir::new().expect("tempdir");
+        std::fs::write(manifest_path(dir.path()), r#"{"processes": []}"#)
+            .expect("write incomplete manifest");
+
+        let error = read_manifest(dir.path()).expect_err("incomplete manifest should fail");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("missing field `version`"),
+            "{error}"
         );
     }
 

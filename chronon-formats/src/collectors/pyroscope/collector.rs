@@ -7,8 +7,8 @@ use std::thread::{self, JoinHandle};
 
 use rustc_hash::FxHashMap;
 
-use chronon_unwind::FrameList;
-use chronon_unwind::ThreadStatus;
+use chronon_process::FrameList;
+use chronon_process::ThreadStatus;
 
 use crate::collectors::thread_key::ThreadKey;
 use crate::collectors::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo, SampleRun};
@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn deferred_replay_emits_late_correction_windows() {
         let mut collector = test_collector(PyroscopeProfileKind::Wall, 10_000, 100_000);
-        let frames = FrameList::owned(vec![chronon_unwind::FrameInfo::synthetic("blocked")]);
+        let frames = FrameList::owned(vec![chronon_process::FrameInfo::synthetic("blocked")]);
         collector
             .collect_run(
                 1,
@@ -513,7 +513,7 @@ mod tests {
     #[test]
     fn sample_after_deferred_run_does_not_bridge_over_the_correction() {
         let mut collector = test_collector(PyroscopeProfileKind::Wall, 10_000, 100_000);
-        let frames = FrameList::owned(vec![chronon_unwind::FrameInfo::synthetic("blocked")]);
+        let frames = FrameList::owned(vec![chronon_process::FrameInfo::synthetic("blocked")]);
         collector
             .collect(1, 2, 10_000, &frames, ThreadStatus::empty())
             .unwrap();

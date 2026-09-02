@@ -26,7 +26,6 @@ use crate::cli::stats_output::{
     print_unwinder_stats_summary, sampling_stats_summary_json, unwinder_stats_summary_json,
     FailedSampleSummary, ImpactMetrics, SamplingCounts, SamplingStatsSummary, UnwinderStatsSummary,
 };
-use crate::cli::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 #[cfg(target_os = "linux")]
 use crate::cli::ProfileMode;
 use crate::cli::{OutputFormat, StatsFormat};
@@ -34,6 +33,7 @@ use crate::profiler::collector;
 use crate::profiler::run::native_pipeline::{NativePipeline, NativePipelineError};
 use crate::profiler::run::sampling::SamplingCollector;
 use crate::profiler::run::session as profiler_session;
+use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
 use super::config::{calculate_sample_interval, SampleRate};
 use super::lifecycle::{bundle_dir_create_error, start_subprocess_tracker};
@@ -215,7 +215,7 @@ fn run_profiling_loop(
         session.config.opts.capture.mode(),
         ProfileMode::Wall | ProfileMode::All
     );
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     let weighted_deferred = false;
     let mut collector = match collector {
         profiler_session::PreparedCollector::Inline(mut collector) => {
@@ -625,7 +625,7 @@ fn finalize_merged_output(
     Ok(())
 }
 
-/// Print benchmark-style sampling metrics, then unwinder and failed-sample statistics.
+/// Print sampling metrics, then unwinder and failed-sample statistics.
 fn print_stats(
     unwinder: &InitializedAnyUnwinder,
     loop_result: &SampleLoopResult,

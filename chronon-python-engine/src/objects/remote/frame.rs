@@ -28,15 +28,10 @@ impl_remote_read!(
 
 pub(super) struct FrameNamespaceLayout {
     pub(super) size: usize,
-    pub(super) executable: usize,
-    pub(super) previous: usize,
-    pub(super) instr_ptr: usize,
     pub(super) localsplus: usize,
     pub(super) owner: usize,
     pub(super) stackpointer: Option<usize>,
     pub(super) tlbc_index: Option<usize>,
-    pub(super) f_globals: usize,
-    pub(super) f_locals: usize,
 }
 
 pub(super) struct FrameNamespaceOffsets {
@@ -44,152 +39,12 @@ pub(super) struct FrameNamespaceOffsets {
     pub(super) f_locals: usize,
 }
 
-// Each `FramePrefix` mirrors CPython's `_PyInterpreterFrame` field-for-field so
-// `offset_of!`/`size_of!` reproduce the real layout. Only the fields the macro
-// names are read; the rest (`stacktop`, `return_offset`, `f_funcobj`, etc.) are
-// present solely to position the fields that follow them, matching the C types
-// and widths so the computed offsets line up.
-mod cpython_frame_prefixes {
-    use super::FrameNamespaceLayout;
-
-    macro_rules! frame_namespace_layout {
-        ($prefix:ty, executable: $executable:ident, instr_ptr: $instr_ptr:ident $(, stackpointer: $stackpointer:ident)? $(, tlbc_index: $tlbc_index:ident)?) => {
-            FrameNamespaceLayout {
-                size: std::mem::size_of::<$prefix>(),
-                executable: std::mem::offset_of!($prefix, $executable),
-                previous: std::mem::offset_of!($prefix, previous),
-                instr_ptr: std::mem::offset_of!($prefix, $instr_ptr),
-                localsplus: std::mem::offset_of!($prefix, localsplus),
-                owner: std::mem::offset_of!($prefix, owner),
-                stackpointer: frame_namespace_layout!(@optional $prefix $(, $stackpointer)?),
-                tlbc_index: frame_namespace_layout!(@optional $prefix $(, $tlbc_index)?),
-                f_globals: std::mem::offset_of!($prefix, f_globals),
-                f_locals: std::mem::offset_of!($prefix, f_locals),
-            }
-        };
-        (@optional $prefix:ty) => {
-            None
-        };
-        (@optional $prefix:ty, $field:ident) => {
-            Some(std::mem::offset_of!($prefix, $field))
-        };
-    }
-
-    // CPython 3.12's patched debug-offset fork uses the 3.12 frame layout from
-    // Include/internal/pycore_frame.h. The debug-offset field named "executable"
-    // points at this layout's f_code.
-    pub(super) mod py312 {
-        use super::FrameNamespaceLayout;
-
-        #[repr(C)]
-        struct FramePrefix {
-            f_code: usize,
-            previous: usize,
-            f_funcobj: usize,
-            f_globals: usize,
-            f_builtins: usize,
-            f_locals: usize,
-            frame_obj: usize,
-            prev_instr: usize,
-            stacktop: i32,
-            return_offset: u16,
-            owner: i8,
-            localsplus: [usize; 1],
-        }
-
-        pub(in super::super) fn layout() -> FrameNamespaceLayout {
-            frame_namespace_layout!(FramePrefix, executable: f_code, instr_ptr: prev_instr)
-        }
-    }
-
-    // CPython 3.13 changed f_code to f_executable and prev_instr to instr_ptr,
-    // but still used raw PyObject* localsplus slots.
-    pub(super) mod py313 {
-        use super::FrameNamespaceLayout;
-
-        #[repr(C)]
-        struct FramePrefix {
-            f_executable: usize,
-            previous: usize,
-            f_funcobj: usize,
-            f_globals: usize,
-            f_builtins: usize,
-            f_locals: usize,
-            frame_obj: usize,
-            instr_ptr: usize,
-            stacktop: i32,
-            return_offset: u16,
-            owner: i8,
-            localsplus: [usize; 1],
-        }
-
-        pub(in super::super) fn layout() -> FrameNamespaceLayout {
-            frame_namespace_layout!(FramePrefix, executable: f_executable, instr_ptr: instr_ptr)
-        }
-    }
-
-    // CPython 3.14 and 3.15 use _PyStackRef value slots plus an
-    // explicit stackpointer. GIL and free-threaded builds differ in the scalar
-    // tail after stackpointer, so keep separate structs and validate the
-    // exported offsets against the exact build shape.
-    pub(super) mod py314 {
-        use super::FrameNamespaceLayout;
-
-        #[repr(C)]
-        struct GilFramePrefix {
-            f_executable: usize,
-            previous: usize,
-            f_funcobj: usize,
-            f_globals: usize,
-            f_builtins: usize,
-            f_locals: usize,
-            frame_obj: usize,
-            instr_ptr: usize,
-            stackpointer: usize,
-            return_offset: u16,
-            owner: i8,
-            visited: u8,
-            localsplus: [usize; 1],
-        }
-
-        #[repr(C)]
-        struct FreeThreadedFramePrefix {
-            f_executable: usize,
-            previous: usize,
-            f_funcobj: usize,
-            f_globals: usize,
-            f_builtins: usize,
-            f_locals: usize,
-            frame_obj: usize,
-            instr_ptr: usize,
-            stackpointer: usize,
-            tlbc_index: i32,
-            return_offset: u16,
-            owner: i8,
-            visited: u8,
-            localsplus: [usize; 1],
-        }
-
-        pub(in super::super) fn gil_layout() -> FrameNamespaceLayout {
-            frame_namespace_layout!(
-                GilFramePrefix,
-                executable: f_executable,
-                instr_ptr: instr_ptr,
-                stackpointer: stackpointer
-            )
-        }
-
-        pub(in super::super) fn free_threaded_layout() -> FrameNamespaceLayout {
-            frame_namespace_layout!(
-                FreeThreadedFramePrefix,
-                executable: f_executable,
-                instr_ptr: instr_ptr,
-                stackpointer: stackpointer,
-                tlbc_index: tlbc_index
-            )
-        }
-    }
-}
+const PTR_BYTES: usize = std::mem::size_of::<usize>();
+const EXECUTABLE_OFFSET: usize = 0;
+const PREVIOUS_OFFSET: usize = PTR_BYTES;
+const GLOBALS_OFFSET: usize = PREVIOUS_OFFSET + 2 * PTR_BYTES;
+const LOCALS_OFFSET: usize = PREVIOUS_OFFSET + 4 * PTR_BYTES;
+const INSTR_PTR_OFFSET: usize = PREVIOUS_OFFSET + 6 * PTR_BYTES;
 
 impl FrameNamespaceLayout {
     #[must_use]
@@ -207,26 +62,48 @@ impl FrameNamespaceLayout {
     }
 
     pub(super) fn py312() -> Self {
-        cpython_frame_prefixes::py312::layout()
+        Self::legacy()
     }
 
     pub(super) fn py313() -> Self {
-        cpython_frame_prefixes::py313::layout()
+        Self::legacy()
     }
 
     pub(super) fn py314_gil() -> Self {
-        cpython_frame_prefixes::py314::gil_layout()
+        Self {
+            size: 11 * PTR_BYTES,
+            localsplus: 10 * PTR_BYTES,
+            owner: 9 * PTR_BYTES + 2,
+            stackpointer: Some(8 * PTR_BYTES),
+            tlbc_index: None,
+        }
     }
 
     pub(super) fn py314_free_threaded() -> Self {
-        cpython_frame_prefixes::py314::free_threaded_layout()
+        Self {
+            size: 11 * PTR_BYTES,
+            localsplus: 10 * PTR_BYTES,
+            owner: 9 * PTR_BYTES + 6,
+            stackpointer: Some(8 * PTR_BYTES),
+            tlbc_index: Some(9 * PTR_BYTES),
+        }
+    }
+
+    fn legacy() -> Self {
+        Self {
+            size: 10 * PTR_BYTES,
+            localsplus: 9 * PTR_BYTES,
+            owner: 8 * PTR_BYTES + 6,
+            stackpointer: None,
+            tlbc_index: None,
+        }
     }
 
     fn matches_debug_offsets(&self, offsets: InterpreterFrameOffsets) -> bool {
         offsets.size.as_usize() == self.size
-            && offsets.executable.as_usize() == self.executable
-            && offsets.previous.as_usize() == self.previous
-            && offsets.instr_ptr.as_usize() == self.instr_ptr
+            && offsets.executable.as_usize() == EXECUTABLE_OFFSET
+            && offsets.previous.as_usize() == PREVIOUS_OFFSET
+            && offsets.instr_ptr.as_usize() == INSTR_PTR_OFFSET
             && offsets.localsplus.as_usize() == self.localsplus
             && offsets.owner.as_usize() == self.owner
             && Self::optional_offset_matches(offsets.stackpointer, self.stackpointer)
@@ -359,15 +236,15 @@ impl RemoteInterpreterFrame {
             return None;
         }
 
-        if !member_fits_in_buffer(layout.f_globals, ptr_size, self.buffer.len())
-            || !member_fits_in_buffer(layout.f_locals, ptr_size, self.buffer.len())
+        if !member_fits_in_buffer(GLOBALS_OFFSET, ptr_size, self.buffer.len())
+            || !member_fits_in_buffer(LOCALS_OFFSET, ptr_size, self.buffer.len())
         {
             return None;
         }
 
         Some(FrameNamespaceOffsets {
-            f_globals: layout.f_globals,
-            f_locals: layout.f_locals,
+            f_globals: GLOBALS_OFFSET,
+            f_locals: LOCALS_OFFSET,
         })
     }
 

@@ -125,16 +125,6 @@ assert_surface replay "
 --output
 --version"
 
-assert_surface benchmark "
---blocking
---duration
---help
---native
---no-cache
---show-stats
---threads
---version"
-
 TMPDIR="$(mktemp -d /tmp/chronon-cli-smoke.XXXXXX)"
 PID=""
 PID315=""
@@ -245,13 +235,6 @@ chronon replay "$TMPDIR/profile.bin" -f stackcollapse --opcodes --hide-importlib
 cp "$TMPDIR/profile.bin" "$TMPDIR/profile-copy.bin"
 chronon replay "$TMPDIR/profile.bin" "$TMPDIR/profile-copy.bin" --merge \
   --merge-downsample 2 -f gecko -o "$TMPDIR/replay-merged.gecko.json"
-
-# benchmark: every thread selector plus cache, blocking, native, and stats paths.
-for threads in all main active; do
-  chronon benchmark "$PID" -d 250ms --threads "$threads"
-done
-chronon benchmark "$PID" -d 250ms --no-cache --blocking --native
-chronon benchmark "$PID" -d 250ms --native --show-stats
 
 # Python 3.15-only exception sampling.
 if [[ -n "$PYTHON315" && -x "$PYTHON315" ]]; then

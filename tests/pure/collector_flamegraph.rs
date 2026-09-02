@@ -3,9 +3,9 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon_formats::collectors::{Collector, FlamegraphCollector};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon_unwind::ThreadStatus;
+use chronon_process::ThreadStatus;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon_unwind::{FrameInfo, FrameList};
+use chronon_process::{FrameInfo, FrameList};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::collector_common::*;

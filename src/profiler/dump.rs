@@ -484,7 +484,7 @@ fn capture_syscalls(
     descriptions
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn capture_syscalls(
     _pid: i32,
     _thread_states: impl Iterator<Item = (chronon::NativeThreadId, chronon::ThreadStatus)>,

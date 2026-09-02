@@ -15,14 +15,14 @@ use regex::bytes::Regex;
 
 #[cfg(target_os = "linux")]
 use goblin::elf::Elf;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 use object::{Object, ObjectSection, SectionKind};
 
 #[cfg(target_os = "linux")]
 use chronon_process::proc_maps::proc_maps_entries;
 
 const MAX_VERSION_SCAN_BYTES_PER_REGION: usize = 1024 * 1024;
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 const MAX_VERSION_SCAN_REGIONS: usize = 8;
 
 pub struct DetectedPythonVersion {
@@ -71,12 +71,6 @@ pub fn detect_live_python_version(pid: i32) -> Option<DetectedPythonVersion> {
     #[cfg(target_os = "macos")]
     {
         detect_live_python_version_macos(pid)
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = pid;
-        None
     }
 }
 
@@ -263,7 +257,7 @@ fn detect_python_version_from_binary(path: &str) -> Option<DetectedPythonVersion
     scan_rodata_version(rodata)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn detect_python_version_from_binary(path: &str) -> Option<DetectedPythonVersion> {
     let file = std::fs::File::open(path).ok()?;
     let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
@@ -311,7 +305,7 @@ fn detect_python_version_from_binary(path: &str) -> Option<DetectedPythonVersion
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn binary_probe_priority(kind: SectionKind) -> u8 {
     match kind {
         SectionKind::ReadOnlyString | SectionKind::OtherString => 0,

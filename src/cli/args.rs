@@ -12,7 +12,7 @@ use super::config::CaptureOptions;
 use super::duration::{parse_positive_millis_default, parse_seconds_default, DurationParseError};
 use super::enums::{
     CoreLibMethod, LocalsDisplayMode, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod,
-    StatsFormat, ThreadMode,
+    StatsFormat,
 };
 use super::output::{
     fatal_with, internal_subprocess_profiler_active, CliDiagnostic, PYROSCOPE_BASIC_AUTH_ENV,
@@ -743,38 +743,6 @@ pub(crate) struct ReplayArgs {
     pub(super) hide_importlib: bool,
 }
 
-#[derive(Args)]
-pub(crate) struct BenchmarkArgs {
-    /// Process ID to benchmark
-    #[arg(value_parser = parse_positive_i32, allow_hyphen_values = true)]
-    pid: i32,
-
-    /// Benchmark duration (e.g. `10`, `10s`, `1.5m`, `500ms`)
-    #[arg(
-        short,
-        long,
-        default_value = "10s",
-        value_parser = parse_seconds_default,
-        value_name = "DURATION"
-    )]
-    duration: Duration,
-
-    /// Thread selection mode
-    #[arg(long, value_enum, default_value_t = ThreadMode::All)]
-    threads: ThreadMode,
-
-    /// Disable frame caching
-    #[arg(long)]
-    no_cache: bool,
-
-    #[command(flatten)]
-    base: BaseProfileArgs,
-
-    /// Print detailed error statistics after benchmarking
-    #[arg(long, help_heading = "Debug")]
-    show_stats: bool,
-}
-
 pub(crate) struct ResolvedRunArgs {
     pub(crate) target: commands::run::RunTarget,
     pub(crate) config: commands::run::RunConfig,
@@ -874,13 +842,6 @@ impl DumpArgs {
             lib_method: self.lib_method,
             options,
         }
-    }
-}
-
-impl BenchmarkArgs {
-    pub(crate) fn into_parts(self) -> (i32, Duration, ThreadMode, CaptureOptions) {
-        let capture = CaptureOptions::for_benchmark(self.base, !self.no_cache, self.show_stats);
-        (self.pid, self.duration, self.threads, capture)
     }
 }
 

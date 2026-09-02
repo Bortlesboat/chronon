@@ -395,6 +395,7 @@ impl FrameCache {
             .map(|frame| frame.entry_frame)
             .find(|state| *state != EntryFrameState::NONE)
             .and_then(EntryFrameState::address)
+            .map(|address| FrameAddr::new(address.as_usize()))
     }
 
     /// Count a cache miss by cause.

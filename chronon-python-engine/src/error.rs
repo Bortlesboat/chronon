@@ -56,7 +56,7 @@ pub enum RemoteObjectErrorCause {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error(transparent)]
+    #[error("{0}")]
     Process(#[from] chronon_process::Error),
     #[error("Python runtime search is unsupported on this platform")]
     RuntimeSearchUnsupported,
@@ -129,86 +129,25 @@ impl Error {
 
     #[must_use]
     pub fn is_not_python(&self) -> bool {
-        let mut current: Option<&(dyn StdError + 'static)> = Some(self);
-        while let Some(error) = current {
-            if error
+        chronon_process::error_chain(self).any(|error| {
+            error
                 .downcast_ref::<Self>()
                 .is_some_and(|error| matches!(error, Self::NotPython(_)))
-            {
-                return true;
-            }
-            current = error.source();
-        }
-        false
+        })
     }
 
     #[must_use]
     pub fn is_permission_denied(&self) -> bool {
-        let mut current: Option<&(dyn StdError + 'static)> = Some(self);
-        while let Some(error) = current {
-            if error.downcast_ref::<Self>().is_some_and(
-                |error| matches!(error, Self::Process(source) if source.is_permission_denied()),
-            ) || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
-            }) {
-                return true;
-            }
-            if error
-                .downcast_ref::<chronon_process::Error>()
-                .is_some_and(chronon_process::Error::is_permission_denied)
-            {
-                return true;
-            }
-            current = error.source();
-        }
-        false
+        chronon_process::is_permission_denied(self)
     }
 
     #[must_use]
     pub fn is_process_gone(&self) -> bool {
-        let mut current: Option<&(dyn StdError + 'static)> = Some(self);
-        while let Some(error) = current {
-            if error.downcast_ref::<Self>().is_some_and(
-                |error| matches!(error, Self::Process(source) if source.is_process_gone()),
-            ) || error
-                .downcast_ref::<chronon_process::Error>()
-                .is_some_and(chronon_process::Error::is_process_gone)
-                || error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|error| error.raw_os_error() == Some(libc::ESRCH))
-            {
-                return true;
-            }
-            current = error.source();
-        }
-        false
+        chronon_process::is_process_gone(self)
     }
 
     pub fn os_error_code(&self) -> Option<i32> {
-        let mut current: Option<&(dyn StdError + 'static)> = Some(self);
-        while let Some(error) = current {
-            if let Some(code) = error
-                .downcast_ref::<Self>()
-                .and_then(|error| match error {
-                    Self::Process(source) => source.os_error_code(),
-                    _ => None,
-                })
-                .or_else(|| {
-                    error
-                        .downcast_ref::<chronon_process::Error>()
-                        .and_then(chronon_process::Error::os_error_code)
-                })
-                .or_else(|| {
-                    error
-                        .downcast_ref::<std::io::Error>()
-                        .and_then(std::io::Error::raw_os_error)
-                })
-            {
-                return Some(code);
-            }
-            current = error.source();
-        }
-        None
+        chronon_process::os_error_code(self)
     }
 }
 
@@ -232,6 +171,21 @@ impl From<std::io::Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_wrapper_preserves_classifiable_source_chain() {
+        let error = Error::from(chronon_process::Error::MemoryRead {
+            address: 0x1234,
+            size: 8,
+            source: std::io::Error::from_raw_os_error(libc::EACCES),
+        })
+        .with_context("while reading Python state");
+
+        assert!(error.is_permission_denied());
+        assert_eq!(error.os_error_code(), Some(libc::EACCES));
+        assert!(chronon_process::error_chain(&error)
+            .any(|source| source.is::<chronon_process::Error>()));
+    }
 
     #[test]
     fn invalid_remote_object_preserves_typed_cause() {

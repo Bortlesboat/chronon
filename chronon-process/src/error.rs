@@ -10,6 +10,70 @@ use std::io;
 use std::path::PathBuf;
 use tracing_error::SpanTrace;
 
+/// Visit an error and each of its sources, from outermost to innermost.
+pub fn error_chain<'a>(
+    error: &'a (dyn StdError + 'static),
+) -> impl Iterator<Item = &'a (dyn StdError + 'static)> {
+    std::iter::successors(Some(error), |error| (*error).source())
+}
+
+/// Return the first OS error code carried by an I/O or process error.
+pub fn os_error_code(error: &(dyn StdError + 'static)) -> Option<i32> {
+    error_chain(error).find_map(|error| {
+        error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+            .or_else(|| {
+                error
+                    .downcast_ref::<Error>()
+                    .and_then(Error::extract_os_error)
+            })
+    })
+}
+
+/// Check whether an error chain represents an operating-system permission denial.
+pub fn is_permission_denied(error: &(dyn StdError + 'static)) -> bool {
+    error_chain(error).any(|error| {
+        error.downcast_ref::<Error>().is_some_and(|error| {
+            error.has_permission_error() || matches!(error, Error::PermissionDenied { .. })
+        }) || error.downcast_ref::<io::Error>().is_some_and(|error| {
+            error.kind() == io::ErrorKind::PermissionDenied
+                || matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+        })
+    })
+}
+
+/// Check whether an error chain says that a process or thread no longer exists.
+pub fn is_process_gone(error: &(dyn StdError + 'static)) -> bool {
+    error_chain(error).any(|error| {
+        error.downcast_ref::<Error>().is_some_and(|error| {
+            error.has_os_error(libc::ESRCH)
+                || matches!(
+                    error,
+                    Error::ProcessNotFound { .. } | Error::ThreadNotFound { .. }
+                )
+        }) || error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.raw_os_error() == Some(libc::ESRCH))
+    })
+}
+
+/// Check whether a permission failure came from attempting to ptrace the
+/// profiler's own process.
+pub fn is_self_ptrace_denied(error: &(dyn StdError + 'static)) -> bool {
+    error_chain(error).any(|error| {
+        error.downcast_ref::<Error>().is_some_and(|error| {
+            matches!(
+                error,
+                Error::PermissionDenied {
+                    cause: PermissionDeniedCause::SelfPtrace,
+                    ..
+                }
+            )
+        })
+    })
+}
+
 #[derive(Debug)]
 pub enum ObjectFormat {
     ElfCore,
@@ -358,107 +422,28 @@ impl Error {
         }
     }
 
-    /// Generic error chain traversal. Checks this error and all errors in the chain.
-    /// Returns true if either predicate returns true for any error in the chain.
-    fn find_in_chain(
-        &self,
-        check_error: impl Fn(&Error) -> bool,
-        check_io: impl Fn(&io::Error) -> bool,
-    ) -> bool {
-        if check_error(self) {
-            return true;
-        }
-
-        let mut current: Option<&(dyn StdError + 'static)> = self.source();
-        while let Some(err) = current {
-            if let Some(our_err) = err.downcast_ref::<Error>() {
-                if check_error(our_err) {
-                    return true;
-                }
-            }
-            if let Some(io_err) = err.downcast_ref::<io::Error>() {
-                if check_io(io_err) {
-                    return true;
-                }
-            }
-            current = err.source();
-        }
-        false
-    }
-
-    /// Generic error chain traversal that extracts a value.
-    /// Returns the first Some value found in the chain.
-    fn find_value_in_chain<T>(
-        &self,
-        extract_from_error: impl Fn(&Error) -> Option<T>,
-        extract_from_io: impl Fn(&io::Error) -> Option<T>,
-    ) -> Option<T> {
-        if let Some(val) = extract_from_error(self) {
-            return Some(val);
-        }
-
-        let mut current: Option<&(dyn StdError + 'static)> = self.source();
-        while let Some(err) = current {
-            if let Some(our_err) = err.downcast_ref::<Error>() {
-                if let Some(val) = extract_from_error(our_err) {
-                    return Some(val);
-                }
-            }
-            if let Some(io_err) = err.downcast_ref::<io::Error>() {
-                if let Some(val) = extract_from_io(io_err) {
-                    return Some(val);
-                }
-            }
-            current = err.source();
-        }
-        None
-    }
-
     /// Check if this error (or any error in its chain) indicates the process is gone.
     #[must_use]
     pub fn is_process_gone(&self) -> bool {
-        self.find_in_chain(
-            |e| {
-                e.has_os_error(libc::ESRCH)
-                    || matches!(
-                        e,
-                        Error::ProcessNotFound { .. } | Error::ThreadNotFound { .. }
-                    )
-            },
-            |io| io.raw_os_error() == Some(libc::ESRCH),
-        )
+        is_process_gone(self)
     }
 
     /// Check if this error (or any in chain) indicates a permission problem.
     #[must_use]
     pub fn is_permission_denied(&self) -> bool {
-        self.find_in_chain(
-            |e| e.has_permission_error() || matches!(e, Error::PermissionDenied { .. }),
-            |io| matches!(io.raw_os_error(), Some(libc::EPERM | libc::EACCES)),
-        )
+        is_permission_denied(self)
     }
 
     /// Check if a permission failure anywhere in the chain came from Chronon
     /// asking to ptrace its own process.
     #[must_use]
     pub fn is_self_ptrace_denied(&self) -> bool {
-        self.find_in_chain(
-            |e| {
-                matches!(
-                    e,
-                    Error::PermissionDenied {
-                        cause: PermissionDeniedCause::SelfPtrace,
-                        ..
-                    }
-                )
-            },
-            |_| false,
-        )
+        is_self_ptrace_denied(self)
     }
 
     /// Get the underlying OS error code from anywhere in the chain.
     pub fn os_error_code(&self) -> Option<i32> {
-        self.find_value_in_chain(Error::extract_os_error, std::io::Error::raw_os_error)
+        os_error_code(self)
     }
 
     /// Extract the underlying `io::Error` from this error variant (if any).

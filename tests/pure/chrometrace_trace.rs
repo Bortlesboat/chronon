@@ -5,7 +5,7 @@ use perfetto_protos::trace_packet::{trace_packet, TracePacket};
 use perfetto_protos::track_descriptor::TrackDescriptor;
 use perfetto_protos::track_event::{track_event::Type, TrackEvent};
 
-pub(crate) use crate::common::chrometrace::read_chrometrace_trace;
+pub(crate) use chronon_test_support::read_chrometrace_trace;
 
 pub(crate) fn process_descriptor(trace: &Trace, pid: i32) -> Option<&TrackDescriptor> {
     track_descriptors(trace).find(|descriptor| {

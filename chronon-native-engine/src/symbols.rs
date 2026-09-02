@@ -352,7 +352,7 @@ impl SharedSymbolMapCache {
                 .values()
                 .filter(|weak| weak.strong_count() > 0)
                 .count();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         let gsym = 0;
         wholesym + gsym
     }

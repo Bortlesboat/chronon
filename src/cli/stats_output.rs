@@ -3,7 +3,7 @@
 use colored::{Color, Colorize};
 
 use super::output::{write_status, write_status_line};
-use super::unwinder::{InitUnwinder, InitializedAnyUnwinder};
+use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
 use serde_json::json;
 
@@ -35,11 +35,6 @@ pub(super) fn success_rate_color(rate: f64) -> Color {
     } else {
         Color::Red
     }
-}
-
-enum SamplingStatsKind {
-    Benchmark,
-    ProfilingRun { collected_samples: u64 },
 }
 
 pub(super) struct SamplingCounts {
@@ -143,29 +138,12 @@ pub(super) struct SamplingStatsSummary {
     title: &'static str,
     wall_time_secs: f64,
     counts: SamplingCounts,
+    collected_samples: u64,
     total_work_time_secs: f64,
     impact: ImpactMetrics,
-    kind: SamplingStatsKind,
 }
 
 impl SamplingStatsSummary {
-    pub(super) fn benchmark(
-        title: &'static str,
-        wall_time_secs: f64,
-        counts: SamplingCounts,
-        total_work_time_secs: f64,
-        impact: ImpactMetrics,
-    ) -> Self {
-        Self {
-            title,
-            wall_time_secs,
-            counts,
-            total_work_time_secs,
-            impact,
-            kind: SamplingStatsKind::Benchmark,
-        }
-    }
-
     pub(super) fn profiling_run(
         title: &'static str,
         wall_time_secs: f64,
@@ -178,40 +156,26 @@ impl SamplingStatsSummary {
             title,
             wall_time_secs,
             counts,
+            collected_samples,
             total_work_time_secs,
             impact,
-            kind: SamplingStatsKind::ProfilingRun { collected_samples },
         }
     }
 
     fn success_label(&self) -> &'static str {
-        match self.kind {
-            SamplingStatsKind::Benchmark => "Successful samples:",
-            SamplingStatsKind::ProfilingRun { .. } => "Successful attempts:",
-        }
+        "Successful attempts:"
     }
 
     fn failure_label(&self) -> &'static str {
-        match self.kind {
-            SamplingStatsKind::Benchmark => "Failed samples:",
-            SamplingStatsKind::ProfilingRun { .. } => "Failed attempts:",
-        }
+        "Failed attempts:"
     }
 
     fn extra_basic_stat(&self) -> Option<(&'static str, u64)> {
-        match self.kind {
-            SamplingStatsKind::Benchmark => None,
-            SamplingStatsKind::ProfilingRun { collected_samples } => {
-                Some(("Collected records:", collected_samples))
-            }
-        }
+        Some(("Collected records:", self.collected_samples))
     }
 
     fn sample_count_for_rate(&self) -> u64 {
-        match self.kind {
-            SamplingStatsKind::Benchmark => self.counts.successful_count,
-            SamplingStatsKind::ProfilingRun { collected_samples } => collected_samples,
-        }
+        self.collected_samples
     }
 
     fn success_rate(&self) -> f64 {
@@ -247,10 +211,7 @@ impl SamplingStatsSummary {
     }
 
     fn sample_rate_display_parts(&self) -> (&'static str, &'static str) {
-        match self.kind {
-            SamplingStatsKind::Benchmark => ("Sample rate:", "samples/sec"),
-            SamplingStatsKind::ProfilingRun { .. } => ("Sample record rate:", "records/sec"),
-        }
+        ("Sample record rate:", "records/sec")
     }
 
     fn work_efficiency(&self) -> f64 {

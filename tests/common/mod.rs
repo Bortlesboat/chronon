@@ -8,7 +8,10 @@ use std::time::Duration;
 
 mod chronon_binary_path;
 pub(crate) use chronon_binary_path::chronon_binary_path;
-pub(crate) mod chrometrace;
+pub(crate) mod chrometrace {
+    pub(crate) use chronon_test_support::{assert_chrometrace_trace, read_chrometrace_trace};
+}
+pub(crate) use chronon_test_support::read_json_file;
 
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,15 +52,6 @@ pub(crate) fn combined_output(output: &std::process::Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
-}
-
-pub(crate) fn read_json_file(path: &str) -> serde_json::Value {
-    let content = std::fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("Failed to read file '{path}': {error}"));
-    serde_json::from_str(&content).unwrap_or_else(|error| {
-        let preview: String = content.chars().take(500).collect();
-        panic!("Failed to parse JSON: {error}\nContent preview: {preview}")
-    })
 }
 
 pub(crate) trait ChildWaitTimeout {

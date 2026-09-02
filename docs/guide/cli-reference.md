@@ -7,13 +7,12 @@ selection guidance, see [Concepts: Profiling modes](concepts.md#profiling-modes-
 
 ## Commands
 
-Chronon provides four subcommands:
+Chronon provides three subcommands:
 
 | Command | Purpose |
 |---------|---------|
 | `run` | Profile a process and generate output |
 | `dump` | Single-shot stack dump with source context |
-| `benchmark` | Measure Chronon's own sampling performance |
 | `replay` | Convert a binary profile to another output format |
 
 
@@ -488,65 +487,6 @@ chronon dump --core /tmp/core.12345 --lib-method nt-file
 ---
 
 
-## `chronon benchmark`
-
-Measure Chronon's sampling performance against a target process. This is
-a diagnostic tool for understanding how fast Chronon can sample and what
-proportion of samples succeed.
-
-```
-chronon benchmark <PID> [OPTIONS]
-```
-
-
-### Options
-
-| Option | Default | Description |
-|--------|---------|-------------|
-| `--duration <DURATION>`, `-d <DURATION>` | `10s` | Benchmark duration. Accepts unit suffixes (`10s`, `1.5m`, `500ms`); bare numbers are seconds. |
-| `--threads <MODE>` | `all` | Which threads to sample: `all`, `main`, `active` |
-| `--no-cache` | off | Disable frame caching (for comparison) |
-| `--native` | off | Include native stack unwinding |
-| `--blocking` | off | Suspend threads during sampling |
-| `--show-stats` | off | Display detailed error statistics |
-
-
-### Output
-
-The benchmark reports:
-
-- **Total attempts**: How many sample attempts were made
-- **Success rate**: Percentage of attempts that produced valid stack traces
-- **Samples/sec**: Achieved sampling throughput
-- **Wall time**: Total elapsed time
-- **Work time**: Time spent actively sampling (excluding sleep)
-- **Average work time**: Per-sample cost
-
-Results are color-coded: green for high success rates, yellow for moderate,
-red for low.
-
-
-### Examples
-
-```bash
-# Basic benchmark
-chronon benchmark 12345
-
-# 30-second benchmark with native stacks
-chronon benchmark 12345 --duration 30 --native
-
-# Compare cached vs uncached performance
-chronon benchmark 12345 --duration 10
-chronon benchmark 12345 --duration 10 --no-cache
-
-# See detailed error breakdown
-chronon benchmark 12345 --show-stats
-```
-
-
----
-
-
 ## `chronon replay`
 
 Replay a binary profile into a different output format. This lets you
@@ -633,8 +573,7 @@ one read per region rather than batching, which is likely slower and has not
 been measured.
 
 If the kernel has no `process_vm_readv` at all, Chronon falls back to
-`proc-mem` on its own. `chronon benchmark` prints the reader actually in use
-and notes when the fallback applied.
+`proc-mem` on its own.
 
 ## See also
 

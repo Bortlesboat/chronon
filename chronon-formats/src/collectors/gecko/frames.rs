@@ -2,7 +2,7 @@
 
 use std::io;
 
-use chronon_unwind::{FrameInfo, FrameList, FrameRef, NativeFrame};
+use chronon_process::{FrameInfo, FrameList, FrameRef, NativeFrame};
 
 use super::thread::{self, ThreadData as InternalThreadData};
 use super::{Category, GeckoCollector, StackIdx, StringIdx};
@@ -73,7 +73,7 @@ impl GeckoCollector {
         out.reserve(lower_bound);
 
         for frame_ref in frames {
-            if self.filters.skip_frame(&frame_ref) {
+            if self.preprocessor.skip_frame(self.filters, &frame_ref) {
                 continue;
             }
             let frame_data = match frame_ref {
@@ -114,7 +114,7 @@ impl GeckoCollector {
     }
 
     fn native_frame_data(&mut self, frame: &NativeFrame) -> io::Result<FrameData> {
-        let category = if matches!(frame.kind, chronon_unwind::NativeFrameKind::Kernel) {
+        let category = if matches!(frame.kind, chronon_process::NativeFrameKind::Kernel) {
             Category::Kernel
         } else {
             Category::Native

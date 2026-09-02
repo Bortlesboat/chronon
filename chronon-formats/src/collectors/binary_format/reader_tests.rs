@@ -5,8 +5,8 @@ use crate::collectors::binary_format::writer::{ProfileWriter, WriteOptions};
 use crate::collectors::binary_format::StatusFlags;
 use std::io::Cursor;
 
-fn tid(value: u64) -> chronon_unwind::NativeThreadId {
-    chronon_unwind::NativeThreadId::try_from(value).expect("nonzero test thread ID")
+fn tid(value: u64) -> chronon_process::NativeThreadId {
+    chronon_process::NativeThreadId::try_from(value).expect("nonzero test thread ID")
 }
 
 fn pid(value: u32) -> super::super::types::ProfileProcessId {

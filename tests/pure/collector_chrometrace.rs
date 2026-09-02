@@ -1,7 +1,7 @@
 //! Integration tests for `ChrometraceCollector`.
 
 use chronon_formats::collectors::{ChrometraceCollector, Collector};
-use chronon_unwind::{FrameList, ThreadStatus};
+use chronon_process::{FrameList, ThreadStatus};
 use perfetto_protos::track_event::track_event::Type;
 
 use crate::chrometrace_trace::{

@@ -4,19 +4,10 @@
 //! typed values from byte buffers in native-endian format.
 
 use crate::{Error, Result};
+use bytemuck::Pod;
 use chronon_process::StructOffset;
 
 use crate::offsets::RemoteStructSize;
-
-/// Trait for types that can be read from a byte buffer in native-endian format.
-trait BufferReadable: Sized + Copy {
-    /// Size in bytes of this type.
-    const SIZE: usize;
-    /// Name of this type for debug logging.
-    const NAME: &'static str;
-    /// Read from a byte slice (must be exactly SIZE bytes).
-    fn from_ne_slice(bytes: &[u8]) -> Result<Self>;
-}
 
 /// Accumulates the prefix length needed to read selected fields from a remote struct.
 pub(crate) struct RemoteStructReadSize {
@@ -70,116 +61,26 @@ impl RemoteStructReadSize {
     }
 }
 
-macro_rules! impl_buffer_readable {
-    ($ty:ty, $size:expr) => {
-        impl BufferReadable for $ty {
-            const SIZE: usize = $size;
-            const NAME: &'static str = stringify!($ty);
-            #[inline]
-            fn from_ne_slice(bytes: &[u8]) -> Result<Self> {
-                let bytes = bytes.try_into().map_err(|_| Error::BufferBoundsError {
-                    offset: 0,
-                    size: $size,
-                    buffer_len: bytes.len(),
-                    context: Self::NAME,
-                })?;
-                Ok(<$ty>::from_ne_bytes(bytes))
-            }
-        }
-    };
-}
-
-impl_buffer_readable!(u64, 8);
-impl_buffer_readable!(i64, 8);
-impl_buffer_readable!(u32, 4);
-impl_buffer_readable!(i32, 4);
-
-// usize/isize need special handling since size varies by platform
-impl BufferReadable for usize {
-    const SIZE: usize = std::mem::size_of::<usize>();
-    const NAME: &'static str = "usize";
-    #[inline]
-    fn from_ne_slice(bytes: &[u8]) -> Result<Self> {
-        let bytes = bytes.try_into().map_err(|_| Error::BufferBoundsError {
-            offset: 0,
-            size: Self::SIZE,
-            buffer_len: bytes.len(),
-            context: Self::NAME,
-        })?;
-        Ok(usize::from_ne_bytes(bytes))
-    }
-}
-
-impl BufferReadable for isize {
-    const SIZE: usize = std::mem::size_of::<isize>();
-    const NAME: &'static str = "isize";
-    #[inline]
-    fn from_ne_slice(bytes: &[u8]) -> Result<Self> {
-        let bytes = bytes.try_into().map_err(|_| Error::BufferBoundsError {
-            offset: 0,
-            size: Self::SIZE,
-            buffer_len: bytes.len(),
-            context: Self::NAME,
-        })?;
-        Ok(isize::from_ne_bytes(bytes))
-    }
-}
-
-// u8/i8 are single-byte, don't use from_ne_bytes
-impl BufferReadable for u8 {
-    const SIZE: usize = 1;
-    const NAME: &'static str = "u8";
-    #[inline]
-    fn from_ne_slice(bytes: &[u8]) -> Result<Self> {
-        bytes
-            .first()
-            .copied()
-            .ok_or_else(|| Error::BufferBoundsError {
-                offset: 0,
-                size: Self::SIZE,
-                buffer_len: bytes.len(),
-                context: Self::NAME,
-            })
-    }
-}
-
-impl BufferReadable for i8 {
-    const SIZE: usize = 1;
-    const NAME: &'static str = "i8";
-    #[inline]
-    fn from_ne_slice(bytes: &[u8]) -> Result<Self> {
-        bytes
-            .first()
-            .copied()
-            .map(|value| value as i8)
-            .ok_or_else(|| Error::BufferBoundsError {
-                offset: 0,
-                size: Self::SIZE,
-                buffer_len: bytes.len(),
-                context: Self::NAME,
-            })
-    }
-}
-
 #[inline]
-fn read_member<T: BufferReadable>(obj: &[u8], offset: usize) -> Result<T> {
+fn read_member<T: Pod>(obj: &[u8], offset: usize) -> Result<T> {
+    let size = std::mem::size_of::<T>();
     let end = offset
-        .checked_add(T::SIZE)
+        .checked_add(size)
         .ok_or_else(|| Error::BufferBoundsError {
             offset,
-            size: T::SIZE,
+            size,
             buffer_len: obj.len(),
-            context: T::NAME,
+            context: std::any::type_name::<T>(),
         })?;
     let bytes = obj
         .get(offset..end)
         .ok_or_else(|| Error::BufferBoundsError {
             offset,
-            size: T::SIZE,
+            size,
             buffer_len: obj.len(),
-            context: T::NAME,
+            context: std::any::type_name::<T>(),
         })?;
-    T::from_ne_slice(bytes)
+    Ok(bytemuck::pod_read_unaligned(bytes))
 }
 
 #[inline]

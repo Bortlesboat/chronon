@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash};
 
-use chronon_unwind::NativeThreadId;
+use chronon_process::NativeThreadId;
 
 use super::super::thread_key::ThreadKey;
 use super::error::{Error, Result};

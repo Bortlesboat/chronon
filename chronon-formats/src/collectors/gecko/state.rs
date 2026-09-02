@@ -1,6 +1,6 @@
 //! State tracking for interval markers.
 
-use chronon_unwind::ThreadStatus;
+use chronon_process::ThreadStatus;
 
 use super::Category;
 

@@ -32,11 +32,6 @@ fn dispatch_command(command: Commands) -> io::Result<ExitCode> {
             commands::replay::run(args)?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Benchmark(args) => {
-            let (pid, duration, threads, capture) = args.into_parts();
-            commands::benchmark::run(pid, duration, threads, capture)?;
-            Ok(ExitCode::SUCCESS)
-        }
     }
 }
 

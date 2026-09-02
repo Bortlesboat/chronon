@@ -17,27 +17,6 @@ pub(crate) enum StartupMethod {
     Poll,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-pub(crate) enum ThreadMode {
-    /// Profile all threads
-    All,
-    /// Profile only the main thread
-    Main,
-    /// Profile only the active Python thread (GIL holder)
-    Active,
-}
-
-impl ThreadMode {
-    #[must_use]
-    pub(super) fn thread_selection(self) -> chronon::ThreadSelection {
-        match self {
-            ThreadMode::All => chronon::ThreadSelection::AllThreads,
-            ThreadMode::Main => chronon::ThreadSelection::MainThread,
-            ThreadMode::Active => chronon::ThreadSelection::OnlyActive,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
 pub(crate) enum ProfileMode {
     /// All threads, no CPU status check (fastest)

@@ -1,3 +1,5 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 //! DWARF-based native stack unwinding and symbol resolution.
 //!
 //! This crate takes a captured thread snapshot (CPU registers + a chunk of

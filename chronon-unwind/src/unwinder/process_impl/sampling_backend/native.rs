@@ -65,17 +65,6 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         Ok(native_state.filter(|capture| !matches!(capture, CapturedNativeState::Live(_))))
     }
 
-    /// Resume a thread after unwinding (no-op on unsupported platforms).
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    pub(super) fn finish_thread_unwind(
-        &mut self,
-        state: StoppedThreadState,
-    ) -> Result<Option<CapturedNativeState>> {
-        let StoppedThreadState { native_state, .. } = state;
-        let _ = native_state;
-        Ok(None)
-    }
-
     fn unwind_live_native_stack_raw(
         &mut self,
         mut capture: CapturedState,

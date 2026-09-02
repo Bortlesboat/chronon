@@ -1,6 +1,6 @@
 use super::*;
-use crate::native::{NativeFrameResolution, NativeSymbol, SourceLocation};
-use chronon_python_engine::LocationInfo;
+use crate::LocationInfo;
+use crate::{NativeFrameResolution, NativeSymbol, SourceLocation};
 
 /// Helper to create a test `FrameInfo`.
 fn make_frame(func: &str, file: &str, line: i32) -> FrameInfo {
@@ -15,7 +15,7 @@ fn make_frame(func: &str, file: &str, line: i32) -> FrameInfo {
         func_name: func.into(),
         opcode: None,
         entry_frame: Default::default(),
-        basename_start: u32::try_from(chronon_process::basename_start(file)).unwrap_or(u32::MAX),
+        basename_start: u32::try_from(crate::basename_start(file)).unwrap_or(u32::MAX),
     }
 }
 
@@ -182,7 +182,7 @@ fn leaf_frame_preserves_hybrid_native_frames() {
         pc: 0x1234,
         resolution: NativeFrameResolution::Unknown,
         is_python_runtime: false,
-        kind: crate::native::NativeFrameKind::Native,
+        kind: crate::NativeFrameKind::Native,
     };
     let list = FrameList::from_hybrid(vec![
         HybridFrame::Python(make_frame("python", "test.py", 1)),

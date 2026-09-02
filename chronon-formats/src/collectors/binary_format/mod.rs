@@ -13,7 +13,7 @@ mod varint;
 mod writer;
 
 #[cfg(test)]
-use chronon_unwind::NativeThreadId;
+use chronon_process::NativeThreadId;
 pub use encoding::DecodedSample;
 pub use error::{Error, Result};
 pub use reader::{LendingIterator, ProfileReader, ReaderStats, ReplayCursor, SampleCursor};

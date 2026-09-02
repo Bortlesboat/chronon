@@ -449,16 +449,6 @@ fn dump_cli_rejects_negative_pid() {
 }
 
 #[test]
-fn benchmark_cli_rejects_negative_pid() {
-    let err = match Cli::try_parse_from(["chronon", "benchmark", "-1"]) {
-        Ok(_) => panic!("benchmark CLI should reject negative pid"),
-        Err(err) => err,
-    };
-
-    assert!(err.to_string().contains("value must be at least 1"));
-}
-
-#[test]
 fn run_cli_quiet_disables_show_stats_in_parts() {
     let cli = Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--show-stats", "--quiet"])
         .expect("run CLI should accept --quiet with --show-stats");

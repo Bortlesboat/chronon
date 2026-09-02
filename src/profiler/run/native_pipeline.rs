@@ -167,7 +167,7 @@ impl NativePipeline {
         if self.filled.is_full() {
             #[cfg(target_os = "linux")]
             let release_result = unwinder.release_outstanding_stops();
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
             let release_result = Ok(());
             self.clear_deferred_on_next_iteration = true;
             return SampleCollection::Dropped(release_result);
@@ -354,7 +354,7 @@ fn run_worker(
 ) -> Result<(), NativePipelineError> {
     #[cfg(target_os = "linux")]
     let interval_us = request.sample_interval_us;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     let _ = weighted_deferred;
     let process_id = request.pid;
     let mut processor = NativeSampleProcessor::new(setup).map_err(NativePipelineError::Startup)?;
@@ -394,14 +394,14 @@ fn run_worker(
                 if clear_deferred {
                     deferred.clear();
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "macos")]
                 let _ = clear_deferred;
                 let processed = processor.process_batch(batch, |sample| {
                     #[cfg(target_os = "linux")]
                     {
                         deferred.collect(collector.as_mut(), timestamp_us, sample)
                     }
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(target_os = "macos")]
                     {
                         if sample.frames.is_empty() {
                             return Ok(());

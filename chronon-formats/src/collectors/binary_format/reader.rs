@@ -501,7 +501,7 @@ struct IteratorCore {
 #[derive(Clone, Copy)]
 struct PendingRepeatState {
     key: ThreadKey,
-    thread_id: chronon_unwind::NativeThreadId,
+    thread_id: chronon_process::NativeThreadId,
     process_id: super::types::ProfileProcessId,
     remaining: usize,
 }

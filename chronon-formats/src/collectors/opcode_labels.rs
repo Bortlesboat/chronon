@@ -8,8 +8,8 @@
 
 use std::rc::Rc;
 
-use chronon_unwind::FrameRef;
-use chronon_unwind::{FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
+use chronon_process::FrameRef;
+use chronon_process::{FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
 
 /// Opcode-to-name lookup table (256 slots, one per possible bytecode).
 pub type OpcodeNameTable = [Option<&'static str>; 256];
@@ -137,8 +137,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon_unwind::FrameList;
-    use chronon_unwind::{
+    use chronon_process::FrameList;
+    use chronon_process::{
         HybridFrame, NativeFrame, NativeFrameResolution, NativeSymbol, SourceLocation,
     };
 

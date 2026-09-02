@@ -23,22 +23,41 @@ pub(crate) fn read_frame_then_tstate<P: crate::ProcessMemory>(
     ])?)
 }
 
+pub(crate) struct InterpreterReadBuffers<'a> {
+    pub(crate) frame_address: FrameAddr,
+    pub(crate) frame_buffer: &'a mut [u8],
+    pub(crate) interpreter_address: chronon_process::RemoteAddress,
+    pub(crate) interpreter_buffer: &'a mut [u8],
+    pub(crate) thread_state_address: ThreadStateAddr,
+    pub(crate) thread_state_buffer: &'a mut [u8],
+    pub(crate) generation: Option<(chronon_process::RemoteAddress, &'a mut [u8])>,
+}
+
 /// Read the predicted frame and interpreter before the validating thread state.
 pub(crate) fn read_frame_then_interp_then_tstate<P: crate::ProcessMemory>(
     process: &P,
-    frame: FrameAddr,
-    frame_buffer: &mut [u8],
-    interp: chronon_process::RemoteAddress,
-    interp_buffer: &mut [u8],
-    tstate: ThreadStateAddr,
-    thread_buffer: &mut [u8],
+    buffers: InterpreterReadBuffers<'_>,
 ) -> Result<()> {
     use chronon_process::RemoteRead;
-    Ok(process.read_vectored(&mut [
-        RemoteRead::new(frame.as_remote(), frame_buffer),
-        RemoteRead::new(interp, interp_buffer),
-        RemoteRead::new(tstate.as_remote(), thread_buffer),
-    ])?)
+    match buffers.generation {
+        Some((generation_address, generation_buffer)) => Ok(process.read_vectored(&mut [
+            RemoteRead::new(buffers.frame_address.as_remote(), buffers.frame_buffer),
+            RemoteRead::new(buffers.interpreter_address, buffers.interpreter_buffer),
+            RemoteRead::new(
+                buffers.thread_state_address.as_remote(),
+                buffers.thread_state_buffer,
+            ),
+            RemoteRead::new(generation_address, generation_buffer),
+        ])?),
+        None => Ok(process.read_vectored(&mut [
+            RemoteRead::new(buffers.frame_address.as_remote(), buffers.frame_buffer),
+            RemoteRead::new(buffers.interpreter_address, buffers.interpreter_buffer),
+            RemoteRead::new(
+                buffers.thread_state_address.as_remote(),
+                buffers.thread_state_buffer,
+            ),
+        ])?),
+    }
 }
 
 /// Bytes for a predicted frame read, paired with the address they came from.

@@ -8,8 +8,8 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use chronon_unwind::ThreadStatus;
-use chronon_unwind::{FrameList, FrameRef};
+use chronon_process::ThreadStatus;
+use chronon_process::{FrameList, FrameRef};
 use lru::LruCache;
 
 use super::capture::CaptureMetadata;
@@ -42,6 +42,7 @@ struct StackInterner {
     waiting_for_gil_frame: Option<u32>,
     no_gil_frame: Option<u32>,
     sample: Vec<u32>,
+    preprocessor: super::stacks::FramePreprocessor,
 }
 
 impl StackInterner {
@@ -59,6 +60,7 @@ impl StackInterner {
             waiting_for_gil_frame: None,
             no_gil_frame: None,
             sample: Vec::with_capacity(64),
+            preprocessor: super::stacks::FramePreprocessor::default(),
         }
     }
 
@@ -68,7 +70,10 @@ impl StackInterner {
         filters: FrameFilters,
     ) -> io::Result<()> {
         self.sample.clear();
-        for frame in frames.filter(|frame| !filters.skip_frame(frame)) {
+        for frame in frames {
+            if self.preprocessor.skip_frame(filters, &frame) {
+                continue;
+            }
             self.sample.push(self.frames.intern_ref(frame)?);
         }
         Ok(())
@@ -452,7 +457,7 @@ impl Collector for ChrometraceCollector {
 mod tests {
     use super::*;
     use crate::collectors::{PreparedReplay, PreparedSampleBatch};
-    use chronon_unwind::{
+    use chronon_process::{
         FrameInfo, HybridFrame, LocationInfo, NativeFrame, NativeFrameResolution, NativeSymbol,
         SourceLocation,
     };

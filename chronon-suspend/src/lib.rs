@@ -1,3 +1,5 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 //! Thread suspension for safe register and stack capture.
 //!
 //! You need this crate when you want to stop threads in another process so

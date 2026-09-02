@@ -127,7 +127,7 @@ impl NativeStackSymbolizer {
         Ok(symbolizer)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn try_make_symbolizer(pid: i32, config: &NativeConfig) -> crate::Result<SymbolizerWrapper> {
         let mut sym = SymbolizerWrapper::new_with_config(pid as u32, config.symbolization_mode)?;
         sym.set_include_inlines(config.inline_frames);
@@ -152,7 +152,7 @@ impl NativeStackSymbolizer {
         )?))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     pub fn new(pid: i32, config: NativeConfig) -> crate::Result<Self> {
         Ok(Self::from_wrapper(Self::try_make_symbolizer(pid, &config)?))
     }

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 use std::hash::BuildHasher;
 
-use chronon_unwind::{unresolved_module_display_name, UnresolvedFrameIdentity};
+use chronon_process::{unresolved_module_display_name, UnresolvedFrameIdentity};
 
 use crate::collectors::binary_format::{FrameKind, ResolvedFrame};
 

@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 //! High-level API for profiling live Python processes and Linux core files.
 //!
 //! Chronon captures Python stack traces (and optionally native C/C++/Rust frames)

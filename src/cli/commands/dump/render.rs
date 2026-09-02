@@ -269,7 +269,7 @@ pub(super) fn primary_thread_id_for_pid(target_pid: i32) -> Option<NativeThreadI
         .and_then(|pid| NativeThreadId::try_from(pid).ok())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub(super) fn primary_thread_id_for_pid(_target_pid: i32) -> Option<NativeThreadId> {
     None
 }

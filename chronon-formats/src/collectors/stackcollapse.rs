@@ -103,7 +103,7 @@ impl Collector for StackCollapseCollector {
 mod tests {
     use super::*;
     use crate::collectors::{PreparedReplay, PreparedSampleBatch, ReplaySampleInfo};
-    use chronon_unwind::{FrameInfo, FrameList, LocationInfo, ThreadStatus};
+    use chronon_process::{FrameInfo, FrameList, LocationInfo, ThreadStatus};
 
     fn frame_list() -> FrameList {
         FrameList::owned(vec![FrameInfo {

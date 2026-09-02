@@ -148,10 +148,6 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         {
                             threads::get_native_thread_status(self, thread.libproc_handle)
                         }
-                        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                        {
-                            CpuState::Unknown
-                        }
                     };
                     match cpu_state {
                         CpuState::Running => status |= threads::ThreadStatus::ON_CPU,
@@ -172,7 +168,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
                 #[cfg(target_os = "linux")]
                 let sample = self.unwind_native_only_thread(tid, status, syscall)?;
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "macos")]
                 let sample = self.unwind_native_only_thread(tid, status)?;
                 if let Some(sample) = sample {
                     if !sample.thread_info.stack.is_empty() || sample.raw_native.is_some() {
@@ -266,11 +262,5 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             .mac_threads_scratch
             .extend_from_slice(&self.core.mac_threads);
         Ok(std::mem::take(&mut self.core.mac_threads_scratch))
-    }
-
-    /// Enumerate all OS-level threads for the target process.
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn enumerate_os_threads(&mut self) -> Result<Vec<OsThread>> {
-        Ok(Vec::new())
     }
 }

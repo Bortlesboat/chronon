@@ -1,8 +1,8 @@
 //! Integration tests for `StackCollapseCollector`.
 
 use chronon_formats::collectors::{Collector, StackCollapseCollector};
-use chronon_unwind::FrameInfo;
-use chronon_unwind::ThreadStatus;
+use chronon_process::FrameInfo;
+use chronon_process::ThreadStatus;
 
 use crate::collector_common::*;
 mod stackcollapse_collector {

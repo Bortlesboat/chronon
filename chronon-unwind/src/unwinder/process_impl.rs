@@ -14,7 +14,8 @@ use super::remote::{Initialized, RemoteUnwinder, Uninitialized};
 use crate::native::NativeFramehopErrorKind;
 use crate::native::NativeUnwindStopReason;
 use crate::python::stack::prefetch::{
-    read_frame_then_interp_then_tstate, FrameReadBuffer, ThreadStateSnapshot,
+    read_frame_then_interp_then_tstate, FrameReadBuffer, InterpreterReadBuffers,
+    ThreadStateSnapshot,
 };
 use crate::python::stack::threads;
 use crate::stats::{sample_error_for_framehop, SampleErrorKind};
@@ -132,6 +133,7 @@ struct InterpreterRead {
     state: RemoteInterpreterState,
     buffer: Vec<u8>,
     thread_snapshot: Option<ThreadStateSnapshot>,
+    code_object_generation: Option<u64>,
 }
 
 struct OwnedThreadSample {
@@ -200,7 +202,7 @@ impl<C: ThreadCapture, S> RemoteUnwinder<Process, C, S> {
             matches!(self.core.handle, Process::CoreFile(_))
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         {
             false
         }
@@ -430,7 +432,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             self.release_outstanding_stops_after_error();
             return Err(error);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
         self.maybe_refresh_native_modules()?;
         self.core
             .caches
@@ -500,10 +502,11 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             state,
             buffer,
             mut thread_snapshot,
+            code_object_generation,
         } = self.read_interpreter_for_sample(interp_addr)?;
         // Buffer no longer needed; return it to the reusable scratch slot.
         self.core.interpreter_scratch = buffer;
-        self.update_caches_from_interpreter(state)?;
+        self.update_caches_from_interpreter(state, code_object_generation)?;
 
         let Some(starting_tstate) = starting_tstate(state, self) else {
             self.forget_tstate_for_interpreter(state.address);
@@ -610,6 +613,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             state,
             buffer: scratch,
             thread_snapshot: None,
+            code_object_generation: None,
         })
     }
 
@@ -638,23 +642,34 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let thread_state_read = self.core.thread_state_read_spec;
         let thread_read_len = thread_state_read.byte_len();
         let mut thread_buffer = [0u8; SIZEOF_THREAD_STATE];
+        let generation_address =
+            v312::has_extended_code_object_generation(&self.core.debug_offsets)
+                .then(|| v312::code_object_generation_address(addr, &self.core.debug_offsets))
+                .transpose()?;
+        let mut generation_buffer = [0u8; std::mem::size_of::<u64>()];
 
         if let Some(frame_addr) = predicted_frame {
             let mut frame_buffer = [0u8; SIZEOF_INTERP_FRAME];
             let read_succeeded = read_frame_then_interp_then_tstate(
                 &self.core.handle,
-                frame_addr,
-                &mut frame_buffer,
-                addr.as_remote(),
-                &mut interpreter_buffer[..read_size],
-                predicted_tstate,
-                &mut thread_buffer[..thread_read_len],
+                InterpreterReadBuffers {
+                    frame_address: frame_addr,
+                    frame_buffer: &mut frame_buffer,
+                    interpreter_address: addr.as_remote(),
+                    interpreter_buffer: &mut interpreter_buffer[..read_size],
+                    thread_state_address: predicted_tstate,
+                    thread_state_buffer: &mut thread_buffer[..thread_read_len],
+                    generation: generation_address
+                        .map(|address| (address, generation_buffer.as_mut_slice())),
+                },
             )
             .is_ok();
             if read_succeeded {
+                let generation_read_len = generation_address.map_or(0, |_| generation_buffer.len());
                 self.core.record_memory_reads(
-                    3,
-                    (read_size + thread_read_len + SIZEOF_INTERP_FRAME) as u64,
+                    3 + u64::from(generation_address.is_some()),
+                    (read_size + thread_read_len + SIZEOF_INTERP_FRAME + generation_read_len)
+                        as u64,
                 );
                 let thread_snapshot = ThreadStateSnapshot::from_buffers(
                     predicted_tstate,
@@ -670,11 +685,23 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     state,
                     buffer: buf,
                     thread_snapshot: Some(thread_snapshot),
+                    code_object_generation: generation_address
+                        .map(|_| u64::from_ne_bytes(generation_buffer)),
                 }));
             }
         }
 
-        let read_succeeded = {
+        let read_succeeded = if let Some(generation_address) = generation_address {
+            let mut reads = [
+                RemoteRead::new(addr.as_remote(), &mut interpreter_buffer[..read_size]),
+                RemoteRead::new(
+                    predicted_tstate.as_remote(),
+                    &mut thread_buffer[..thread_read_len],
+                ),
+                RemoteRead::new(generation_address, &mut generation_buffer),
+            ];
+            self.core.handle.read_vectored(&mut reads).is_ok()
+        } else {
             let mut reads = [
                 RemoteRead::new(addr.as_remote(), &mut interpreter_buffer[..read_size]),
                 RemoteRead::new(
@@ -691,8 +718,11 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             return Ok(None);
         }
 
-        self.core
-            .record_memory_reads(2, (read_size + thread_read_len) as u64);
+        let generation_read_len = generation_address.map_or(0, |_| generation_buffer.len());
+        self.core.record_memory_reads(
+            2 + u64::from(generation_address.is_some()),
+            (read_size + thread_read_len + generation_read_len) as u64,
+        );
         let thread_snapshot = ThreadStateSnapshot::from_buffers(
             predicted_tstate,
             thread_buffer,
@@ -706,20 +736,31 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             state,
             buffer: buf,
             thread_snapshot: Some(thread_snapshot),
+            code_object_generation: generation_address
+                .map(|_| u64::from_ne_bytes(generation_buffer)),
         }))
     }
 
     /// Update code object and TLBC caches based on available generation counters.
-    fn update_caches_from_interpreter(&mut self, state: RemoteInterpreterState) -> Result<()> {
+    fn update_caches_from_interpreter(
+        &mut self,
+        state: RemoteInterpreterState,
+        prefetched_code_object_generation: Option<u64>,
+    ) -> Result<()> {
         let code_object_generation =
             if v312::has_extended_code_object_generation(&self.core.debug_offsets) {
-                let generation = v312::read_code_object_generation(
-                    &self.core.handle,
-                    state.address,
-                    &self.core.debug_offsets,
-                )?;
-                self.core
-                    .record_memory_reads(1, std::mem::size_of::<u64>() as u64);
+                let generation = if let Some(generation) = prefetched_code_object_generation {
+                    generation
+                } else {
+                    let generation = v312::read_code_object_generation(
+                        &self.core.handle,
+                        state.address,
+                        &self.core.debug_offsets,
+                    )?;
+                    self.core
+                        .record_memory_reads(1, std::mem::size_of::<u64>() as u64);
+                    generation
+                };
                 Some(generation)
             } else {
                 state.code_object_generation

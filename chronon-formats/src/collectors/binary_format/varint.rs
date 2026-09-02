@@ -3,6 +3,8 @@
 //! This module provides high-performance varint encoding/decoding used throughout
 //! the binary profile format. All functions are inlined for hot path performance.
 
+use std::io::Read;
+
 use super::error::{Error, Result};
 
 /// Maximum bytes needed for a 64-bit varint (ceil(64/7) = 10).
@@ -76,6 +78,39 @@ impl<'a> ReadCursor<'a> {
     }
 }
 
+trait VarintRead {
+    fn read_varint_byte(&mut self) -> Result<u8>;
+}
+
+impl VarintRead for ReadCursor<'_> {
+    #[inline]
+    fn read_varint_byte(&mut self) -> Result<u8> {
+        if self.pos >= self.data.len() {
+            return Err(Error::InvalidVarint);
+        }
+        let byte = self.data[self.pos];
+        self.pos += 1;
+        Ok(byte)
+    }
+}
+
+struct IoVarintReader<'a, R>(&'a mut R);
+
+impl<R: Read> VarintRead for IoVarintReader<'_, R> {
+    #[inline]
+    fn read_varint_byte(&mut self) -> Result<u8> {
+        let mut byte = [0];
+        self.0.read_exact(&mut byte).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                Error::InvalidVarint
+            } else {
+                Error::Io(error)
+            }
+        })?;
+        Ok(byte[0])
+    }
+}
+
 /// Encode an unsigned 64-bit integer as LEB128.
 ///
 /// Returns the number of bytes written.
@@ -115,31 +150,13 @@ fn encode_i32(buf: &mut [u8], value: i32) -> usize {
     encode_u64(buf, u64::from(zigzag))
 }
 
-/// Decode an unsigned 64-bit LEB128 integer from a [`ReadCursor`].
-///
-/// Advances the cursor past the decoded value on success.
-///
-/// # Errors
-/// Returns an error if the varint is truncated or overflows 64 bits.
 #[inline]
-pub(super) fn decode_u64(cursor: &mut ReadCursor) -> Result<u64> {
-    // Fast path for single-byte varints (0-127)
-    if cursor.pos < cursor.data.len() && (cursor.data[cursor.pos] & 0x80) == 0 {
-        let byte = cursor.data[cursor.pos];
-        cursor.pos += 1;
-        return Ok(u64::from(byte));
-    }
-
+fn decode_u64_from(reader: &mut impl VarintRead) -> Result<u64> {
     let mut result: u64 = 0;
     let mut shift = 0;
 
     loop {
-        if cursor.pos >= cursor.data.len() {
-            return Err(Error::InvalidVarint);
-        }
-
-        let byte = cursor.data[cursor.pos];
-        cursor.pos += 1;
+        let byte = reader.read_varint_byte()?;
 
         let payload = u64::from(byte & 0x7F);
         if shift == 63 && payload > 1 {
@@ -158,18 +175,51 @@ pub(super) fn decode_u64(cursor: &mut ReadCursor) -> Result<u64> {
     }
 }
 
+/// Decode an unsigned 64-bit LEB128 integer from a [`ReadCursor`].
+///
+/// Advances the cursor past the decoded value on success.
+///
+/// # Errors
+/// Returns an error if the varint is truncated or overflows 64 bits.
+#[inline]
+pub(super) fn decode_u64(cursor: &mut ReadCursor) -> Result<u64> {
+    // Fast path for single-byte varints (0-127).
+    if cursor.pos < cursor.data.len() && (cursor.data[cursor.pos] & 0x80) == 0 {
+        let byte = cursor.data[cursor.pos];
+        cursor.pos += 1;
+        return Ok(u64::from(byte));
+    }
+    decode_u64_from(cursor)
+}
+
+#[inline]
+fn decode_u32_from(reader: &mut impl VarintRead) -> Result<u32> {
+    let value = decode_u64_from(reader)?;
+    u32::try_from(value).map_err(|_| Error::InvalidVarint)
+}
+
 /// Decode an unsigned 32-bit LEB128 integer.
 ///
 /// # Errors
 /// Returns an error if the varint is invalid or the value exceeds `u32::MAX`.
 #[inline]
 pub(super) fn decode_u32(cursor: &mut ReadCursor) -> Result<u32> {
-    let value = decode_u64(cursor)?;
-    if value > u64::from(u32::MAX) {
-        return Err(Error::InvalidVarint);
+    if cursor.pos < cursor.data.len() && (cursor.data[cursor.pos] & 0x80) == 0 {
+        let byte = cursor.data[cursor.pos];
+        cursor.pos += 1;
+        return Ok(u32::from(byte));
     }
-    // Validated above: value <= u32::MAX
-    Ok(value as u32)
+    decode_u32_from(cursor)
+}
+
+/// Decode an unsigned 32-bit LEB128 integer directly from an I/O reader.
+///
+/// # Errors
+/// Returns an error if the varint is truncated, the read fails, or the value
+/// exceeds `u32::MAX`.
+#[inline]
+pub(super) fn decode_u32_reader<R: Read>(reader: &mut R) -> Result<u32> {
+    decode_u32_from(&mut IoVarintReader(reader))
 }
 
 /// Append an unsigned 64-bit LEB128 integer to a Vec.

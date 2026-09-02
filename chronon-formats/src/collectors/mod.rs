@@ -48,19 +48,19 @@ const SYSCALL_FRAME_PREFIX: &str = "syscall: ";
 const MAX_SYSCALL_LABEL_BYTES: usize = 1024;
 
 #[must_use]
-pub fn blocked_syscall_frame(description: &str) -> chronon_unwind::FrameInfo {
+pub fn blocked_syscall_frame(description: &str) -> chronon_process::FrameInfo {
     let mut label = format!("{SYSCALL_FRAME_PREFIX}{description}");
     if label.len() > MAX_SYSCALL_LABEL_BYTES {
         let end = label.floor_char_boundary(MAX_SYSCALL_LABEL_BYTES - '…'.len_utf8());
         label.truncate(end);
         label.push('…');
     }
-    chronon_unwind::FrameInfo::synthetic(&label)
+    chronon_process::FrameInfo::synthetic(&label)
 }
 
 #[cfg(feature = "chrometrace")]
 fn is_blocked_syscall_frame(name: &str, file: Option<&str>) -> bool {
-    file == Some(chronon_unwind::SYNTHETIC_FILENAME) && name.starts_with(SYSCALL_FRAME_PREFIX)
+    file == Some(chronon_process::SYNTHETIC_FILENAME) && name.starts_with(SYSCALL_FRAME_PREFIX)
 }
 
 macro_rules! frame_filter_builders {
@@ -102,8 +102,8 @@ macro_rules! stack_count_collector {
             _process_id: i32,
             _thread_id: u64,
             _timestamp_us: u64,
-            frame_list: &chronon_unwind::FrameList,
-            _status: chronon_unwind::ThreadStatus,
+            frame_list: &chronon_process::FrameList,
+            _status: chronon_process::ThreadStatus,
         ) -> std::io::Result<()> {
             self.stack_counts.record_frame_list(
                 frame_list,
@@ -118,7 +118,7 @@ macro_rules! stack_count_collector {
             _process_id: i32,
             _thread_id: u64,
             run: $crate::collectors::SampleRun,
-            frame_list: &chronon_unwind::FrameList,
+            frame_list: &chronon_process::FrameList,
         ) -> std::io::Result<()> {
             self.stack_counts.record_frame_list_count(
                 frame_list,
@@ -141,7 +141,7 @@ macro_rules! stack_count_collector {
             &mut self,
             _process_id: i32,
             _thread_id: u64,
-            frame_list: &chronon_unwind::FrameList,
+            frame_list: &chronon_process::FrameList,
             samples: &[$crate::collectors::ReplaySampleInfo],
         ) -> std::io::Result<()> {
             let count = samples.len() as u64;
@@ -161,7 +161,7 @@ macro_rules! stack_count_collector {
 }
 pub(crate) use stack_count_collector;
 
-use chronon_unwind::{FrameList, ThreadStatus};
+use chronon_process::{FrameList, ThreadStatus};
 use std::num::NonZeroU64;
 
 const DEFAULT_SAMPLE_INTERVAL_US: u64 = 1_000;
@@ -369,7 +369,10 @@ mod tests {
 
         // THEN
         assert_eq!(frame.func_name.as_ref(), expected.as_str());
-        assert_eq!(frame.file_name.as_ref(), chronon_unwind::SYNTHETIC_FILENAME);
+        assert_eq!(
+            frame.file_name.as_ref(),
+            chronon_process::SYNTHETIC_FILENAME
+        );
         assert!(is_blocked_syscall_frame(
             &frame.func_name,
             Some(frame.file_name.as_ref())

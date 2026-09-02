@@ -10,8 +10,8 @@ use std::rc::Rc;
 use hashbrown::HashTable;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
-use chronon_unwind::{FrameInfo, FrameList, FrameRef};
-use chronon_unwind::{NativeFrame, UnresolvedFrameIdentity};
+use chronon_process::{FrameInfo, FrameList, FrameRef};
+use chronon_process::{NativeFrame, UnresolvedFrameIdentity};
 
 use super::frame_key::{RcStrPtrCache, StringHashCache};
 use super::opcode_labels::OpcodeLabels;
@@ -62,17 +62,6 @@ pub struct FrameFilters {
     pub importlib: bool,
 }
 
-impl FrameFilters {
-    /// True iff this frame should be dropped under the current filter set.
-    /// Synthetic frames (e.g. `<import …>`) always pass through.
-    #[inline]
-    pub(super) fn skip_frame(&self, frame: &FrameRef<'_>) -> bool {
-        skip_frame_with_importlib(*self, frame, |file_name| {
-            is_importlib_frame(file_name.as_ref())
-        })
-    }
-}
-
 #[inline]
 fn skip_frame_with_importlib(
     filters: FrameFilters,
@@ -89,7 +78,7 @@ fn skip_frame_with_importlib(
     }
 }
 
-/// Caps [`ImportlibFrameCache`]. Code-object-cache generation changes re-read
+/// Caps [`FramePreprocessor`]. Code-object-cache generation changes re-read
 /// the same filenames into fresh `Rc<str>` allocations, so without a bound the
 /// pointer-keyed map grows for the whole run. On overflow we clear and rebuild;
 /// each entry is a pure function of the filename, so the only cost is re-scanning.
@@ -98,11 +87,11 @@ const IMPORTLIB_CACHE_CAP: usize = 4096;
 /// Memoizes [`is_importlib_frame`] per filename, keyed by `Rc<str>` pointer so
 /// repeated frames skip the path scan.
 #[derive(Default)]
-pub(crate) struct ImportlibFrameCache {
+pub(crate) struct FramePreprocessor {
     map: RcStrPtrCache<bool>,
 }
 
-impl ImportlibFrameCache {
+impl FramePreprocessor {
     /// Same verdict as [`FrameFilters::skip_frame`], but memoized per filename.
     #[inline]
     pub(crate) fn skip_frame(&mut self, filters: FrameFilters, frame: &FrameRef<'_>) -> bool {
@@ -245,7 +234,7 @@ pub(crate) struct StackCounts {
     stack_index: HashTable<usize>,
     stack_slots: Vec<StackSlot>,
     frame_buf: Vec<FrameData>,
-    importlib_cache: ImportlibFrameCache,
+    preprocessor: FramePreprocessor,
     string_hashes: StringHashCache,
     full_filenames: bool,
     sample_count: u64,
@@ -257,7 +246,7 @@ impl StackCounts {
             stack_index: HashTable::with_capacity(4096),
             stack_slots: Vec::with_capacity(4096),
             frame_buf: Vec::with_capacity(FRAME_BUF_CAPACITY),
-            importlib_cache: ImportlibFrameCache::default(),
+            preprocessor: FramePreprocessor::default(),
             string_hashes: StringHashCache::default(),
             full_filenames: false,
             sample_count: 0,
@@ -313,7 +302,7 @@ impl StackCounts {
         self.frame_buf.clear();
         let mut hasher = FxBuildHasher.build_hasher();
         for frame_ref in frames {
-            if self.importlib_cache.skip_frame(filters, &frame_ref) {
+            if self.preprocessor.skip_frame(filters, &frame_ref) {
                 continue;
             }
             let frame = match frame_ref {
@@ -430,8 +419,8 @@ impl StackCounts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chronon_unwind::{FrameInfo, LocationInfo};
-    use chronon_unwind::{HybridFrame, NativeFrameResolution, NativeSymbol, SourceLocation};
+    use chronon_process::{FrameInfo, LocationInfo};
+    use chronon_process::{HybridFrame, NativeFrameResolution, NativeSymbol, SourceLocation};
 
     fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
         FrameInfo {
@@ -450,8 +439,8 @@ mod tests {
         }
     }
 
-    fn make_frame_list(frames: &[FrameInfo]) -> chronon_unwind::FrameList {
-        chronon_unwind::FrameList::owned(frames.to_vec())
+    fn make_frame_list(frames: &[FrameInfo]) -> chronon_process::FrameList {
+        chronon_process::FrameList::owned(frames.to_vec())
     }
 
     fn make_native_frame_list(line: u32) -> FrameList {

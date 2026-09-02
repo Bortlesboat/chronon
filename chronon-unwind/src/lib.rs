@@ -1,3 +1,5 @@
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
 //! Unified Python + native + hybrid stack unwinding.
 //!
 //! This crate combines process-memory access, thread suspension, Python frame

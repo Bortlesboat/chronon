@@ -157,12 +157,9 @@ impl PartialEq for StartupError {
 impl StartupError {
     pub(crate) fn is_permission_denied(&self) -> bool {
         match self {
-            Self::ChildStatus { source } => source.kind() == std::io::ErrorKind::PermissionDenied,
             Self::PermissionDenied { .. } => true,
             Self::Cleanup { startup, .. } => startup.is_permission_denied(),
-            Self::ChildDiscovery { source, .. } => source.is_permission_denied(),
-            Self::Classification { source, .. } => source.is_permission_denied(),
-            _ => false,
+            _ => chronon_process::is_permission_denied(self),
         }
     }
 
@@ -308,5 +305,9 @@ mod tests {
             source: std::io::Error::from_raw_os_error(libc::ENOENT),
         }
         .is_permission_denied());
+
+        let cleanup = StartupError::permission_denied("permission denied", "test")
+            .with_cleanup(std::io::Error::other("detach failed"));
+        assert!(cleanup.is_permission_denied());
     }
 }

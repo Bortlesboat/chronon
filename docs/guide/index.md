@@ -60,7 +60,7 @@ Each page has a different purpose:
   orchestration, and core dump analysis.
 
 - **[CLI Reference](cli-reference.md)**; Complete command and option
-  reference for all four subcommands (`run`, `dump`, `replay`, `benchmark`).
+  reference for all three subcommands (`run`, `dump`, `replay`).
   Includes every flag, its default, and usage examples.
 
 Implementation details live in the

@@ -111,57 +111,11 @@ pub enum Error {
 impl Error {
     #[must_use]
     pub fn is_permission_denied(&self) -> bool {
-        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
-        while let Some(error) = current {
-            if error
-                .downcast_ref::<Self>()
-                .is_some_and(|error| match error {
-                    Self::Io(source) => {
-                        matches!(source.raw_os_error(), Some(libc::EPERM | libc::EACCES))
-                    }
-                    Self::Process(source) => source.is_permission_denied(),
-                    _ => false,
-                })
-                || error
-                    .downcast_ref::<chronon_process::Error>()
-                    .is_some_and(chronon_process::Error::is_permission_denied)
-                || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                    matches!(error.raw_os_error(), Some(libc::EPERM | libc::EACCES))
-                })
-            {
-                return true;
-            }
-            current = error.source();
-        }
-        false
+        chronon_process::is_permission_denied(self)
     }
 
     pub fn os_error_code(&self) -> Option<i32> {
-        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(self);
-        while let Some(error) = current {
-            if let Some(code) = error
-                .downcast_ref::<Self>()
-                .and_then(|error| match error {
-                    Self::Io(source) => source.raw_os_error(),
-                    Self::Process(source) => source.os_error_code(),
-                    _ => None,
-                })
-                .or_else(|| {
-                    error
-                        .downcast_ref::<chronon_process::Error>()
-                        .and_then(chronon_process::Error::os_error_code)
-                })
-                .or_else(|| {
-                    error
-                        .downcast_ref::<std::io::Error>()
-                        .and_then(std::io::Error::raw_os_error)
-                })
-            {
-                return Some(code);
-            }
-            current = error.source();
-        }
-        None
+        chronon_process::os_error_code(self)
     }
 }
 
