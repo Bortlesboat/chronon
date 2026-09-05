@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 use std::rc::Rc;
 
 use crate::basename_start;
+pub use crate::types::unwind_diagnostics::NativeUnwindFallbackKind;
 
 /// Reasons framehop aborted a native unwind.
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
@@ -714,6 +715,7 @@ pub struct NativeUnwinderStats {
     symbols_resolved: u64,
     symbol_failures: u64,
     module_refreshes: u64,
+    unwind_fallbacks: [u64; NativeUnwindFallbackKind::ALL.len()],
 }
 
 impl NativeUnwinderStats {
@@ -745,6 +747,11 @@ impl NativeUnwinderStats {
         self.module_refreshes += 1;
     }
 
+    #[doc(hidden)]
+    pub fn record_unwind_fallback(&mut self, kind: NativeUnwindFallbackKind) {
+        self.unwind_fallbacks[kind as usize] += 1;
+    }
+
     #[must_use]
     pub fn samples_captured(&self) -> u64 {
         self.samples_captured
@@ -768,6 +775,28 @@ impl NativeUnwinderStats {
     #[must_use]
     pub fn module_refreshes(&self) -> u64 {
         self.module_refreshes
+    }
+
+    /// Return the number of frame-pointer fallbacks with the given reason.
+    #[must_use]
+    pub fn unwind_fallback_count(&self, kind: NativeUnwindFallbackKind) -> u64 {
+        self.unwind_fallbacks[kind as usize]
+    }
+
+    /// Return the total number of frame-pointer fallback steps.
+    #[must_use]
+    pub fn unwind_fallbacks(&self) -> u64 {
+        self.unwind_fallbacks.iter().sum()
+    }
+
+    /// Iterate over fallback reasons that occurred at least once.
+    pub fn nonzero_unwind_fallbacks(
+        &self,
+    ) -> impl Iterator<Item = (NativeUnwindFallbackKind, u64)> + '_ {
+        NativeUnwindFallbackKind::ALL.iter().filter_map(|&kind| {
+            let count = self.unwind_fallback_count(kind);
+            (count != 0).then_some((kind, count))
+        })
     }
 
     /// Symbol resolution success rate (0.0 to 1.0).

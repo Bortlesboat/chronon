@@ -6,3 +6,4 @@ pub(crate) mod native;
 pub(crate) mod registers;
 pub(crate) mod sample;
 pub(crate) mod stack;
+mod unwind_diagnostics;

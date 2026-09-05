@@ -3,12 +3,15 @@
 use crate::types::RawNativeFrame;
 use crate::FramehopSectionData;
 use crate::{
-    NativeConfig, NativeFrame, NativeStack, NativeUnwindStopReason, NativeUnwinderStats,
-    RawNativeStack, SymModule, SymbolizerWrapper, SymbolsRc,
+    NativeConfig, NativeFrame, NativeStack, NativeUnwindFallbackKind, NativeUnwindStopReason,
+    NativeUnwinderStats, RawNativeStack, SymModule, SymbolizerWrapper, SymbolsRc,
 };
 use chronon_process::capture::CapturedState;
 use chronon_process::CapturedRegs;
-use framehop::{FrameAddress, Unwinder};
+use framehop::{
+    DwarfUnwinderError, FrameAddress, FramePointerFallbackReason, Unwinder, UnwinderError,
+    UnwinderWithDetails,
+};
 use rustc_hash::FxHashSet as HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +27,45 @@ fn classify_framehop_error(error: framehop::Error) -> crate::NativeFramehopError
         framehop::Error::DidNotAdvance => crate::NativeFramehopErrorKind::DidNotAdvance,
         framehop::Error::IntegerOverflow => crate::NativeFramehopErrorKind::IntegerOverflow,
         framehop::Error::ReturnAddressIsNull => crate::NativeFramehopErrorKind::ReturnAddressIsNull,
+    }
+}
+
+fn classify_framehop_fallback(reason: FramePointerFallbackReason) -> NativeUnwindFallbackKind {
+    match reason {
+        FramePointerFallbackReason::NoModule => NativeUnwindFallbackKind::NoModule,
+        FramePointerFallbackReason::UnwindInfo(error) => match error {
+            UnwinderError::CompactUnwindInfo(_) => NativeUnwindFallbackKind::CompactUnwindInfo,
+            UnwinderError::Dwarf(error) => match error {
+                DwarfUnwinderError::FdeFromOffsetFailed(_) => {
+                    NativeUnwindFallbackKind::DwarfFdeRead
+                }
+                DwarfUnwinderError::UnwindInfoForAddressFailed(_) => {
+                    NativeUnwindFallbackKind::DwarfUnwindInfo
+                }
+                DwarfUnwinderError::StackPointerMovedBackwards => {
+                    NativeUnwindFallbackKind::DwarfStackPointerMovedBackwards
+                }
+                DwarfUnwinderError::DidNotAdvance => NativeUnwindFallbackKind::DwarfDidNotAdvance,
+                DwarfUnwinderError::CouldNotRecoverCfa => {
+                    NativeUnwindFallbackKind::DwarfCouldNotRecoverCfa
+                }
+                DwarfUnwinderError::CouldNotRecoverReturnAddress => {
+                    NativeUnwindFallbackKind::DwarfCouldNotRecoverReturnAddress
+                }
+                DwarfUnwinderError::CouldNotRecoverFramePointer => {
+                    NativeUnwindFallbackKind::DwarfCouldNotRecoverFramePointer
+                }
+            },
+            UnwinderError::Pe(_) => NativeUnwindFallbackKind::PeUnwindInfo,
+            UnwinderError::NoDwarfData => NativeUnwindFallbackKind::NoDwarfData,
+            UnwinderError::NoModuleUnwindData => NativeUnwindFallbackKind::NoModuleUnwindData,
+            UnwinderError::EhFrameHdrCouldNotFindAddress => {
+                NativeUnwindFallbackKind::EhFrameHdrLookup
+            }
+            UnwinderError::DwarfCfiIndexCouldNotFindAddress => {
+                NativeUnwindFallbackKind::DwarfCfiIndexLookup
+            }
+        },
     }
 }
 
@@ -454,23 +496,32 @@ impl NativeUnwinderCore {
 
             let shard = framehop_cache_shard(addr);
             let mut read_stack = |address| read_fn(address).map_err(|_| ());
-            match self.unwinder.unwind_frame(
+            match self.unwinder.unwind_frame_with_details(
                 frame_addr,
                 &mut regs,
                 &mut self.caches[shard],
                 &mut read_stack,
             ) {
-                Ok(Some(return_address)) => match FrameAddress::from_return_address(return_address)
-                {
-                    Some(next) => frame_addr = next,
-                    None => {
-                        stop_reason = NativeUnwindStopReason::FramehopError(
-                            crate::NativeFramehopErrorKind::ReturnAddressIsNull,
-                        );
+                Ok(outcome) => {
+                    let Some(return_address) = outcome.return_address() else {
                         break;
+                    };
+                    match FrameAddress::from_return_address(return_address) {
+                        Some(next) => {
+                            if let Some(reason) = outcome.fallback_reason() {
+                                self.stats
+                                    .record_unwind_fallback(classify_framehop_fallback(reason));
+                            }
+                            frame_addr = next;
+                        }
+                        None => {
+                            stop_reason = NativeUnwindStopReason::FramehopError(
+                                crate::NativeFramehopErrorKind::ReturnAddressIsNull,
+                            );
+                            break;
+                        }
                     }
-                },
-                Ok(None) => break,
+                }
                 Err(error) => {
                     tracing::debug!(name: "Framehop unwind error", "framehop error after {} frames: {:?}", frames.len(), error);
                     stop_reason =
@@ -491,7 +542,27 @@ impl NativeUnwinderCore {
     fn convert_regs(regs: &CapturedRegs) -> crate::Result<(u64, FramehopUnwindRegs)> {
         match regs {
             CapturedRegs::X86_64(r) => {
-                let unwind_regs = framehop::x86_64::UnwindRegsX86_64::new(r.rip, r.rsp, r.rbp);
+                use framehop::x86_64::Reg;
+
+                let mut unwind_regs = framehop::x86_64::UnwindRegsX86_64::new(r.rip, r.rsp, r.rbp);
+                for (register, value) in [
+                    (Reg::RAX, r.rax),
+                    (Reg::RBX, r.rbx),
+                    (Reg::RCX, r.rcx),
+                    (Reg::RDX, r.rdx),
+                    (Reg::RSI, r.rsi),
+                    (Reg::RDI, r.rdi),
+                    (Reg::R8, r.r8),
+                    (Reg::R9, r.r9),
+                    (Reg::R10, r.r10),
+                    (Reg::R11, r.r11),
+                    (Reg::R12, r.r12),
+                    (Reg::R13, r.r13),
+                    (Reg::R14, r.r14),
+                    (Reg::R15, r.r15),
+                ] {
+                    unwind_regs.set(register, value);
+                }
                 Ok((r.rip, unwind_regs))
             }
             CapturedRegs::Aarch64(_) => Err(crate::Error::RegisterArchitectureMismatch {
@@ -572,6 +643,99 @@ fn make_framehop_caches() -> Box<[FramehopCache]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn counts_only_successful_frame_pointer_fallbacks() {
+        let mut unwinder = NativeUnwinderCore::new(NativeConfig::default());
+        let regs = framehop::x86_64::UnwindRegsX86_64::new(0x1000, 0x2000, 0x3000);
+        let mut read_stack = |address| match address {
+            0x3000 => Ok(0x4000),
+            0x3008 => Ok(0x5000),
+            _ => Err(()),
+        };
+        let mut inject_modules = |_| None;
+        let mut is_python_runtime = |_| false;
+
+        let stack = unwinder.unwind_with_reader_raw_lazy(
+            0x1000,
+            regs,
+            &mut read_stack,
+            &mut inject_modules,
+            &mut is_python_runtime,
+        );
+
+        assert_eq!(stack.frames().len(), 2);
+        assert_eq!(
+            unwinder
+                .stats()
+                .unwind_fallback_count(NativeUnwindFallbackKind::NoModule),
+            1,
+        );
+
+        let mut unwinder = NativeUnwinderCore::new(NativeConfig::default());
+        let regs = framehop::x86_64::UnwindRegsX86_64::new(0x1000, 0x2000, 0);
+        let stack = unwinder.unwind_with_reader_raw_lazy(
+            0x1000,
+            regs,
+            &mut |_| Err(()),
+            &mut |_| None,
+            &mut |_| false,
+        );
+
+        assert_eq!(stack.frames().len(), 1);
+        assert_eq!(unwinder.stats().unwind_fallbacks(), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn converts_all_x86_64_registers_for_framehop() {
+        use framehop::x86_64::Reg;
+
+        let captured = CapturedRegs::X86_64(chronon_process::X86_64Regs {
+            rip: 1,
+            rax: 2,
+            rbx: 3,
+            rcx: 4,
+            rdx: 5,
+            rsi: 6,
+            rdi: 7,
+            rsp: 8,
+            rbp: 9,
+            r8: 10,
+            r9: 11,
+            r10: 12,
+            r11: 13,
+            r12: 14,
+            r13: 15,
+            r14: 16,
+            r15: 17,
+        });
+
+        let (pc, regs) = NativeUnwinderCore::convert_regs(&captured).unwrap();
+
+        assert_eq!(pc, 1);
+        for (register, expected) in [
+            (Reg::RAX, 2),
+            (Reg::RBX, 3),
+            (Reg::RCX, 4),
+            (Reg::RDX, 5),
+            (Reg::RSI, 6),
+            (Reg::RDI, 7),
+            (Reg::RSP, 8),
+            (Reg::RBP, 9),
+            (Reg::R8, 10),
+            (Reg::R9, 11),
+            (Reg::R10, 12),
+            (Reg::R11, 13),
+            (Reg::R12, 14),
+            (Reg::R13, 15),
+            (Reg::R14, 16),
+            (Reg::R15, 17),
+        ] {
+            assert_eq!(regs.get_if_set(register), Some(expected));
+        }
+    }
 
     fn frame(is_native_bootstrap: bool) -> NativeFrame {
         let mut symbol =
