@@ -65,10 +65,6 @@ const PRSTATUS_PR_PID_OFFSET: usize = std::mem::offset_of!(ElfPrstatus, pr_pid);
 const PRSTATUS_PR_REG_OFFSET: usize = std::mem::offset_of!(ElfPrstatus, pr_reg);
 
 #[cfg(target_arch = "x86_64")]
-const X86_64_REG_RBP: usize = libc::RBP as usize;
-#[cfg(target_arch = "x86_64")]
-const X86_64_REG_RIP: usize = libc::RIP as usize;
-#[cfg(target_arch = "x86_64")]
 const X86_64_REG_RSP: usize = libc::RSP as usize;
 
 #[cfg(target_arch = "aarch64")]
@@ -102,18 +98,31 @@ pub(super) fn parse_prstatus(data: &[u8], endian: Endian) -> Result<CoreThreadSt
         .pread_with(PRSTATUS_PR_PID_OFFSET, endian)
         .map_err(&invalid)?;
     let tid = native_thread_id(tid)?;
-    let rbp = data
-        .pread_with(PRSTATUS_PR_REG_OFFSET + X86_64_REG_RBP * 8, endian)
-        .map_err(&invalid)?;
-    let rip = data
-        .pread_with(PRSTATUS_PR_REG_OFFSET + X86_64_REG_RIP * 8, endian)
-        .map_err(&invalid)?;
-    let rsp = data
-        .pread_with(PRSTATUS_PR_REG_OFFSET + X86_64_REG_RSP * 8, endian)
-        .map_err(&invalid)?;
+    let read_reg = |register: usize| {
+        data.pread_with(PRSTATUS_PR_REG_OFFSET + register * 8, endian)
+            .map_err(&invalid)
+    };
     Ok(CoreThreadState {
         tid,
-        regs: CapturedRegs::X86_64(X86_64Regs { rip, rsp, rbp }),
+        regs: CapturedRegs::X86_64(X86_64Regs {
+            rip: read_reg(libc::RIP as usize)?,
+            rax: read_reg(libc::RAX as usize)?,
+            rbx: read_reg(libc::RBX as usize)?,
+            rcx: read_reg(libc::RCX as usize)?,
+            rdx: read_reg(libc::RDX as usize)?,
+            rsi: read_reg(libc::RSI as usize)?,
+            rdi: read_reg(libc::RDI as usize)?,
+            rsp: read_reg(libc::RSP as usize)?,
+            rbp: read_reg(libc::RBP as usize)?,
+            r8: read_reg(libc::R8 as usize)?,
+            r9: read_reg(libc::R9 as usize)?,
+            r10: read_reg(libc::R10 as usize)?,
+            r11: read_reg(libc::R11 as usize)?,
+            r12: read_reg(libc::R12 as usize)?,
+            r13: read_reg(libc::R13 as usize)?,
+            r14: read_reg(libc::R14 as usize)?,
+            r15: read_reg(libc::R15 as usize)?,
+        }),
     })
 }
 

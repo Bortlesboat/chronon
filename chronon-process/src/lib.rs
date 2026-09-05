@@ -87,7 +87,7 @@
 //! struct ReplayCapture {
 //!     stack_snapshot: Vec<u8>,
 //!     stack_base: u64,
-//!     instruction_pointer: u64,
+//!     registers: X86_64Regs,
 //! }
 //!
 //! impl ThreadCapture for ReplayCapture {
@@ -97,11 +97,7 @@
 //!     ) -> chronon_process::Result<CapturedState> {
 //!         let stack = self.stack_snapshot.clone();
 //!         let stack_base = self.stack_base;
-//!         let regs = X86_64Regs {
-//!             rip: self.instruction_pointer,
-//!             rsp: self.stack_base,
-//!             rbp: self.stack_base + self.stack_snapshot.len() as u64,
-//!         };
+//!         let regs = self.registers;
 //!         Ok(CapturedState {
 //!             regs: CapturedRegs::X86_64(regs),
 //!             syscall: chronon_process::syscall::SyscallCapture::Unavailable,
@@ -149,8 +145,8 @@ pub use types::native::{
     unresolved_module_display_name, NativeConfig, NativeFrame, NativeFrameKind,
     NativeFrameResolution, NativeFramehopErrorKind, NativeModule, NativeModuleBase,
     NativeModuleRef, NativeStack, NativeSymbol, NativeSymbolPath, NativeSymbolRef,
-    NativeSymbolizationMode, NativeUnwindStopReason, NativeUnwinderStats, RawNativeFrame,
-    RawNativeStack, SourceLocation, UnresolvedFrameIdentity,
+    NativeSymbolizationMode, NativeUnwindFallbackKind, NativeUnwindStopReason, NativeUnwinderStats,
+    RawNativeFrame, RawNativeStack, SourceLocation, UnresolvedFrameIdentity,
 };
 pub use types::registers::{Aarch64Regs, CapturedRegs, X86_64Regs};
 pub use types::sample::{ActivityRank, ProfilingMode, ThreadStatus};

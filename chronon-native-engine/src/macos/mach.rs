@@ -74,8 +74,22 @@ fn get_registers(thread_act: thread_act_t) -> Result<CapturedRegs> {
 
     Ok(CapturedRegs::X86_64(X86_64Regs {
         rip: state.__rip,
+        rax: state.__rax,
+        rbx: state.__rbx,
+        rcx: state.__rcx,
+        rdx: state.__rdx,
+        rsi: state.__rsi,
+        rdi: state.__rdi,
         rsp: state.__rsp,
         rbp: state.__rbp,
+        r8: state.__r8,
+        r9: state.__r9,
+        r10: state.__r10,
+        r11: state.__r11,
+        r12: state.__r12,
+        r13: state.__r13,
+        r14: state.__r14,
+        r15: state.__r15,
     }))
 }
 

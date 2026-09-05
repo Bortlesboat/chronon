@@ -12,10 +12,38 @@
 pub struct X86_64Regs {
     /// Instruction pointer (RIP)
     pub rip: u64,
+    /// General-purpose register RAX.
+    pub rax: u64,
+    /// General-purpose register RBX.
+    pub rbx: u64,
+    /// General-purpose register RCX.
+    pub rcx: u64,
+    /// General-purpose register RDX.
+    pub rdx: u64,
+    /// Source index register (RSI).
+    pub rsi: u64,
+    /// Destination index register (RDI).
+    pub rdi: u64,
     /// Stack pointer (RSP)
     pub rsp: u64,
     /// Base/frame pointer (RBP)
     pub rbp: u64,
+    /// General-purpose register R8.
+    pub r8: u64,
+    /// General-purpose register R9.
+    pub r9: u64,
+    /// General-purpose register R10.
+    pub r10: u64,
+    /// General-purpose register R11.
+    pub r11: u64,
+    /// General-purpose register R12.
+    pub r12: u64,
+    /// General-purpose register R13.
+    pub r13: u64,
+    /// General-purpose register R14.
+    pub r14: u64,
+    /// General-purpose register R15.
+    pub r15: u64,
 }
 
 /// aarch64 registers captured via `PTRACE_GETREGS`
@@ -107,8 +135,22 @@ impl CapturedRegs {
     pub fn from_ptrace_regs(regs: &libc::user_regs_struct) -> Self {
         CapturedRegs::X86_64(X86_64Regs {
             rip: regs.rip,
+            rax: regs.rax,
+            rbx: regs.rbx,
+            rcx: regs.rcx,
+            rdx: regs.rdx,
+            rsi: regs.rsi,
+            rdi: regs.rdi,
             rsp: regs.rsp,
             rbp: regs.rbp,
+            r8: regs.r8,
+            r9: regs.r9,
+            r10: regs.r10,
+            r11: regs.r11,
+            r12: regs.r12,
+            r13: regs.r13,
+            r14: regs.r14,
+            r15: regs.r15,
         })
     }
 

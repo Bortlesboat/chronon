@@ -365,8 +365,22 @@ mod macos_live {
         fn test_regs() -> chronon_process::CapturedRegs {
             chronon_process::CapturedRegs::X86_64(chronon_process::X86_64Regs {
                 rip: 1,
+                rax: 0,
+                rbx: 0,
+                rcx: 0,
+                rdx: 0,
+                rsi: 0,
+                rdi: 0,
                 rsp: 2,
                 rbp: 3,
+                r8: 0,
+                r9: 0,
+                r10: 0,
+                r11: 0,
+                r12: 0,
+                r13: 0,
+                r14: 0,
+                r15: 0,
             })
         }
 
