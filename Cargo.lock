@@ -388,7 +388,7 @@ dependencies = [
  "chronon-process",
  "crc32fast",
  "flate2",
- "framehop 0.16.0 (git+https://github.com/pablogsal/framehop?rev=127c1322bc8e07acb065e6a0bd341d118b6f1e9d)",
+ "framehop-stackpulse",
  "gimli 0.33.0",
  "goblin",
  "gsym-cache",
@@ -895,9 +895,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "framehop"
-version = "0.16.0"
-source = "git+https://github.com/pablogsal/framehop?rev=127c1322bc8e07acb065e6a0bd341d118b6f1e9d#127c1322bc8e07acb065e6a0bd341d118b6f1e9d"
+name = "framehop-stackpulse"
+version = "0.16.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09f92229b38fd6e31d6cdf78446d6743a25a92e37073b90f1498743648d94e34"
 dependencies = [
  "arrayvec",
  "cfg-if",
@@ -2936,7 +2937,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75f4bdf99c00fd0f5de9d6ba126ab5d2e2700b79fff8d95e06d1f9982756e6ee"
 dependencies = [
  "bitflags",
- "framehop 0.16.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "framehop",
  "gimli 0.33.0",
  "goblin",
  "integer-encoding",
