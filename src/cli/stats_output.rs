@@ -606,6 +606,31 @@ const fn miss_cause_label(cause: chronon::MissCause) -> &'static str {
     }
 }
 
+const fn native_unwind_fallback_label(kind: chronon::NativeUnwindFallbackKind) -> &'static str {
+    match kind {
+        chronon::NativeUnwindFallbackKind::NoModule => "No module:",
+        chronon::NativeUnwindFallbackKind::NoModuleUnwindData => "No module unwind data:",
+        chronon::NativeUnwindFallbackKind::EhFrameHdrLookup => ".eh_frame_hdr lookup failed:",
+        chronon::NativeUnwindFallbackKind::DwarfCfiIndexLookup => "DWARF CFI index lookup failed:",
+        chronon::NativeUnwindFallbackKind::DwarfFdeRead => "DWARF FDE read failed:",
+        chronon::NativeUnwindFallbackKind::DwarfUnwindInfo => "DWARF unwind row missing:",
+        chronon::NativeUnwindFallbackKind::DwarfStackPointerMovedBackwards => {
+            "DWARF moved stack backwards:"
+        }
+        chronon::NativeUnwindFallbackKind::DwarfDidNotAdvance => "DWARF did not advance:",
+        chronon::NativeUnwindFallbackKind::DwarfCouldNotRecoverCfa => "DWARF CFA unavailable:",
+        chronon::NativeUnwindFallbackKind::DwarfCouldNotRecoverReturnAddress => {
+            "DWARF return address unavailable:"
+        }
+        chronon::NativeUnwindFallbackKind::DwarfCouldNotRecoverFramePointer => {
+            "DWARF frame pointer unavailable:"
+        }
+        chronon::NativeUnwindFallbackKind::CompactUnwindInfo => "Compact unwind failed:",
+        chronon::NativeUnwindFallbackKind::NoDwarfData => "Referenced DWARF data unavailable:",
+        chronon::NativeUnwindFallbackKind::PeUnwindInfo => "PE unwind failed:",
+    }
+}
+
 pub(super) struct UnwinderStatsSummary {
     total_samples: u64,
     memory_reads: u64,
@@ -735,47 +760,67 @@ impl UnwinderStatsSummary {
             });
         }
         if let Some(native) = unwinder.native_unwinder_stats() {
+            let fallback_count = native.unwind_fallbacks();
+            let mut rows = stat_rows![
+                count(
+                    "samples_captured",
+                    "Samples captured:",
+                    native.samples_captured(),
+                    Magenta
+                ),
+                count(
+                    "frames_unwound",
+                    "Frames unwound:",
+                    native.frames_unwound(),
+                    Green
+                ),
+                count(
+                    "symbols_resolved",
+                    "Symbols resolved:",
+                    native.symbols_resolved(),
+                    Green
+                ),
+                count(
+                    "symbol_failures",
+                    "Symbol failures:",
+                    native.symbol_failures(),
+                    Red
+                ),
+                ratio(
+                    "symbol_success_rate",
+                    "Symbol success rate:",
+                    native.symbol_success_rate(),
+                    Green
+                ),
+                count(
+                    "module_refreshes",
+                    "Module refreshes:",
+                    native.module_refreshes(),
+                    Yellow
+                ),
+            ];
+            rows.push(UnwinderStatRow::count_breakdown(
+                "frame_pointer_fallbacks",
+                "Successful frame-pointer fallback steps:",
+                fallback_count,
+                native.frames_unwound(),
+                "of frames",
+                Color::Yellow,
+            ));
+            rows.extend(native.nonzero_unwind_fallbacks().map(|(kind, count)| {
+                UnwinderStatRow::count_breakdown(
+                    kind.key(),
+                    native_unwind_fallback_label(kind),
+                    count,
+                    fallback_count,
+                    "of fallbacks",
+                    Color::Yellow,
+                )
+            }));
             sections.push(UnwinderStatSection {
                 key: "native_unwinding",
                 title: "Native Unwinding:",
-                rows: stat_rows![
-                    count(
-                        "samples_captured",
-                        "Samples captured:",
-                        native.samples_captured(),
-                        Magenta
-                    ),
-                    count(
-                        "frames_unwound",
-                        "Frames unwound:",
-                        native.frames_unwound(),
-                        Green
-                    ),
-                    count(
-                        "symbols_resolved",
-                        "Symbols resolved:",
-                        native.symbols_resolved(),
-                        Green
-                    ),
-                    count(
-                        "symbol_failures",
-                        "Symbol failures:",
-                        native.symbol_failures(),
-                        Red
-                    ),
-                    ratio(
-                        "symbol_success_rate",
-                        "Symbol success rate:",
-                        native.symbol_success_rate(),
-                        Green
-                    ),
-                    count(
-                        "module_refreshes",
-                        "Module refreshes:",
-                        native.module_refreshes(),
-                        Yellow
-                    ),
-                ],
+                rows,
             });
         }
 

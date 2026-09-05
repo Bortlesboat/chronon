@@ -253,7 +253,9 @@ Supported commands:
 | `--stats-format <FORMAT>` | `text` | Format for `--show-stats`: `text` or machine-readable `json` |
 | `--quiet`, `-q` | off | Suppress progress, status, and summary output. Only warnings and errors are still printed. Wins over `--show-stats`. Propagates to subprocess profilers when `--subprocesses` is set. |
 
-`--show-stats` is where Chronon politely explains why reality disagreed with your assumptions.
+Frame-pointer fallback counters report successful recovery steps, not failed
+samples. Their reason breakdown identifies missing modules or unusable unwind
+metadata. Sample errors are reported separately.
 
 Use `--quiet` for scripts and CI: status lines, per-subprocess attach
 chatter, and the final summary all disappear, leaving only warnings and
