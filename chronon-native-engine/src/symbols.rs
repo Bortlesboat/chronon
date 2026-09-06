@@ -11,6 +11,8 @@ mod linux_gsym;
 #[cfg(target_os = "linux")]
 mod linux_gsym_cache;
 #[cfg(target_os = "linux")]
+mod linux_gsym_client;
+#[cfg(target_os = "linux")]
 mod linux_memory;
 #[cfg(target_os = "macos")]
 mod macos_backend;
@@ -32,6 +34,8 @@ use linux_gsym_cache::PublishedBuilds;
 pub use linux_gsym_cache::{
     GsymBuildOutcome, GsymBuildQueue, GsymBuildRequest, GsymCacheRequest, GsymCacheSession,
 };
+#[cfg(target_os = "linux")]
+use linux_gsym_client::GsymClient;
 #[cfg(all(test, target_os = "linux"))]
 use linux_memory::{elf_function_table, symbol_name_offset, MemSymEntry, SymEntry, SymbolNames};
 #[cfg(target_os = "linux")]
@@ -75,19 +79,12 @@ use rustc_hash::FxHashSet as HashSet;
 use std::cell::RefCell;
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
-use std::collections::VecDeque;
 use std::ops::Deref;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::time::Instant;
-
-#[cfg(target_os = "linux")]
-const GSYM_CACHE_RECHECK_BATCHES: u16 = 4096;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn with_path_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -458,16 +455,7 @@ pub struct SymbolizerWrapper {
     gsym_scratch: gsym::LookupScratch,
 
     #[cfg(target_os = "linux")]
-    gsym_cache: Option<GsymCacheSession>,
-
-    #[cfg(target_os = "linux")]
-    gsym_cache_generation: u64,
-    #[cfg(target_os = "linux")]
-    gsym_cache_recheck_batches: u16,
-    #[cfg(target_os = "linux")]
-    pending_gsym_builds: VecDeque<GsymBuildRequest>,
-    #[cfg(target_os = "linux")]
-    gsym_build_retry_at: Option<Instant>,
+    gsym_client: GsymClient,
 
     /// Loaded dyld shared cache mmaps reused across system-library lookups.
     #[cfg(target_os = "macos")]
@@ -861,7 +849,7 @@ impl SymbolizerWrapper {
         let gsym_cache = (symbolization_mode == NativeSymbolizationMode::Full)
             .then(GsymCacheSession::installed)
             .flatten();
-        let gsym_cache_generation = gsym_cache.as_ref().map_or(0, GsymCacheSession::generation);
+        let gsym_client = GsymClient::new(gsym_cache);
 
         Ok(Self {
             modules: Vec::new(),
@@ -874,11 +862,7 @@ impl SymbolizerWrapper {
             symbolization_mode,
             local_debug_dirs,
             gsym_scratch: gsym::LookupScratch::default(),
-            gsym_cache,
-            gsym_cache_generation,
-            gsym_cache_recheck_batches: GSYM_CACHE_RECHECK_BATCHES,
-            pending_gsym_builds: VecDeque::new(),
-            gsym_build_retry_at: None,
+            gsym_client,
             symbol_manager,
             runtime,
             process,
@@ -960,11 +944,7 @@ impl SymbolizerWrapper {
         for path in &failed {
             self.retry_gsym_for_path(path);
         }
-        self.pending_gsym_builds.clear();
-        self.gsym_build_retry_at = None;
-        self.gsym_cache_generation = session.generation();
-        self.gsym_cache_recheck_batches = GSYM_CACHE_RECHECK_BATCHES;
-        self.gsym_cache = Some(session);
+        self.gsym_client.set_session(session);
     }
 
     /// Enable or disable inline frame expansion
@@ -1028,23 +1008,7 @@ impl SymbolizerWrapper {
 
     #[cfg(target_os = "linux")]
     fn refresh_published_gsym(&mut self) {
-        let Some(session) = self.gsym_cache.as_ref() else {
-            return;
-        };
-        if !session.builds_enabled() {
-            return;
-        }
-        let generation = session.generation();
-        let published = if generation != self.gsym_cache_generation {
-            let published = session.published_after(self.gsym_cache_generation);
-            self.gsym_cache_generation = generation;
-            self.gsym_cache_recheck_batches = GSYM_CACHE_RECHECK_BATCHES;
-            published
-        } else if self.gsym_cache_recheck_batches == 0 {
-            self.gsym_cache_recheck_batches = GSYM_CACHE_RECHECK_BATCHES;
-            PublishedBuilds::RecheckCache
-        } else {
-            self.gsym_cache_recheck_batches -= 1;
+        let Some(published) = self.gsym_client.poll_publications() else {
             return;
         };
         let ready_build_ids: HashSet<_> = match published {
@@ -1056,8 +1020,7 @@ impl SymbolizerWrapper {
                     .filter(|state| state.gsym_map.is_failed())
                     .filter_map(|state| state.gsym_build_id.clone())
                     .collect();
-                build_ids
-                    .retain(|build_id| session.cache().lookup(build_id).ok().flatten().is_some());
+                build_ids.retain(|build_id| self.gsym_client.is_cached(build_id));
                 build_ids
             }
         };
@@ -1097,10 +1060,7 @@ impl SymbolizerWrapper {
         self.image_states.clear();
         self.resolved_symbols.clear();
         #[cfg(target_os = "linux")]
-        {
-            self.pending_gsym_builds.clear();
-            self.gsym_build_retry_at = None;
-        }
+        self.gsym_client.clear_pending();
         self.modules.clear();
         self.set_modules(modules);
     }
@@ -1183,60 +1143,59 @@ impl SymbolizerWrapper {
 
         results.reserve(addrs.len());
         for &addr in addrs {
-            if let Some(cached) = self.cached_symbols_by_address(addr) {
-                results.push(cached);
-                continue;
-            }
-
-            let Some(mapping) = self.find_mapping(addr, B::EXECUTABLE_ONLY) else {
-                results.push(SymbolsRc::default());
-                continue;
-            };
-            let metadata = &self.module_metadata[mapping.0];
-            let path = Rc::clone(&metadata.path);
-            let module = &self.modules[mapping.0];
-            #[cfg(target_os = "linux")]
-            if self.ambiguous_images.contains(path.as_ref()) {
-                results.push(SymbolsRc::default());
-                continue;
-            }
-            let is_python_runtime = module.is_python_runtime;
-            let Some(image_base) = module.image_base else {
-                let symbols = SymbolsRc::default();
-                if B::CACHE_MISSING_IMAGE_BASE {
-                    self.cache_insert(addr, &path, symbols.clone());
-                }
-                results.push(symbols);
-                continue;
-            };
-
-            let Some(module_offset) = image_base.relative_address(addr) else {
-                results.push(SymbolsRc::default());
-                continue;
-            };
-            #[cfg(target_os = "linux")]
-            let Some(svma) = image_base.svma_for_avma(addr) else {
-                results.push(SymbolsRc::default());
-                continue;
-            };
-
-            let image = ResolvedImage {
-                path,
-                #[cfg(target_os = "linux")]
-                image_base,
-                #[cfg(target_os = "linux")]
-                svma,
-                #[cfg(target_os = "linux")]
-                backing: module.backing,
-                module_offset,
-                module_name: Rc::clone(metadata.module.symbol_path()),
-                is_python_runtime,
-            };
-            let symbols_rc = B::resolve(self, &image);
-            self.cache_insert(addr, &image.path, symbols_rc.clone());
-            results.push(symbols_rc);
+            results.push(self.symbolize_address_with::<B>(addr));
         }
         #[cfg(target_os = "linux")]
-        self.request_pending_gsym_builds();
+        self.gsym_client.request_pending_builds();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn symbolize_address_with<B: SymbolizationBackend>(&mut self, addr: u64) -> SymbolsRc {
+        if let Some(cached) = self.cached_symbols_by_address(addr) {
+            return cached;
+        }
+
+        let Some(mapping) = self.find_mapping(addr, B::EXECUTABLE_ONLY) else {
+            return SymbolsRc::default();
+        };
+        let metadata = &self.module_metadata[mapping.0];
+        let path = Rc::clone(&metadata.path);
+        let module = &self.modules[mapping.0];
+        #[cfg(target_os = "linux")]
+        if self.ambiguous_images.contains(path.as_ref()) {
+            return SymbolsRc::default();
+        }
+        let is_python_runtime = module.is_python_runtime;
+        let Some(image_base) = module.image_base else {
+            let symbols = SymbolsRc::default();
+            if B::CACHE_MISSING_IMAGE_BASE {
+                self.cache_insert(addr, &path, symbols.clone());
+            }
+            return symbols;
+        };
+
+        let Some(module_offset) = image_base.relative_address(addr) else {
+            return SymbolsRc::default();
+        };
+        #[cfg(target_os = "linux")]
+        let Some(svma) = image_base.svma_for_avma(addr) else {
+            return SymbolsRc::default();
+        };
+
+        let image = ResolvedImage {
+            path,
+            #[cfg(target_os = "linux")]
+            image_base,
+            #[cfg(target_os = "linux")]
+            svma,
+            #[cfg(target_os = "linux")]
+            backing: module.backing,
+            module_offset,
+            module_name: Rc::clone(metadata.module.symbol_path()),
+            is_python_runtime,
+        };
+        let symbols_rc = B::resolve(self, &image);
+        self.cache_insert(addr, &image.path, symbols_rc.clone());
+        symbols_rc
     }
 }

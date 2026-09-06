@@ -104,10 +104,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             }
 
             let total_threads = os_threads.len();
-            let python_thread_count = self.core.caches.observed_thread_count();
+            let python_thread_count = self.core.seen_threads.len();
             let native_only_count = os_threads
                 .iter()
-                .filter(|thread| !self.core.caches.observed_thread(thread.id))
+                .filter(|thread| !self.core.seen_threads.contains(&thread.id))
                 .count();
             if native_only_count == 0 {
                 return Ok(());
@@ -123,7 +123,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
             for thread in &os_threads {
                 let tid = thread.id;
-                if self.core.caches.observed_thread(tid) {
+                if self.core.seen_threads.contains(&tid) {
                     continue;
                 }
                 #[cfg(target_os = "linux")]
@@ -172,7 +172,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 let sample = self.unwind_native_only_thread(tid, status)?;
                 if let Some(sample) = sample {
                     if !sample.thread_info.stack.is_empty() || sample.raw_native.is_some() {
-                        self.core.caches.observe_thread(tid);
+                        self.core.seen_threads.insert(tid);
                     }
                     callback(ThreadSampleEvent::Thread(sample))?;
                 }

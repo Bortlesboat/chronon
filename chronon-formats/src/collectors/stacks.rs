@@ -62,22 +62,6 @@ pub struct FrameFilters {
     pub importlib: bool,
 }
 
-#[inline]
-fn skip_frame_with_importlib(
-    filters: FrameFilters,
-    frame: &FrameRef<'_>,
-    mut is_importlib: impl FnMut(&Rc<str>) -> bool,
-) -> bool {
-    match frame {
-        FrameRef::Python(pf) => {
-            filters.importlib && !pf.is_synthetic() && is_importlib(&pf.file_name)
-        }
-        FrameRef::Native(nf) => {
-            filters.python_runtime && matches!(nf.symbol(), Some(s) if s.is_python_runtime)
-        }
-    }
-}
-
 /// Caps [`FramePreprocessor`]. Code-object-cache generation changes re-read
 /// the same filenames into fresh `Rc<str>` allocations, so without a bound the
 /// pointer-keyed map grows for the whole run. On overflow we clear and rebuild;
@@ -92,12 +76,16 @@ pub(crate) struct FramePreprocessor {
 }
 
 impl FramePreprocessor {
-    /// Same verdict as [`FrameFilters::skip_frame`], but memoized per filename.
     #[inline]
     pub(crate) fn skip_frame(&mut self, filters: FrameFilters, frame: &FrameRef<'_>) -> bool {
-        skip_frame_with_importlib(filters, frame, |file_name| {
-            self.is_importlib_frame(file_name)
-        })
+        match frame {
+            FrameRef::Python(pf) => {
+                filters.importlib && !pf.is_synthetic() && self.is_importlib_frame(&pf.file_name)
+            }
+            FrameRef::Native(nf) => {
+                filters.python_runtime && matches!(nf.symbol(), Some(s) if s.is_python_runtime)
+            }
+        }
     }
 
     #[inline]
@@ -332,15 +320,14 @@ impl StackCounts {
         filters: FrameFilters,
         opcode_labels: Option<&OpcodeLabels>,
         count: u64,
-    ) -> u64 {
+    ) {
         if count == 0 {
-            return 0;
+            return;
         }
         let Some(handle) = self.prepare_frame_list(frame_list, filters, opcode_labels) else {
-            return 0;
+            return;
         };
         self.record_prepared_count(handle, count);
-        count
     }
 
     pub(crate) fn prepare_frame_list(

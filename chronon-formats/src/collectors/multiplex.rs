@@ -82,10 +82,10 @@ impl Collector for MultiplexCollector {
             .any(|collector| collector.supports_snapshot())
     }
 
-    fn finish(self: Box<Self>, output: &str) -> io::Result<()> {
+    fn finish(self: Box<Self>) -> io::Result<()> {
         let mut first_error = None;
         for collector in self.collectors {
-            Self::record_first_error(&mut first_error, collector.finish(output));
+            Self::record_first_error(&mut first_error, collector.finish());
         }
         first_error.map_or(Ok(()), Err)
     }
@@ -157,7 +157,7 @@ mod tests {
             self.snapshots
         }
 
-        fn finish(self: Box<Self>, _output: &str) -> io::Result<()> {
+        fn finish(self: Box<Self>) -> io::Result<()> {
             self.calls.borrow_mut().finished += 1;
             Ok(())
         }
@@ -194,7 +194,7 @@ mod tests {
         collector.snapshot("snapshot.svg").unwrap();
         collector.set_capture_metadata(&super::super::capture::CaptureMetadata::default());
         assert_eq!(collector.sample_count(), 1);
-        collector.finish("profile.svg").unwrap();
+        collector.finish().unwrap();
 
         assert_eq!(local.borrow().collected, 1);
         assert_eq!(remote.borrow().collected, 1);

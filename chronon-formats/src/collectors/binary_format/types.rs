@@ -6,9 +6,8 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use bitflags::bitflags;
 use chronon_process::NativeThreadId;
-use chronon_process::ThreadStatus as UnwindThreadStatus;
+use chronon_process::ThreadStatus;
 use chronon_process::SYNTHETIC_FILENAME;
 
 use super::encoding::DecodedSample;
@@ -96,34 +95,6 @@ impl StackEncoding {
     }
 }
 
-bitflags! {
-    /// Thread status flags at sample time.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct StatusFlags: u8 {
-        /// Thread holds the GIL (Global Interpreter Lock).
-        const HAS_GIL = UnwindThreadStatus::HAS_GIL.bits() as u8;
-        /// Thread is actively running on a CPU core.
-        const ON_CPU = UnwindThreadStatus::ON_CPU.bits() as u8;
-        /// Thread state could not be determined.
-        const UNKNOWN = UnwindThreadStatus::UNKNOWN.bits() as u8;
-        /// Thread is waiting to acquire the GIL.
-        const GIL_REQUESTED = UnwindThreadStatus::GIL_REQUESTED.bits() as u8;
-        /// Thread has a pending exception.
-        const HAS_EXCEPTION = UnwindThreadStatus::HAS_EXCEPTION.bits() as u8;
-        /// Interpreter is in garbage collection.
-        const IN_GC = UnwindThreadStatus::IN_GC.bits() as u8;
-    }
-}
-
-const _: () = assert!(UnwindThreadStatus::all().bits() == StatusFlags::all().bits() as u32);
-
-impl From<chronon_process::ThreadStatus> for StatusFlags {
-    #[inline]
-    fn from(status: chronon_process::ThreadStatus) -> Self {
-        StatusFlags::from_bits_truncate(status.bits() as u8)
-    }
-}
-
 /// Aggregate counts for status flags across stored samples.
 #[derive(Default)]
 pub struct StatusCounts {
@@ -146,14 +117,14 @@ pub struct StatusCounts {
 impl StatusCounts {
     /// Add one sample's status flags to the aggregate.
     #[inline]
-    pub fn record(&mut self, status: StatusFlags) {
+    pub fn record(&mut self, status: ThreadStatus) {
         self.total_samples += 1;
-        self.gil_held += u64::from(status.contains(StatusFlags::HAS_GIL));
-        self.gil_requested += u64::from(status.contains(StatusFlags::GIL_REQUESTED));
-        self.on_cpu += u64::from(status.contains(StatusFlags::ON_CPU));
-        self.cpu_unknown += u64::from(status.contains(StatusFlags::UNKNOWN));
-        self.has_exception += u64::from(status.contains(StatusFlags::HAS_EXCEPTION));
-        self.gc_samples += u64::from(status.contains(StatusFlags::IN_GC));
+        self.gil_held += u64::from(status.contains(ThreadStatus::HAS_GIL));
+        self.gil_requested += u64::from(status.contains(ThreadStatus::GIL_REQUESTED));
+        self.on_cpu += u64::from(status.contains(ThreadStatus::ON_CPU));
+        self.cpu_unknown += u64::from(status.contains(ThreadStatus::UNKNOWN));
+        self.has_exception += u64::from(status.contains(ThreadStatus::HAS_EXCEPTION));
+        self.gc_samples += u64::from(status.contains(ThreadStatus::IN_GC));
     }
 }
 
@@ -301,7 +272,7 @@ pub struct ProfileSample {
     /// Timestamp in microseconds (absolute, not delta).
     pub timestamp_us: u64,
     /// Thread status flags.
-    pub status: StatusFlags,
+    pub status: ThreadStatus,
     /// Frame indices in innermost-first order.
     pub frames: Arc<[u32]>,
 }
@@ -309,7 +280,7 @@ pub struct ProfileSample {
 /// Borrowed view of a decoded sample, used by the lending cursor.
 ///
 /// Frame indices reference internal decoder state and are valid until
-/// the next call to [`LendingIterator::next`](super::reader::LendingIterator).
+/// the next call to [`SampleCursor::next_sample`](super::reader::SampleCursor::next_sample).
 /// Call [`to_owned()`](Self::to_owned) to create an independent
 /// [`ProfileSample`] when the data must outlive the iterator.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -321,7 +292,7 @@ pub struct SampleRef<'a> {
     /// Timestamp in microseconds (absolute).
     pub timestamp_us: u64,
     /// Thread status flags.
-    pub status: StatusFlags,
+    pub status: ThreadStatus,
     /// Frame indices in innermost-first order, borrowed from decoder state.
     pub frames: &'a [u32],
 }
@@ -391,14 +362,14 @@ mod tests {
     fn status_counts_record_each_flag() {
         let mut counts = StatusCounts::default();
         counts.record(
-            StatusFlags::HAS_GIL
-                | StatusFlags::GIL_REQUESTED
-                | StatusFlags::ON_CPU
-                | StatusFlags::UNKNOWN
-                | StatusFlags::HAS_EXCEPTION
-                | StatusFlags::IN_GC,
+            ThreadStatus::HAS_GIL
+                | ThreadStatus::GIL_REQUESTED
+                | ThreadStatus::ON_CPU
+                | ThreadStatus::UNKNOWN
+                | ThreadStatus::HAS_EXCEPTION
+                | ThreadStatus::IN_GC,
         );
-        counts.record(StatusFlags::empty());
+        counts.record(ThreadStatus::empty());
 
         assert_eq!(counts.total_samples, 2);
         assert_eq!(counts.gil_held, 1);

@@ -125,7 +125,7 @@ impl GeckoThread {
             return Ok(false);
         }
 
-        spool.replace_pending_with(|| SampleRecord {
+        spool.replace_pending_with(|_| SampleRecord {
             delta_us,
             stack_idx,
             weight,

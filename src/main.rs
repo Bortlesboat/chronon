@@ -21,7 +21,7 @@ fn dispatch_command(command: Commands) -> io::Result<ExitCode> {
     match command {
         Commands::Run(args) => {
             let args = args.resolve();
-            Ok(commands::run::run(&args.target, &args.config))
+            Ok(commands::run::run(args.target, &args.config))
         }
         Commands::Dump(args) => {
             let args = args.resolve();

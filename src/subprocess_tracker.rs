@@ -47,17 +47,17 @@ fn subprocess_tracker_mode_label(capture: CaptureOptions) -> String {
 }
 
 pub(crate) fn subprocess_tracking_enabled_message(config: &SubprocessConfig) -> String {
-    let mode_name = config.capture.mode().name();
-    if config.capture.native_only() {
+    let mode_name = config.opts.capture.mode().name();
+    if config.opts.capture.native_only() {
         format!(
             "Subprocess tracking enabled ({}; --mode {}; all children; no Python readiness wait)",
-            subprocess_tracker_mode_label(config.capture),
+            subprocess_tracker_mode_label(config.opts.capture),
             mode_name
         )
     } else {
         format!(
             "Subprocess tracking enabled ({}; --mode {}; Python children only; grace {:?})",
-            subprocess_tracker_mode_label(config.capture),
+            subprocess_tracker_mode_label(config.opts.capture),
             mode_name,
             python_readiness_grace_window(config.startup_timeout)
         )
@@ -124,7 +124,7 @@ fn record_profiler_spawn_result(run: &mut TrackerRun, child_pid: i32, config: &S
                 target: "chronon::subprocess",
                 child_pid,
                 profiler_pid = child.id(),
-                mode = subprocess_mode_tag(config.capture),
+                mode = subprocess_mode_tag(config.opts.capture),
                 "spawned internal subprocess profiler"
             );
             run.children.push((child_pid, child));
@@ -134,13 +134,13 @@ fn record_profiler_spawn_result(run: &mut TrackerRun, child_pid: i32, config: &S
                 target: "chronon::subprocess::startup",
                 child_pid,
                 error = %reason,
-                mode = subprocess_mode_tag(config.capture),
+                mode = subprocess_mode_tag(config.opts.capture),
                 "failed to start internal subprocess profiler"
             );
             run.summary.failed_to_attach += 1;
             log_subprocess_warning(
                 child_pid,
-                config.capture,
+                config.opts.capture,
                 format!("attach failed: {reason}"),
             );
         }
@@ -179,7 +179,7 @@ fn record_python_poll_outcome(
     config: &SubprocessConfig,
     grace_timeout: Duration,
 ) {
-    for child_pid in record_pre_attach_outcome(run, outcome, grace_timeout, config.capture) {
+    for child_pid in record_pre_attach_outcome(run, outcome, grace_timeout, config.opts.capture) {
         record_profiler_spawn_result(run, child_pid, config);
     }
 }
@@ -195,9 +195,9 @@ fn finalize_pending_python(
         Instant::now(),
         grace_timeout,
         |pid| chronon_process::state::process_liveness(Pid::from_raw(pid)),
-        |pid| chronon::is_python_process_with_options(pid, config.capture.attach_options()),
+        |pid| chronon::is_python_process_with_options(pid, config.opts.capture.attach_options()),
     );
-    let ready = record_pre_attach_outcome(run, drained, grace_timeout, config.capture);
+    let ready = record_pre_attach_outcome(run, drained, grace_timeout, config.opts.capture);
     let ready_on_shutdown = ready.len();
 
     if ready_on_shutdown > 0 {
@@ -305,7 +305,7 @@ pub(crate) fn spawn_tracker(
                     let child_pid = child_pid.as_raw();
                     run.summary.discovered += 1;
 
-                    if config.capture.native_only() {
+                    if config.opts.capture.native_only() {
                         record_profiler_spawn_result(&mut run, child_pid, &config);
                         continue;
                     }
@@ -326,7 +326,7 @@ pub(crate) fn spawn_tracker(
                     |pid| {
                         chronon::is_python_process_with_options(
                             pid,
-                            config.capture.attach_options(),
+                            config.opts.capture.attach_options(),
                         )
                     },
                 );

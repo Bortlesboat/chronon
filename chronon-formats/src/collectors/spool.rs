@@ -160,9 +160,12 @@ impl<R: SpoolRecord> ThreadSpool<R> {
         Ok(self.pending.as_mut().is_some_and(coalesce))
     }
 
-    pub(super) fn replace_pending_with(&mut self, record: impl FnOnce() -> R) -> io::Result<()> {
-        self.flush_pending()?;
-        self.pending = Some(record());
+    pub(super) fn replace_pending_with(
+        &mut self,
+        record: impl FnOnce(Option<R>) -> R,
+    ) -> io::Result<()> {
+        let previous = self.flush_pending()?;
+        self.pending = Some(record(previous));
         Ok(())
     }
 
@@ -194,14 +197,15 @@ impl<R: SpoolRecord> ThreadSpool<R> {
         Ok(count)
     }
 
-    fn flush_pending(&mut self) -> io::Result<()> {
+    fn flush_pending(&mut self) -> io::Result<Option<R>> {
         self.check_failure()?;
-        if let Some(pending) = self.pending.take() {
+        let pending = self.pending.take();
+        if let Some(pending) = &pending {
             if let Err(error) = pending.write_to(&mut self.writer) {
                 return Err(self.remember_failure(error));
             }
         }
-        Ok(())
+        Ok(pending)
     }
 
     fn check_failure(&self) -> io::Result<()> {
@@ -284,7 +288,7 @@ mod tests {
             std::thread::current().id()
         ));
         let mut spool = ThreadSpool::<FailingRecord>::create(path.clone()).unwrap();
-        spool.replace_pending_with(FailingRecord::default).unwrap();
+        spool.replace_pending_with(|_| FailingRecord).unwrap();
 
         let first = spool.flush().unwrap_err();
         assert_eq!(first.kind(), io::ErrorKind::Other);
@@ -297,7 +301,7 @@ mod tests {
         let called = Cell::new(false);
         assert_eq!(
             spool
-                .replace_pending_with(|| {
+                .replace_pending_with(|_| {
                     called.set(true);
                     FailingRecord
                 })

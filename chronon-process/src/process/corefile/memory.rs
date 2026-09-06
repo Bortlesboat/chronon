@@ -11,7 +11,7 @@ use crate::types::address::RemoteAddress;
 use crate::{Error, ObjectFormat, Result};
 
 use super::super::ProcessMemory;
-use super::CoreFileProcess;
+use super::{CoreFileProcess, SharedLibrary};
 
 pub(super) struct CachedElf {
     pub(super) mmap: Mmap,
@@ -96,7 +96,7 @@ impl CoreFileProcess {
         let lib = self
             .shared_libs
             .iter()
-            .find(|l| l.avma_end > 0 && addr >= l.avma_start && addr < l.avma_end)
+            .find(|library| library.contains_address(addr))
             .ok_or_else(|| Error::MemoryRead {
                 address: addr as usize,
                 size: buf.len(),
@@ -106,17 +106,22 @@ impl CoreFileProcess {
                 ),
             })?;
 
-        // NT_FILE entries carry a file_off_start for direct offset computation.
-        // Rendezvous entries use base_addr-relative lookup through the library's
-        // PT_LOAD segments.
-        if !lib.is_rendezvous {
-            let file_off = addr
-                .checked_sub(lib.avma_start)
-                .and_then(|offset| offset.checked_add(lib.file_off_start))
-                .ok_or_else(|| Error::InvalidData("Library file offset overflow".into()))?;
-            self.read_from_elf_file_at_offset(&lib.path, file_off, buf)
-        } else {
-            self.read_from_elf_file(&lib.path, lib.avma_start, addr, buf)
+        match lib {
+            SharedLibrary::Mapping {
+                path,
+                avma_range,
+                file_offset,
+                ..
+            } => {
+                let file_off = addr
+                    .checked_sub(avma_range.start)
+                    .and_then(|offset| offset.checked_add(*file_offset))
+                    .ok_or_else(|| Error::InvalidData("Library file offset overflow".into()))?;
+                self.read_from_elf_file_at_offset(path, file_off, buf)
+            }
+            SharedLibrary::Rendezvous {
+                path, load_bias, ..
+            } => self.read_from_elf_file(path, *load_bias, addr, buf),
         }
     }
 
@@ -127,15 +132,12 @@ impl CoreFileProcess {
     ) -> Result<T> {
         let mut cache = self.elf_cache.borrow_mut();
 
-        if !cache.contains_key(path) {
-            let elf = Self::load_elf_file(path)?;
-            cache.insert(path.to_path_buf(), elf);
+        if let Some(elf) = cache.get(path) {
+            return f(elf);
         }
 
-        let elf = cache.get(path).ok_or_else(|| Error::ElfCacheEntryMissing {
-            path: path.to_path_buf(),
-        })?;
-        f(elf)
+        let elf = Self::load_elf_file(path)?;
+        f(cache.entry(path.to_path_buf()).or_insert(elf))
     }
 
     // 64-bit only target: ELF u64 addresses and offsets fit in usize

@@ -25,7 +25,7 @@ impl CoreNativeOnlyUnwinder {
         }
 
         let native_unwinder =
-            NativeUnwinder::for_core_file(core.shared_libs(), native_config.into())?;
+            NativeUnwinder::for_core_file(core.shared_libs(), native_config.engine)?;
         let capture = CoreFileCapture::new(thread_states, core);
 
         Ok(Self {

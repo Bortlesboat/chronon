@@ -77,6 +77,22 @@ name = "chronon"
 path = "src/main.rs"
 required-features = ["cli"]
 
+[[test]]
+name = "test_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "test_control_cli"
+required-features = ["cli"]
+
+[[test]]
+name = "test_native_only"
+required-features = ["cli"]
+
+[[test]]
+name = "test_stderr_deadlock"
+required-features = ["cli"]
+
 [features]
 default = ["cli"]
 cli = [
@@ -140,13 +156,18 @@ gsym-cache = { workspace = true, features = ["manage"], optional = true }
 gsym-rs = { workspace = true, features = ["convert", "debuginfod"], optional = true }
 rustix = { version = "1", features = ["process"], optional = true }
 [dev-dependencies]
+chronon-formats = { path = "chronon-formats" }
+chronon-suspend = { path = "chronon-suspend" }
 chronon-test-support = { path = "chronon-test-support" }
+colored = "2.1"
 divan = "0.1"
+libc.workspace = true
 perfetto_protos.workspace = true
 protobuf.workspace = true
 scopeguard = "1.2.0"
 tempfile.workspace = true
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 
 [[bench]]
 name = "integration"

@@ -8,7 +8,7 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
 
-use chronon_process::NativeThreadId;
+use chronon_process::{NativeThreadId, ThreadStatus};
 use rustc_hash::FxHashMap;
 
 use super::copy_string;
@@ -19,7 +19,7 @@ use super::header::{Footer, Header, COMPRESSION_NONE, FOOTER_SIZE, HEADER_SIZE};
 use super::metadata;
 use super::sample_sink::SampleSink;
 use super::tables;
-use super::types::{FrameKind, ProfileFrame, ProfileFramePosition, ProfileProcessId, StatusFlags};
+use super::types::{FrameKind, ProfileFrame, ProfileFramePosition, ProfileProcessId};
 use crate::collectors::capture::CaptureMetadata;
 
 /// Buffer size for writing (512KB, same as C implementation).
@@ -212,7 +212,7 @@ impl ProfileWriter<BufWriter<File>> {
 }
 
 impl<W: Write + Seek> ProfileWriter<W> {
-    pub(in crate::collectors) fn sample_count(&self) -> u32 {
+    pub fn sample_count(&self) -> u32 {
         self.sample_count
     }
 
@@ -313,27 +313,6 @@ impl<W: Write + Seek> ProfileWriter<W> {
         Ok(idx)
     }
 
-    /// Intern a frame with opcode, returning its index.
-    ///
-    /// Automatically interns the file and function names.
-    #[inline]
-    pub(in crate::collectors) fn intern_frame_with_opcode(
-        &mut self,
-        file_name: &str,
-        func_name: &str,
-        lineno: i32,
-        opcode: Option<u8>,
-    ) -> Result<u32> {
-        self.intern_frame_with_position(
-            file_name,
-            func_name,
-            ProfileFramePosition {
-                opcode,
-                ..ProfileFramePosition::line_only(lineno)
-            },
-        )
-    }
-
     /// Intern a frame with full position info, returning its index.
     ///
     /// Automatically interns the file and function names.
@@ -396,7 +375,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
         thread_id: NativeThreadId,
         process_id: ProfileProcessId,
         timestamp_us: u64,
-        status: StatusFlags,
+        status: ThreadStatus,
         frame_indices: &[u32],
     ) -> Result<()> {
         let next_sample_count = self

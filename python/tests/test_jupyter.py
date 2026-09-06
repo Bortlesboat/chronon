@@ -2,12 +2,56 @@
 
 from __future__ import annotations
 
+import html
+import json
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from chronon import jupyter
+from chronon import jupyter, visualization
+
+
+def test_heatmap_html_preserves_opcode_data_and_unicode_highlights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = SimpleNamespace(
+        cumulative_line_times={1: 2},
+        self_line_times={1: 2},
+        opcode_stats=[
+            SimpleNamespace(
+                line=1,
+                opcode=44,
+                count=2,
+                positions=[SimpleNamespace(column=1, end_column=4, count=2)],
+            )
+        ],
+        runtime_stats=SimpleNamespace(
+            total_samples=2, gil_held=1, gil_requested=0, has_exception=0, gc_samples=0
+        ),
+        collapsed_stacks=[],
+    )
+    profile = SimpleNamespace(
+        sample_count=2,
+        sample_interval_us=100,
+        python_version=(3, 14, 0),
+        has_opcodes=lambda: True,
+        _heatmap_data=lambda *_args, **_kwargs: data,
+    )
+    monkeypatch.setattr(
+        visualization,
+        "_get_opcode_mapping",
+        lambda: {"names": {44: "test"}, "deopt": {44: 1}},
+    )
+
+    rendered = visualization.render_heatmap_html(
+        'é<&"😀', cast(Any, profile), "test.py"
+    )
+
+    opcode_json = json.dumps({"44": {"count": 2, "positions": {"1,4": 2}}})
+    highlight = 'é<span class="code-highlight specialized">&lt;&amp;&quot;</span>😀'
+    assert f'data-opcodes="{html.escape(opcode_json, quote=True)}"' in rendered
+    assert f'data-spec-code="{html.escape(highlight, quote=True)}"' in rendered
 
 
 def _profile_magic() -> Any:

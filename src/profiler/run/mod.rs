@@ -14,4 +14,3 @@ pub(crate) mod startup;
 
 #[cfg(target_os = "linux")]
 pub(crate) use deferred_samples::DeferredSamples;
-pub(crate) use spawn::SpawnStartup;

@@ -196,8 +196,9 @@ impl CoreFileProcess {
             return Err(Error::InvalidData("NT_FILE entries truncated".into()));
         }
 
-        let mut entries = Vec::with_capacity(count);
+        let mut shared_libs = Vec::with_capacity(count);
         let mut offset = NT_FILE_HEADER_SIZE;
+        let mut str_offset = entries_end;
         for i in 0..count {
             let start: u64 =
                 data.gread_with(&mut offset, endian)
@@ -217,17 +218,6 @@ impl CoreFileProcess {
                         context: format!("NT_FILE entry {i} page offset"),
                         source: Box::new(source),
                     })?;
-            entries.push((start, end, page_offset));
-        }
-
-        // Emit one SharedLibrary per mapping (not deduplicated by path).
-        // Each NT_FILE entry represents a single memory mapping with its own
-        // file offset. Multiple mappings of the same file are kept separate
-        // so that per-mapping bases can be computed correctly.
-        let mut shared_libs = Vec::with_capacity(count);
-        let mut str_offset = entries_end;
-
-        for (start, end, page_offset) in entries {
             let str_end = data[str_offset..]
                 .iter()
                 .position(|&b| b == 0)
@@ -245,13 +235,11 @@ impl CoreFileProcess {
                             ))
                         })?;
 
-                shared_libs.push(SharedLibrary {
+                shared_libs.push(SharedLibrary::Mapping {
                     path: PathBuf::from(OsString::from_vec(path.to_vec())),
-                    avma_start: start,
-                    avma_end: end,
-                    file_off_start,
+                    avma_range: start..end,
+                    file_offset: file_off_start,
                     page_size: target_page_size,
-                    is_rendezvous: false,
                 });
             }
 
@@ -371,7 +359,7 @@ impl CoreFileProcess {
 
             if let Some(p) = path {
                 let avma_end = match self.compute_library_extent(&p, link_map.l_addr) {
-                    Ok(avma_end) => avma_end,
+                    Ok(avma_end) => Some(avma_end),
                     Err(error) => {
                         debug_log!(
                             "Core library extent unavailable",
@@ -379,16 +367,13 @@ impl CoreFileProcess {
                             p.display(),
                             error
                         );
-                        0
+                        None
                     }
                 };
-                shared_libs.push(SharedLibrary {
+                shared_libs.push(SharedLibrary::Rendezvous {
                     path: p,
-                    avma_start: link_map.l_addr,
+                    load_bias: link_map.l_addr,
                     avma_end,
-                    file_off_start: 0,
-                    page_size: 0,
-                    is_rendezvous: true,
                 });
             }
 

@@ -261,17 +261,7 @@ pub struct DyldModuleManager {
 impl DyldModuleManager {
     /// Create a new module manager for the given task.
     #[must_use]
-    pub fn new(task: mach_port_t, pid: i32) -> Self {
-        Self::with_python_runtime(task, pid, None)
-    }
-
-    /// Create a module manager bound to one validated Python runtime image.
-    #[must_use]
-    pub fn new_for_python(task: mach_port_t, pid: i32, image_base: u64) -> Self {
-        Self::with_python_runtime(task, pid, Some(image_base))
-    }
-
-    fn with_python_runtime(task: mach_port_t, pid: i32, python_runtime_image: Option<u64>) -> Self {
+    pub fn new(task: mach_port_t, pid: i32, python_runtime_image: Option<u64>) -> Self {
         Self {
             task,
             pid,

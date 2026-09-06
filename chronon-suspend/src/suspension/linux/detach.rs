@@ -85,10 +85,11 @@ impl ProcessController {
                             continue;
                         }
                         match self.wait_for_owned_stop(tid, generation, per_thread_timeout) {
-                            Ok(_) | Err(Error::ThreadNotFound { .. }) => {
+                            Ok(DeferredThreadStop::Stopped(_))
+                            | Err(Error::ThreadNotFound { .. }) => {
                                 made_progress = true;
                             }
-                            Err(Error::OperationTimedOut { .. }) => {
+                            Ok(DeferredThreadStop::Pending(_)) => {
                                 // Timeout: thread stays PendingStop, will retry next iteration.
                             }
                             Err(e) => {
@@ -200,5 +201,52 @@ impl ProcessController {
             Err(nix::errno::Errno::ECHILD) => true,
             Err(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct OwnedChild(std::process::Child);
+
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn pending_stop_timeout_is_not_detach_progress() {
+        let child = OwnedChild(
+            std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn owned child"),
+        );
+        let tid = i32::try_from(child.0.id()).unwrap();
+        let mut controller = ProcessController::new(tid);
+        controller
+            .threads
+            .insert(tid, ThreadState::PendingStop { generation: 7 });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = controller.detach_convergence_iteration(Some(deadline));
+        let completed_before_deadline = Instant::now() < deadline;
+        let still_pending = matches!(
+            controller.threads.get(&tid),
+            Some(ThreadState::PendingStop { generation: 7 })
+        );
+
+        controller.threads.clear();
+        drop(child);
+
+        assert!(
+            completed_before_deadline,
+            "detach must exercise the pending-stop wait before its deadline"
+        );
+        assert!(still_pending, "timed-out child must remain pending");
+        assert!(!result.unwrap(), "a pending stop timeout is not progress");
     }
 }

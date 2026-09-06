@@ -32,7 +32,7 @@ impl ProcessExit {
         Self::Disappeared
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[must_use]
     pub(crate) fn from_wait_status_with_pid(
         status: nix::sys::wait::WaitStatus,

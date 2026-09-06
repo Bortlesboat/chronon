@@ -16,7 +16,7 @@ use crossbeam_channel::{
 };
 
 use crate::profiler::collector::OwnedRunCollectorRequest;
-use crate::profiler::run::sampling::SampleCollection;
+use crate::profiler::run::sampling::{SampleCollection, SampleLoopResult};
 #[cfg(target_os = "linux")]
 use crate::profiler::run::DeferredSamples;
 use crate::profiler::unwinder::InitializedAnyUnwinder;
@@ -36,9 +36,7 @@ enum WorkerMessage {
         output: String,
         reply: Sender<io::Result<()>>,
     },
-    Finish {
-        output: String,
-    },
+    Finish,
 }
 
 #[derive(Default)]
@@ -63,16 +61,17 @@ pub(crate) struct NativePipelineStats {
 }
 
 impl NativePipelineStats {
-    pub(crate) fn processing_time_secs(&self) -> f64 {
-        self.processing_time.as_secs_f64()
-    }
-
-    pub(crate) fn failed_iterations(&self) -> u64 {
-        self.failed_iterations
-    }
-
-    pub(crate) fn into_processor_stats(self) -> chronon_unwind::NativeProcessorStats {
-        self.processor
+    pub(crate) fn record_into(
+        self,
+        result: &mut SampleLoopResult,
+        unwinder: &mut InitializedAnyUnwinder,
+    ) {
+        result.successful_attempts = result
+            .successful_attempts
+            .saturating_sub(self.failed_iterations);
+        result.error_count = result.error_count.saturating_add(self.failed_iterations);
+        result.total_work_time_secs += self.processing_time.as_secs_f64();
+        unwinder.record_deferred_symbolization(self.processor);
     }
 }
 
@@ -242,11 +241,9 @@ impl NativePipeline {
         recv_while_waiting(&response, on_wait).ok_or_else(|| self.worker_stopped_error())
     }
 
-    pub(crate) fn finish(mut self, output: &str) -> Result<(), NativePipelineError> {
+    pub(crate) fn finish(mut self) -> Result<(), NativePipelineError> {
         self.filled
-            .send(WorkerMessage::Finish {
-                output: output.to_string(),
-            })
+            .send(WorkerMessage::Finish)
             .map_err(|_| self.worker_stopped_error())?;
         self.join
             .take()
@@ -446,10 +443,8 @@ fn run_worker(
                 let result = collector.snapshot(&output);
                 let _ = reply.send(result);
             }
-            WorkerMessage::Finish { output } => {
-                return collector
-                    .finish(&output)
-                    .map_err(NativePipelineError::Output);
+            WorkerMessage::Finish => {
+                return collector.finish().map_err(NativePipelineError::Output);
             }
         }
     }

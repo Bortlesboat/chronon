@@ -30,9 +30,7 @@ pub(crate) fn emit_invocation(cli: &Cli) {
     if internal_subprocess_profiler_active() {
         return;
     }
-    let Some(fields) = command_fields(&cli.command) else {
-        return;
-    };
+    let fields = command_fields(&cli.command);
     let _ = START.set(Instant::now());
     let identity = format!(
         "cmd={} user={} version={} tty={} {}",
@@ -90,20 +88,20 @@ struct Fields {
     body: String,
 }
 
-fn command_fields(command: &Commands) -> Option<Fields> {
+fn command_fields(command: &Commands) -> Fields {
     match command {
-        Commands::Run(args) => Some(Fields {
+        Commands::Run(args) => Fields {
             cmd: "run",
             body: run_body(args),
-        }),
-        Commands::Dump(args) => Some(Fields {
+        },
+        Commands::Dump(args) => Fields {
             cmd: "dump",
             body: dump_body(args),
-        }),
-        Commands::Replay(args) => Some(Fields {
+        },
+        Commands::Replay(args) => Fields {
             cmd: "replay",
             body: replay_body(args),
-        }),
+        },
     }
 }
 

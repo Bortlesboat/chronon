@@ -74,11 +74,10 @@ enum ThreadState {
     Stopped { reason: StopReason, generation: u64 },
 }
 
-enum WaitStatusOutcome {
-    Transitioned(ThreadStopped),
-    Reaped(i32),
-    Retry,
-    InvalidThreadId(Error),
+enum WaitStatusKind {
+    Stop { pid: Pid, reason: StopReason },
+    Terminal { tid: i32, exit: ProcessExit },
+    Ignored,
 }
 
 enum SeizeOutcome {
@@ -328,6 +327,9 @@ impl ProcessController {
                 return Ok(SeizeOutcome::Gone);
             }
             Err(nix::errno::Errno::EPERM) => {
+                if thread_is_terminal(self.pid, tid) {
+                    return Ok(SeizeOutcome::Gone);
+                }
                 let is_self = self.pid == chronon_process::process_id_from_u32(std::process::id())?;
                 if is_self {
                     return Err(chronon_process::Error::PermissionDenied {
@@ -420,7 +422,13 @@ impl ProcessController {
             None => return Err(Error::ThreadNotFound { tid: native_tid }),
         };
 
-        self.wait_for_owned_stop(tid, generation, STOP_WAIT_TIMEOUT)
+        match self.wait_for_owned_stop(tid, generation, STOP_WAIT_TIMEOUT)? {
+            DeferredThreadStop::Stopped(stopped) => Ok(stopped),
+            DeferredThreadStop::Pending(_) => Err(Error::OperationTimedOut {
+                operation: "wait for PTRACE_INTERRUPT",
+                target: format!("thread {tid}"),
+            }),
+        }
     }
 
     /// Stop a thread for sampling without repeatedly waiting on an already
@@ -462,16 +470,11 @@ impl ProcessController {
             None => return Err(Error::ThreadNotFound { tid: native_tid }),
         };
 
-        match self.wait_for_owned_stop(tid, generation, timeout) {
-            Ok(stopped) => Ok(DeferredThreadStop::Stopped(stopped)),
-            Err(Error::OperationTimedOut { .. }) => {
-                if !timeout.is_zero() {
-                    self.log_pending_task_state(tid);
-                }
-                Ok(DeferredThreadStop::Pending(generation))
-            }
-            Err(error) => Err(error),
+        let stop = self.wait_for_owned_stop(tid, generation, timeout)?;
+        if matches!(stop, DeferredThreadStop::Pending(_)) && !timeout.is_zero() {
+            self.log_pending_task_state(tid);
         }
+        Ok(stop)
     }
 
     /// Whether this controller already owns a pending or completed stop for `native_tid`.
@@ -539,52 +542,39 @@ impl ProcessController {
         let generation = stopped.generation();
         let nix_tid = Pid::from_raw(tid);
 
-        if matches!(
-            self.threads.get(&tid),
+        let reason = match self.threads.get(&tid) {
             Some(ThreadState::Stopped {
-                reason: StopReason::GroupStop,
-                generation: current_generation,
-            }) if *current_generation == generation
-        ) {
-            trace!(target: "chronon::ptrace::thread", tid, "resuming group-stopped thread with PTRACE_LISTEN");
-            return match ptrace_listen(nix_tid) {
-                Ok(()) => {
-                    self.threads
-                        .insert(tid, ThreadState::Running { generation });
-                    Ok(())
-                }
-                Err(nix::errno::Errno::ESRCH) => {
-                    self.finish_resume_after_esrch(tid, native_tid, generation)
-                }
-                Err(error) => Err(ptrace_error(format!("listen on thread {tid}"), error)),
-            };
-        }
-
-        let resume_signal = match self.threads.get(&tid) {
-            Some(ThreadState::Stopped {
-                generation: current_generation,
                 reason,
-            }) if *current_generation == generation => signal.or(match reason {
-                StopReason::Signal(sig) => Some(*sig),
-                _ => None,
-            }),
+                generation: current_generation,
+            }) if *current_generation == generation => *reason,
             _ => {
                 return Err(Error::StaleThreadStopToken { tid: tid as u64 });
             }
         };
 
-        trace!(target: "chronon::ptrace::thread", tid, ?resume_signal, "resuming thread with PTRACE_CONT");
-        #[cfg(test)]
-        self.test_continue_calls.push((tid, resume_signal));
-        #[cfg(test)]
-        let continue_result = self
-            .test_continue_errno
-            .remove(&tid)
-            .map_or_else(|| ptrace::cont(nix_tid, resume_signal), Err);
-        #[cfg(not(test))]
-        let continue_result = ptrace::cont(nix_tid, resume_signal);
+        let resume_result = if matches!(reason, StopReason::GroupStop) {
+            trace!(target: "chronon::ptrace::thread", tid, "resuming group-stopped thread with PTRACE_LISTEN");
+            ptrace_listen(nix_tid)
+        } else {
+            let resume_signal = signal.or(match reason {
+                StopReason::Signal(sig) => Some(sig),
+                _ => None,
+            });
 
-        match continue_result {
+            trace!(target: "chronon::ptrace::thread", tid, ?resume_signal, "resuming thread with PTRACE_CONT");
+            #[cfg(test)]
+            self.test_continue_calls.push((tid, resume_signal));
+            #[cfg(test)]
+            let result = self
+                .test_continue_errno
+                .remove(&tid)
+                .map_or_else(|| ptrace::cont(nix_tid, resume_signal), Err);
+            #[cfg(not(test))]
+            let result = ptrace::cont(nix_tid, resume_signal);
+            result
+        };
+
+        match resume_result {
             Ok(()) => {
                 self.threads
                     .insert(tid, ThreadState::Running { generation });
@@ -593,7 +583,14 @@ impl ProcessController {
             Err(nix::errno::Errno::ESRCH) => {
                 self.finish_resume_after_esrch(tid, native_tid, generation)
             }
-            Err(error) => Err(ptrace_error(format!("continue thread {tid}"), error)),
+            Err(error) => {
+                let operation = if matches!(reason, StopReason::GroupStop) {
+                    "listen on thread"
+                } else {
+                    "continue thread"
+                };
+                Err(ptrace_error(format!("{operation} {tid}"), error))
+            }
         }
     }
 
@@ -663,32 +660,27 @@ impl ProcessController {
     fn dispatch_drain_status(&mut self, tid: i32, status: WaitStatus) -> Result<()> {
         let pending_generation = self.pending_stop_generation(tid);
 
-        match self.classify_wait_status(tid, status, pending_generation) {
-            WaitStatusOutcome::Transitioned(_) => Ok(()),
-            WaitStatusOutcome::Reaped(exited_tid) => {
+        match self.classify_wait_status(tid, status) {
+            WaitStatusKind::Stop { pid, reason } => {
+                if let Some(generation) = pending_generation {
+                    self.transition_to_stopped(tid, generation, reason)?;
+                    return Ok(());
+                }
+                if matches!(status, WaitStatus::PtraceEvent(_, _, PTRACE_EVENT_STOP)) {
+                    trace!(target: "chronon::ptrace::drain", tid, ?reason, "PTRACE_EVENT_STOP");
+                }
+                self.resume_unsolicited_stop(tid, pid, reason)
+            }
+            WaitStatusKind::Terminal {
+                tid: exited_tid,
+                exit,
+            } => {
+                self.record_root_process_exit(exited_tid, exit);
                 trace!(target: "chronon::ptrace::drain", tid = exited_tid, ?status, "thread exited");
                 self.threads.remove(&exited_tid);
                 Ok(())
             }
-            WaitStatusOutcome::InvalidThreadId(error) => Err(error),
-            WaitStatusOutcome::Retry => match status {
-                WaitStatus::PtraceEvent(pid, sig, PTRACE_EVENT_STOP) => {
-                    let reason = self.classify_ptrace_event_stop(tid, sig);
-                    trace!(target: "chronon::ptrace::drain", tid, ?reason, "PTRACE_EVENT_STOP");
-                    self.resume_unsolicited_stop(tid, pid, reason)
-                }
-
-                WaitStatus::Stopped(pid, sig) => {
-                    let reason = self.classify_stop(tid, sig);
-                    self.resume_unsolicited_stop(tid, pid, reason)
-                }
-
-                WaitStatus::PtraceEvent(pid, _, _) => {
-                    self.resume_unsolicited_stop(tid, pid, StopReason::Trap)
-                }
-
-                _ => Ok(()),
-            },
+            WaitStatusKind::Ignored => Ok(()),
         }
     }
 
@@ -756,49 +748,23 @@ impl ProcessController {
         }
     }
 
-    fn classify_wait_status(
-        &mut self,
-        tid: i32,
-        status: WaitStatus,
-        pending_generation: Option<u64>,
-    ) -> WaitStatusOutcome {
+    fn classify_wait_status(&self, tid: i32, status: WaitStatus) -> WaitStatusKind {
         match status {
-            WaitStatus::PtraceEvent(_, sig, PTRACE_EVENT_STOP) => {
-                let Some(generation) = pending_generation else {
-                    return WaitStatusOutcome::Retry;
-                };
-                let reason = self.classify_ptrace_event_stop(tid, sig);
-                self.transition_to_stopped(tid, generation, reason)
-                    .map_or_else(
-                        WaitStatusOutcome::InvalidThreadId,
-                        WaitStatusOutcome::Transitioned,
-                    )
-            }
-            WaitStatus::Stopped(_, sig) => {
-                let Some(generation) = pending_generation else {
-                    return WaitStatusOutcome::Retry;
-                };
-                let reason = self.classify_stop(tid, sig);
-                self.transition_to_stopped(tid, generation, reason)
-                    .map_or_else(
-                        WaitStatusOutcome::InvalidThreadId,
-                        WaitStatusOutcome::Transitioned,
-                    )
-            }
-            WaitStatus::PtraceEvent(_, _, _) => {
-                let Some(generation) = pending_generation else {
-                    return WaitStatusOutcome::Retry;
-                };
-                self.transition_to_stopped(tid, generation, StopReason::Trap)
-                    .map_or_else(
-                        WaitStatusOutcome::InvalidThreadId,
-                        WaitStatusOutcome::Transitioned,
-                    )
-            }
-            status => self
-                .record_terminal_wait_status(status)
-                .map_or(WaitStatusOutcome::Retry, |(tid, _)| {
-                    WaitStatusOutcome::Reaped(tid)
+            WaitStatus::PtraceEvent(pid, sig, PTRACE_EVENT_STOP) => WaitStatusKind::Stop {
+                pid,
+                reason: self.classify_ptrace_event_stop(tid, sig),
+            },
+            WaitStatus::Stopped(pid, sig) => WaitStatusKind::Stop {
+                pid,
+                reason: self.classify_stop(tid, sig),
+            },
+            WaitStatus::PtraceEvent(pid, _, _) => WaitStatusKind::Stop {
+                pid,
+                reason: StopReason::Trap,
+            },
+            status => ProcessExit::from_wait_status_with_pid(status)
+                .map_or(WaitStatusKind::Ignored, |(tid, exit)| {
+                    WaitStatusKind::Terminal { tid, exit }
                 }),
         }
     }
@@ -808,7 +774,7 @@ impl ProcessController {
         target: i32,
         generation: u64,
         timeout: Duration,
-    ) -> Result<ThreadStopped> {
+    ) -> Result<DeferredThreadStop> {
         let deadline = Instant::now() + timeout;
 
         loop {
@@ -818,10 +784,7 @@ impl ProcessController {
                 Ok(WaitStatus::StillAlive) => {
                     if Instant::now() >= deadline {
                         if timeout.is_zero() {
-                            return Err(Error::OperationTimedOut {
-                                operation: "wait for PTRACE_INTERRUPT",
-                                target: format!("thread {target}"),
-                            });
+                            return Ok(DeferredThreadStop::Pending(generation));
                         }
                         if thread_is_terminal(self.pid, target) {
                             self.threads.remove(&target);
@@ -846,10 +809,7 @@ impl ProcessController {
                         }
                         self.threads
                             .insert(target, ThreadState::PendingStop { generation });
-                        return Err(Error::OperationTimedOut {
-                            operation: "wait for PTRACE_INTERRUPT",
-                            target: format!("thread {target}"),
-                        });
+                        return Ok(DeferredThreadStop::Pending(generation));
                     }
                     std::thread::yield_now();
                     continue;
@@ -870,16 +830,23 @@ impl ProcessController {
                 }
             };
 
-            match self.classify_wait_status(target, status, Some(generation)) {
-                WaitStatusOutcome::Transitioned(stopped) => return Ok(stopped),
-                WaitStatusOutcome::Retry => continue,
-                WaitStatusOutcome::Reaped(exited_tid) => {
+            match self.classify_wait_status(target, status) {
+                WaitStatusKind::Stop { reason, .. } => {
+                    return self
+                        .transition_to_stopped(target, generation, reason)
+                        .map(DeferredThreadStop::Stopped);
+                }
+                WaitStatusKind::Ignored => continue,
+                WaitStatusKind::Terminal {
+                    tid: exited_tid,
+                    exit,
+                } => {
+                    self.record_root_process_exit(exited_tid, exit);
                     self.threads.remove(&exited_tid);
                     return Err(Error::ThreadNotFound {
                         tid: NativeThreadId::try_from(exited_tid)?,
                     });
                 }
-                WaitStatusOutcome::InvalidThreadId(error) => return Err(error),
             }
         }
     }

@@ -3,38 +3,10 @@ use std::path::{Path, PathBuf};
 use super::sampling::SamplingCollector;
 use chronon_formats::collectors::Collector;
 
-use crate::profiler::collector::CollectorFormat;
+use crate::profiler::collector::OutputFormat;
 use crate::profiler::replay::{
     prepare_bundle_replay, BundleReplayError, MergeReplayOptions, MergeReplayProgress,
 };
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum SnapshotError {
-    #[error("could not write snapshot: {0}")]
-    Write(#[source] std::io::Error),
-    #[error("no samples have been collected yet")]
-    NoSamples,
-    #[error("{0} subprocess snapshot endpoints were unreachable")]
-    SubprocessesUnreachable(usize),
-    #[error("could not merge snapshot: {0}")]
-    Merge(String),
-}
-
-#[derive(Debug)]
-pub(crate) enum SnapshotFailure {
-    RollBack { sequence: u32, error: SnapshotError },
-    Preserve(SnapshotError),
-    SequenceExhausted,
-}
-
-impl std::fmt::Display for SnapshotFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::RollBack { error, .. } | Self::Preserve(error) => error.fmt(formatter),
-            Self::SequenceExhausted => formatter.write_str("snapshot sequence exhausted"),
-        }
-    }
-}
 
 pub(crate) fn write_direct_snapshot(
     collector: &mut SamplingCollector,
@@ -67,7 +39,7 @@ pub(crate) fn write_spool_atomic(
 pub(crate) struct MergeSnapshotter {
     snap_dir: PathBuf,
     output: String,
-    format: CollectorFormat,
+    format: OutputFormat,
     opcodes: bool,
     options: MergeReplayOptions,
 }
@@ -76,7 +48,7 @@ impl MergeSnapshotter {
     pub(crate) fn new(
         snap_dir: PathBuf,
         output: String,
-        format: CollectorFormat,
+        format: OutputFormat,
         opcodes: bool,
         options: MergeReplayOptions,
     ) -> Self {
@@ -122,7 +94,7 @@ pub(crate) struct PreparedMergedSnapshot {
 
 impl PreparedMergedSnapshot {
     pub(crate) fn finish(self) -> std::io::Result<String> {
-        self.collector.finish(&self.output)?;
+        self.collector.finish()?;
         Ok(self.output)
     }
 }

@@ -19,6 +19,135 @@ fn python_frame(
 }
 
 #[test]
+fn frame_ref_encoding_preserves_python_position_policies() {
+    use super::super::FrameEncoding;
+    use chronon_process::{FrameInfo, FrameRef, LocationInfo};
+
+    let mut frame = FrameInfo::synthetic("work");
+    frame.file_name = "worker.py".into();
+    frame.location = LocationInfo {
+        lineno: 12,
+        end_lineno: 13,
+        column: 4,
+        end_column: 8,
+    };
+    frame.opcode = Some(44);
+    let mut writer =
+        ProfileWriter::new(Cursor::new(Vec::new()), WriteOptions::no_compression()).unwrap();
+    for (encoding, expected) in [
+        (
+            FrameEncoding::Source,
+            ProfileFramePosition {
+                opcode: Some(44),
+                ..ProfileFramePosition::line_only(12)
+            },
+        ),
+        (
+            FrameEncoding::Module {
+                include_positions: false,
+            },
+            ProfileFramePosition::line_only(12),
+        ),
+        (
+            FrameEncoding::Module {
+                include_positions: true,
+            },
+            ProfileFramePosition {
+                lineno: 12,
+                end_lineno: 13,
+                column: 4,
+                end_column: 8,
+                opcode: Some(44),
+            },
+        ),
+    ] {
+        let (position, index) = writer
+            .intern_frame_ref(&FrameRef::Python(&frame), encoding)
+            .unwrap();
+        assert_eq!(position, expected);
+        assert_eq!(writer.frames[index as usize], python_frame(0, 1, expected));
+    }
+    frame.location.lineno = -5;
+    frame.location.end_lineno = -8;
+    let position = FrameEncoding::Module {
+        include_positions: true,
+    }
+    .position(&FrameRef::Python(&frame))
+    .unwrap();
+    assert_eq!((position.lineno, position.end_lineno), (-1, -1));
+}
+
+#[test]
+fn frame_ref_encoding_preserves_native_source_and_module_policies() {
+    use super::super::FrameEncoding;
+    use chronon_process::{
+        FrameRef, NativeFrame, NativeFrameKind, NativeFrameResolution, NativeSymbol, SourceLocation,
+    };
+
+    let frame = NativeFrame {
+        pc: 0x1234,
+        resolution: NativeFrameResolution::Symbol(
+            NativeSymbol::new(
+                "work",
+                SourceLocation {
+                    file: Some("worker.c".into()),
+                    line: Some(12),
+                    column: Some(4),
+                    ..Default::default()
+                },
+                "worker.so",
+                0,
+            )
+            .into(),
+        ),
+        is_python_runtime: false,
+        kind: NativeFrameKind::Kernel,
+    };
+    let mut writer =
+        ProfileWriter::new(Cursor::new(Vec::new()), WriteOptions::no_compression()).unwrap();
+    for (encoding, expected_file, expected_kind, expected_column) in [
+        (FrameEncoding::Source, "worker.c", FrameKind::Kernel, 4),
+        (
+            FrameEncoding::Module {
+                include_positions: false,
+            },
+            "worker.so",
+            FrameKind::Native,
+            -1,
+        ),
+        (
+            FrameEncoding::Module {
+                include_positions: true,
+            },
+            "worker.so",
+            FrameKind::Native,
+            -1,
+        ),
+    ] {
+        let (position, index) = writer
+            .intern_frame_ref(&FrameRef::Native(&frame), encoding)
+            .unwrap();
+        let record = &writer.frames[index as usize];
+        assert_eq!(
+            writer.strings[record.file_name_idx as usize].as_ref(),
+            expected_file
+        );
+        assert_eq!(
+            writer.strings[record.func_name_idx as usize].as_ref(),
+            "work"
+        );
+        assert_eq!(record.kind, expected_kind);
+        assert_eq!(
+            position,
+            ProfileFramePosition {
+                column: expected_column,
+                ..ProfileFramePosition::line_only(12)
+            }
+        );
+    }
+}
+
+#[test]
 fn test_intern_string() {
     let cursor = Cursor::new(Vec::new());
     let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
@@ -57,15 +186,6 @@ fn intern_frame_with_position_deduplicates_frames() {
     assert_eq!(idx3, 0); // Same as idx1
     assert_eq!(writer.frames.len(), 2);
     assert_eq!(writer.strings.len(), 3); // test.py, main, helper
-}
-
-#[test]
-fn test_write_options_no_compression() {
-    let opts = WriteOptions::no_compression();
-    let expected = WriteOptions {
-        compression: Compression::None,
-    };
-    assert_eq!(opts, expected);
 }
 
 #[test]
@@ -135,24 +255,30 @@ fn test_intern_string_many() {
 }
 
 #[test]
-fn test_intern_frame_with_opcode() {
-    let cursor = Cursor::new(Vec::new());
-    let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
-
-    let idx1 = writer
-        .intern_frame_with_opcode("test.py", "func", 10, Some(100))
-        .expect("intern profile entry");
-    let idx2 = writer
-        .intern_frame_with_opcode("test.py", "func", 10, Some(100))
-        .expect("intern profile entry"); // Duplicate
-    let idx3 = writer
-        .intern_frame_with_opcode("test.py", "func", 10, None)
-        .expect("intern profile entry"); // Different opcode
-
-    assert_eq!(idx1, 0);
-    assert_eq!(idx2, 0); // Same
-    assert_eq!(idx3, 1); // Different (opcode differs)
-    assert_eq!(writer.frames.len(), 2);
+fn interned_frames_distinguish_opcodes() {
+    let mut writer =
+        ProfileWriter::new(Cursor::new(Vec::new()), WriteOptions::no_compression()).unwrap();
+    for (opcode, expected_index) in [
+        (Some(0), 0),
+        (Some(1), 1),
+        (Some(100), 2),
+        (Some(254), 3),
+        (None, 4),
+        (Some(100), 2),
+        (None, 4),
+    ] {
+        let position = ProfileFramePosition {
+            opcode,
+            ..ProfileFramePosition::line_only(10)
+        };
+        let index = writer
+            .intern_frame_with_position("test.py", "main", position)
+            .unwrap();
+        assert_eq!(index, expected_index);
+        assert_eq!(writer.frames[index as usize].position, position);
+    }
+    assert_eq!(writer.frames.len(), 5);
+    assert_eq!(writer.strings.len(), 2);
 }
 
 #[test]
@@ -207,34 +333,6 @@ fn test_intern_frame_with_position() {
 }
 
 #[test]
-fn test_intern_frame_duplicate_with_different_opcode() {
-    let cursor = Cursor::new(Vec::new());
-    let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
-
-    // Same file, func, line but different opcodes = different frames
-    let idx1 = writer
-        .intern_frame_with_opcode("test.py", "main", 10, Some(0))
-        .expect("intern profile entry");
-    let idx2 = writer
-        .intern_frame_with_opcode("test.py", "main", 10, Some(1))
-        .expect("intern profile entry");
-    let idx3 = writer
-        .intern_frame_with_opcode("test.py", "main", 10, Some(254))
-        .expect("intern profile entry");
-    let idx4 = writer
-        .intern_frame_with_opcode("test.py", "main", 10, None)
-        .expect("intern profile entry");
-
-    assert_eq!(idx1, 0);
-    assert_eq!(idx2, 1);
-    assert_eq!(idx3, 2);
-    assert_eq!(idx4, 3);
-    assert_eq!(writer.frames.len(), 4);
-    // But only 2 unique strings (test.py, main)
-    assert_eq!(writer.strings.len(), 2);
-}
-
-#[test]
 fn test_intern_frame_synthetic() {
     let cursor = Cursor::new(Vec::new());
     let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
@@ -277,7 +375,7 @@ fn test_write_sample_raw() {
             tid(123),
             pid(1),
             1_001_000,
-            StatusFlags::HAS_GIL,
+            ThreadStatus::HAS_GIL,
             &[frame_idx],
         )
         .expect("write profile sample");
@@ -289,33 +387,21 @@ fn encoded_samples_stay_buffered_until_the_write_buffer_is_full() {
     let cursor = Cursor::new(Vec::new());
     let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
     let first = writer
-        .intern_frame_with_opcode("test.py", "first", 1, None)
+        .intern_frame_with_position("test.py", "first", ProfileFramePosition::line_only(1))
         .expect("intern first frame");
     let second = writer
-        .intern_frame_with_opcode("test.py", "second", 2, None)
+        .intern_frame_with_position("test.py", "second", ProfileFramePosition::line_only(2))
         .expect("intern second frame");
 
     writer
-        .write_sample_raw(tid(1), pid(1), 1, StatusFlags::empty(), &[first])
+        .write_sample_raw(tid(1), pid(1), 1, ThreadStatus::empty(), &[first])
         .expect("write first sample");
     writer
-        .write_sample_raw(tid(1), pid(1), 2, StatusFlags::empty(), &[second])
+        .write_sample_raw(tid(1), pid(1), 2, ThreadStatus::empty(), &[second])
         .expect("write second sample");
 
     assert!(!writer.sample_encode_buffer.is_empty());
     assert!(writer.sample_encode_buffer.len() < WRITE_BUFFER_SIZE);
-}
-
-#[test]
-fn public_mutation_methods_return_results() {
-    let cursor = Cursor::new(Vec::new());
-    let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
-    let frame: u32 = writer
-        .intern_frame_with_opcode("test.py", "main", 1, None)
-        .expect("intern profile entry");
-    let result: Result<()> =
-        writer.write_sample_raw(tid(1), pid(1), 1, StatusFlags::empty(), &[frame]);
-    assert!(result.is_ok());
 }
 
 #[test]
@@ -325,14 +411,14 @@ fn sample_count_overflow_is_reported_by_write() {
     writer.sample_count = u32::MAX;
 
     assert!(matches!(
-        writer.write_sample_raw(tid(1), pid(1), 1, StatusFlags::empty(), &[]),
+        writer.write_sample_raw(tid(1), pid(1), 1, ThreadStatus::empty(), &[]),
         Err(Error::IntegerOverflow("sample count"))
     ));
 }
 
 #[test]
 fn test_empty_profile_roundtrip() {
-    use crate::collectors::binary_format::reader::{LendingIterator, ProfileReader};
+    use crate::collectors::binary_format::reader::ProfileReader;
 
     // Create profile with no samples
     let mut buf = Cursor::new(Vec::new());
@@ -359,7 +445,7 @@ fn test_empty_profile_roundtrip() {
     assert_eq!(reader.stats().thread_count, 0);
 
     let mut cursor = reader.samples().expect("open sample stream");
-    assert!(cursor.next().is_none());
+    assert!(cursor.next_sample().is_none());
     assert!(reader.strings().is_empty());
     assert!(reader.frames().is_empty());
 
@@ -387,7 +473,7 @@ fn test_snapshot_matches_finish_without_new_samples() {
             tid(1),
             pid(1),
             1_001_000,
-            StatusFlags::HAS_GIL,
+            ThreadStatus::HAS_GIL,
             &[("test.py", "main", 10)],
         )
         .expect("write profile sample");
@@ -396,7 +482,7 @@ fn test_snapshot_matches_finish_without_new_samples() {
             tid(1),
             pid(1),
             1_002_000,
-            StatusFlags::HAS_GIL,
+            ThreadStatus::HAS_GIL,
             &[("test.py", "main", 10)],
         )
         .expect("write profile sample");
@@ -424,7 +510,7 @@ fn empty_metadata_is_byte_identical_to_none() {
             tid(1),
             pid(1),
             1_001_000,
-            StatusFlags::HAS_GIL,
+            ThreadStatus::HAS_GIL,
             &[("test.py", "main", 10)],
         )
         .expect("write profile sample");
@@ -447,17 +533,24 @@ fn raw_sample_roundtrips_opcodes() {
         writer.set_sample_interval(std::num::NonZeroU64::new(1000));
 
         let frame0 = writer
-            .intern_frame_with_opcode("test.py", "func1", 10, Some(100))
+            .intern_frame_with_position(
+                "test.py",
+                "func1",
+                ProfileFramePosition {
+                    opcode: Some(100),
+                    ..ProfileFramePosition::line_only(10)
+                },
+            )
             .unwrap();
         let frame1 = writer
-            .intern_frame_with_opcode("test.py", "func2", 20, None)
+            .intern_frame_with_position("test.py", "func2", ProfileFramePosition::line_only(20))
             .unwrap();
         writer
             .write_sample_raw(
                 tid(1),
                 pid(1),
                 1_001_000,
-                StatusFlags::empty(),
+                ThreadStatus::empty(),
                 &[frame0, frame1],
             )
             .expect("write profile sample");
@@ -518,7 +611,7 @@ fn raw_sample_roundtrips_positions() {
             )
             .unwrap();
         writer
-            .write_sample_raw(tid(1), pid(1), 1_001_000, StatusFlags::empty(), &[frame])
+            .write_sample_raw(tid(1), pid(1), 1_001_000, ThreadStatus::empty(), &[frame])
             .expect("write profile sample");
         writer.finish().unwrap();
     }

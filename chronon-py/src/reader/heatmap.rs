@@ -2,9 +2,8 @@ use super::{
     common::{basename, SharedProfileData},
     CollapsedStack, HeatmapData, LineOpcodeStat, OpcodePosition, ProfileError, RuntimeStats,
 };
-use chronon_formats::collectors::binary_format::{
-    LendingIterator, ResolvedFrame, StatusCounts, StatusFlags,
-};
+use chronon::ThreadStatus;
+use chronon_formats::collectors::binary_format::{ResolvedFrame, StatusCounts};
 use chronon_formats::output::formatting::{
     fold_collapsed, write_resolved_frame_collapsed_with_labels,
 };
@@ -41,7 +40,11 @@ fn short_function_label(function: &str) -> Cow<'_, str> {
         return Cow::Borrowed(function);
     }
     if function.chars().count() > 48 {
-        let prefix: String = function.chars().take(22).collect();
+        let prefix_end = function
+            .char_indices()
+            .nth(22)
+            .map_or(function.len(), |(i, _)| i);
+        let prefix = &function[..prefix_end];
         let suffix_start = function.char_indices().rev().nth(21).map_or(0, |(i, _)| i);
         let suffix = &function[suffix_start..];
         return Cow::Owned(format!("{prefix}...{suffix}"));
@@ -65,6 +68,7 @@ struct HeatmapState {
     runtime_anchor: StatusCounts,
     collapsed_all: HashMap<String, u64>,
     collapsed_anchor: HashMap<String, u64>,
+    stack_buf: String,
 }
 
 fn update_opcode_rows(opcode_rows: &mut LineOpcodeMap, top: &ResolvedFrame<'_>) {
@@ -104,11 +108,12 @@ fn update_line_and_opcode_stats(
 
 fn fold_heatmap_stack<'a>(
     counts: &mut HashMap<String, u64>,
+    stack_buf: &mut String,
     frames: impl IntoIterator<Item = ResolvedFrame<'a>>,
     ctx: &HeatmapContext<'_>,
     shorten: bool,
 ) {
-    fold_collapsed(counts, frames, |frame, stack| {
+    fold_collapsed(counts, stack_buf, frames, |frame, stack| {
         let function = if shorten {
             short_function_label(frame.func_name)
         } else {
@@ -130,6 +135,7 @@ fn update_collapsed_all(
 ) {
     fold_heatmap_stack(
         &mut state.collapsed_all,
+        &mut state.stack_buf,
         resolved_frames.iter().rev().copied(),
         ctx,
         false,
@@ -169,7 +175,7 @@ fn update_anchor_stats<'a>(
     state: &mut HeatmapState,
     ctx: &HeatmapContext<'_>,
     thread_id: u64,
-    status: StatusFlags,
+    status: ThreadStatus,
     resolved_frames: &[ResolvedFrame<'a>],
     compact_buf: &mut Vec<ResolvedFrame<'a>>,
 ) {
@@ -187,6 +193,7 @@ fn update_anchor_stats<'a>(
     build_anchor_compact_frames_into(resolved_frames, anchor_idx, compact_buf);
     fold_heatmap_stack(
         &mut state.collapsed_anchor,
+        &mut state.stack_buf,
         compact_buf.iter().copied(),
         ctx,
         true,
@@ -237,7 +244,7 @@ fn accumulate_heatmap_state(
     let mut compact_buf: Vec<ResolvedFrame<'_>> = Vec::new();
 
     let mut stream = shared.reader.samples()?;
-    while let Some(sample_res) = stream.next() {
+    while let Some(sample_res) = stream.next_sample() {
         let sample = sample_res?;
         state.runtime_all.record(sample.status);
         resolved_buf.clear();
@@ -266,7 +273,8 @@ pub(super) fn compute_heatmap_payload(
     thread_id: Option<u64>,
 ) -> PyResult<HeatmapData> {
     let sample_interval_us = shared
-        .sample_interval_us
+        .reader
+        .sample_interval()
         .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("profile has no sample interval"))?
         .get();
     let ctx = HeatmapContext {
@@ -286,6 +294,7 @@ pub(super) fn compute_heatmap_payload(
         runtime_anchor,
         collapsed_all,
         collapsed_anchor,
+        ..
     } = state;
 
     let use_anchor = ctx.anchor.is_some() && runtime_anchor.total_samples > 0;
@@ -336,6 +345,22 @@ mod tests {
     }
 
     #[test]
+    fn shortened_function_labels_preserve_unicode_boundaries() {
+        let unshortened = "é".repeat(48);
+        assert_eq!(
+            short_function_label(&unshortened),
+            Cow::Borrowed(unshortened.as_str())
+        );
+        let prefix = "é".repeat(22);
+        let suffix = "🦀".repeat(22);
+        let function = format!("{prefix}middle{suffix}");
+        assert_eq!(
+            short_function_label(&function),
+            format!("{prefix}...{suffix}")
+        );
+    }
+
+    #[test]
     fn collapsed_stack_uses_cell_label() {
         let frames = [python_frame("mod.py", "func", 20)];
         let ctx = HeatmapContext {
@@ -346,7 +371,7 @@ mod tests {
         };
         let mut counts = HashMap::new();
 
-        fold_heatmap_stack(&mut counts, frames, &ctx, false);
+        fold_heatmap_stack(&mut counts, &mut String::new(), frames, &ctx, false);
 
         assert_eq!(counts.get("func (<cell>:20)"), Some(&1));
     }
@@ -362,7 +387,7 @@ mod tests {
         };
         let mut counts = HashMap::new();
 
-        fold_heatmap_stack(&mut counts, frames, &ctx, false);
+        fold_heatmap_stack(&mut counts, &mut String::new(), frames, &ctx, false);
 
         assert_eq!(
             counts.get("func%3Bwith%0Anewline (odd%3Bfile.py:20)"),

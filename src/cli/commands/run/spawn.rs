@@ -1,8 +1,4 @@
 //! Spawn-and-profile path for the `run` command.
-//!
-//! Handles `chronon run <command>`: spawns the target process (optionally with
-//! ptrace tracing), waits for startup probing to complete, then enters the
-//! profiling loop.
 
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
@@ -11,7 +7,7 @@ use std::sync::Arc;
 use chronon_suspend::ProcessExit;
 use colored::Colorize;
 
-use super::config::{ensure_native_only_mode_valid, spawn_startup};
+use super::config::ensure_native_only_mode_valid;
 use super::lifecycle::{
     early_child_exit_failure, exception_detection_unsupported_diagnostic, BootstrapFailure,
 };
@@ -42,7 +38,7 @@ fn command_start_diagnostic(program: &str, cause: impl ToString) -> CliDiagnosti
         .fix("Check the command path, executable permissions, and any required environment.")
 }
 
-fn display_spawn_request(request: &SpawnRequest) -> String {
+fn display_spawn_request(request: &SpawnRequest<'_>) -> String {
     super::format_command_parts(request.executable(), request.args())
 }
 
@@ -55,7 +51,7 @@ pub(super) fn run_spawn(
 ) -> ExitCode {
     ensure_native_only_mode_valid(&config.opts);
 
-    let request = SpawnRequest::new(command, spawn_startup(config));
+    let request = SpawnRequest::new(command, config.opts.capture.stack_mode());
     tracing::debug!(
         target: "chronon::startup::spawn",
         executable = request.executable(),
@@ -73,29 +69,24 @@ pub(super) fn run_spawn(
         display_spawn_request(&request).yellow().bold()
     ));
 
+    let mode = config
+        .opts
+        .capture
+        .profiling_mode_for_output(config.primary_format());
+    let unwinder_config = config.unwinder_config(mode);
+    let startup_context = startup::context_from_capture(
+        request.executable(),
+        config.opts.capture,
+        unwinder_config,
+        config.startup_timeout,
+        ForkedChildPolicy::for_launch_kind(request.launch_kind()),
+    );
     let mut target = match bootstrap_spawn_target(
         &request,
-        || {
-            let mode = config
-                .opts
-                .capture
-                .profiling_mode_for_output(config.primary_format());
-            let unwinder_config = config.unwinder_config(mode);
-            let startup_context = startup::context_from_capture(
-                request.executable(),
-                request.launch_kind(),
-                config.opts.capture,
-                unwinder_config,
-                config.startup_timeout,
-                ForkedChildPolicy::for_launch_kind(request.launch_kind()),
-            );
-            (
-                unwinder_config,
-                startup_context,
-                config.opts.capture.mode().to_profiling_mode(),
-                config.opts.capture.thread_selection(),
-            )
-        },
+        unwinder_config,
+        startup_context,
+        config.opts.capture.mode().to_profiling_mode(),
+        config.opts.capture.thread_selection(),
         render_bootstrap_event,
     ) {
         Ok(target) => target,
@@ -166,16 +157,11 @@ fn render_bootstrap_event(event: SpawnBootstrapEvent) {
     }
 }
 
-fn bootstrap_failure(request: &SpawnRequest, error: SpawnBootstrapError) -> BootstrapFailure {
+fn bootstrap_failure(request: &SpawnRequest<'_>, error: SpawnBootstrapError) -> BootstrapFailure {
     let exit = error.process_exit();
     match error {
         SpawnBootstrapError::Spawn(error) => BootstrapFailure::new(
-            CliDiagnostic::error(format!(
-                "Chronon couldn't start `{}`.",
-                request.executable()
-            ))
-            .cause(error.to_string())
-            .fix("Check the command path, executable permissions, and any required environment."),
+            command_start_diagnostic(request.executable(), &error),
         ),
         SpawnBootstrapError::ProcessId(error) => BootstrapFailure::new(
             CliDiagnostic::error("Chronon couldn't represent the spawned process ID.")

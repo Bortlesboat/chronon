@@ -11,12 +11,10 @@ use chronon_process::state::{
 use chronon_process::{Error as ProcessError, Pid};
 use chronon_suspend::ProcessExit;
 
-use super::startup::is_benign_child_cleanup_error;
-
 pub(crate) const PROCESS_GONE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const EXEC_TRANSITION_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const CHILD_EXIT_GRACE_PERIOD: Duration = Duration::from_secs(1);
-const FORCED_CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const FORCED_CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(1);
 const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, thiserror::Error)]
@@ -263,7 +261,10 @@ impl ProcessWatch {
     }
 }
 
-fn should_run_periodic_probe(last_probe: &mut Option<Instant>, interval: Duration) -> bool {
+pub(super) fn should_run_periodic_probe(
+    last_probe: &mut Option<Instant>,
+    interval: Duration,
+) -> bool {
     match last_probe {
         Some(last) if last.elapsed() < interval => false,
         _ => {
@@ -456,6 +457,13 @@ pub(crate) fn kill_pid_best_effort(pid: i32) {
             "failed to force-kill wrapper child"
         ),
     }
+}
+
+pub(crate) fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
+    ) || matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ECHILD))
 }
 
 pub(crate) fn wait_for_child_exit(

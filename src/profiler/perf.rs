@@ -1,29 +1,15 @@
 use std::num::NonZeroU64;
 
-use chronon_formats::collectors::{
-    BinaryCollector, CaptureMetadata, ChrometraceCollector, FlamegraphCollector, GeckoCollector,
-    GeckoOptions, PreparedReplay, SpeedscopeCollector, StackCollapseCollector,
-};
+use chronon_formats::collectors::{CaptureMetadata, PreparedReplay};
 use chronon_perf::{PerfCollectorContext, PerfOutputError};
 
-#[derive(Clone, Copy)]
-pub(crate) enum PerfOutput {
-    Flamegraph,
-    Binary,
-    Gecko,
-    Speedscope,
-    Chrometrace,
-    Stackcollapse,
-}
+use super::collector::{build_file_collector, CollectorContext, CollectorOptions, OutputFormat};
+use super::PythonVersion;
 
 pub(crate) struct PerfCollectorRequest<'a> {
     pub(crate) output: &'a str,
-    pub(crate) format: PerfOutput,
-    pub(crate) binary_compression: bool,
-    pub(crate) gecko_skip_idle: bool,
-    pub(crate) full_filenames: bool,
-    pub(crate) show_python_runtime: bool,
-    pub(crate) hide_importlib: bool,
+    pub(crate) format: OutputFormat,
+    pub(crate) options: CollectorOptions,
     pub(crate) python_version: (u8, u8, u8),
     pub(crate) capture_metadata: CaptureMetadata,
 }
@@ -38,66 +24,27 @@ fn build_collector(
     request: &PerfCollectorRequest<'_>,
     context: PerfCollectorContext,
 ) -> chronon_perf::Result<PreparedReplay> {
-    let filter_runtime = !request.show_python_runtime;
-    let sample_interval = NonZeroU64::new(context.sample_interval_us);
-    let output_error = |error| -> Box<dyn std::error::Error + Send + Sync> {
+    let (major, minor, micro) = request.python_version;
+    let mut collector = build_file_collector(
+        request.format,
+        &CollectorContext {
+            pid: context.root_pid,
+            output: request.output,
+            python_version: PythonVersion {
+                major,
+                minor,
+                micro,
+            },
+            start_timestamp_us: context.start_timestamp_us,
+            sample_interval_us: NonZeroU64::new(context.sample_interval_us),
+        },
+        &request.options,
+        None,
+    )
+    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
         Box::new(PerfOutputError::new(request.output, Box::new(error)))
-    };
-
-    let mut collector = match request.format {
-        PerfOutput::Flamegraph => PreparedReplay::from(
-            FlamegraphCollector::new(context.root_pid)
-                .with_filter_python_runtime(filter_runtime)
-                .with_hide_importlib(request.hide_importlib)
-                .with_full_filenames(request.full_filenames),
-        ),
-        PerfOutput::Binary => PreparedReplay::from(
-            BinaryCollector::new(
-                request.output,
-                request.python_version,
-                context.start_timestamp_us,
-                sample_interval,
-                request.binary_compression,
-            )
-            .map_err(output_error)?
-            .with_filter_python_runtime(filter_runtime)
-            .with_hide_importlib(request.hide_importlib),
-        ),
-        PerfOutput::Gecko => PreparedReplay::from(
-            GeckoCollector::with_options(
-                request.output,
-                context.start_timestamp_us,
-                sample_interval,
-                GeckoOptions {
-                    skip_idle: request.gecko_skip_idle,
-                    full_filenames: request.full_filenames,
-                },
-            )
-            .map_err(output_error)?
-            .with_filter_python_runtime(filter_runtime)
-            .with_hide_importlib(request.hide_importlib),
-        ),
-        PerfOutput::Speedscope => PreparedReplay::from(
-            SpeedscopeCollector::new(request.output, sample_interval)
-                .map_err(output_error)?
-                .with_filter_python_runtime(filter_runtime)
-                .with_hide_importlib(request.hide_importlib)
-                .with_full_filenames(request.full_filenames),
-        ),
-        PerfOutput::Chrometrace => PreparedReplay::from(
-            ChrometraceCollector::new(request.output, context.start_timestamp_us, sample_interval)
-                .map_err(output_error)?
-                .with_filter_python_runtime(filter_runtime)
-                .with_hide_importlib(request.hide_importlib)
-                .with_full_filenames(request.full_filenames),
-        ),
-        PerfOutput::Stackcollapse => PreparedReplay::from(
-            StackCollapseCollector::new()
-                .with_filter_python_runtime(filter_runtime)
-                .with_hide_importlib(request.hide_importlib)
-                .with_full_filenames(request.full_filenames),
-        ),
-    };
+    })?
+    .into_prepared_replay();
     collector.set_capture_metadata(&request.capture_metadata);
     Ok(collector)
 }
@@ -113,12 +60,14 @@ mod tests {
         let output_path = output.to_string_lossy().into_owned();
         let request = PerfCollectorRequest {
             output: &output_path,
-            format: PerfOutput::Binary,
-            binary_compression: false,
-            gecko_skip_idle: false,
-            full_filenames: false,
-            show_python_runtime: false,
-            hide_importlib: false,
+            format: OutputFormat::Binary,
+            options: CollectorOptions {
+                filters: chronon_formats::collectors::FrameFilters {
+                    python_runtime: true,
+                    importlib: false,
+                },
+                ..Default::default()
+            },
             python_version: (0, 0, 0),
             capture_metadata: CaptureMetadata {
                 profiler_version: Some("test-version".to_string()),
@@ -135,7 +84,7 @@ mod tests {
             },
         )
         .unwrap()
-        .finish(request.output)
+        .finish()
         .unwrap();
         let reader =
             chronon_formats::collectors::binary_format::ProfileReader::open(output).unwrap();

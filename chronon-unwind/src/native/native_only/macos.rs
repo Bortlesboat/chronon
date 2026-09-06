@@ -32,7 +32,7 @@ impl NativeOnlyUnwinder {
         let task_port = process.task_port().clone();
         let task = task_port.raw();
         let native_unwinder =
-            NativeUnwinder::with_task(pid, task, None, native.into(), processing)?;
+            NativeUnwinder::with_task(pid, task, None, native.engine, processing)?;
 
         Ok(Self {
             pid,

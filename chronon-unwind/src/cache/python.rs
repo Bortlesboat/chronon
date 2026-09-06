@@ -1,7 +1,6 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{FrameCache, FrameCacheConfig, TLBCCache};
-use crate::types::NativeThreadId;
 use chronon_python_engine::intern::{CodeTable, Interner};
 use chronon_python_engine::{InterpreterStateAddr, PythonRuntime, ThreadStateAddr};
 
@@ -10,8 +9,6 @@ use chronon_python_engine::{InterpreterStateAddr, PythonRuntime, ThreadStateAddr
 /// copies; and the interner shares strings.
 pub(crate) struct PythonCaches {
     frame: Option<FrameCache>,
-    observing_threads: bool,
-    observed_threads: FxHashSet<NativeThreadId>,
     predicted_tstates: FxHashMap<InterpreterStateAddr, ThreadStateAddr>,
     interner: Interner,
     code: CodeTable,
@@ -22,8 +19,6 @@ impl PythonCaches {
     pub(crate) fn new(runtime: PythonRuntime, frame_cache: Option<FrameCacheConfig>) -> Self {
         Self {
             frame: frame_cache.map(FrameCache::new),
-            observing_threads: false,
-            observed_threads: FxHashSet::default(),
             predicted_tstates: FxHashMap::default(),
             interner: Interner::new(),
             code: CodeTable::new(),
@@ -44,40 +39,9 @@ impl PythonCaches {
         self.frame.as_mut()
     }
 
-    pub(crate) fn begin_sample(&mut self, track_native_threads: bool) {
+    pub(crate) fn begin_sample(&mut self) {
         if let Some(frame) = &mut self.frame {
             frame.begin_sweep();
-        }
-        self.observing_threads = track_native_threads;
-        if track_native_threads {
-            self.observed_threads.clear();
-        }
-    }
-
-    pub(crate) fn finish_sample(&mut self) {
-        self.observing_threads = false;
-    }
-
-    pub(crate) fn cancel_sample(&mut self) {
-        self.observing_threads = false;
-        self.observed_threads.clear();
-    }
-
-    pub(crate) fn observe_thread(&mut self, thread_id: NativeThreadId) {
-        if self.observing_threads {
-            self.observed_threads.insert(thread_id);
-        }
-    }
-
-    pub(crate) fn observed_thread(&self, thread_id: NativeThreadId) -> bool {
-        self.observing_threads && self.observed_threads.contains(&thread_id)
-    }
-
-    pub(crate) fn observed_thread_count(&self) -> usize {
-        if self.observing_threads {
-            self.observed_threads.len()
-        } else {
-            0
         }
     }
 

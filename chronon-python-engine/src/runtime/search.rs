@@ -311,27 +311,34 @@ fn resolve_core_python_load_bias(
 ) -> Result<u64> {
     use chronon_process::elf::collect_load_segments;
     use chronon_process::elf::compute_vma_bias_for_mapping_strict_pagesz;
+    use chronon_process::process::corefile::SharedLibrary;
 
-    if python_lib.is_rendezvous {
-        return Ok(python_lib.avma_start);
-    }
+    let (path, avma_range, file_offset, page_size) = match python_lib {
+        SharedLibrary::Rendezvous { load_bias, .. } => return Ok(*load_bias),
+        SharedLibrary::Mapping {
+            path,
+            avma_range,
+            file_offset,
+            page_size,
+        } => (path, avma_range, *file_offset, *page_size),
+    };
 
     let segments = collect_load_segments(elf);
-    let mapping_size = python_lib.avma_end.saturating_sub(python_lib.avma_start);
+    let mapping_size = avma_range.end.saturating_sub(avma_range.start);
     compute_vma_bias_for_mapping_strict_pagesz(
         &segments,
-        python_lib.file_off_start,
-        python_lib.avma_start,
+        file_offset,
+        avma_range.start,
         mapping_size,
-        python_lib.page_size,
+        page_size,
     )
     .ok_or_else(|| {
         Error::InvalidData(format!(
             "Could not correlate Python core mapping 0x{:x}-0x{:x} (file offset 0x{:x}) in '{}' to an ELF PT_LOAD contribution",
-            python_lib.avma_start,
-            python_lib.avma_end,
-            python_lib.file_off_start,
-            python_lib.path.display(),
+            avma_range.start,
+            avma_range.end,
+            file_offset,
+            path.display(),
         ))
     })
 }
@@ -346,7 +353,7 @@ pub fn get_py_runtime_address_from_core(
     let find_by = |predicate: fn(&str) -> bool| {
         core.shared_libs().iter().find(move |library| {
             library
-                .path
+                .path()
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(predicate)
@@ -356,14 +363,14 @@ pub fn get_py_runtime_address_from_core(
         .or_else(|| find_by(crate::startup::is_python_executable_name))
         .ok_or_else(|| Error::NotPython("Python binary not found in core file link_map".into()))?;
 
-    let python_path = &python_lib.path;
+    let python_path = python_lib.path();
 
     let mmap = map_file_readonly(python_path, "Python binary")?;
 
     let elf = Elf::parse(&mmap).map_err(|source| {
         Error::from(chronon_process::Error::BinaryParse {
             format: ObjectFormat::Elf,
-            path: Some(python_path.clone()),
+            path: Some(python_path.to_path_buf()),
             source,
         })
     })?;

@@ -287,9 +287,9 @@ pub use chronon_python_engine::LocalRenderMode;
 pub use chronon_python_engine::{FrameInfo, LocationInfo};
 
 // Re-export process types
-pub use chronon_process::NativeThreadId;
+pub use chronon_process::{NativeConfig, NativeThreadId};
 mod error;
-pub use error::{Error, ErrorContext, MergeAlignmentCause, Result};
+pub use error::{is_not_python, Error, ErrorContext, MergeAlignmentCause, Result};
 
 // Re-export types that remain in chronon-unwind
 pub use chronon_python_engine::SYNTHETIC_FILENAME;
@@ -374,16 +374,9 @@ pub struct ThreadSample<'a> {
 }
 
 pub(crate) struct CapturedThreadSample<'a> {
-    pub(crate) interpreter_id: Option<i64>,
-    pub(crate) thread_id: NativeThreadId,
-    pub(crate) status: ThreadStatus,
-    pub(crate) frames: &'a FrameList,
+    pub(crate) sample: ThreadSample<'a>,
     pub(crate) raw_native: Option<chronon_native_engine::RawNativeStack>,
     pub(crate) fatal_native_truncation: FatalNativeTruncation,
-    pub(crate) incomplete_reason: Option<&'a IncompleteFrameWalkReason>,
-    pub(crate) stop_state: ThreadStopState,
-    #[cfg(target_os = "linux")]
-    pub(crate) syscall_description: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]

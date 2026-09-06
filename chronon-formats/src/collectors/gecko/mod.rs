@@ -50,7 +50,6 @@ use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use chronon_process::FrameList;
 use chronon_process::ThreadStatus;
@@ -63,11 +62,10 @@ use super::spool::{SpoolDir, ThreadSpool, IO_BUF_CAPACITY};
 use super::thread_key::ThreadKey;
 use super::{Collector, FrameFilters, OpcodeLabels, PreparedStackId, ReplaySampleInfo, SampleRun};
 
-use frames::FrameData;
 use samples::{GeckoThread, SampleRecord};
 use state::{PendingMarker as InternalPendingMarker, FINAL_MARKER_NAMES};
 use strings::StringTable as InternalStringTable;
-use thread::{MarkerData as InternalMarkerData, ThreadData as InternalThreadData};
+use thread::{GeckoFrame, MarkerData as InternalMarkerData, ThreadData as InternalThreadData};
 use write::{write_display_array, write_option_display_array, write_repeated};
 
 const GECKO_FORMAT_VERSION: u32 = 32;
@@ -174,7 +172,7 @@ pub struct GeckoCollector {
     spool_dir: SpoolDir,
     /// Maps process_id -> thread_key of the main thread for that process.
     main_thread_keys: FxHashMap<i32, ThreadKey>,
-    frame_data_buf: Vec<FrameData>,
+    frame_data_buf: Vec<GeckoFrame>,
     marker_buf: Vec<InternalPendingMarker>,
 
     start_timestamp_us: u64,
@@ -187,7 +185,7 @@ pub struct GeckoCollector {
     options: GeckoOptions,
     filters: FrameFilters,
     preprocessor: super::stacks::FramePreprocessor,
-    opcode_labels: Option<Rc<OpcodeLabels>>,
+    opcode_labels: Option<OpcodeLabels>,
     capture_metadata: CaptureMetadata,
     process_names: ProcessNames,
 }
@@ -322,7 +320,7 @@ impl GeckoCollector {
         process_id: i32,
         tid: u64,
         timestamp_us: u64,
-        frame_data: &[FrameData],
+        frame_data: &[GeckoFrame],
         status: ThreadStatus,
     ) -> io::Result<()> {
         // The thread entry is already in place so markers still attach.
@@ -579,7 +577,7 @@ impl Collector for GeckoCollector {
         })
     }
 
-    fn finish(self: Box<Self>, _output: &str) -> std::io::Result<()> {
+    fn finish(self: Box<Self>) -> std::io::Result<()> {
         let mut this = *self;
         if this.threads.is_empty() {
             remove_file_quiet(&this.output_path);
@@ -607,7 +605,7 @@ impl Collector for GeckoCollector {
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels.map(Rc::new);
+        self.opcode_labels = opcode_labels;
     }
 
     fn replay_prepare_sample(

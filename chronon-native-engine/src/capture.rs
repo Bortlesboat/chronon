@@ -1,24 +1,8 @@
 //! Thread capture adapters for native unwinding.
 
 use chronon_process::capture::{CapturedState, CapturedThreadIdentity, StackAccess, ThreadCapture};
-use chronon_process::{CapturedRegs, NativeThreadId};
+use chronon_process::NativeThreadId;
 use std::num::NonZeroUsize;
-
-/// Captured thread state for native unwinding.
-pub(crate) struct CapturedThreadState {
-    /// Captured CPU registers (IP, SP, BP/FP, etc.)
-    pub(crate) regs: CapturedRegs,
-    /// Syscall registers captured with the CPU registers.
-    #[cfg(target_os = "linux")]
-    syscall: chronon_process::syscall::SyscallCapture,
-    /// Stack memory bytes starting from SP
-    pub(crate) stack_data: Vec<u8>,
-    /// Number of valid bytes in `stack_data`.
-    #[cfg(target_os = "linux")]
-    stack_len: usize,
-    /// Stack pointer value at capture time (base address for `stack_data`)
-    pub(crate) stack_base: u64,
-}
 
 #[cfg(target_os = "linux")]
 pub use linux_live::LinuxLiveCapture;
@@ -26,8 +10,8 @@ pub use linux_live::LinuxLiveCapture;
 #[cfg(target_os = "linux")]
 mod linux_live {
     use super::{
-        CapturedState, CapturedThreadIdentity, CapturedThreadState, NativeThreadId, NonZeroUsize,
-        StackAccess, ThreadCapture,
+        CapturedState, CapturedThreadIdentity, NativeThreadId, NonZeroUsize, StackAccess,
+        ThreadCapture,
     };
     use chronon_process::{CapturedRegs, LinuxProcess, RemoteAddress};
     use nix::sys::ptrace;
@@ -94,7 +78,7 @@ mod linux_live {
         fn capture_stopped_thread(
             &self,
             tid: NativeThreadId,
-        ) -> chronon_process::Result<CapturedThreadState> {
+        ) -> chronon_process::Result<CapturedState> {
             let raw_tid = i32::try_from(tid.as_u64()).map_err(|_| {
                 chronon_process::Error::InvalidNativeThreadId {
                     tid: i128::from(tid.as_u64()),
@@ -128,12 +112,14 @@ mod linux_live {
             let sp = regs.sp();
             let (stack_data, stack_len) = self.read_stack_memory(raw_tid, sp)?;
 
-            Ok(CapturedThreadState {
+            Ok(CapturedState {
                 regs,
                 syscall,
-                stack_data,
-                stack_len,
-                stack_base: sp,
+                stack: StackAccess::BoundedBuffer {
+                    data: stack_data,
+                    base: sp,
+                    valid_len: stack_len,
+                },
             })
         }
 
@@ -201,17 +187,7 @@ mod linux_live {
             identity: CapturedThreadIdentity,
         ) -> chronon_process::Result<CapturedState> {
             let CapturedThreadIdentity::Native(tid) = identity;
-            let captured = self.capture_stopped_thread(tid)?;
-
-            Ok(CapturedState {
-                regs: captured.regs,
-                syscall: captured.syscall,
-                stack: StackAccess::BoundedBuffer {
-                    data: captured.stack_data,
-                    base: captured.stack_base,
-                    valid_len: captured.stack_len,
-                },
-            })
+            self.capture_stopped_thread(tid)
         }
 
         fn recycle(&self, captured: CapturedState) {
@@ -304,7 +280,7 @@ mod macos_live {
 
             let foreign_memory = self.foreign_memory_for_thread(thread_act, tid);
             let stack_buffer = self.take_stack_buffer();
-            let captured = {
+            let (regs, stack_data) = {
                 let mut memory = foreign_memory
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -315,10 +291,10 @@ mod macos_live {
                     })?
             };
             Ok(CapturedState {
-                regs: captured.regs,
+                regs,
                 stack: StackAccess::BufferedReader {
-                    data: captured.stack_data,
-                    base: captured.stack_base,
+                    data: stack_data,
+                    base: regs.sp(),
                     reader: Box::new({
                         let foreign_memory = Arc::clone(&foreign_memory);
                         move |addr| {

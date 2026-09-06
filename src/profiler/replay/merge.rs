@@ -10,7 +10,7 @@ use chronon_formats::collectors::binary_format::{ProfileProcessId, ReplayCursor}
 use chronon_formats::collectors::{CaptureMetadata, Collector, OpcodeLabels, ProcessCaptureInfo};
 
 use crate::profiler::bundle::MergeBundle;
-use crate::profiler::collector::{self, CollectorFormat};
+use crate::profiler::collector::{self, OutputFormat};
 use crate::profiler::PythonVersion;
 
 use super::{
@@ -78,7 +78,7 @@ pub(crate) enum BundleReplayError {
 
 pub(crate) fn prepare_bundle_replay<P: MergeReplayProgress>(
     directory: &Path,
-    format: CollectorFormat,
+    format: OutputFormat,
     output: &str,
     opcodes: bool,
     options: &MergeReplayOptions,
@@ -97,7 +97,7 @@ pub(crate) fn prepare_bundle_replay<P: MergeReplayProgress>(
 
 pub(crate) fn build_merged_replay<P: MergeReplayProgress>(
     sources: &mut [MergeSource],
-    format: CollectorFormat,
+    format: OutputFormat,
     output: &str,
     options: &MergeReplayOptions,
     progress: &mut P,
@@ -142,7 +142,7 @@ pub(crate) fn build_merged_replay<P: MergeReplayProgress>(
 
 pub(crate) fn summarize_merged_sources(
     sources: &[MergeSource],
-    format: CollectorFormat,
+    format: OutputFormat,
 ) -> Result<MergeReplaySummary, MergeWorkflowError> {
     let Some(first_source) = sources.first() else {
         return Err(MergeWorkflowError::NoSources);
@@ -160,7 +160,7 @@ pub(crate) fn summarize_merged_sources(
     if interval_examples.len() > 1 {
         return Err(MergeWorkflowError::MixedSampleIntervals(interval_examples));
     }
-    if format == CollectorFormat::Binary {
+    if format == OutputFormat::Binary {
         let version_examples = distinct_source_values(sources, |source| source.python_version);
         if version_examples.len() > 1 {
             return Err(MergeWorkflowError::MixedPythonVersions(version_examples));
@@ -175,17 +175,16 @@ pub(crate) fn summarize_merged_sources(
 }
 
 fn merged_replay_sample_interval(
-    format: CollectorFormat,
+    format: OutputFormat,
     sample_interval: Option<NonZeroU64>,
     options: &MergeReplayOptions,
 ) -> Option<NonZeroU64> {
     match (format, options.downsample_stride) {
-        (
-            CollectorFormat::Gecko | CollectorFormat::Speedscope | CollectorFormat::Binary,
-            Some(stride),
-        ) => sample_interval.and_then(|interval| {
-            NonZeroU64::new(interval.get().saturating_mul(stride.get() as u64))
-        }),
+        (OutputFormat::Gecko | OutputFormat::Speedscope | OutputFormat::Binary, Some(stride)) => {
+            sample_interval.and_then(|interval| {
+                NonZeroU64::new(interval.get().saturating_mul(stride.get() as u64))
+            })
+        }
         _ => sample_interval,
     }
 }

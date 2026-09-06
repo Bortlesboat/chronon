@@ -4,7 +4,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::{Category, FrameIdx, FuncIdx, ResourceIdx, StackIdx, StringIdx, RESOURCE_TYPE_LIBRARY};
 
-pub(super) struct GeckoFrameArgs {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct GeckoFrame {
     pub(super) name_idx: StringIdx,
     pub(super) file_idx: StringIdx,
     pub(super) resource_name_idx: StringIdx,
@@ -228,10 +229,10 @@ impl ThreadData {
 
     pub(super) fn intern_stack_frame(
         &mut self,
-        args: GeckoFrameArgs,
+        frame: GeckoFrame,
         prefix: Option<StackIdx>,
     ) -> std::io::Result<StackIdx> {
-        let GeckoFrameArgs {
+        let GeckoFrame {
             name_idx,
             file_idx,
             resource_name_idx,
@@ -241,7 +242,7 @@ impl ThreadData {
             func_column,
             address,
             category,
-        } = args;
+        } = frame;
         let is_python = category == Category::Python;
 
         let func_key = FuncKey {

@@ -8,11 +8,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use wholesym::{LookupAddress, SymbolManagerConfig};
 
-#[cfg(target_os = "linux")]
 const DEFAULT_DEBUG_DIR: &str = "/usr/lib/debug";
 
 /// Returns debug roots in runtime, build-time, then system-default order.
-#[cfg(target_os = "linux")]
 pub fn debug_directories_from_environment() -> Vec<PathBuf> {
     let dirs = std::env::var_os("CHRONON_DEBUG_DIRS")
         .filter(|dirs| !dirs.is_empty())
@@ -38,7 +36,6 @@ pub fn debug_directories_from_environment() -> Vec<PathBuf> {
 }
 
 /// Finds a matching `.build-id/<xx>/<rest>.debug` file.
-#[cfg(target_os = "linux")]
 pub(super) fn find_linux_debug_file_for_build_id(
     build_id: &[u8],
     search_dirs: &[PathBuf],
@@ -65,7 +62,6 @@ pub(super) fn find_linux_debug_file_for_build_id(
     None
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn build_id_relative_path(build_id: &str, extension: &str) -> Option<PathBuf> {
     if build_id.len() <= 2 {
         return None;
@@ -78,7 +74,6 @@ pub(super) fn build_id_relative_path(build_id: &str, extension: &str) -> Option<
     )
 }
 
-#[cfg(target_os = "linux")]
 pub fn debuginfod_cache_directory() -> PathBuf {
     if let Some(path) =
         std::env::var_os("CHRONON_DEBUGINFOD_CACHE_DIR").filter(|path| !path.is_empty())
@@ -119,7 +114,6 @@ pub(super) fn build_symbol_manager_config(debug_dirs: &[PathBuf]) -> SymbolManag
     config
 }
 
-#[cfg(target_os = "linux")]
 fn with_elf_object<T>(path: &Path, read: impl FnOnce(&object::File<'_>) -> Option<T>) -> Option<T> {
     let file = std::fs::File::open(path).ok()?;
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.ok()?;
@@ -127,26 +121,22 @@ fn with_elf_object<T>(path: &Path, read: impl FnOnce(&object::File<'_>) -> Optio
     read(&object)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn find_linux_debug_file(path: &Path, debug_dirs: &[PathBuf]) -> Option<PathBuf> {
     let build_id = read_linux_build_id(path)?;
     find_linux_debug_file_for_build_id(&build_id, debug_dirs)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn read_linux_build_id(path: &Path) -> Option<Rc<[u8]>> {
     with_elf_object(path, |object| {
         object.build_id().ok().flatten().map(Rc::from)
     })
 }
 
-#[cfg(target_os = "linux")]
 pub(super) struct GnuDebugLinkFile {
     pub(super) path: PathBuf,
     pub(super) has_build_id: bool,
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn gnu_debuglink_file(path: &Path) -> Option<GnuDebugLinkFile> {
     use std::os::unix::ffi::OsStrExt;
 
@@ -190,12 +180,10 @@ pub(super) fn gnu_debuglink_file(path: &Path) -> Option<GnuDebugLinkFile> {
 /// covered by the first PT_LOAD whose `p_vaddr` equals `image_base.svma`,
 /// so the runtime address of that SVMA (`image_base.avma`) IS the header
 /// AVMA. Holds for both PIE (`svma == 0`) and non-PIE (`svma == p_vaddr`).
-#[cfg(target_os = "linux")]
 pub(super) fn recovery_header_avma(image_base: ModuleImageBase) -> u64 {
     image_base.avma
 }
 
-#[cfg(target_os = "linux")]
 impl SymbolizationBackend for PlatformBackend {
     const EXECUTABLE_ONLY: bool = true;
     const CACHE_MISSING_IMAGE_BASE: bool = false;

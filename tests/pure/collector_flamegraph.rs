@@ -1,7 +1,7 @@
-//! Integration tests for `FlamegraphCollector`.
+//! Integration tests for `StackCountCollector`.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use chronon_formats::collectors::{Collector, FlamegraphCollector};
+use chronon_formats::collectors::{Collector, FrameFilters, StackCountCollector};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon_process::ThreadStatus;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -17,7 +17,7 @@ mod flamegraph_collector {
     fn test_flamegraph_single_sample() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = FlamegraphCollector::new(1234);
+        let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
         let frames = vec![
             make_frame("inner", "inner.py", 10),
             make_frame("middle", "middle.py", 20),
@@ -34,9 +34,7 @@ mod flamegraph_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -50,16 +48,14 @@ mod flamegraph_collector {
     fn test_flamegraph_aggregates_identical_stacks() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = FlamegraphCollector::new(1234);
+        let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
         let frames = vec![make_frame("hot_func", "hot.py", 42)];
         let frame_list = make_frame_list(&frames);
 
         // WHEN
         collect_n_samples(&mut collector, 100, 1, &frame_list, ThreadStatus::empty());
         assert_eq!(collector.sample_count(), 100);
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -71,7 +67,7 @@ mod flamegraph_collector {
     fn test_flamegraph_multiple_threads() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = FlamegraphCollector::new(1234);
+        let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
         let frames1 = vec![make_frame("thread1_func", "t1.py", 10)];
         let frames2 = vec![make_frame("thread2_func", "t2.py", 20)];
 
@@ -96,9 +92,7 @@ mod flamegraph_collector {
                 )
                 .unwrap();
         }
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -116,7 +110,7 @@ mod flamegraph_collector {
     fn test_flamegraph_chain_frame_list() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = FlamegraphCollector::new(1234);
+        let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
         let fresh = vec![make_frame("fresh_top", "fresh.py", 1)];
         let cached = vec![
             make_frame("cached_bottom", "cached.py", 10),
@@ -128,9 +122,7 @@ mod flamegraph_collector {
         collector
             .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -145,7 +137,7 @@ mod flamegraph_collector {
     fn test_flamegraph_chain_with_offset() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = FlamegraphCollector::new(1234);
+        let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
         let fresh = vec![make_frame("fresh", "fresh.py", 1)];
         let cached = vec![
             make_frame("skip_this", "skip.py", 1),
@@ -157,9 +149,7 @@ mod flamegraph_collector {
         collector
             .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -178,11 +168,11 @@ mod flamegraph_collector {
     fn test_flamegraph_empty_no_output() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let collector = FlamegraphCollector::new(1234);
+        let collector = StackCountCollector::flamegraph(&output_path, 1234);
 
         // WHEN
         Box::new(collector)
-            .finish(&output_path)
+            .finish()
             .expect("Should not error on empty");
 
         // THEN
@@ -200,7 +190,7 @@ mod flamegraph_collector {
     fn test_flamegraph_deep_stack() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = FlamegraphCollector::new(1234);
+        let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
         let frames: Vec<FrameInfo> = (0..100)
             .map(|i| make_frame(&format!("func_{i}"), &format!("file_{i}.py"), i))
             .collect();
@@ -215,9 +205,7 @@ mod flamegraph_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -231,7 +219,7 @@ mod flamegraph_collector {
     fn test_flamegraph_single_frame_stack() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = FlamegraphCollector::new(1234);
+        let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
         let frames = vec![make_frame("only_func", "only.py", 1)];
 
         // WHEN
@@ -244,9 +232,7 @@ mod flamegraph_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -257,7 +243,11 @@ mod flamegraph_collector {
     fn test_flamegraph_hide_importlib_drops_importlib_frames() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = FlamegraphCollector::new(1234).with_hide_importlib(true);
+        let mut collector =
+            StackCountCollector::flamegraph(&output_path, 1234).with_filters(FrameFilters {
+                importlib: true,
+                ..Default::default()
+            });
         let frames = importlib_mixed_frames();
 
         // WHEN
@@ -270,7 +260,7 @@ mod flamegraph_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         // THEN
         let content = std::fs::read_to_string(&output_path).unwrap();
@@ -285,7 +275,7 @@ mod flamegraph_collector {
     fn test_flamegraph_synthetic_frame() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = FlamegraphCollector::new(1234);
+        let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
         let frame = FrameInfo::synthetic("[Idle]");
         let frames = vec![frame];
 
@@ -299,9 +289,7 @@ mod flamegraph_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -310,8 +298,8 @@ mod flamegraph_collector {
 
     #[test]
     fn test_flamegraph_finish_rename_failure_preserves_dir_and_cleans_up() {
-        assert_finish_onto_directory_is_clean(|_output_path| {
-            Box::new(FlamegraphCollector::new(1234))
+        assert_finish_onto_directory_is_clean(|output_path| {
+            Box::new(StackCountCollector::flamegraph(output_path, 1234))
         });
     }
 
@@ -323,7 +311,7 @@ mod flamegraph_collector {
         fn test_flamegraph_hybrid_python_only() {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
-            let mut collector = FlamegraphCollector::new(1234);
+            let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
             let hybrid = vec![
                 make_hybrid_python_frame("py_inner", "inner.py", 10),
                 make_hybrid_python_frame("py_outer", "outer.py", 20),
@@ -334,9 +322,7 @@ mod flamegraph_collector {
             collector
                 .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -349,7 +335,7 @@ mod flamegraph_collector {
         fn test_flamegraph_hybrid_native_with_symbol() {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
-            let mut collector = FlamegraphCollector::new(1234);
+            let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
             let hybrid = vec![
                 make_hybrid_native_frame_with_symbol("malloc", "libc.so.6", Some(100), 0x7fff_1234),
                 make_hybrid_native_frame_with_symbol(
@@ -365,9 +351,7 @@ mod flamegraph_collector {
             collector
                 .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -383,7 +367,7 @@ mod flamegraph_collector {
         fn test_flamegraph_hybrid_native_without_symbol() {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
-            let mut collector = FlamegraphCollector::new(1234);
+            let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
             let hybrid = vec![make_hybrid_native_frame_no_symbol(0xdead_beef)];
             let frame_list = FrameList::from_hybrid(hybrid);
 
@@ -391,9 +375,7 @@ mod flamegraph_collector {
             collector
                 .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -408,7 +390,7 @@ mod flamegraph_collector {
         fn test_flamegraph_hybrid_mixed_frames() {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
-            let mut collector = FlamegraphCollector::new(1234);
+            let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
             let hybrid = vec![
                 make_hybrid_python_frame("py_func", "script.py", 42),
                 make_hybrid_native_frame_with_symbol("c_helper", "libhelper.so", Some(10), 0x1234),
@@ -420,9 +402,7 @@ mod flamegraph_collector {
             collector
                 .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -442,7 +422,7 @@ mod flamegraph_collector {
         fn test_flamegraph_hybrid_aggregates_identical() {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
-            let mut collector = FlamegraphCollector::new(1234);
+            let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
             let hybrid = vec![
                 make_hybrid_python_frame("hot_py", "hot.py", 1),
                 make_hybrid_native_frame_with_symbol("hot_native", "libhot.so", Some(1), 0x1000),
@@ -462,9 +442,7 @@ mod flamegraph_collector {
                     .unwrap();
             }
             assert_eq!(collector.sample_count(), 50);
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -480,7 +458,7 @@ mod flamegraph_collector {
         fn test_flamegraph_hybrid_empty_stack_is_not_counted() {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
-            let mut collector = FlamegraphCollector::new(1234);
+            let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
             let hybrid = vec![];
             let frame_list = FrameList::from_hybrid(hybrid);
 
@@ -496,7 +474,7 @@ mod flamegraph_collector {
                 "empty stack must not be counted as a recorded sample"
             );
             Box::new(collector)
-                .finish(&output_path)
+                .finish()
                 .expect("Empty stack should not cause error");
         }
 
@@ -504,7 +482,7 @@ mod flamegraph_collector {
         fn test_flamegraph_hybrid_native_line_none() {
             // GIVEN
             let (_temp, output_path) = temp_output_path();
-            let mut collector = FlamegraphCollector::new(1234);
+            let mut collector = StackCountCollector::flamegraph(&output_path, 1234);
             let hybrid = vec![make_hybrid_native_frame_with_symbol(
                 "func_no_line",
                 "module.so",
@@ -517,9 +495,7 @@ mod flamegraph_collector {
             collector
                 .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let content = std::fs::read_to_string(&output_path).expect("Failed to read");

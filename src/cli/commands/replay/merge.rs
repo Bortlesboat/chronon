@@ -59,11 +59,12 @@ pub(super) fn run_merged_cli(
     };
 
     let output = output.unwrap_or_else(|| format.default_filename().to_string());
+    let inputs = inputs.into_iter().map(PathBuf::from).collect::<Vec<_>>();
     let sources = discover_merge_sources(MergeSourceInput::Paths(&inputs), format, opcodes)
         .unwrap_or_else(|err| fatal_with(err));
     let options = MergeReplayOptions {
         downsample_stride: merge_downsample,
-        collector: collector::ReplayOptions {
+        collector: collector::CollectorOptions {
             filters: FrameFilters {
                 importlib: hide_importlib,
                 ..Default::default()
@@ -181,7 +182,7 @@ fn merge_replay_core(
     options: &MergeReplayOptions,
 ) -> Result<Box<dyn Collector>, CliDiagnostic> {
     let mut progress = CliMergeProgress(None);
-    let result = build_merged_replay(sources, format.into(), output, options, &mut progress)
+    let result = build_merged_replay(sources, format, output, options, &mut progress)
         .map_err(|error| merge_workflow_diagnostic(&error))?;
     progress.finish();
     Ok(result)
@@ -213,7 +214,7 @@ fn summarize_merged_sources(
     sources: &[MergeSource],
     format: OutputFormat,
 ) -> Result<MergeReplaySummary, CliDiagnostic> {
-    summarize_merged_sources_core(sources, format.into())
+    summarize_merged_sources_core(sources, format)
         .map_err(|error| merge_workflow_diagnostic(&error))
 }
 

@@ -127,11 +127,11 @@ fn profiling_run_uses_attempt_success_rate() {
         impact(0.5),
     );
 
-    assert_eq!(summary.success_label(), "Successful attempts:");
-    assert_eq!(summary.failure_label(), "Failed attempts:");
-    assert_eq!(summary.sample_count_for_rate(), 20);
-    assert_eq!(summary.extra_basic_stat(), Some(("Collected records:", 20)));
-    assert_eq!(summary.success_rate(), 70.0);
+    let value = sampling_stats_summary_json(&summary);
+    assert_eq!(value["basic_statistics"]["total_attempts"], 10);
+    assert_eq!(value["basic_statistics"]["successful_count"], 7);
+    assert_eq!(value["basic_statistics"]["failed_count"], 3);
+    assert_eq!(value["performance_metrics"]["success_rate"], 70.0);
 }
 
 #[test]
@@ -146,27 +146,27 @@ fn profiling_run_sample_rate_uses_collected_thread_samples() {
     );
 
     assert_eq!(summary.sample_rate_hz(), 1800.0);
-    assert_eq!(
-        summary.sample_rate_display_parts(),
-        ("Sample record rate:", "records/sec")
-    );
 }
 
 #[test]
 fn profiling_run_still_reports_collected_records_separately() {
-    let summary = SamplingStatsSummary::profiling_run(
-        "Profiling Statistics",
-        2.0,
-        counts(200, 180, 20),
-        3600,
-        0.5,
-        impact(0.1),
-    );
+    for collected_records in [0, 3600] {
+        let summary = SamplingStatsSummary::profiling_run(
+            "Profiling Statistics",
+            2.0,
+            counts(200, 180, 20),
+            collected_records,
+            0.5,
+            impact(0.1),
+        );
+        let value = sampling_stats_summary_json(&summary);
 
-    assert_eq!(
-        summary.extra_basic_stat(),
-        Some(("Collected records:", 3600))
-    );
+        assert_eq!(value["basic_statistics"]["successful_count"], 180);
+        assert_eq!(
+            value["basic_statistics"]["collected_records"],
+            collected_records
+        );
+    }
 }
 
 #[test]

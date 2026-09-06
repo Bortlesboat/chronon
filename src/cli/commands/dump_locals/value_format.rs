@@ -5,11 +5,10 @@ mod layout;
 
 use crate::cli::value_render::output_width;
 use bindings::{inline_arguments, push_omitted_marker, render_bindings_section};
-use layout::{continuation_connector, ARGUMENTS_TITLE, GLOBALS_TITLE, LOCALS_TITLE};
+use layout::{ARGUMENTS_TITLE, GLOBALS_TITLE, LOCALS_TITLE};
 
 pub(in crate::cli::commands) fn format_frame_locals(
     locals: &chronon_unwind::FrameLocals,
-    is_last_frame: bool,
     no_truncate: bool,
 ) -> Vec<String> {
     if locals.bindings.is_empty() && !locals.truncated() {
@@ -17,7 +16,6 @@ pub(in crate::cli::commands) fn format_frame_locals(
     }
 
     let mut lines = Vec::new();
-    let connector = continuation_connector(is_last_frame);
     let width = output_width();
 
     let has_args = locals.bindings.iter().any(|binding| binding.is_argument);
@@ -25,17 +23,10 @@ pub(in crate::cli::commands) fn format_frame_locals(
 
     if has_args {
         let args = locals.bindings.iter().filter(|binding| binding.is_argument);
-        if let Some(line) = inline_arguments(connector, args.clone(), width) {
+        if let Some(line) = inline_arguments(args.clone(), width) {
             lines.push(line);
         } else {
-            render_bindings_section(
-                &mut lines,
-                connector,
-                ARGUMENTS_TITLE,
-                args,
-                width,
-                no_truncate,
-            );
+            render_bindings_section(&mut lines, ARGUMENTS_TITLE, args, width, no_truncate);
         }
     }
 
@@ -50,7 +41,6 @@ pub(in crate::cli::commands) fn format_frame_locals(
         };
         render_bindings_section(
             &mut lines,
-            connector,
             title,
             locals
                 .bindings
@@ -60,7 +50,7 @@ pub(in crate::cli::commands) fn format_frame_locals(
             no_truncate,
         );
         if locals.truncated() {
-            push_omitted_marker(&mut lines, connector, locals.is_globals_namespace());
+            push_omitted_marker(&mut lines, locals.is_globals_namespace());
         }
     }
 

@@ -11,10 +11,10 @@
 //! # How do I turn stack traces into an output file?
 //!
 //! Pick a collector for your desired output format, feed it samples from
-//! `chronon-unwind`, and call `finish(output)` to write the file. All collectors
+//! `chronon-unwind`, and call `finish()` to write the file. All collectors
 //! implement the [`Collector`](collectors::Collector) trait with four key
 //! methods: `collect()` to record a sample, `snapshot()` to emit an
-//! incremental profile, `sample_count()` to query progress, and `finish(output)`
+//! incremental profile, `sample_count()` to query progress, and `finish()`
 //! to write the final output.
 //!
 //! Here is the typical pipeline -- create an unwinder, create a collector,
@@ -23,7 +23,7 @@
 //! ```rust,no_run
 //! # #[cfg(feature = "flamegraph")]
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! use chronon_formats::collectors::{Collector, FlamegraphCollector};
+//! use chronon_formats::collectors::{Collector, StackCountCollector};
 //! use chronon_unwind::{Error, PythonUnwinder, ThreadSelection, UnwinderConfig};
 //!
 //! // Set up the unwinder (see chronon-unwind docs for variants).
@@ -31,7 +31,7 @@
 //!     .init(ThreadSelection::AllThreads)?;
 //!
 //! // Pick your output format.
-//! let mut collector = FlamegraphCollector::new(12345);
+//! let mut collector = StackCountCollector::flamegraph("flamegraph.svg", 12345);
 //!
 //! // Sample loop: iterate each thread stack → collect it → repeat.
 //! for _ in 0..100 {
@@ -54,7 +54,7 @@
 //! }
 //!
 //! println!("{} samples collected", collector.sample_count());
-//! Box::new(collector).finish("flamegraph.svg")?;
+//! Box::new(collector).finish()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! # }
 //! # #[cfg(not(feature = "flamegraph"))]
@@ -63,8 +63,8 @@
 //!
 //! # Which output format should I use?
 //!
-//! `FlamegraphCollector` writes
-//! self-contained SVG flamegraphs viewable in any browser.
+//! [`StackCountCollector`](collectors::StackCountCollector) writes collapsed
+//! stacks or self-contained SVG flamegraphs viewable in any browser.
 //! [`SpeedscopeCollector`](collectors::SpeedscopeCollector) writes JSON
 //! for [speedscope](https://www.speedscope.app/) -- good for
 //! interactive timeline exploration.
@@ -84,7 +84,7 @@
 //!
 //! // Flamegraph: needs the PID for the title.
 //! # #[cfg(feature = "flamegraph")]
-//! let fg = FlamegraphCollector::new(12345);
+//! let fg = StackCountCollector::flamegraph("flamegraph.svg", 12345);
 //!
 //! // Speedscope: needs output path and sample interval (microseconds).
 //! let ss = SpeedscopeCollector::new(
@@ -112,10 +112,10 @@
 //!
 //! ```rust,no_run
 //! use chronon_formats::collectors::binary_format::{
-//!     LendingIterator, ProfileFramePosition, ProfileProcessId, ProfileReader,
-//!     ProfileWriter, StatusFlags, WriteOptions,
+//!     ProfileFramePosition, ProfileProcessId, ProfileReader,
+//!     ProfileWriter, WriteOptions,
 //! };
-//! use chronon_unwind::NativeThreadId;
+//! use chronon_unwind::{NativeThreadId, ThreadStatus};
 //!
 //! let mut writer = ProfileWriter::create("run.chronon", WriteOptions::default())?;
 //! writer.set_python_version(3, 13, 0);
@@ -138,7 +138,7 @@
 //!     NativeThreadId::try_from(9001)?,
 //!     ProfileProcessId::try_from(42)?,
 //!     1_700_000_000_000_000,
-//!     StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
+//!     ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU,
 //!     &frames,
 //! )?;
 //! writer.finish()?;
@@ -152,13 +152,13 @@
 //! println!("{} samples", reader.sample_count());
 //!
 //! let mut cursor = reader.samples()?;
-//! while let Some(Ok(sample)) = cursor.next() {
+//! while let Some(Ok(sample)) = cursor.next_sample() {
 //!     let status = sample.status;
 //!     println!("  tid={} ts={} gil={} cpu={}",
 //!         sample.thread_id,
 //!         sample.timestamp_us,
-//!         status.contains(StatusFlags::HAS_GIL),
-//!         status.contains(StatusFlags::ON_CPU),
+//!         status.contains(ThreadStatus::HAS_GIL),
+//!         status.contains(ThreadStatus::ON_CPU),
 //!     );
 //!     for &frame_idx in sample.frames {
 //!         if let Ok(frame) = reader.resolve(frame_idx) {
@@ -169,4 +169,5 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 pub mod collectors;
+pub mod opcodes;
 pub mod output;

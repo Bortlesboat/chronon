@@ -52,31 +52,18 @@ fn captured_native_thread_sample<'a>(
     #[cfg(target_os = "linux")] syscall: Option<&'a chronon_process::syscall::SampledSyscall>,
 ) -> crate::CapturedThreadSample<'a> {
     crate::CapturedThreadSample {
-        interpreter_id: None,
-        thread_id,
-        status,
-        frames,
+        sample: ThreadSample {
+            interpreter_id: None,
+            thread_id,
+            status,
+            frames,
+            incomplete_reason: None,
+            stop_state,
+            #[cfg(target_os = "linux")]
+            syscall_description: syscall.and_then(|syscall| syscall.description.as_deref()),
+        },
         raw_native,
         fatal_native_truncation: crate::FatalNativeTruncation::KeepPartial,
-        incomplete_reason: None,
-        stop_state,
-        #[cfg(target_os = "linux")]
-        syscall_description: syscall.and_then(|syscall| syscall.description.as_deref()),
-    }
-}
-
-impl crate::CapturedThreadSample<'_> {
-    fn resolved(&self) -> ThreadSample<'_> {
-        ThreadSample {
-            interpreter_id: self.interpreter_id,
-            thread_id: self.thread_id,
-            status: self.status,
-            frames: self.frames,
-            incomplete_reason: self.incomplete_reason,
-            stop_state: self.stop_state,
-            #[cfg(target_os = "linux")]
-            syscall_description: self.syscall_description,
-        }
     }
 }
 
@@ -188,7 +175,7 @@ impl NativeOnlyUnwinder {
     where
         F: FnMut(ThreadSample<'_>) -> Result<()>,
     {
-        self.sample_all_threads_impl(&mut |sample| callback(sample.resolved()))
+        self.sample_all_threads_impl(&mut |sample| callback(sample.sample))
     }
 
     #[must_use]

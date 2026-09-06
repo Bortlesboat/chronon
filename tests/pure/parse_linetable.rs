@@ -75,15 +75,14 @@ mod parse_linetable_tests {
     fn test_no_location_entry() {
         // GIVEN
         let linetable = vec![make_first_byte(15, 1)];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result, "Should find location at address 0");
         assert_eq!(
-            info, NO_LOCATION,
+            result,
+            Some(NO_LOCATION),
             "No-location entry should set all fields to -1"
         );
     }
@@ -92,15 +91,14 @@ mod parse_linetable_tests {
     fn test_no_location_multiple_instructions() {
         // GIVEN
         let linetable = vec![make_first_byte(15, 8)];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(4, &linetable, 100, &mut info);
+        let result = parse_linetable(4, &linetable, 100);
 
         // THEN
-        assert!(result, "Should find location at address 4");
         assert_eq!(
-            info, NO_LOCATION,
+            result,
+            Some(NO_LOCATION),
             "No-location entry should set all fields to -1"
         );
     }
@@ -113,14 +111,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_varint(2)); // end line delta
         linetable.extend(encode_varint(11)); // column (10 + 1)
         linetable.extend(encode_varint(21)); // end column (20 + 1)
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result, "Should find location");
-        assert_eq!(info, loc(105, 107, 10, 20));
+        assert_eq!(result, Some(loc(105, 107, 10, 20)));
     }
 
     #[test]
@@ -131,14 +127,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_varint(0)); // end line delta = 0
         linetable.extend(encode_varint(1)); // column = 0
         linetable.extend(encode_varint(1)); // end column = 0
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(97, 97, 0, 0));
+        assert_eq!(result, Some(loc(97, 97, 0, 0)));
     }
 
     #[test]
@@ -149,14 +143,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_varint(0)); // end line delta = 0
         linetable.extend(encode_varint(201)); // column = 200 (encoded as 201)
         linetable.extend(encode_varint(256)); // end column = 255
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 50, &mut info);
+        let result = parse_linetable(0, &linetable, 50);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(50, 50, 200, 255));
+        assert_eq!(result, Some(loc(50, 50, 200, 255)));
     }
 
     #[test]
@@ -164,14 +156,12 @@ mod parse_linetable_tests {
         // GIVEN
         let mut linetable = vec![make_first_byte(13, 1)];
         linetable.extend(encode_signed_varint(10));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(110, 110, -1, -1));
+        assert_eq!(result, Some(loc(110, 110, -1, -1)));
     }
 
     #[test]
@@ -179,14 +169,12 @@ mod parse_linetable_tests {
         // GIVEN
         let mut linetable = vec![make_first_byte(13, 1)];
         linetable.extend(encode_signed_varint(-5));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(95, 95, -1, -1));
+        assert_eq!(result, Some(loc(95, 95, -1, -1)));
     }
 
     #[test]
@@ -197,14 +185,12 @@ mod parse_linetable_tests {
             5,  // column
             15, // end_column
         ];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(100, 100, 5, 15));
+        assert_eq!(result, Some(loc(100, 100, 5, 15)));
     }
 
     #[test]
@@ -215,14 +201,12 @@ mod parse_linetable_tests {
             10, // column
             20, // end_column
         ];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(101, 101, 10, 20));
+        assert_eq!(result, Some(loc(101, 101, 10, 20)));
     }
 
     #[test]
@@ -233,28 +217,24 @@ mod parse_linetable_tests {
             0,  // column
             25, // end_column
         ];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(102, 102, 0, 25));
+        assert_eq!(result, Some(loc(102, 102, 0, 25)));
     }
 
     #[test]
     fn test_one_line_form_missing_bytes() {
         // GIVEN
         let linetable = vec![make_first_byte(11, 1)];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(101, 101, -1, -1));
+        assert_eq!(result, Some(loc(101, 101, -1, -1)));
     }
 
     #[test]
@@ -264,14 +244,12 @@ mod parse_linetable_tests {
             make_first_byte(1, 1),
             0x35, // 0b00110101
         ];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(100, 100, 11, 16));
+        assert_eq!(result, Some(loc(100, 100, 11, 16)));
     }
 
     #[test]
@@ -281,28 +259,24 @@ mod parse_linetable_tests {
             make_first_byte(5, 1),
             0x27, // 0b00100111
         ];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 50, &mut info);
+        let result = parse_linetable(0, &linetable, 50);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(50, 50, 42, 49));
+        assert_eq!(result, Some(loc(50, 50, 42, 49)));
     }
 
     #[test]
     fn test_short_form_code_9_max() {
         // GIVEN
         let linetable = vec![make_first_byte(9, 1), 0x7F];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 1, &mut info);
+        let result = parse_linetable(0, &linetable, 1);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(1, 1, 79, 94));
+        assert_eq!(result, Some(loc(1, 1, 79, 94)));
     }
 
     #[test]
@@ -312,15 +286,14 @@ mod parse_linetable_tests {
             make_first_byte(5, 1),
             0x80, // 0b10000000 - bit 7 is set, invalid!
         ];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
         assert!(
-            !result,
-            "Should return false when second byte has bit 7 set"
+            result.is_none(),
+            "Should return None when second byte has bit 7 set"
         );
     }
 
@@ -328,27 +301,28 @@ mod parse_linetable_tests {
     fn test_short_form_missing_second_byte() {
         // GIVEN
         let linetable = vec![make_first_byte(3, 1)];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(!result, "Should return false when second byte is missing");
+        assert!(
+            result.is_none(),
+            "Should return None when second byte is missing"
+        );
     }
 
     #[test]
     fn test_query_address_before_range() {
         // GIVEN
         let linetable = vec![make_first_byte(15, 1)];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(5, &linetable, 100, &mut info);
+        let result = parse_linetable(5, &linetable, 100);
 
         // THEN
         assert!(
-            !result,
+            result.is_none(),
             "Should not find location for address after entry range"
         );
     }
@@ -358,14 +332,12 @@ mod parse_linetable_tests {
         // GIVEN
         let mut linetable = vec![make_first_byte(13, 3)];
         linetable.extend(encode_signed_varint(5));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result, "Should find location at start of range");
-        assert_eq!(info, loc(105, 105, -1, -1));
+        assert_eq!(result, Some(loc(105, 105, -1, -1)));
     }
 
     #[test]
@@ -373,14 +345,12 @@ mod parse_linetable_tests {
         // GIVEN
         let mut linetable = vec![make_first_byte(13, 5)];
         linetable.extend(encode_signed_varint(5));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(4, &linetable, 100, &mut info);
+        let result = parse_linetable(4, &linetable, 100);
 
         // THEN
-        assert!(result, "Should find location at end-1 of range");
-        assert_eq!(info, loc(105, 105, -1, -1));
+        assert_eq!(result, Some(loc(105, 105, -1, -1)));
     }
 
     #[test]
@@ -388,13 +358,15 @@ mod parse_linetable_tests {
         // GIVEN
         let mut linetable = vec![make_first_byte(13, 5)];
         linetable.extend(encode_signed_varint(5));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(5, &linetable, 100, &mut info);
+        let result = parse_linetable(5, &linetable, 100);
 
         // THEN
-        assert!(!result, "Should NOT find location at end_addr (exclusive)");
+        assert!(
+            result.is_none(),
+            "Should NOT find location at end_addr (exclusive)"
+        );
     }
 
     #[test]
@@ -404,14 +376,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_signed_varint(5));
         linetable.push(make_first_byte(13, 2));
         linetable.extend(encode_signed_varint(5));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(1, &linetable, 100, &mut info);
+        let result = parse_linetable(1, &linetable, 100);
 
         // THEN
-        assert!(result, "Should find location in first entry");
-        assert_eq!(info, loc(105, 105, -1, -1));
+        assert_eq!(result, Some(loc(105, 105, -1, -1)));
     }
 
     #[test]
@@ -421,14 +391,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_signed_varint(5));
         linetable.push(make_first_byte(13, 2));
         linetable.extend(encode_signed_varint(5));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(3, &linetable, 100, &mut info);
+        let result = parse_linetable(3, &linetable, 100);
 
         // THEN
-        assert!(result, "Should find location in second entry");
-        assert_eq!(info, loc(110, 110, -1, -1));
+        assert_eq!(result, Some(loc(110, 110, -1, -1)));
     }
 
     #[test]
@@ -453,12 +421,10 @@ mod parse_linetable_tests {
 
         for (addr, expected) in expected_mappings {
             // WHEN
-            let mut info = LocationInfo::default();
-            let result = parse_linetable(*addr, &linetable, 100, &mut info);
+            let result = parse_linetable(*addr, &linetable, 100);
 
             // THEN
-            assert!(result, "Address {addr} should be found");
-            assert_eq!(info, *expected, "Address {addr} has wrong location");
+            assert_eq!(result, Some(*expected), "Address {addr} has wrong location");
         }
     }
 
@@ -471,41 +437,36 @@ mod parse_linetable_tests {
         linetable.push(10);
         linetable.push(make_first_byte(13, 2));
         linetable.extend(encode_signed_varint(2));
-        let mut info = LocationInfo::default();
 
         // WHEN (test address 0 - short form)
-        let result = parse_linetable(0, &linetable, 50, &mut info);
+        let result = parse_linetable(0, &linetable, 50);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(50, 50, 17, 17));
+        assert_eq!(result, Some(loc(50, 50, 17, 17)));
 
         // WHEN (test address 1 - one-line form)
-        let result = parse_linetable(1, &linetable, 50, &mut info);
+        let result = parse_linetable(1, &linetable, 50);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(51, 51, 5, 10));
+        assert_eq!(result, Some(loc(51, 51, 5, 10)));
 
         // WHEN (test address 2 - no-columns)
-        let result = parse_linetable(2, &linetable, 50, &mut info);
+        let result = parse_linetable(2, &linetable, 50);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(53, 53, -1, -1));
+        assert_eq!(result, Some(loc(53, 53, -1, -1)));
     }
 
     #[test]
     fn test_empty_linetable() {
         // GIVEN
         let linetable: Vec<u8> = vec![];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(!result, "Empty linetable should return false");
+        assert!(result.is_none(), "Empty linetable should return None");
     }
 
     #[test]
@@ -514,20 +475,21 @@ mod parse_linetable_tests {
         let mut linetable = vec![make_first_byte(13, 1)];
         linetable.extend(encode_signed_varint(5));
         linetable.push(0); // Terminator
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result, "Should find first entry");
-        assert_eq!(info, loc(105, 105, -1, -1));
+        assert_eq!(result, Some(loc(105, 105, -1, -1)));
 
         // WHEN (query after first entry)
-        let result = parse_linetable(5, &linetable, 100, &mut info);
+        let result = parse_linetable(5, &linetable, 100);
 
         // THEN
-        assert!(!result, "Should not process entries after zero byte");
+        assert!(
+            result.is_none(),
+            "Should not process entries after zero byte"
+        );
     }
 
     #[test]
@@ -539,20 +501,21 @@ mod parse_linetable_tests {
 
         for addr in [0, 3, 7] {
             // WHEN
-            let mut info = LocationInfo::default();
-            let result = parse_linetable(addr, &linetable, 100, &mut info);
+            let result = parse_linetable(addr, &linetable, 100);
 
             // THEN
-            assert!(result, "Should find location at address {addr}");
-            assert_eq!(info, expected, "All addresses should map to same location");
+            assert_eq!(
+                result,
+                Some(expected),
+                "All addresses should map to same location"
+            );
         }
 
         // WHEN (test address 8 - should be outside range)
-        let mut info = LocationInfo::default();
-        let result = parse_linetable(8, &linetable, 100, &mut info);
+        let result = parse_linetable(8, &linetable, 100);
 
         // THEN
-        assert!(!result, "Address 8 should be outside range");
+        assert!(result.is_none(), "Address 8 should be outside range");
     }
 
     #[test]
@@ -563,14 +526,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_varint(0));
         linetable.extend(encode_varint(1));
         linetable.extend(encode_varint(1));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(100, 100, 0, 0));
+        assert_eq!(result, Some(loc(100, 100, 0, 0)));
     }
 
     #[test]
@@ -581,14 +542,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_varint(0));
         linetable.extend(encode_varint(1));
         linetable.extend(encode_varint(1));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(163, 163, 0, 0));
+        assert_eq!(result, Some(loc(163, 163, 0, 0)));
     }
 
     #[test]
@@ -599,14 +558,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_varint(0));
         linetable.extend(encode_varint(1));
         linetable.extend(encode_varint(1));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(164, 164, 0, 0));
+        assert_eq!(result, Some(loc(164, 164, 0, 0)));
     }
 
     #[test]
@@ -617,14 +574,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_varint(0));
         linetable.extend(encode_varint(1));
         linetable.extend(encode_varint(1));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(99, 99, 0, 0));
+        assert_eq!(result, Some(loc(99, 99, 0, 0)));
     }
 
     #[test]
@@ -636,25 +591,20 @@ mod parse_linetable_tests {
             // GIVEN (per iteration)
             let mut linetable = vec![make_first_byte(13, length)];
             linetable.extend(encode_signed_varint(5));
-            let mut info = LocationInfo::default();
 
             // WHEN (query last valid address)
             let last_addr = (length - 1) as usize;
-            let result = parse_linetable(last_addr, &linetable, 100, &mut info);
+            let result = parse_linetable(last_addr, &linetable, 100);
 
             // THEN
-            assert!(
-                result,
-                "Should find address {last_addr} for length {length}"
-            );
-            assert_eq!(info, expected);
+            assert_eq!(result, Some(expected));
 
             // WHEN (query first invalid address)
-            let result = parse_linetable(length as usize, &linetable, 100, &mut info);
+            let result = parse_linetable(length as usize, &linetable, 100);
 
             // THEN
             assert!(
-                !result,
+                result.is_none(),
                 "Should NOT find address {length} for length {length}"
             );
         }
@@ -665,28 +615,24 @@ mod parse_linetable_tests {
         // GIVEN
         let mut linetable = vec![make_first_byte(14, 1)];
         linetable.push(0x40); // Continuation flag set but no next byte
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result, "Should still return true even with truncated data");
-        assert_eq!(info, loc(100, 100, -1, -1));
+        assert_eq!(result, Some(loc(100, 100, -1, -1)));
     }
 
     #[test]
     fn test_no_columns_truncated() {
         // GIVEN
         let linetable = vec![make_first_byte(13, 1)];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 100, &mut info);
+        let result = parse_linetable(0, &linetable, 100);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(100, 100, -1, -1));
+        assert_eq!(result, Some(loc(100, 100, -1, -1)));
     }
 
     #[test]
@@ -711,12 +657,10 @@ mod parse_linetable_tests {
 
         for (addr, expected) in expected_mappings {
             // WHEN
-            let mut info = LocationInfo::default();
-            let result = parse_linetable(*addr, &linetable, 100, &mut info);
+            let result = parse_linetable(*addr, &linetable, 100);
 
             // THEN
-            assert!(result, "Address {addr} should be found");
-            assert_eq!(info, *expected, "Address {addr} has wrong location");
+            assert_eq!(result, Some(*expected), "Address {addr} has wrong location");
         }
     }
 
@@ -740,12 +684,10 @@ mod parse_linetable_tests {
 
         for (addr, expected) in expected_mappings {
             // WHEN
-            let mut info = LocationInfo::default();
-            let result = parse_linetable(*addr, &linetable, 50, &mut info);
+            let result = parse_linetable(*addr, &linetable, 50);
 
             // THEN
-            assert!(result, "Address {addr} should be found");
-            assert_eq!(info, *expected, "Address {addr} has wrong location");
+            assert_eq!(result, Some(*expected), "Address {addr} has wrong location");
         }
     }
 
@@ -757,15 +699,13 @@ mod parse_linetable_tests {
         for code in codes {
             // GIVEN (per iteration)
             let linetable = vec![make_first_byte(code, 1), 0x00];
-            let mut info = LocationInfo::default();
 
             // WHEN
-            let result = parse_linetable(0, &linetable, 100, &mut info);
+            let result = parse_linetable(0, &linetable, 100);
 
             // THEN
-            assert!(result, "Short form code {code} should succeed");
             let expected_col = i32::from(code << 3);
-            assert_eq!(info, loc(100, 100, expected_col, expected_col));
+            assert_eq!(result, Some(loc(100, 100, expected_col, expected_col)));
         }
     }
 
@@ -777,14 +717,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_varint(100));
         linetable.extend(encode_varint(1));
         linetable.extend(encode_varint(1));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 1, &mut info);
+        let result = parse_linetable(0, &linetable, 1);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(1, 101, 0, 0));
+        assert_eq!(result, Some(loc(1, 101, 0, 0)));
     }
 
     #[test]
@@ -801,12 +739,10 @@ mod parse_linetable_tests {
 
         for (addr, expected) in expected_mappings {
             // WHEN
-            let mut info = LocationInfo::default();
-            let result = parse_linetable(*addr, &linetable, 50, &mut info);
+            let result = parse_linetable(*addr, &linetable, 50);
 
             // THEN
-            assert!(result, "Address {addr} should be found");
-            assert_eq!(info, *expected, "Address {addr} has wrong location");
+            assert_eq!(result, Some(*expected), "Address {addr} has wrong location");
         }
     }
 
@@ -828,12 +764,10 @@ mod parse_linetable_tests {
 
         for (addr, expected) in expected_mappings {
             // WHEN
-            let mut info = LocationInfo::default();
-            let result = parse_linetable(*addr, &linetable, 100, &mut info);
+            let result = parse_linetable(*addr, &linetable, 100);
 
             // THEN
-            assert!(result, "Address {addr} should be found");
-            assert_eq!(info, *expected, "Address {addr} has wrong location");
+            assert_eq!(result, Some(*expected), "Address {addr} has wrong location");
         }
     }
 
@@ -845,14 +779,12 @@ mod parse_linetable_tests {
         linetable.extend(encode_varint(0));
         linetable.extend(encode_varint(4097));
         linetable.extend(encode_varint(1));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 1, &mut info);
+        let result = parse_linetable(0, &linetable, 1);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(1, 1, 4096, 0));
+        assert_eq!(result, Some(loc(1, 1, 4096, 0)));
     }
 
     #[test]
@@ -860,14 +792,12 @@ mod parse_linetable_tests {
         // GIVEN
         let mut linetable = vec![make_first_byte(13, 1)];
         linetable.extend(encode_signed_varint(10));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, -5, &mut info);
+        let result = parse_linetable(0, &linetable, -5);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(5, 5, -1, -1));
+        assert_eq!(result, Some(loc(5, 5, -1, -1)));
     }
 
     #[test]
@@ -892,12 +822,10 @@ mod parse_linetable_tests {
 
         for (addr, expected) in expected_mappings {
             // WHEN
-            let mut info = LocationInfo::default();
-            let result = parse_linetable(*addr, &linetable, 100, &mut info);
+            let result = parse_linetable(*addr, &linetable, 100);
 
             // THEN
-            assert!(result, "Address {addr} should be found");
-            assert_eq!(info, *expected, "Address {addr} has wrong location");
+            assert_eq!(result, Some(*expected), "Address {addr} has wrong location");
         }
     }
 
@@ -906,13 +834,15 @@ mod parse_linetable_tests {
         // GIVEN
         let mut linetable = vec![make_first_byte(13, 1)];
         linetable.extend(encode_signed_varint(0));
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(1_000_000, &linetable, 100, &mut info);
+        let result = parse_linetable(1_000_000, &linetable, 100);
 
         // THEN
-        assert!(!result, "Should not find location for address beyond table");
+        assert!(
+            result.is_none(),
+            "Should not find location for address beyond table"
+        );
     }
 
     #[test]
@@ -922,14 +852,12 @@ mod parse_linetable_tests {
             make_first_byte(3, 1),
             0x00, // Upper nibble = 0, lower nibble (span) = 0
         ];
-        let mut info = LocationInfo::default();
 
         // WHEN
-        let result = parse_linetable(0, &linetable, 50, &mut info);
+        let result = parse_linetable(0, &linetable, 50);
 
         // THEN
-        assert!(result);
-        assert_eq!(info, loc(50, 50, 24, 24));
+        assert_eq!(result, Some(loc(50, 50, 24, 24)));
     }
 }
 
@@ -939,11 +867,9 @@ mod real_data_tests {
     use crate::fixtures::{load_linetable_fixtures, LinetableFixture, Position};
 
     /// Parse at a byte offset, converting to instruction index.
-    fn parse_at_offset(fixture: &LinetableFixture, offset: usize) -> (bool, LocationInfo) {
-        let mut info = LocationInfo::default();
+    fn parse_at_offset(fixture: &LinetableFixture, offset: usize) -> Option<LocationInfo> {
         let instr = offset / 2;
-        let ok = parse_linetable(instr, &fixture.linetable, fixture.firstlineno, &mut info);
-        (ok, info)
+        parse_linetable(instr, &fixture.linetable, fixture.firstlineno)
     }
 
     #[test]
@@ -954,14 +880,14 @@ mod real_data_tests {
         for fixture in &fixtures {
             for pos in &fixture.positions {
                 // WHEN
-                let (ok, info) = parse_at_offset(fixture, pos.offset);
+                let info = parse_at_offset(fixture, pos.offset).unwrap_or_else(|| {
+                    panic!(
+                        "{} offset {} should parse",
+                        fixture.function_name, pos.offset
+                    )
+                });
 
                 // THEN
-                assert!(
-                    ok,
-                    "{} offset {} should parse",
-                    fixture.function_name, pos.offset
-                );
                 assert_position_eq(&fixture.function_name, pos, &info);
             }
         }

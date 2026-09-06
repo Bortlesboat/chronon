@@ -1,5 +1,7 @@
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+pub(crate) use chronon::timing::{advance_sample_deadline, wait_until_deadline};
 
 use chronon_formats::collectors::Collector;
 
@@ -7,15 +9,14 @@ use chronon_formats::collectors::Collector;
 use crate::profiler::run::DeferredSamples;
 use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
+use super::control::SessionControl;
 use super::lifecycle::ProcessWatchError;
-use super::native_pipeline::NativePipeline;
-pub(crate) use super::snapshot::{SnapshotError, SnapshotFailure};
-
-const NANOS_PER_SECOND: u64 = 1_000_000_000;
+use super::native_pipeline::{
+    NativePipeline, NativePipelineError, NativePipelineProgress, NativePipelineStats,
+};
 
 pub(crate) struct SampleTiming {
-    pub(crate) start_time: Instant,
-    pub(crate) start_timestamp_us: u64,
+    pub(crate) clock: chronon::timing::SampleClock,
     pub(crate) end_duration: Option<Duration>,
     pub(crate) sample_interval: Option<Duration>,
 }
@@ -74,7 +75,11 @@ pub(crate) enum SamplingError {
 }
 
 pub(crate) enum SamplingCollector {
-    Inline(Box<dyn Collector>),
+    Inline {
+        collector: Box<dyn Collector>,
+        #[cfg(target_os = "linux")]
+        deferred: DeferredSamples,
+    },
     Deferred(NativePipeline),
 }
 
@@ -92,44 +97,101 @@ pub(crate) enum SampleCollection {
 }
 
 impl SamplingCollector {
+    pub(crate) fn drain(
+        &mut self,
+        on_wait: impl FnMut(),
+    ) -> Result<Option<NativePipelineStats>, NativePipelineError> {
+        match self {
+            Self::Inline { .. } => Ok(None),
+            Self::Deferred(pipeline) => pipeline.drain(on_wait).map(Some),
+        }
+    }
+
+    pub(crate) fn end_sampling(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Self::Inline { deferred, .. } = self {
+            deferred.clear();
+        }
+    }
+
+    pub(crate) fn prepare_snapshot(
+        &mut self,
+        _unwinder: &mut InitializedAnyUnwinder,
+    ) -> Result<(), SamplingError> {
+        #[cfg(target_os = "linux")]
+        {
+            self.clear_deferred();
+            _unwinder
+                .release_outstanding_stops()
+                .map_err(SamplingError::ReleaseStop)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pause_collection(&mut self, control: &mut SessionControl) -> bool {
+        #[cfg(target_os = "linux")]
+        if control.collection_enabled() {
+            self.clear_deferred();
+        }
+        control.pause()
+    }
+
+    pub(crate) fn handle_exec_transition(
+        &mut self,
+        unwinder: &mut InitializedAnyUnwinder,
+    ) -> Result<(), SamplingError> {
+        unwinder
+            .handle_exec_transition()
+            .map_err(SamplingError::ExecReset)?;
+        #[cfg(target_os = "linux")]
+        self.clear_deferred();
+        Ok(())
+    }
+
+    pub(crate) fn while_paused(
+        &mut self,
+        _unwinder: &mut InitializedAnyUnwinder,
+    ) -> Result<(), SamplingError> {
+        #[cfg(target_os = "linux")]
+        _unwinder
+            .release_outstanding_stops()
+            .map_err(SamplingError::ReleaseStop)?;
+        Ok(())
+    }
+
     pub(crate) fn snapshot(&mut self, output: &str) -> io::Result<()> {
         match self {
-            Self::Inline(collector) => collector.snapshot(output),
+            Self::Inline { collector, .. } => collector.snapshot(output),
             Self::Deferred(pipeline) => pipeline.snapshot(output),
         }
     }
 
     pub(crate) fn supports_snapshot(&self) -> bool {
         match self {
-            Self::Inline(collector) => collector.supports_snapshot(),
+            Self::Inline { collector, .. } => collector.supports_snapshot(),
             Self::Deferred(pipeline) => pipeline.supports_snapshot(),
         }
     }
 
-    pub(crate) fn finish(
-        self,
-        output: &str,
-        has_samples: bool,
-    ) -> Result<super::session::OutputFinalization, SamplingFinishError> {
+    pub(crate) fn finish(self) -> Result<(), SamplingFinishError> {
         match self {
-            Self::Inline(collector) => collector.finish(output)?,
-            Self::Deferred(pipeline) => pipeline.finish(output)?,
+            Self::Inline { collector, .. } => collector.finish()?,
+            Self::Deferred(pipeline) => pipeline.finish()?,
         }
-        Ok(if has_samples {
-            super::session::OutputFinalization::Written
-        } else {
-            super::session::OutputFinalization::Empty
-        })
+        Ok(())
     }
 
     pub(crate) fn collect_iteration(
         &mut self,
         unwinder: &mut InitializedAnyUnwinder,
         current_timestamp_us: u64,
-        #[cfg(target_os = "linux")] deferred: &mut DeferredSamples,
     ) -> SampleCollection {
         match self {
-            Self::Inline(collector) => {
+            Self::Inline {
+                collector,
+                #[cfg(target_os = "linux")]
+                deferred,
+            } => {
                 let (result, thread_count) = collect_sample_iteration(
                     unwinder,
                     collector.as_mut(),
@@ -144,33 +206,66 @@ impl SamplingCollector {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn clear_deferred(&mut self, inline: &mut DeferredSamples) {
+    fn clear_deferred(&mut self) {
         match self {
-            Self::Inline(_) => inline.clear(),
+            Self::Inline { deferred, .. } => deferred.clear(),
             Self::Deferred(pipeline) => pipeline.clear_deferred(),
         }
     }
 
-    pub(crate) fn processor_error(
+    pub(crate) fn check_health(
         &mut self,
-    ) -> Option<super::native_pipeline::NativePipelineError> {
-        match self {
-            Self::Inline(_) => None,
+        _unwinder: &mut InitializedAnyUnwinder,
+    ) -> Result<(), SamplingError> {
+        let error = match self {
+            Self::Inline { .. } => None,
             Self::Deferred(pipeline) => pipeline.take_error(),
-        }
+        };
+        let Some(error) = error else {
+            return Ok(());
+        };
+        #[cfg(target_os = "linux")]
+        _unwinder
+            .release_outstanding_stops()
+            .map_err(SamplingError::ReleaseStop)?;
+        Err(SamplingError::NativeProcessor(error))
     }
 
     pub(crate) fn sample_count(&self) -> u64 {
         match self {
-            Self::Inline(collector) => collector.sample_count(),
+            Self::Inline { collector, .. } => collector.sample_count(),
             Self::Deferred(pipeline) => pipeline.sample_count(),
         }
     }
 
-    pub(crate) fn deferred_progress(&self) -> super::native_pipeline::NativePipelineProgress {
+    pub(crate) fn processing_progress(
+        &self,
+        unwinder: &InitializedAnyUnwinder,
+        show_stats: bool,
+    ) -> NativePipelineProgress {
         match self {
-            Self::Inline(_) => super::native_pipeline::NativePipelineProgress::default(),
-            Self::Deferred(pipeline) => pipeline.progress(),
+            Self::Inline { .. } => NativePipelineProgress {
+                merge_errors: if show_stats {
+                    unwinder.get_stats().ok().map_or(0, |stats| {
+                        stats
+                            .error_stats
+                            .get(chronon_unwind::SampleErrorKind::MergeMissingEntryFrame)
+                            + stats
+                                .error_stats
+                                .get(chronon_unwind::SampleErrorKind::MergeUnmappedEntryFrame)
+                    })
+                } else {
+                    0
+                },
+                ..NativePipelineProgress::default()
+            },
+            Self::Deferred(pipeline) => {
+                let mut progress = pipeline.progress();
+                if !show_stats {
+                    progress.merge_errors = 0;
+                }
+                progress
+            }
         }
     }
 }
@@ -201,63 +296,9 @@ fn collect_sample_iteration(
     (result, thread_count)
 }
 
-pub(crate) fn check_processor(
-    collector: &mut SamplingCollector,
-    _unwinder: &mut InitializedAnyUnwinder,
-) -> Result<(), SamplingError> {
-    let Some(error) = collector.processor_error() else {
-        return Ok(());
-    };
-    #[cfg(target_os = "linux")]
-    _unwinder
-        .release_outstanding_stops()
-        .map_err(SamplingError::ReleaseStop)?;
-    Err(SamplingError::NativeProcessor(error))
-}
-
 pub(crate) fn current_profile_timestamp(timing: &SampleTiming) -> Result<u64, SamplingError> {
-    let elapsed_us = u64::try_from(timing.start_time.elapsed().as_micros())
-        .map_err(|_| SamplingError::ElapsedTimeOverflow)?;
-    timing
-        .start_timestamp_us
-        .checked_add(elapsed_us)
-        .ok_or(SamplingError::TimestampOverflow)
-}
-
-#[inline]
-pub(crate) fn wait_until_deadline(deadline: Instant) {
-    let sleep_for = deadline.saturating_duration_since(Instant::now());
-    if !sleep_for.is_zero() {
-        std::thread::sleep(sleep_for);
-    }
-}
-
-#[inline]
-pub(crate) fn advance_sample_deadline(
-    deadline: Instant,
-    now: Instant,
-    interval: Duration,
-) -> Instant {
-    if interval.is_zero() {
-        return now;
-    }
-    let elapsed_nanos = now.saturating_duration_since(deadline).as_nanos();
-    let interval_nanos = interval.as_nanos();
-    let skip_count = elapsed_nanos / interval_nanos;
-    let Some(skip_nanos) = skip_count
-        .checked_add(1)
-        .and_then(|count| count.checked_mul(interval_nanos))
-    else {
-        return now;
-    };
-    let seconds = skip_nanos / u128::from(NANOS_PER_SECOND);
-    let nanos = skip_nanos % u128::from(NANOS_PER_SECOND);
-    let Some(skipped) = u64::try_from(seconds)
-        .ok()
-        .zip(u32::try_from(nanos).ok())
-        .map(|(seconds, nanos)| Duration::new(seconds, nanos))
-    else {
-        return now;
-    };
-    deadline.checked_add(skipped).unwrap_or(now)
+    timing.clock.timestamp().map_err(|error| match error {
+        chronon::timing::TimestampOverflow::Elapsed => SamplingError::ElapsedTimeOverflow,
+        chronon::timing::TimestampOverflow::Timestamp => SamplingError::TimestampOverflow,
+    })
 }

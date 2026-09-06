@@ -1,10 +1,10 @@
-use super::thread::GeckoFrameArgs;
+use super::thread::GeckoFrame;
 use super::*;
 
 #[test]
 fn table_writers_preserve_serialized_schema() {
     let mut thread = InternalThreadData::new(1, 7, false);
-    let frame_args = || GeckoFrameArgs {
+    let frame_args = || GeckoFrame {
         name_idx: StringIdx(1),
         file_idx: StringIdx(2),
         resource_name_idx: StringIdx(3),

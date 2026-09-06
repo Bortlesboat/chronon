@@ -92,7 +92,21 @@ pub(crate) fn dump_live_process<C: NativeDumpCollector>(
         "live process dump requested"
     );
 
-    if stack_mode == StackMode::NativeOnly {
+    let use_native = if stack_mode == StackMode::NativeOnly {
+        true
+    } else {
+        tracing::debug!(target: "chronon::dump", pid, "probing for Python runtime");
+        let is_python = chronon::is_python_process_with_options(pid, config.attach)
+            .map_err(LiveDumpError::Probe)?;
+        if is_python {
+            tracing::debug!(target: "chronon::dump", pid, "target confirmed as Python process");
+        } else if stack_mode != StackMode::Hybrid {
+            return Err(LiveDumpError::NotPython);
+        }
+        !is_python
+    };
+
+    if use_native {
         let unwinder =
             AnyUnwinder::create_native_only(pid, config).map_err(LiveDumpError::NativeAttach)?;
         let unwinder = unwinder
@@ -109,32 +123,6 @@ pub(crate) fn dump_live_process<C: NativeDumpCollector>(
         .map_err(Into::into);
     }
 
-    tracing::debug!(target: "chronon::dump", pid, "probing for Python runtime");
-    let is_python = chronon::is_python_process_with_options(pid, config.attach)
-        .map_err(LiveDumpError::Probe)?;
-    if is_python {
-        tracing::debug!(target: "chronon::dump", pid, "target confirmed as Python process");
-    }
-    if !is_python {
-        if stack_mode == StackMode::Hybrid {
-            let unwinder = AnyUnwinder::create_native_only(pid, config)
-                .map_err(LiveDumpError::NativeAttach)?;
-            let unwinder = unwinder
-                .init(chronon::ThreadSelection::AllThreads)
-                .map_err(LiveDumpError::NativeInitialize)?;
-            let mut unwinder = unwinder;
-            lifecycle(DumpLifecycleEvent::ReadyToCollect);
-            return collect_native_dump(
-                &mut unwinder,
-                include_syscalls,
-                &mut |unwinder| collect_native.collect(unwinder),
-                on_syscall_issue,
-            )
-            .map_err(Into::into);
-        }
-        return Err(LiveDumpError::NotPython);
-    }
-
     tracing::debug!(target: "chronon::dump", pid, native = config.native.enabled, "attaching to process for dump");
     let unwinder = AnyUnwinder::create(pid, config).map_err(LiveDumpError::PythonAttach)?;
     tracing::debug!(target: "chronon::dump", pid, "process attached, initializing unwinder");
@@ -145,17 +133,6 @@ pub(crate) fn dump_live_process<C: NativeDumpCollector>(
     lifecycle(DumpLifecycleEvent::ReadyToCollect);
     collect_python_dump(&mut unwinder, include_syscalls, lifecycle, on_syscall_issue)
         .map_err(Into::into)
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) struct CoreDumpResult<N> {
-    pub(crate) report: DumpReport<N>,
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Debug)]
-pub(crate) enum CoreDumpWarning {
-    PythonAwareNativeFallback(chronon::Error),
 }
 
 #[cfg(target_os = "linux")]
@@ -185,10 +162,10 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
     config: chronon::UnwinderConfig,
     include_syscalls: bool,
     collect_native: &mut C,
-    on_warning: &mut impl FnMut(CoreDumpWarning),
+    on_native_fallback: &mut impl FnMut(chronon::Error),
     lifecycle: &mut impl FnMut(DumpLifecycleEvent),
     on_syscall_issue: &mut impl FnMut(SyscallIssue),
-) -> Result<CoreDumpResult<C::Output>, CoreDumpError> {
+) -> Result<DumpReport<C::Output>, CoreDumpError> {
     use chronon::{CoreFileUnwinder, PythonUnwinder};
     use chronon_unwind::CoreNativeOnlyUnwinder;
 
@@ -235,7 +212,7 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
                 }
                 Err(error) => {
                     if !error.is_not_python() {
-                        on_warning(CoreDumpWarning::PythonAwareNativeFallback(error));
+                        on_native_fallback(error);
                     }
                     let unwinder = CoreNativeOnlyUnwinder::from_core_file(
                         path,
@@ -256,7 +233,7 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
             }
         }
     };
-    Ok(CoreDumpResult { report })
+    Ok(report)
 }
 
 #[derive(Debug)]
@@ -500,16 +477,11 @@ fn run_with_retries<T, E>(
 where
     E: Display,
 {
-    enum Attempt<T, E> {
-        Value(T),
-        Error(E),
-    }
-
-    let mut last_attempt = attempt_dump().map_or_else(Attempt::Error, Attempt::Value);
+    let mut last_attempt = attempt_dump();
     let mut found_complete = false;
     let mut attempts_taken = 1;
     for _ in 1..MAX_ITERATIONS {
-        if let Attempt::Value(value) = &last_attempt {
+        if let Ok(value) = &last_attempt {
             found_complete = is_complete(value);
             if found_complete {
                 break;
@@ -517,7 +489,7 @@ where
         }
         attempts_taken += 1;
         last_attempt = match attempt_dump() {
-            Ok(value) => Attempt::Value(value),
+            Ok(value) => Ok(value),
             Err(error) => {
                 tracing::trace!(
                     target: "chronon::dump",
@@ -525,16 +497,16 @@ where
                     error = %error,
                     "dump attempt incomplete, retrying"
                 );
-                Attempt::Error(error)
+                Err(error)
             }
         };
     }
     match last_attempt {
-        Attempt::Value(value) => {
+        Ok(value) => {
             let complete = found_complete || is_complete(&value);
             Ok((value, attempts_taken, complete))
         }
-        Attempt::Error(error) => Err(error),
+        Err(error) => Err(error),
     }
 }
 

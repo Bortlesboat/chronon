@@ -2,7 +2,6 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
 
@@ -99,9 +98,12 @@ impl ProfileData {
             return Ok(());
         }
 
-        self.spool.replace_pending_with(|| RunRecord {
-            weight_us,
-            stack: frames.to_vec(),
+        self.spool.replace_pending_with(|previous| {
+            let mut record = previous.unwrap_or_default();
+            record.weight_us = weight_us;
+            record.stack.clear();
+            record.stack.extend_from_slice(frames);
+            record
         })?;
         Ok(())
     }
@@ -124,7 +126,7 @@ pub struct SpeedscopeCollector {
     sample_buf: Vec<u32>,
     filters: FrameFilters,
     preprocessor: super::stacks::FramePreprocessor,
-    opcode_labels: Option<Rc<OpcodeLabels>>,
+    opcode_labels: Option<OpcodeLabels>,
     full_filenames: bool,
     capture_metadata: CaptureMetadata,
     process_names: ProcessNames,
@@ -149,7 +151,6 @@ impl SpeedscopeCollector {
                 (),
                 PythonFramePolicy {
                     drop_synthetic_file: true,
-                    full_path: false,
                 },
             ),
             profiles: FxHashMap::default(),
@@ -318,18 +319,13 @@ impl SpeedscopeCollector {
     }
 
     fn write_profiles_json(
-        profiles: &FxHashMap<ThreadKey, ProfileData>,
-        thread_ids: &[ThreadKey],
+        profiles: &[(&ThreadKey, &ProfileData)],
         writer: &mut impl Write,
     ) -> io::Result<()> {
         write!(writer, r#""profiles":["#)?;
 
         let mut profile_sep = Separator::default();
-        for &thread_id in thread_ids {
-            let profile = profiles.get(&thread_id).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "missing thread profile")
-            })?;
-
+        for (_, profile) in profiles {
             profile_sep.next(writer)?;
 
             write!(writer, r#"{{"type":"sampled","#)?;
@@ -375,12 +371,12 @@ impl SpeedscopeCollector {
         capture_metadata: &CaptureMetadata,
         writer: &mut impl Write,
     ) -> io::Result<()> {
-        let mut thread_ids: Vec<ThreadKey> = profiles.keys().copied().collect();
-        thread_ids.sort_unstable();
-        let active_profile_index = thread_ids
+        let mut profiles: Vec<_> = profiles.iter().collect();
+        profiles.sort_unstable_by_key(|(thread_key, _)| *thread_key);
+        let active_profile_index = profiles
             .iter()
-            .position(|thread_key| thread_key.is_main_thread())
-            .or_else(|| (!thread_ids.is_empty()).then_some(0));
+            .position(|(thread_key, _)| thread_key.is_main_thread())
+            .or_else(|| (!profiles.is_empty()).then_some(0));
 
         write!(writer, r#"{{"exporter":"chronon","#)?;
         write!(
@@ -398,7 +394,7 @@ impl SpeedscopeCollector {
         if let Some(active_profile_index) = active_profile_index {
             write!(writer, r#""activeProfileIndex":{active_profile_index},"#)?;
         }
-        Self::write_profiles_json(profiles, &thread_ids, writer)?;
+        Self::write_profiles_json(&profiles, writer)?;
         write!(writer, ",")?;
         Self::write_frames_json(frames, full_filenames, writer)?;
         write!(writer, "}}")?;
@@ -480,7 +476,7 @@ impl Collector for SpeedscopeCollector {
         })
     }
 
-    fn finish(self: Box<Self>, _output: &str) -> io::Result<()> {
+    fn finish(self: Box<Self>) -> io::Result<()> {
         let mut this = *self;
         this.flush_pending_runs()?;
 
@@ -503,7 +499,7 @@ impl Collector for SpeedscopeCollector {
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels.map(Rc::new);
+        self.opcode_labels = opcode_labels;
     }
 
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
@@ -519,6 +515,53 @@ impl Collector for SpeedscopeCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_transitions_reuse_pending_storage_and_preserve_runs() {
+        let temp = tempfile::tempdir().unwrap();
+        let spool_dir = SpoolDir::create(&temp.path().join("profile.json")).unwrap();
+        let mut profile = ProfileData::create(&spool_dir, 1, 2).unwrap();
+        profile.push_samples(10, 2, &[1, 2, 3, 4]).unwrap();
+        let mut storage = None;
+        profile
+            .spool
+            .coalesce_pending_with(|pending| {
+                storage = Some((pending.stack.as_ptr(), pending.stack.capacity()));
+                false
+            })
+            .unwrap();
+        let storage = storage.unwrap();
+
+        for (count, frames) in [(3, &[5, 6][..]), (1, &[5, 6][..]), (1, &[7, 8, 9][..])] {
+            profile.push_samples(10, count, frames).unwrap();
+            profile
+                .spool
+                .coalesce_pending_with(|pending| {
+                    assert_eq!((pending.stack.as_ptr(), pending.stack.capacity()), storage);
+                    false
+                })
+                .unwrap();
+        }
+
+        profile.spool.flush().unwrap();
+        let mut records = Vec::new();
+        profile
+            .spool
+            .for_each_record(|record| {
+                records.push((record.weight_us, record.stack.clone()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            records,
+            [
+                (20, vec![1, 2, 3, 4]),
+                (40, vec![5, 6]),
+                (10, vec![7, 8, 9])
+            ]
+        );
+        assert_eq!(profile.end_value_us, 70);
+    }
 
     #[test]
     fn empty_profile_set_has_no_active_profile_index() {

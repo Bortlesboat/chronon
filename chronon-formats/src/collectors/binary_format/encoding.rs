@@ -1,14 +1,14 @@
 //! Stack encoding and decoding for delta compression.
 
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash};
+use std::hash::BuildHasher;
 
-use chronon_process::NativeThreadId;
+use chronon_process::{NativeThreadId, ThreadStatus};
 
 use super::super::thread_key::ThreadKey;
 use super::error::{Error, Result};
 use super::fields::FieldBuf;
-use super::types::{ProfileProcessId, StackEncoding, StatusFlags};
+use super::types::{ProfileProcessId, StackEncoding};
 use super::varint;
 use super::varint::ReadCursor;
 
@@ -52,7 +52,7 @@ pub struct DecodedSample {
     pub thread_id: NativeThreadId,
     pub process_id: ProfileProcessId,
     pub timestamp_us: u64,
-    pub status: StatusFlags,
+    pub status: ThreadStatus,
 }
 
 pub(super) enum DecodedRecordKind {
@@ -88,40 +88,10 @@ pub(super) fn decode_sample_record_into_keyed<S: BuildHasher>(
     needs_swap: bool,
     out: &mut Vec<DecodedSample>,
 ) -> Result<DecodedRecordKind> {
-    decode_sample_record_into_with_key(
-        cursor,
-        start_timestamp,
-        thread_states,
-        needs_swap,
-        out,
-        ThreadKey::from_profile_ids,
-    )
-}
-
-fn decode_sample_record_into_with_key<K, S, F>(
-    cursor: &mut ReadCursor,
-    start_timestamp: u64,
-    thread_states: &mut HashMap<K, ThreadDecoderState, S>,
-    needs_swap: bool,
-    out: &mut Vec<DecodedSample>,
-    key_from_wire: F,
-) -> Result<DecodedRecordKind>
-where
-    K: Eq + Hash,
-    S: BuildHasher,
-    F: Fn(NativeThreadId, ProfileProcessId) -> K,
-{
     let saved_pos = cursor.pos();
     out.clear();
 
-    match decode_record(
-        cursor,
-        start_timestamp,
-        thread_states,
-        needs_swap,
-        out,
-        key_from_wire,
-    ) {
+    match decode_record(cursor, start_timestamp, thread_states, needs_swap, out) {
         Ok(kind) => Ok(kind),
         Err(e) => {
             cursor.set_pos(saved_pos);
@@ -135,26 +105,20 @@ where
 /// only commit to `ThreadDecoderState` after every byte has been parsed
 /// successfully, so the caller can safely restore the cursor on error
 /// without leaving thread state corrupted.
-fn decode_record<K, S, F>(
+fn decode_record<S: BuildHasher>(
     cursor: &mut ReadCursor,
     start_timestamp: u64,
-    thread_states: &mut HashMap<K, ThreadDecoderState, S>,
+    thread_states: &mut HashMap<ThreadKey, ThreadDecoderState, S>,
     needs_swap: bool,
     out: &mut Vec<DecodedSample>,
-    key_from_wire: F,
-) -> Result<DecodedRecordKind>
-where
-    K: Eq + Hash,
-    S: BuildHasher,
-    F: Fn(NativeThreadId, ProfileProcessId) -> K,
-{
+) -> Result<DecodedRecordKind> {
     let RecordPrefix {
         thread_id,
         process_id,
         encoding,
     } = RecordPrefix::decode(cursor, needs_swap)?;
 
-    let key = key_from_wire(thread_id, process_id);
+    let key = ThreadKey::from_profile_ids(thread_id, process_id);
     if !thread_states.contains_key(&key) {
         thread_states
             .try_reserve(1)
@@ -215,7 +179,7 @@ fn commit_stack_sample(
     delta: u64,
     thread_id: NativeThreadId,
     process_id: ProfileProcessId,
-    status: StatusFlags,
+    status: ThreadStatus,
     out: &mut Vec<DecodedSample>,
 ) -> Result<()> {
     let timestamp_us = state
@@ -260,7 +224,7 @@ fn decode_repeat(
     let mut ts = state.prev_timestamp;
     for _ in 0..count {
         let delta = varint::decode_u64(cursor)?;
-        let status = StatusFlags::from_bits_truncate(cursor.read_u8()?);
+        let status = ThreadStatus::from_bits_truncate(u32::from(cursor.read_u8()?));
 
         ts = ts
             .checked_add(delta)
@@ -285,9 +249,9 @@ fn decode_repeat(
 ///
 /// This is shared across FULL, SUFFIX, and `POP_PUSH` decoding types.
 #[inline]
-fn decode_sample_header(cursor: &mut ReadCursor) -> Result<(u64, StatusFlags)> {
+fn decode_sample_header(cursor: &mut ReadCursor) -> Result<(u64, ThreadStatus)> {
     let delta = varint::decode_u64(cursor)?;
-    let status = StatusFlags::from_bits_truncate(cursor.read_u8()?);
+    let status = ThreadStatus::from_bits_truncate(u32::from(cursor.read_u8()?));
     Ok((delta, status))
 }
 
@@ -428,7 +392,7 @@ pub(super) struct ThreadEncoderState {
     pub(super) prev_timestamp: u64,
     pub(super) prev_stack: Vec<u32>,
     /// Pending RLE samples (same stack repeated).
-    pub(super) pending_rle: Vec<(u64, StatusFlags)>, // (delta, status)
+    pub(super) pending_rle: Vec<(u64, ThreadStatus)>, // (delta, status)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -503,7 +467,7 @@ pub(super) fn encode_sample(
     thread_id: NativeThreadId,
     process_id: ProfileProcessId,
     timestamp_delta: u64,
-    status: StatusFlags,
+    status: ThreadStatus,
     frames: &[u32],
     state: &mut ThreadEncoderState,
 ) -> Result<()> {
@@ -609,7 +573,7 @@ pub(super) fn flush_rle(
 
     for &(delta, status) in &state.pending_rle {
         varint::write_u64(buf, delta);
-        buf.push(status.bits());
+        buf.push(status.bits() as u8);
     }
 
     // Note: prev_timestamp was already updated when samples were added to pending_rle
@@ -627,13 +591,13 @@ fn write_record_header(
     process_id: u32,
     encoding: StackEncoding,
     timestamp_delta: u64,
-    status: StatusFlags,
+    status: ThreadStatus,
 ) {
     buf.extend_from_slice(&thread_id.to_le_bytes());
     buf.extend_from_slice(&process_id.to_le_bytes());
     buf.push(encoding.as_byte());
     varint::write_u64(buf, timestamp_delta);
-    buf.push(status.bits());
+    buf.push(status.bits() as u8);
 }
 
 /// Write a sequence of frame indices as varints.
@@ -650,7 +614,7 @@ fn encode_full(
     thread_id: u64,
     process_id: u32,
     timestamp_delta: u64,
-    status: StatusFlags,
+    status: ThreadStatus,
     frames: &[u32],
 ) -> Result<()> {
     let depth = u32::try_from(frames.len()).map_err(|_| Error::IntegerOverflow("stack depth"))?;
@@ -674,7 +638,7 @@ fn encode_suffix(
     thread_id: u64,
     process_id: u32,
     timestamp_delta: u64,
-    status: StatusFlags,
+    status: ThreadStatus,
     shared_count: usize,
     new_frames: &[u32],
 ) -> Result<()> {
@@ -703,7 +667,7 @@ fn encode_pop_push(
     thread_id: u64,
     process_id: u32,
     timestamp_delta: u64,
-    status: StatusFlags,
+    status: ThreadStatus,
     pop_count: usize,
     new_frames: &[u32],
 ) -> Result<()> {

@@ -1,4 +1,4 @@
-use crate::capture::{validate_pid, CaptureOptions, SamplingMode};
+use crate::capture::{validate_pid, SamplingMode};
 use crate::convert::{snapshot_threads_from, StreamInterners, ThreadSnapshot};
 use crate::error::SamplingError;
 use crate::thread_flags::py_bool;
@@ -10,10 +10,6 @@ use std::time::Duration;
 const LIVE_SAMPLE_RETRIES: u32 = 3;
 const LIVE_SAMPLE_RETRY_DELAY: Duration = Duration::from_millis(2);
 
-fn attach_sampler(options: &CaptureOptions, pid: i32) -> Result<chronon::Sampler, SamplingError> {
-    Ok(options.sampler_builder().attach(pid)?)
-}
-
 #[pyclass(module = "chronon.types", unsendable)]
 /// Live profiler that wraps `chronon::Sampler`.
 ///
@@ -24,7 +20,7 @@ pub(crate) struct Profiler {
     sampler: chronon::Sampler,
     sample_interners: StreamInterners,
     pid: i32,
-    options: CaptureOptions,
+    options: chronon::SamplingOptions,
 }
 
 #[pymethods]
@@ -48,8 +44,13 @@ impl Profiler {
     #[pyo3(signature = (pid, native=false, mode=SamplingMode::All, blocking=false))]
     fn new(pid: i32, native: bool, mode: SamplingMode, blocking: bool) -> PyResult<Self> {
         validate_pid(pid)?;
-        let options = CaptureOptions::new(mode, native, blocking, false);
-        let sampler = attach_sampler(&options, pid)?;
+        let options = chronon::SamplingOptions {
+            mode: mode.into(),
+            native,
+            blocking,
+            opcodes: false,
+        };
+        let sampler = chronon::Sampler::attach(pid, options).map_err(SamplingError::from)?;
         Ok(Self {
             sampler,
             sample_interners: StreamInterners::with_capacity(256),
@@ -64,9 +65,9 @@ impl Profiler {
         let mut retries_left = LIVE_SAMPLE_RETRIES;
         loop {
             match self.sampler.sample() {
-                Ok(trace) => {
+                Ok(interpreters) => {
                     return Ok(snapshot_threads_from(
-                        trace.threads(),
+                        &interpreters,
                         &mut self.sample_interners,
                     ));
                 }
@@ -77,7 +78,7 @@ impl Profiler {
                     retries_left -= 1;
 
                     thread::sleep(LIVE_SAMPLE_RETRY_DELAY);
-                    self.sampler = attach_sampler(&self.options, self.pid)?;
+                    self.sampler = chronon::Sampler::attach(self.pid, self.options)?;
                 }
             }
         }
@@ -95,9 +96,9 @@ impl Profiler {
         format!(
             "Profiler(pid={}, mode={:?}, native={}, blocking={})",
             self.pid,
-            self.options.mode(),
-            py_bool(self.options.native()),
-            py_bool(self.options.blocking())
+            SamplingMode::from(self.options.mode),
+            py_bool(self.options.native),
+            py_bool(self.options.blocking)
         )
     }
 }

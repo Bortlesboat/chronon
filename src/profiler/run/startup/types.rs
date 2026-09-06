@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use chronon::{ProfilingMode, UnwinderConfig};
 use chronon_python_engine::startup::ExecutableKind;
-use chronon_suspend::ProcessExit;
 
 use crate::profiler::unwinder::AnyUnwinder;
 
@@ -20,24 +19,17 @@ pub(super) type StartupResult<T> = Result<T, StartupError>;
 pub(crate) struct StartupTarget {
     pub(crate) pid: i32,
     pub(crate) unwinder: AnyUnwinder,
-    /// Exit status consumed by traced-startup cleanup, if any.
-    pub(crate) recorded_startup_exit: Option<ProcessExit>,
 }
 
 impl StartupTarget {
     pub(crate) fn new(pid: i32, unwinder: AnyUnwinder) -> Self {
-        Self {
-            pid,
-            unwinder,
-            recorded_startup_exit: None,
-        }
+        Self { pid, unwinder }
     }
 }
 
 /// Whether to follow into a forked Python child of a non-Python wrapper.
 ///
-/// Chronon supports the obvious case only: the wrapper has exactly one Python
-/// child. Multi-child wrappers error out (see `multiple_python_children_error`).
+/// Select a single observed Python child; multiple current candidates are ambiguous.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum ForkedChildPolicy {
     Ignore,
@@ -61,7 +53,6 @@ impl ForkedChildPolicy {
 #[derive(Clone, Copy)]
 pub(crate) struct StartupProbeContext<'a> {
     pub(crate) executable: &'a str,
-    pub(crate) launch_kind: ExecutableKind,
     pub(crate) mode: ProfilingMode,
     pub(crate) stack_mode: StackMode,
     unwinder_config: UnwinderConfig,
@@ -79,7 +70,6 @@ impl<'a> StartupProbeContext<'a> {
     /// Build a context from the spawn request parameters.
     pub(crate) fn new(
         executable: &'a str,
-        launch_kind: ExecutableKind,
         capture: StartupCapture,
         unwinder_config: UnwinderConfig,
         startup_timeout: Duration,
@@ -87,7 +77,6 @@ impl<'a> StartupProbeContext<'a> {
     ) -> Self {
         Self {
             executable,
-            launch_kind,
             mode: capture.mode,
             stack_mode: capture.stack_mode,
             unwinder_config,

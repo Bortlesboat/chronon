@@ -107,12 +107,7 @@ impl NativeUnwinder {
             NativeProcessing::Deferred => None,
         };
         Ok(Self {
-            module_manager: match runtime_address {
-                Some(runtime_address) => {
-                    ModuleManager::with_process_for_python(process.clone(), runtime_address)
-                }
-                None => ModuleManager::with_process(process.clone()),
-            },
+            module_manager: ModuleManager::new(process.clone(), runtime_address),
             core_module_loader: None,
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
@@ -139,10 +134,7 @@ impl NativeUnwinder {
             NativeProcessing::Deferred => None,
         };
         Ok(Self {
-            module_manager: match runtime_image_base {
-                Some(base) => DyldModuleManager::new_for_python(task, pid, base),
-                None => DyldModuleManager::new(task, pid),
-            },
+            module_manager: DyldModuleManager::new(task, pid, runtime_image_base),
             core: NativeUnwinderCore::new(config),
             symbolizer,
             symbol_revision: 0,
@@ -170,7 +162,10 @@ impl NativeUnwinder {
         core.replace_framehop_modules(core_loader.build_framehop_modules());
 
         Ok(Self {
-            module_manager: ModuleManager::new(-1),
+            module_manager: ModuleManager::new(
+                chronon_process::LinuxProcess::without_liveness_check(-1),
+                None,
+            ),
             core_module_loader: Some(core_loader),
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
@@ -374,35 +369,10 @@ impl NativeUnwinder {
     ) -> Result<chronon_native_engine::RawNativeStack> {
         #[cfg(target_os = "linux")]
         {
-            if let Some(ref loader) = self.core_module_loader {
-                return self
-                    .core
-                    .unwind_captured_raw(captured, |addr| loader.is_python_address(addr))
-                    .map_err(map_native_error);
-            }
-
-            self.lazy_metadata_paths.clear();
-            let core = &mut self.core;
-            let module_manager = &mut self.module_manager;
-            let metadata_paths = &mut self.lazy_metadata_paths;
-            let python_ranges = &self.python_ranges;
-            let result = core
-                .unwind_captured_raw_lazy(
-                    captured,
-                    |addr| {
-                        let loaded = module_manager.ensure_unwind_modules_for_address(addr);
-                        if let Some(path) = loaded.metadata_path {
-                            metadata_paths.insert(path);
-                        }
-                        loaded.path_modules
-                    },
-                    |addr| python_ranges.iter().any(|range| range.contains(&addr)),
-                )
-                .map_err(map_native_error);
-            let paths = std::mem::take(&mut self.lazy_metadata_paths);
-            self.sync_symbol_modules_for_paths(&paths);
-            self.lazy_metadata_paths = paths;
-            result
+            let regs = captured.regs;
+            self.unwind_with_memory_reader_raw(&regs, |address| {
+                captured.stack.read_u64(address).ok_or(())
+            })
         }
 
         #[cfg(target_os = "macos")]

@@ -14,6 +14,7 @@ use chronon_process::proc_maps::parse_proc_maps_line;
 use chronon_process::proc_maps::{proc_maps_entries, ProcMapEntry};
 use chronon_process::ProcessMemory;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use smallvec::SmallVec;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -42,8 +43,7 @@ pub struct ModuleManager {
     generation: u64,
     elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
     framehop_attempted_paths: HashSet<PathBuf>,
-    framehop_attempted_ranges: [Option<std::ops::Range<u64>>; FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP],
-    framehop_attempted_range_len: usize,
+    framehop_attempted_ranges: SmallVec<[std::ops::Range<u64>; FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP]>,
 
     /// Address of the last `link_map` entry (the one with `l_next == NULL`).
     /// When a new library is loaded, glibc appends it after this entry,
@@ -80,33 +80,7 @@ pub(super) trait LinkMapReader {
 impl ModuleManager {
     /// Create a new module manager for the given process.
     #[must_use]
-    pub fn new(pid: i32) -> Self {
-        Self::with_process(chronon_process::LinuxProcess::without_liveness_check(pid))
-    }
-
-    /// Create a module manager bound to one validated Python runtime.
-    #[must_use]
-    pub fn new_for_python(pid: i32, runtime_address: u64) -> Self {
-        Self::with_process_for_python(
-            chronon_process::LinuxProcess::without_liveness_check(pid),
-            runtime_address,
-        )
-    }
-
-    #[must_use]
-    pub fn with_process(process: chronon_process::LinuxProcess) -> Self {
-        Self::with_process_and_python_runtime(process, None)
-    }
-
-    #[must_use]
-    pub fn with_process_for_python(
-        process: chronon_process::LinuxProcess,
-        runtime_address: u64,
-    ) -> Self {
-        Self::with_process_and_python_runtime(process, Some(runtime_address))
-    }
-
-    fn with_process_and_python_runtime(
+    pub fn new(
         process: chronon_process::LinuxProcess,
         python_runtime_address: Option<u64>,
     ) -> Self {
@@ -117,8 +91,7 @@ impl ModuleManager {
             generation: 0,
             elf_cache: HashMap::default(),
             framehop_attempted_paths: HashSet::default(),
-            framehop_attempted_ranges: std::array::from_fn(|_| None),
-            framehop_attempted_range_len: 0,
+            framehop_attempted_ranges: SmallVec::new(),
             last_link_map_tail: 0,
             refresh_pending: false,
         }
@@ -127,7 +100,10 @@ impl ModuleManager {
     /// Create a module manager with pre-populated modules (for testing).
     #[cfg(test)]
     fn with_modules(modules: Vec<ModuleInfo>) -> Result<Self> {
-        let mut manager = Self::new(-1);
+        let mut manager = Self::new(
+            chronon_process::LinuxProcess::without_liveness_check(-1),
+            None,
+        );
         manager.modules = SortedModules::new(modules)?;
         manager.generation = 1;
         Ok(manager)
@@ -139,8 +115,7 @@ impl ModuleManager {
         self.generation = self.generation.saturating_add(1);
         self.elf_cache.clear();
         self.framehop_attempted_paths.clear();
-        self.framehop_attempted_ranges.fill(None);
-        self.framehop_attempted_range_len = 0;
+        self.framehop_attempted_ranges.clear();
         self.last_link_map_tail = 0;
         self.refresh_pending = false;
     }
@@ -279,8 +254,7 @@ impl ModuleManager {
             self.generation += 1;
             self.framehop_attempted_paths
                 .retain(|path| !stale_paths.contains(path));
-            self.framehop_attempted_ranges.fill(None);
-            self.framehop_attempted_range_len = 0;
+            self.framehop_attempted_ranges.clear();
         }
 
         Ok(stale_paths)
@@ -551,29 +525,19 @@ impl ModuleManager {
     }
 
     fn has_attempted_framehop_for_address(&self, addr: u64) -> bool {
-        self.framehop_attempted_ranges[..self.framehop_attempted_range_len]
+        self.framehop_attempted_ranges
             .iter()
-            .flatten()
             .any(|range| range.contains(&addr))
     }
 
     fn remember_framehop_attempted_range(&mut self, range: std::ops::Range<u64>) {
-        let cached_ranges =
-            &mut self.framehop_attempted_ranges[..self.framehop_attempted_range_len];
-        if cached_ranges
-            .iter()
-            .flatten()
-            .any(|cached| cached.start == range.start && cached.end == range.end)
-        {
+        if self.framehop_attempted_ranges.contains(&range) {
             return;
         }
-        if self.framehop_attempted_range_len == FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP {
-            self.framehop_attempted_ranges.rotate_left(1);
-            self.framehop_attempted_ranges[FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP - 1] = Some(range);
-        } else {
-            self.framehop_attempted_ranges[self.framehop_attempted_range_len] = Some(range);
-            self.framehop_attempted_range_len += 1;
+        if self.framehop_attempted_ranges.len() == FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP {
+            self.framehop_attempted_ranges.remove(0);
         }
+        self.framehop_attempted_ranges.push(range);
     }
 
     /// Lazily build framehop modules for the executable mapping containing `addr`.

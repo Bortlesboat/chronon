@@ -18,7 +18,7 @@ use super::merge::replay_output_diagnostic;
 use super::progress::new_replay_progress_bar;
 #[cfg(test)]
 use crate::profiler::replay::{
-    IdentityReplayPolicy, ReplayDriver, ReplayError, ReplayFrame, REPLAY_PREPARED_BATCH_LIMIT,
+    IdentityReplayPolicy, ReplayDriver, ReplayError, REPLAY_PREPARED_BATCH_LIMIT,
 };
 use crate::profiler::replay::{SingleReplay, SingleReplayError};
 
@@ -50,7 +50,7 @@ pub(super) fn run_single(
         format.label().bright_black()
     )?;
 
-    let options = collector::ReplayOptions {
+    let options = collector::CollectorOptions {
         full_filenames,
         filters: FrameFilters {
             importlib: hide_importlib,
@@ -59,7 +59,7 @@ pub(super) fn run_single(
         ..Default::default()
     };
     let prepared = replay
-        .prepare(format.into(), output, opcodes, &options, &mut |message| {
+        .prepare(format, output, opcodes, &options, &mut |message| {
             warn_with(CliDiagnostic::warning(message));
         })
         .unwrap_or_else(|error| fatal_with(single_replay_diagnostic(input, error)));
@@ -98,7 +98,7 @@ fn single_replay_diagnostic(input: &str, error: SingleReplayError) -> CliDiagnos
 #[cfg(test)]
 pub(super) fn replay_with_collector_hidden(
     reader: &ProfileReader,
-    frame_table: &[ReplayFrame],
+    frame_table: &[chronon_unwind::HybridFrame],
     collector: &mut dyn Collector,
 ) -> Result<(), ReplayError> {
     replay_with_collector_progress(
@@ -113,7 +113,7 @@ pub(super) fn replay_with_collector_hidden(
 #[cfg(test)]
 fn replay_with_collector_progress(
     reader: &ProfileReader,
-    frame_table: &[ReplayFrame],
+    frame_table: &[chronon_unwind::HybridFrame],
     collector: &mut dyn Collector,
     pb: Option<&ProgressBar>,
     prepared_batch_limit: usize,
@@ -248,7 +248,7 @@ pub(super) fn finish_replay_output(
     spinner.set_message(output.to_string());
     spinner.enable_steady_tick(std::time::Duration::from_millis(80));
 
-    collector.finish(output).unwrap_or_else(|error| {
+    collector.finish().unwrap_or_else(|error| {
         fatal_with(
             CliDiagnostic::error("Chronon couldn't write the replay output.")
                 .cause(error.to_string())
@@ -264,7 +264,7 @@ pub(super) mod tests {
     use std::io;
     use std::rc::Rc;
 
-    use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader, StatusFlags};
+    use chronon_formats::collectors::binary_format::ProfileReader;
     use chronon_formats::collectors::{BinaryCollector, Collector, GeckoCollector, GeckoOptions};
     use chronon_unwind::ThreadStatus;
     use chronon_unwind::{FrameInfo, FrameList, FrameRef, LocationInfo};
@@ -273,9 +273,8 @@ pub(super) mod tests {
 
     use super::{replay_with_collector_hidden, run_single};
     use crate::cli::ReplayOutputFormat;
-    use crate::profiler::replay::build_frame_table;
     use crate::profiler::replay::driver::materialize_frame_list;
-    use crate::profiler::replay::driver::statusflags_to_threadstatus;
+    use crate::profiler::replay::FrameTableBuilder;
 
     pub(in super::super) fn simple_frame_list(func: &str) -> FrameList {
         FrameList::owned(vec![FrameInfo {
@@ -320,16 +319,7 @@ pub(super) mod tests {
             let frame_list = simple_frame_list(func_name);
             collector.collect(process_id, thread_id, timestamp_us, &frame_list, status)?;
         }
-        Box::new(collector).finish(&output)
-    }
-
-    #[test]
-    fn statusflags_conversion_preserves_bits() {
-        let flags = StatusFlags::HAS_GIL | StatusFlags::ON_CPU | StatusFlags::HAS_EXCEPTION;
-        let status = statusflags_to_threadstatus(flags);
-        assert!(status.contains(ThreadStatus::HAS_GIL));
-        assert!(status.contains(ThreadStatus::ON_CPU));
-        assert!(status.contains(ThreadStatus::HAS_EXCEPTION));
+        Box::new(collector).finish()
     }
 
     #[test]
@@ -455,21 +445,59 @@ pub(super) mod tests {
         collector
             .collect(4242, 7, 1_001_000, &frame_list, ThreadStatus::HAS_GIL)
             .expect("collect sample");
-        Box::new(collector).finish(&output).expect("finish binary");
+        Box::new(collector).finish().expect("finish binary");
 
         let reader = ProfileReader::open(&output).expect("open binary");
-        let frame_table = build_frame_table(&reader).expect("build frame table");
+        let frame_table = FrameTableBuilder::default()
+            .build(&reader)
+            .expect("build frame table");
         let mut samples = reader.samples().expect("open sample stream");
         let sample = samples
-            .next()
+            .next_sample()
             .expect("sample result")
             .expect("decoded sample");
         let rebuilt = materialize_frame_list(&frame_table, sample.frames);
         let frames: Vec<_> = rebuilt.iter_all().collect();
 
-        assert_eq!(frames.len(), 2);
-        assert!(matches!(frames[0], FrameRef::Python(_)));
-        assert!(matches!(frames[1], FrameRef::Native(_)));
+        let [FrameRef::Python(python), FrameRef::Native(native)] = frames.as_slice() else {
+            panic!("replay must preserve the Python/native stack order");
+        };
+        assert_eq!(
+            (
+                python.func_name.as_ref(),
+                python.location.lineno,
+                python.opcode
+            ),
+            ("python_func", 12, Some(42)),
+        );
+        let chronon_unwind::NativeFrameResolution::Symbol(symbol) = &native.resolution else {
+            panic!("replayed native frame must retain its symbol");
+        };
+        assert_eq!(
+            (
+                symbol.name.as_ref(),
+                symbol.file(),
+                symbol.module(),
+                symbol.line(),
+                symbol.column()
+            ),
+            (
+                "native_func",
+                Some("/src/native.c"),
+                "/src/native.c",
+                Some(77),
+                Some(3)
+            ),
+        );
+        let native_only = materialize_frame_list(&frame_table, &sample.frames[..1]);
+        let Some(FrameRef::Native(repeated)) = native_only.iter_all().next() else {
+            panic!("the root frame must remain native");
+        };
+        let chronon_unwind::NativeFrameResolution::Symbol(repeated_symbol) = &repeated.resolution
+        else {
+            panic!("repeated native frame must retain its symbol");
+        };
+        assert!(Rc::ptr_eq(symbol, repeated_symbol));
     }
 
     #[test]
@@ -495,7 +523,7 @@ pub(super) mod tests {
         binary
             .collect(7, 7, 1_003_000, &frame_list, ThreadStatus::HAS_GIL)
             .expect("collect active sample");
-        Box::new(binary).finish(&spool_path).expect("finish binary");
+        Box::new(binary).finish().expect("finish binary");
 
         let output = NamedTempFile::new().expect("temp output");
         let output_path = output.path().to_string_lossy().into_owned();
@@ -511,9 +539,11 @@ pub(super) mod tests {
         .expect("create gecko collector");
 
         let reader = ProfileReader::open(&spool_path).expect("open binary");
-        let frame_table = build_frame_table(&reader).expect("build frame table");
+        let frame_table = FrameTableBuilder::default()
+            .build(&reader)
+            .expect("build frame table");
         replay_with_collector_hidden(&reader, &frame_table, &mut gecko).expect("replay binary");
-        Box::new(gecko).finish(&output_path).expect("finish gecko");
+        Box::new(gecko).finish().expect("finish gecko");
 
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&output_path).expect("read output"))

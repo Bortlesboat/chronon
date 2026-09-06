@@ -9,7 +9,6 @@
 
 use super::check_kern_return;
 use super::remote_memory::ForeignMemory;
-use crate::capture::CapturedThreadState;
 use crate::error::{Error, Result};
 #[cfg(target_arch = "aarch64")]
 use chronon_process::Aarch64Regs;
@@ -32,7 +31,7 @@ pub(crate) fn capture_stopped_thread(
     thread_act: thread_act_t,
     memory: &mut ForeignMemory,
     stack_buffer: Vec<u8>,
-) -> Result<CapturedThreadState> {
+) -> Result<(CapturedRegs, Vec<u8>)> {
     let regs = get_registers(thread_act)?;
     let sp = regs.sp();
     let stack_data = memory
@@ -42,11 +41,7 @@ pub(crate) fn capture_stopped_thread(
             size: stack_size,
             source: Box::new(source),
         })?;
-    Ok(CapturedThreadState {
-        regs,
-        stack_data,
-        stack_base: sp,
-    })
+    Ok((regs, stack_data))
 }
 
 /// Get registers from a suspended thread via `thread_get_state`.

@@ -28,9 +28,13 @@ where
         start_timestamp_us: reader.start_timestamp_us(),
         sample_interval_us: reader.sample_interval_us(),
     })?;
-    let mut stack_cache = FxHashMap::default();
-    let mut prepared = PreparedSampleBatch::with_capacity(REPLAY_PREPARED_BATCH_LIMIT.min(8));
-    let mut filtered_stack_samples = 0;
+    let mut replay = PerfReplay {
+        collector: &mut collector,
+        symbolizer: &mut symbolizer,
+        stack_cache: FxHashMap::default(),
+        filtered_stack_samples: 0,
+        include_kernel: options.include_kernel,
+    };
     let mut progress = PerfReplayProgress::new(
         options.replay_progress.as_ref(),
         reader.sample_count() as u64,
@@ -39,92 +43,34 @@ where
 
     for sample in reader.samples() {
         if !running.load(Ordering::SeqCst) {
-            progress.cancel(collector.sample_count(), filtered_stack_samples);
+            progress.cancel(
+                replay.collector.sample_count(),
+                replay.filtered_stack_samples,
+            );
             return Err(PerfReplayCancelled.into());
         }
         if progress.inc(1) {
-            progress.update(collector.sample_count(), filtered_stack_samples);
+            progress.update(
+                replay.collector.sample_count(),
+                replay.filtered_stack_samples,
+            );
         }
-        let stack_key = (sample.process_id, sample.stack_id);
-        let stack_lookup = match stack_cache.get(&stack_key).copied() {
-            Some(cached) => StackLookup::Cached(cached),
-            None => {
-                let sample_stack = ReplaySampleStack {
-                    sample,
-                    frames: reader.stack_frame_refs(sample.stack_id)?,
-                };
-                match resolve_frame_list(
-                    &reader,
-                    &mut symbolizer,
-                    sample_stack,
-                    options.include_kernel,
-                )? {
-                    Some(frame_list) => StackLookup::Resolved(frame_list),
-                    None => {
-                        stack_cache.insert(stack_key, CachedPreparedStack::Rejected);
-                        filtered_stack_samples += 1;
-                        continue;
-                    }
-                }
-            }
-        };
-        if matches!(
-            stack_lookup,
-            StackLookup::Cached(CachedPreparedStack::Rejected)
-        ) {
-            filtered_stack_samples += 1;
-            continue;
-        }
-
-        let timestamp_us = reader.timestamp_us(&sample);
-        // UNKNOWN: perf never measures GIL/exception state
-        let Some(prepared_sample) = collector.prepare_sample(
-            sample.process_id,
-            sample.thread_id,
-            timestamp_us,
-            ThreadStatus::ON_CPU | ThreadStatus::UNKNOWN,
-        )?
-        else {
-            continue;
-        };
-
-        let cached_stack = match stack_lookup {
-            StackLookup::Cached(cached_stack) => cached_stack,
-            StackLookup::Resolved(frame_list) => {
-                let prepared = collector.prepare_stack(&frame_list)?;
-                let cached_stack =
-                    prepared.map_or(CachedPreparedStack::Filtered, CachedPreparedStack::Prepared);
-                stack_cache.insert(stack_key, cached_stack);
-                cached_stack
-            }
-        };
-        let CachedPreparedStack::Prepared(stack) = cached_stack else {
-            continue;
-        };
-
-        if let Err(error) = prepared.push(stack, prepared_sample) {
-            if !error.is_mixed_group() {
-                return Err(error.into());
-            }
-            let (stack, sample) = error.into_parts();
-            flush_prepared_samples(&mut collector, &mut prepared)?;
-            prepared.push(stack, sample)?;
-        }
-        if prepared.len() >= REPLAY_PREPARED_BATCH_LIMIT {
-            flush_prepared_samples(&mut collector, &mut prepared)?;
-        }
+        replay.replay_sample(&reader, sample)?;
     }
     if !running.load(Ordering::SeqCst) {
-        progress.cancel(collector.sample_count(), filtered_stack_samples);
+        progress.cancel(
+            replay.collector.sample_count(),
+            replay.filtered_stack_samples,
+        );
         return Err(PerfReplayCancelled.into());
     }
-    flush_prepared_samples(&mut collector, &mut prepared)?;
+    replay.collector.flush()?;
 
-    let sample_count = collector.sample_count();
+    let sample_count = replay.collector.sample_count();
+    let filtered_stack_samples = replay.filtered_stack_samples;
     progress.complete_processing(sample_count, filtered_stack_samples);
     // Avoid overlapping replay caches with collector finalization buffers.
-    drop(prepared);
-    drop(stack_cache);
+    drop(replay);
     drop(symbolizer);
     drop(reader);
     if !running.load(Ordering::SeqCst) {
@@ -132,7 +78,7 @@ where
         return Err(PerfReplayCancelled.into());
     }
     collector
-        .finish(&options.output)
+        .finish()
         .map_err(|err| output_error(&options.output, err))?;
     if sample_count == 0 {
         remove_stale_output(&options.output)?;
@@ -142,6 +88,83 @@ where
         output_samples: sample_count,
         filtered_stack_samples,
     })
+}
+
+struct PerfReplay<'a> {
+    collector: &'a mut PreparedReplay,
+    symbolizer: &'a mut PerfSymbolizer,
+    stack_cache: FxHashMap<(i32, u32), CachedPreparedStack>,
+    filtered_stack_samples: u64,
+    include_kernel: bool,
+}
+
+impl PerfReplay<'_> {
+    fn replay_sample(
+        &mut self,
+        reader: &PerfSpoolReplayReader,
+        sample: stackpulse::SampleRecord,
+    ) -> Result<()> {
+        let stack_key = (sample.process_id, sample.stack_id);
+        let stack_lookup = match self.stack_cache.get(&stack_key).copied() {
+            Some(cached) => StackLookup::Cached(cached),
+            None => {
+                let sample_stack = ReplaySampleStack {
+                    sample,
+                    frames: reader.stack_frame_refs(sample.stack_id)?,
+                };
+                match resolve_frame_list(
+                    reader,
+                    self.symbolizer,
+                    sample_stack,
+                    self.include_kernel,
+                )? {
+                    Some(frame_list) => StackLookup::Resolved(frame_list),
+                    None => {
+                        self.stack_cache
+                            .insert(stack_key, CachedPreparedStack::Rejected);
+                        self.filtered_stack_samples += 1;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        if matches!(
+            stack_lookup,
+            StackLookup::Cached(CachedPreparedStack::Rejected)
+        ) {
+            self.filtered_stack_samples += 1;
+            return Ok(());
+        }
+
+        let timestamp_us = reader.timestamp_us(&sample);
+        // UNKNOWN: perf never measures GIL/exception state
+        let Some(prepared_sample) = self.collector.prepare_sample(
+            sample.process_id,
+            sample.thread_id,
+            timestamp_us,
+            ThreadStatus::ON_CPU | ThreadStatus::UNKNOWN,
+        )?
+        else {
+            return Ok(());
+        };
+
+        let cached_stack = match stack_lookup {
+            StackLookup::Cached(cached_stack) => cached_stack,
+            StackLookup::Resolved(frame_list) => {
+                let prepared = self.collector.prepare_stack(&frame_list)?;
+                let cached_stack =
+                    prepared.map_or(CachedPreparedStack::Filtered, CachedPreparedStack::Prepared);
+                self.stack_cache.insert(stack_key, cached_stack);
+                cached_stack
+            }
+        };
+        let CachedPreparedStack::Prepared(stack) = cached_stack else {
+            return Ok(());
+        };
+
+        self.collector.collect_sample(stack, prepared_sample)?;
+        Ok(())
+    }
 }
 
 fn output_error(
@@ -239,18 +262,6 @@ impl<'a> PerfReplayProgress<'a> {
             finished,
         });
     }
-}
-
-fn flush_prepared_samples(
-    collector: &mut PreparedReplay,
-    prepared: &mut PreparedSampleBatch,
-) -> Result<()> {
-    if prepared.is_empty() {
-        return Ok(());
-    }
-
-    collector.collect_batch(prepared)?;
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

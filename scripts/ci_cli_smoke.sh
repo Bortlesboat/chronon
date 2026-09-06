@@ -106,7 +106,6 @@ assert_surface run "
 --show-importlib
 --show-python-runtime
 --show-stats
---startup-method
 --startup-timeout
 --stats-format
 --subprocesses
@@ -219,10 +218,10 @@ chronon run --pid "$PID" -d 250ms --control "fifo:$TMPDIR/control.fifo" \
 chronon run --pid "$PID" -d 250ms --subprocesses --merge --merge-downsample 2 \
   --poll-interval 100ms -f gecko -o "$TMPDIR/profile-merged.gecko.json"
 
-chronon run -d 1s --startup-method poll --startup-timeout 2s \
-  -o "$TMPDIR/spawn-poll.svg" -- "$PYTHON" scripts/ci_short_sleep.py
-chronon run -d 1s --startup-method trace-exec --startup-timeout 2s --native \
-  -o "$TMPDIR/spawn-trace.svg" -- "$PYTHON" scripts/ci_short_sleep.py
+chronon run -d 1s --startup-timeout 2s \
+  -o "$TMPDIR/spawn-python.svg" -- "$PYTHON" scripts/ci_short_sleep.py
+chronon run -d 1s --startup-timeout 2s --native \
+  -o "$TMPDIR/spawn-native.svg" -- "$PYTHON" scripts/ci_short_sleep.py
 
 # replay: all replay collectors plus filename/opcode/import filtering and merge.
 chronon replay "$TMPDIR/profile.bin" -f flamegraph --full-filenames \

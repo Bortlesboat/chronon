@@ -31,14 +31,6 @@ impl StartupError {
                 .note(format!(
                     "Cleanup after the failed startup also reported: {cleanup}"
                 )),
-            Self::TimedOut { wait } => CliDiagnostic::error(
-                "Chronon couldn't make the spawned process ready for profiling in time.",
-            )
-            .cause(format!(
-                "Startup probing timed out while waiting for {}.",
-                wait.description()
-            ))
-            .fix("If the command is short-lived, use a longer-running workload or attach to an existing process with `--pid`."),
             Self::Direct {
                 summary,
                 detail,
@@ -52,18 +44,6 @@ impl StartupError {
                 "Chronon hit an operating-system error while preparing the spawned process for profiling.",
                 format!("{step} failed"),
                 source.as_ref(),
-                permission_denied,
-                "Retry the command. If this keeps happening, capture the full diagnostic and report it.",
-            ),
-            Self::Invariant { detail } => CliDiagnostic::error(
-                "Chronon reached an invalid internal startup state.",
-            )
-            .cause(detail)
-            .fix("Retry the command. If this keeps happening, capture the full diagnostic and report it."),
-            Self::Trace(error) => source_error_diagnostic(
-                "Chronon hit an operating-system error while tracing the spawned process.",
-                "",
-                &error,
                 permission_denied,
                 "Retry the command. If this keeps happening, capture the full diagnostic and report it.",
             ),
@@ -129,7 +109,6 @@ fn process_gone_diagnostic(command: &str, executable: &str, exit: ProcessExit) -
 pub(super) fn attached_pid_startup_diagnostic(
     pid: i32,
     executable: &str,
-    startup_timeout: Duration,
     error: StartupError,
 ) -> CliDiagnostic {
     let permission_denied = error.is_permission_denied();
@@ -139,14 +118,6 @@ pub(super) fn attached_pid_startup_diagnostic(
         )
         .cause(format!("Process {pid} {exit} during startup probing."))
         .fix("Retry with a longer-lived workload, or attach after the target has become a stable Python process."),
-        StartupError::TimedOut { .. } => CliDiagnostic::error(
-            "Chronon couldn't make the target process ready for profiling in time.",
-        )
-        .cause(format!(
-            "Process {pid} never became ready for profiling within {} ms.",
-            startup_timeout.as_millis()
-        ))
-        .fix("If the process is a wrapper that will exec Python, increase `--startup-timeout` or attach once Python is running. Use `--native-only` if you only need native stacks."),
         StartupError::Direct {
             summary,
             detail,
@@ -163,18 +134,6 @@ pub(super) fn attached_pid_startup_diagnostic(
             permission_denied,
             "Retry the attach. If this keeps happening, capture the diagnostic and report it.",
         ),
-        StartupError::Trace(error) => source_error_diagnostic(
-            "Chronon hit an operating-system error while tracing the target during startup.",
-            "",
-            &error,
-            permission_denied,
-            "Retry the attach. If this keeps happening, capture the diagnostic and report it.",
-        ),
-        StartupError::Invariant { detail } => CliDiagnostic::error(
-            "Chronon reached an invalid internal startup state.",
-        )
-        .cause(detail)
-        .fix("Retry the attach. If this keeps happening, capture the diagnostic and report it."),
         StartupError::ChildDiscovery { root_pid, source } => source_error_diagnostic(
             "Chronon couldn't inspect the target process tree.",
             format!("Failed to discover children of process {root_pid}"),
@@ -203,7 +162,7 @@ pub(super) fn attached_pid_startup_diagnostic(
             ),
         ),
         StartupError::Cleanup { startup, .. } => {
-            attached_pid_startup_diagnostic(pid, executable, startup_timeout, *startup)
+            attached_pid_startup_diagnostic(pid, executable, *startup)
         }
     }
 }
@@ -219,14 +178,12 @@ pub(super) fn run_attached_pid_startup(
     pid: i32,
     context: StartupProbeContext<'_>,
 ) -> Result<crate::profiler::unwinder::AnyUnwinder, CliDiagnostic> {
-    run_attached_pid_startup_raw(pid, context).map_err(|error| {
-        attached_pid_startup_diagnostic(pid, context.executable, context.startup_timeout(), error)
-    })
+    run_attached_pid_startup_raw(pid, context)
+        .map_err(|error| attached_pid_startup_diagnostic(pid, context.executable, error))
 }
 
 pub(super) fn context_from_capture<'a>(
     executable: &'a str,
-    launch_kind: chronon_python_engine::startup::ExecutableKind,
     capture: crate::cli::CaptureOptions,
     unwinder: chronon::UnwinderConfig,
     startup_timeout: Duration,
@@ -234,7 +191,6 @@ pub(super) fn context_from_capture<'a>(
 ) -> StartupProbeContext<'a> {
     StartupProbeContext::new(
         executable,
-        launch_kind,
         StartupCapture {
             mode: capture.mode().to_profiling_mode(),
             stack_mode: capture.stack_mode(),

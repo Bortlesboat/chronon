@@ -111,8 +111,21 @@ fn permission_error_diagnostic_shows_context_chain_without_memory_read_wrapper()
         16,
         std::io::Error::from_raw_os_error(libc::EPERM),
     )
-    .with_context("while reading the Python debug-offset header from PyRuntime at 0x1234")
-    .with_context("while discovering Python runtime layout information");
+    .with_context("  while reading the Python debug-offset header from PyRuntime at 0x1234...  ")
+    .with_context("...")
+    .with_context(" \n ");
+    let err = chronon_python_engine::Error::from(err)
+        .with_context("while discovering Python runtime layout information");
+    let err = chronon::Error::from(err).with_context("  while attaching .  ");
+
+    assert_eq!(
+        super::walk_permission_chain(&err).contexts,
+        [
+            "while attaching ",
+            "while discovering Python runtime layout information",
+            "while reading the Python debug-offset header from PyRuntime at 0x1234",
+        ]
+    );
     let rendered =
         super::target_error_diagnostic("Chronon couldn't attach to process 1234.", &err).render();
 

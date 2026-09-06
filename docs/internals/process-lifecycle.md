@@ -10,331 +10,54 @@ the target dies. Getting any of these wrong means either missing samples,
 reading garbage, or spinning on a dead process.
 
 This page follows the target process through its entire lifecycle: from
-spawn, through exec-chain tracing and Python runtime discovery, to the
+spawn, through Python runtime discovery, to the
 exit detection that cleanly terminates the profiling session. When the
 target is already running (`chronon --pid`), the startup phase is skipped
 and the profiler begins with runtime discovery.
 
 ---
 
-## The startup problem
+## Startup polling
 
-When `chronon run ./script.py` spawns the child, the first process
-image the kernel loads depends on the script's shebang line and the
-system's Python installation:
+On Linux and macOS, Chronon launches the command normally and polls for a
+Python runtime. Wrappers may replace their image with `exec`, or load an
+embedded interpreter without any exec. Each attempt discovers the runtime
+in the current image; startup does not need an exec notification.
 
-1. The kernel reads `#!/usr/bin/env python3` from the script.
-2. It execs `/usr/bin/env`, which searches `$PATH` for `python3`.
-3. `/usr/bin/env` execs `/usr/bin/python3`.
-4. If that's a symlink to `python3.13`, one more exec may occur.
+Target-independent profiling configuration is prepared before spawning.
+The child runs during discovery and attachment, so startup does not guarantee
+sampling before the first Python application line.
 
-Each exec replaces the process's entire address space. The old binary's
-code, data, and heap are discarded, and the kernel loads a fresh image
-from the new executable. The profiler cannot attach to Python's
-`_PyRuntime` until the final Python binary is loaded and its runtime
-data structures are initialized. Without startup tracing, the profiler
-would poll blindly, trying to create an unwinder on every iteration
-with no feedback about whether the address space has changed.
-
-There is a second, subtler variant of this problem: **embedded Python**.
-Some applications are not Python executables at all. They are C or C++
-programs that call `dlopen("libpython3.so")` at some point during
-initialization to embed a Python interpreter. In this case, there is no
-exec transition to observe. The process starts as a non-Python binary
-and becomes "Python" only when `libpython` is loaded and `_PyRuntime` is
-initialized. The startup probe loop handles this case through its
-periodic retry mechanism, without requiring any exec event to trigger a
-re-check.
-
-Startup tracing solves the exec-chain problem by observing exec events
-from the child. When an exec occurs, the profiler knows the address
-space was replaced and immediately retries Python detection. This
-eliminates wasted polls against stale memory layouts and catches the
-moment Python appears as quickly as possible.
-
----
-
-## Tracing the exec chain on Linux
-
-The Linux implementation uses `ptrace(2)` with `PTRACE_TRACEME` and
-`PTRACE_O_TRACEEXEC`. These are the same ptrace facilities that
-debuggers like GDB use to follow a process through exec calls, but
-Chronon uses them in a much more limited way: it only needs to observe
-exec events during startup, not control the process's execution.
-
-**Marking the child as traced.** Chronon installs a pre-exec hook that
-runs in the child between `fork` and `exec`. The hook calls
-`ptrace(PTRACE_TRACEME)`, a ptrace call that the *child* makes on
-itself, telling the kernel "my parent wants to trace me." The kernel
-will then stop the child on its next `exec` call, giving the parent a
-chance to set up tracing options before the child continues. Because
-the hook runs in that fork/exec window, it is restricted to
-async-signal-safe operations: no memory allocation, no lock acquisition,
-just a single ptrace syscall.
-
-**Waiting for the initial stop.** After spawning the child, the parent
-enters a polling loop calling `waitpid(WNOHANG | __WALL)`. The
-`WNOHANG` flag makes the call non-blocking (return immediately if the
-child hasn't stopped yet), and `__WALL` is a Linux-specific flag that
-ensures ptrace-stopped tasks are reported consistently regardless of
-their thread group relationship. Without `__WALL`, certain race
-conditions in task reporting can cause `waitpid` to miss the stop
-entirely. The parent polls with a 1 ms sleep between iterations and
-gives up after 2 seconds. If the child exits or is killed before hitting
-the ptrace stop, the parent detects this through the `Exited` or
-`Signaled` wait status and reports an error.
-
-**Enabling exec tracing.** Once the child is stopped, the parent calls
-`ptrace(PTRACE_SETOPTIONS)` with the `PTRACE_O_TRACEEXEC` flag. This
-tells the kernel to generate a `PTRACE_EVENT_EXEC` event on every
-subsequent `exec` call. Without this option, ptrace would deliver a
-plain `SIGTRAP` on exec, indistinguishable from other trap signals;
-`TRACEEXEC` makes exec events unambiguous. If setoptions fails
-(typically because the child died in the meantime), the parent detaches
-and reports an error.
-
-**Resuming and polling.** The parent calls `ptrace(PTRACE_CONT)` to let
-the child continue executing, then enters the main event loop. On each
-iteration, it calls `waitpid(WNOHANG | __WALL)` and inspects the
-result:
-
-- **Exec event** (`PTRACE_EVENT_EXEC`): The child called exec and is
-  now stopped again with a new process image. The parent resumes the
-  child and reports the exec to the startup probe loop, which
-  immediately retries Python detection.
-
-- **Process exit**: The child exited or was killed by a signal. There
-  is nothing left to profile.
-
-- **Signal stop**: The child received a signal and stopped under ptrace.
-  The parent resumes it, forwarding the signal to the child so it can
-  handle it normally. The exceptions are `SIGSTOP`, `SIGTSTP`, and
-  `SIGTRAP`, which are consumed by ptrace and not forwarded, because
-  they are artifacts of the tracing relationship rather than signals
-  the child expects to receive.
-
-- **Nothing happened**: No event since the last poll. The parent
-  reports idle.
-
-**Detaching.** When startup probing completes (either because Python was
-found or the timeout expired), the parent detaches by calling
-`ptrace(PTRACE_DETACH, SIGCONT)`. The `SIGCONT` signal is delivered to
-the child as part of the detach, ensuring it resumes execution if it was
-stopped at the time of detach.
-
-Detaching has a subtle complication on Linux: if the `DETACH` call
-returns `ESRCH`, it is ambiguous. `ESRCH` can mean either "the process
-no longer exists" or "the process is alive but not currently in a
-ptrace-stop." In the second case, the tracing relationship is still
-active and the child will remain traced, which would interfere with
-later ptrace use during sampling. To handle this, the detach follows a
-defensive protocol:
-
-1. Attempt `ptrace(DETACH, SIGCONT)`.
-2. If `ESRCH` is returned, send `SIGSTOP` via `kill(2)` to force the
-   child into a ptrace-stop, wait for the stop (up to 250 ms), then
-   retry the detach.
-3. If `ECHILD` is returned at any point, the process is already gone
-   and no cleanup is needed.
-
-This detach logic runs unconditionally when the tracing session ends,
-guaranteeing cleanup even if startup probing fails or panics.
-
-!!! info "Ptrace-exit zombies"
-    On Linux, after startup probing fails and the profiler kills the
-    child process, the child may linger as a **ptrace-exit zombie**: a
-    process that has exited but whose `waitpid` reaping is delayed
-    because the ptrace relationship was still being torn down. The
-    cleanup code retries child reaping up to 25 times with 10 ms delays
-    between attempts. macOS does not exhibit this behavior.
-
----
-
-## Tracing the exec chain on macOS
-
-macOS faces the same problem as Linux but cannot solve it the same way.
-macOS ptrace has no equivalent of `PTRACE_O_TRACEEXEC`. The kernel does
-expose process events through a separate facility, **kqueue** with
-`EVFILT_PROC`, but kqueue cannot provide a race-free initial handshake.
-The macOS implementation therefore uses ptrace only for that handshake
-and kqueue for later exec detection.
-
-The startup sequence mirrors Linux step for step. The child calls
-`ptrace(PT_TRACE_ME)` (the macOS spelling of `PTRACE_TRACEME`) before
-exec; the parent waits for the initial stop with
-`waitpid(WNOHANG | WUNTRACED)`, the same two-second minimum as Linux.
-Where the platforms diverge is what happens once the child is stopped.
-Instead of setting a ptrace option, the parent creates a kqueue file
-descriptor and registers an `EVFILT_PROC` event with `NOTE_EXEC`. The
-`EV_CLEAR` flag ensures events are automatically cleared after retrieval,
-preventing duplicate notifications. Registration happens while the child
-is still stopped, so there is no window in which the root process can exec
-without a watcher.
-
-The parent then calls `ptrace(PT_DETACH)` immediately. This resumes the
-root process and clears its tracing state before the new image executes any
-user code. That ordering is important on Darwin: keeping `PT_TRACE_ME`
-active while a native wrapper runs can make its forked descendants inherit
-tracing state and stop even though Chronon owns no trace session for their
-PIDs. Detaching at the handshake preserves root exec observation without
-trapping wrapper children.
-
-After detaching, the event loop performs two checks per iteration. A
-zero-timeout `kevent` call asks whether the root PID produced a `NOTE_EXEC`
-event, and a non-blocking `waitpid` checks whether that child exited. Forked
-Python children run normally and are found by the same direct-child polling
-used by the platform-independent startup probe. The loop reports `Exec` if
-kqueue saw an exec, `ProcessGone` if `waitpid` reported death, and `Idle`
-otherwise.
-
-If kqueue registration or the initial detach fails, startup fails and the
-normal child-cleanup path runs. `PT_DETACH` uses no signal argument on macOS.
-The defensive cleanup helper can force a stop and retry a failed detach;
-`ESRCH` and `ECHILD` are treated as benign because they mean the target is
-already gone.
-
----
-
-## When traced startup is used
-
-Traced startup applies only to the `chronon run` path, where Chronon
-spawns the target process itself. When attaching to an already-running
-process via `chronon --pid`, the target has already completed its
-startup and there are no exec transitions to observe. That path skips
-directly to [Finding PyRuntime](#finding-pyruntime).
-
-Within the `chronon run` path, traced startup is enabled by default.
-`--startup-method poll` selects untraced readiness polling instead.
-`--native-only` bypasses both startup-probing methods: native-only
-profiling never attempts to find `_PyRuntime`, so it gives the spawned
-process 50 ms to start, then creates a native-only unwinder for its
-current image.
-
-| Invocation | Traced startup | Python probing | Fallback |
-|-----------|---------------|---------------|----------|
-| `chronon run <cmd>` | Yes | Yes | Error if not Python |
-| `chronon run --native <cmd>` | Yes | Yes | Native-only on timeout |
-| `chronon run --startup-method poll <cmd>` | No | Yes | Error if not Python |
-| `chronon run --native --startup-method poll <cmd>` | No | Yes | Native-only on timeout |
-| `chronon run --native-only <cmd>` | No | No | N/A (native-only from the start) |
-
----
+`--startup-method` is hidden from help but remains accepted and ignored for
+compatibility, including the former `poll` and `trace-exec` values.
+`--native-only` skips Python discovery and retains its existing direct
+native attachment path.
 
 ## The startup probe loop
 
-Exec notifications tell the profiler when the child's address space
-changes, but not whether the child is *Python*. That question is
-answered by the **startup probe loop**, a platform-independent state
-machine that sits on top of the event sources and drives Python
-detection. The event sources (Linux ptrace, macOS kqueue, or untraced
-polling) handle the mechanics of observing process events and releasing
-any initial startup stop; the probe loop interprets those events, paces
-retries, enforces deadlines, and decides when to give up.
+The shared loop attempts to locate `_PyRuntime`, validate its debug offsets,
+and discover an interpreter. Failed attempts retry after a nominal 1 ms
+sleep, unless the process exits or the startup deadline expires. Probe work
+and scheduling add to that interval. Once discovery succeeds, Chronon
+initializes the unwinder and enters the profiling session.
 
-After the event source completes its setup, the probe loop takes over.
-It releases the initial startup stop (a no-op for untraced polling) and
-enters a tight poll cycle:
-
-1. **Try to attach to Python.** The loop attempts to locate `_PyRuntime`
-   in the child's address space, read the debug offsets, and construct
-   a fully functional Python unwinder (the full attach sequence is
-   described in [Finding PyRuntime](#finding-pyruntime)). If this
-   succeeds, startup is done and the profiler has everything it needs
-   to begin sampling.
-
-2. **Poll for events.** If the attach attempt failed (which it will on
-   the first few attempts, because the child hasn't loaded Python yet),
-   the loop asks the platform backend what happened since the last poll.
-   Three things can come back:
-
-    - **Exec**: The child called `exec`, replacing its process image.
-      This is the most interesting event. The child's address space is
-      now completely different: the old binary is gone and a new one
-      has taken its place. The loop skips the sleep interval and
-      immediately retries, because the new image might be Python.
-
-    - **Idle**: Nothing happened. The child is still running the same
-      binary. The loop sleeps for 1 millisecond before trying again.
-      This interval is short enough to catch Python initialization
-      quickly, but long enough to avoid burning CPU on a tight
-      spin loop.
-
-    - **ProcessGone**: The child exited or was killed. There is nothing
-      left to profile. The loop returns an error that propagates up to
-      the user.
-
-3. **Check the deadline.** If the hard timeout has expired without a
-   successful attach, the loop gives up and the profiler decides what
-   to do next (see [Fallback behavior](#fallback-behavior)).
-
-The attach attempt is the sole readiness oracle. The loop never tries
-to infer Python's presence from the executable path, loaded libraries,
-or symbol tables. It keeps asking "can I build a working unwinder yet?"
-and lets the attach logic handle all the complexity of finding
-`_PyRuntime`, validating the debug offsets magic cookie, and checking
-that the interpreter is initialized. A failed attempt during startup is
-expected and non-fatal. It usually means "the runtime isn't initialized
-yet", not "this process can never be profiled."
-
-!!! info "Why not breakpoints?"
-    An alternative approach would be to set a breakpoint at Python's
-    entry point and wait for it to fire. This was considered and
-    rejected. The process can stop under ptrace before the dynamic
-    loader has mapped the libraries we care about, so the "obvious"
-    breakpoint address may not exist yet. Defining "loader is ready"
-    is not a single cross-platform state, and getting the sequencing
-    right across Linux and macOS linker machinery adds significant
-    complexity. The poll-and-retry approach is simpler, more robust,
-    and handles edge cases like embedded Python (`dlopen("libpython")`)
-    without special-casing.
+For non-Python wrappers, the loop also checks direct children at most once
+every 10 ms. A single observed Python child is tried immediately; multiple
+current candidates are ambiguous. Selection does not wait for possible future
+siblings. A child that disappears during discovery is skipped while the root
+remains alive.
 
 ### Timeouts
 
-The startup sequence has a **two-phase timeout** design. The first
-phase covers the initial ptrace attach (the OS-level spawn handshake
-where the child stops after `PTRACE_TRACEME`). The second phase covers
-the Python readiness probe loop itself.
+`--startup-timeout` defaults to 500 ms. One absolute deadline bounds the
+readiness loop; exec transitions never restart it. There is no initial trace
+handshake or trace-detachment timeout. Child cleanup still runs on failure.
 
-The minimum budget for the initial ptrace stop is 2 seconds. This
-floor guards against tight `--startup-timeout` values starving the
-spawn handshake itself before Python detection even gets a chance to
-run. If the initial attach still times out, the profiler attempts a
-recovery path (for example, falling back to native-only when the target
-looks like a native binary) before reporting an error.
+### Failure behavior
 
-The default startup probe timeout is 500 ms, configurable via
-`--startup-timeout`. The probe deadline starts *after* the initial
-attach completes. This is the window during which the profiler retries
-unwinder creation. With the 1 ms retry interval, the loop makes up to
-~500 attempts in the default case. In practice, Python is typically
-detected within the first few hundred milliseconds. The user can
-increase `--startup-timeout` for targets with heavy import paths (ML
-stacks, large applications) where CPython's runtime data structures take
-longer to stabilize.
-
-### Fallback behavior
-
-When the timeout expires without finding Python, the profiler does not
-immediately give up. The outcome depends on the profiling mode and
-flags:
-
-**If the profiling mode requires Python** (GIL mode, exception mode):
-the profiler reports an error. These modes need access to Python
-internals (GIL state, exception state) that don't exist in a
-non-Python process, so there is no useful fallback.
-
-**If `--native` is enabled**: the profiler falls back to **native-only
-profiling** with a warning. This is the graceful degradation path. You
-asked to profile a command, the command turned out not to be Python (or
-Python didn't initialize in time), but the profiler can still capture
-the hardware call stack. For Python-hint binaries, the warning says
-"Python runtime was not discovered in time"; for other binaries, it
-says "target does not appear to be Python."
-
-**Otherwise** (default Python-only mode, no `--native`): the profiler
-reports an error suggesting `--native` or `--native-only`. Without
-Python internals *and* without native unwinding, there is nothing
-useful to capture.
+If Python never becomes discoverable, Chronon reports the startup failure
+and cleans up the spawned target. `--native` still requires Python; use
+`--native-only` for processes without a Python runtime.
 
 ---
 
@@ -817,13 +540,13 @@ Python runtime addresses are now invalid.
 ## Summary
 
 The profiler's view of the target moves through four stages: spawn and
-exec-chain tracing, runtime discovery, sampling, and exit detection.
+readiness polling, runtime discovery, sampling, and exit detection.
 The whole lifecycle looks like this:
 
 ```mermaid
 flowchart TD
     A["chronon run / chronon --pid"] --> B{"Spawned by<br/>Chronon?"}
-    B -->|Yes| C["Traced startup:<br/>poll exec events,<br/>retry attach until ready"]
+    B -->|Yes| C["Poll for Python<br/>until ready or timeout"]
     B -->|No| D["Skip startup;<br/>attach directly"]
     C --> E["Find _PyRuntime in<br/>memory mappings"]
     D --> E
@@ -841,8 +564,7 @@ flowchart TD
 
 | Capability | Linux | macOS |
 |------------|-------|-------|
-| Spawn-time exec tracing | `PTRACE_TRACEME` + `PTRACE_O_TRACEEXEC` | `PT_TRACE_ME` + kqueue `EVFILT_PROC` |
-| Initial-stop wait | `waitpid(WNOHANG \| __WALL)` | `waitpid(WNOHANG \| WUNTRACED)` |
+| Startup readiness | Runtime polling | Runtime polling |
 | Memory reads | `process_vm_readv(2)` (fallback `/proc/<pid>/mem`) | `mach_vm_read_overwrite()` via task port |
 | Memory map | `/proc/<pid>/maps` | `mach_vm_region()` + `proc_regionfilename()` |
 | Process exit watcher | `pidfd_open` + `poll` | kqueue `EVFILT_PROC` + `NOTE_EXIT` |
@@ -851,24 +573,9 @@ flowchart TD
 
 ### Ptrace across the lifecycle
 
-Linux's ptrace model is exclusive: only one tracer can be attached to a
-thread at a time. Chronon uses ptrace for three distinct purposes that
-never conflict because they are separated in time and use different
-tracing relationships.
-
-| Purpose | Ptrace mechanism | When |
-|---------|-----------------|------|
-| Startup tracing | `PTRACE_TRACEME` + `PTRACE_O_TRACEEXEC` | Before sampling |
-| Thread suspension (`--blocking`) | `PTRACE_SEIZE` + `PTRACE_INTERRUPT` | During sampling |
-| Register reading (`--native`) | `PTRACE_SEIZE` + `PTRACE_GETREGSET` | During sampling |
-
-Startup tracing is **child-initiated** (`PTRACE_TRACEME`): the child
-asks to be traced before its first exec. When startup probing finishes,
-the parent unconditionally calls `PTRACE_DETACH` -- on success, on
-error, on panic. Sampling-time ptrace is **parent-initiated**
-(`PTRACE_SEIZE`) and establishes a completely separate relationship.
-`PTRACE_SEIZE` is only called after the startup tracing session has
-been detached, so the two relationships never exist simultaneously.
+Linux uses ptrace during sampling for thread suspension and register reads.
+Startup polling establishes no tracing relationship that needs to be handed
+off to the sampler.
 
 See [Blocking vs Non-blocking](blocking-mode.md) and
 [Native Stack Unwinding](native-unwinding.md) for how sampling-time

@@ -811,11 +811,13 @@ impl NativeUnwinderStats {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NativeConfig {
     pub symbolization_mode: NativeSymbolizationMode,
     pub inline_frames: bool,
     pub max_frames: NonZeroUsize,
+    /// Drop Python runtime activations before symbolization. Hybrid merging
+    /// substitutes mapped activations first.
     pub hide_python_runtime: bool,
 }
 

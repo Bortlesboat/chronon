@@ -2,13 +2,14 @@ use super::*;
 use std::path::Path;
 
 use crate::cli::child_command::build_profiler_command;
+use crate::cli::commands::run::RunOptions;
 use crate::cli::output::{
     MERGE_BUNDLE_DIR_ENV, PYROSCOPE_BASIC_AUTH_ENV, PYROSCOPE_BEARER_TOKEN_ENV,
     PYROSCOPE_HEADERS_ENV,
 };
 use crate::cli::OutputFormat;
 use crate::profiler::subprocess::PYTHON_GRACE_WINDOW_FLOOR;
-use crate::pyroscope::{PyroscopeAuth, PyroscopeOptions};
+use crate::pyroscope::PyroscopeAuth;
 
 #[test]
 fn subprocess_poll_recovers_after_transient_error() {
@@ -38,14 +39,11 @@ fn subprocess_config(format: OutputFormat) -> SubprocessConfig {
         output: format.default_filename().to_string(),
         formats: vec![format],
         rate,
-        capture: CaptureOptions::default(),
-        binary_compression: false,
-        gecko_skip_idle: false,
+        opts: RunOptions {
+            binary_compression: Some(false),
+            ..RunOptions::default()
+        },
         quiet: false,
-        full_filenames: false,
-        labels: Vec::new(),
-        labels_from_env: Vec::new(),
-        pyroscope: PyroscopeOptions::default(),
         poll_interval: Duration::from_millis(100),
         startup_timeout: Duration::from_millis(500),
         bundle_dir: None,
@@ -191,8 +189,8 @@ fn tracking_enabled_message_describes_native_only_mode() {
         panic!("valid test rate was rejected");
     };
     config.rate = rate;
-    config.capture.enable_native_only();
-    config.binary_compression = true;
+    config.opts.capture.enable_native_only();
+    config.opts.binary_compression = Some(true);
 
     assert_eq!(
             subprocess_tracking_enabled_message(&config),
@@ -230,7 +228,7 @@ fn profiler_command_inherits_quiet_mode() {
 fn profiler_command_inherits_syscall_leaf_frames() {
     // GIVEN
     let mut config = subprocess_config(OutputFormat::Gecko);
-    config.capture.enable_syscalls();
+    config.opts.capture.enable_syscalls();
 
     // WHEN
     let cmd = build_profiler_command(
@@ -259,15 +257,22 @@ fn profiler_command_forwards_per_child_control_socket() {
 }
 
 #[test]
-fn profiler_command_inherits_disabled_binary_compression() {
-    let config = subprocess_config(OutputFormat::Binary);
+fn profiler_command_inherits_binary_compression_selection() {
+    for (compression, expected) in [(None, "true"), (Some(false), "false"), (Some(true), "true")] {
+        let mut config = subprocess_config(OutputFormat::Binary);
+        config.opts.binary_compression = compression;
 
-    let cmd = build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.bin", &config);
-    let args: Vec<_> = cmd.get_args().collect();
+        let cmd =
+            build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile.4242.bin", &config);
+        let args: Vec<_> = cmd.get_args().collect();
+        let compression_args: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--binary-compression")
+            .map(|pair| pair[1])
+            .collect();
 
-    assert!(args
-        .windows(2)
-        .any(|arg| arg[0] == "--binary-compression" && arg[1] == "false"));
+        assert_eq!(compression_args, [expected]);
+    }
 }
 
 #[test]
@@ -293,8 +298,8 @@ fn profiler_command_clears_stale_merge_bundle_env_without_bundle() {
 #[test]
 fn profiler_command_keeps_pyroscope_headers_out_of_argv() {
     let mut config = subprocess_config(OutputFormat::Pyroscope);
-    config.pyroscope.service_name = Some("shared-service".to_string());
-    config.pyroscope.headers =
+    config.opts.pyroscope.service_name = Some("shared-service".to_string());
+    config.opts.pyroscope.headers =
         vec![
             crate::pyroscope::PyroscopeHeader::new("Authorization", "Bearer secret-token").unwrap(),
         ];
@@ -364,7 +369,7 @@ fn profiler_command_forwards_all_output_formats() {
 #[test]
 fn profiler_command_forwards_target_environment_label_selectors() {
     let mut config = subprocess_config(OutputFormat::Pyroscope);
-    config.pyroscope.labels_from_env = vec![
+    config.opts.pyroscope.labels_from_env = vec![
         ("REGION".to_string(), "REGION".to_string()),
         (
             "deployment.environment".to_string(),
@@ -394,8 +399,8 @@ fn profiler_command_forwards_target_environment_label_selectors() {
 #[test]
 fn profiler_command_forwards_labels_to_children() {
     let mut config = subprocess_config(OutputFormat::Binary);
-    config.labels = vec!["rank=0".parse().unwrap(), "run=nightly".parse().unwrap()];
-    config.labels_from_env = vec![
+    config.opts.labels = vec!["rank=0".parse().unwrap(), "run=nightly".parse().unwrap()];
+    config.opts.labels_from_env = vec![
         "SLURM_PROCID".parse().unwrap(),
         "rank=SLURM_PROCID".parse().unwrap(),
     ];
@@ -423,7 +428,7 @@ fn profiler_command_forwards_labels_to_children() {
 #[test]
 fn profiler_command_keeps_bearer_tokens_out_of_argv() {
     let mut config = subprocess_config(OutputFormat::Pyroscope);
-    config.pyroscope.auth = Some(PyroscopeAuth::Bearer(
+    config.opts.pyroscope.auth = Some(PyroscopeAuth::Bearer(
         crate::pyroscope::PyroscopeBearerToken::new("secret-token").unwrap(),
     ));
 
@@ -443,6 +448,26 @@ fn profiler_command_keeps_bearer_tokens_out_of_argv() {
     assert!(cmd
         .get_envs()
         .any(|(key, value)| key == PYROSCOPE_BASIC_AUTH_ENV && value.is_none()));
+}
+
+#[test]
+fn profiler_command_preserves_output_format_order() {
+    let mut config = subprocess_config(OutputFormat::Gecko);
+    config.formats = vec![
+        OutputFormat::Speedscope,
+        OutputFormat::Gecko,
+        OutputFormat::Binary,
+    ];
+
+    let cmd = build_profiler_command(Path::new("/tmp/chronon"), 4242, "profile", &config);
+    let args: Vec<_> = cmd.get_args().collect();
+    let formats: Vec<_> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--format")
+        .map(|pair| pair[1])
+        .collect();
+
+    assert_eq!(formats, ["speedscope", "gecko", "binary"]);
 }
 
 #[test]

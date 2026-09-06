@@ -746,6 +746,45 @@ mod tests {
     }
 
     #[test]
+    fn typed_reads_preserve_unaligned_large_values_and_empty_ranges() {
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let data: [u64; 17] = std::array::from_fn(|i| i as u64 * 0x0102_0304_0506_0708);
+        let bytes = bytemuck::bytes_of(&data);
+        let addr = RemoteAddress::new(bytes.as_ptr() as usize + 1);
+        let expected: [u64; 16] = std::array::from_fn(|i| {
+            u64::from_ne_bytes(bytes[1 + i * 8..1 + (i + 1) * 8].try_into().unwrap())
+        });
+
+        for reader in LinuxMemoryReader::ALL {
+            let process = LinuxProcess::with_memory_reader(pid, reader).unwrap();
+            assert_eq!(process.read_value::<[u64; 16]>(addr).unwrap(), expected);
+            assert_eq!(process.read_value::<[u8; 0]>(addr).unwrap(), []);
+        }
+    }
+
+    #[test]
+    fn typed_read_preserves_memory_error_details() {
+        let pid = i32::try_from(std::process::id()).unwrap();
+        for reader in LinuxMemoryReader::ALL {
+            let process = LinuxProcess::with_memory_reader(pid, reader).unwrap();
+            let error = process
+                .read_value::<[u64; 16]>(RemoteAddress::new(0))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "failed to read 128 bytes at address 0x0");
+            let Error::MemoryRead {
+                address,
+                size,
+                source,
+            } = error
+            else {
+                panic!("typed reads must preserve the underlying memory error");
+            };
+            assert_eq!((address, size), (0, 128));
+            assert!(source.raw_os_error().is_some());
+        }
+    }
+
+    #[test]
     fn test_linux_process_read_vectored_self() {
         let pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
         let process = LinuxProcess::new(pid).unwrap();

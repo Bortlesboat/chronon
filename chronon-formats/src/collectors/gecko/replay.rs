@@ -4,8 +4,8 @@ use super::*;
 
 #[derive(Default)]
 pub(in crate::collectors) struct GeckoReplayState {
-    frames: Vec<FrameData>,
-    frame_index: FxHashMap<FrameData, u32>,
+    frames: Vec<GeckoFrame>,
+    frame_index: FxHashMap<GeckoFrame, u32>,
     thread_stacks: FxHashMap<(PreparedStackId, ThreadKey), Option<StackIdx>>,
 }
 

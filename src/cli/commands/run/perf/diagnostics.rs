@@ -193,25 +193,25 @@ pub(super) fn perf_error_diagnostic(
 fn find_source<'a, E: std::error::Error + 'static>(
     err: &'a (dyn std::error::Error + 'static),
 ) -> Option<&'a E> {
-    std::iter::successors(Some(err), |err| err.source()).find_map(|err| err.downcast_ref::<E>())
+    chronon_process::error_chain(err).find_map(|err| err.downcast_ref::<E>())
 }
 
 fn is_permission_error(err: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(err), |err| err.source()).any(|err| {
+    chronon_process::error_chain(err).any(|err| {
         err.downcast_ref::<std::io::Error>()
             .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::PermissionDenied)
     })
 }
 
 fn is_process_gone_error(err: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(err), |err| err.source()).any(|err| {
+    chronon_process::error_chain(err).any(|err| {
         err.downcast_ref::<std::io::Error>()
             .is_some_and(|io_err| io_err.raw_os_error() == Some(libc::ESRCH))
     })
 }
 
 fn is_perf_resource_error(err: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(err), |err| err.source()).any(|err| {
+    chronon_process::error_chain(err).any(|err| {
         err.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
             matches!(
                 io_err.raw_os_error(),

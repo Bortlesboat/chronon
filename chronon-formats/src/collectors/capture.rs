@@ -1,8 +1,8 @@
 //! Capture metadata shared by all output formats.
 
+use chronon_process::process_name;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::Path;
 
 use rustc_hash::FxHashMap;
 
@@ -32,22 +32,6 @@ pub struct CaptureMetadata {
     pub profiler_version: Option<String>,
     /// Per-process capture context.
     pub processes: Vec<ProcessCaptureInfo>,
-}
-
-fn process_name(pid: i32) -> Option<String> {
-    let executable = chronon_process::executable_path(pid).ok().flatten()?;
-    let executable = executable.to_string_lossy();
-    let displayed = Path::new(executable.as_ref())
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.is_empty())
-        .unwrap_or(executable.as_ref());
-    Some(
-        displayed
-            .strip_suffix(" (deleted)")
-            .unwrap_or(displayed)
-            .to_owned(),
-    )
 }
 
 /// Build capture metadata for a live process.

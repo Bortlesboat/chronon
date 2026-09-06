@@ -31,18 +31,7 @@ const CONTROL_RESPONSE_BUF_CAPACITY: usize = 128;
 const RESPONSE_FIXED_OVERHEAD: usize = 32;
 const FIFO_MODE_BITS: libc::mode_t = 0o644;
 
-/// A command received over the control channel.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum ControlCommand {
-    /// Resume sample collection.
-    Enable,
-    /// Pause sample collection (keep profiling, discard samples).
-    Disable,
-    /// Flush current data to disk with a sequenced filename, continue profiling.
-    Snapshot,
-    /// Stop profiling gracefully.
-    Stop,
-}
+pub(crate) use crate::profiler::run::control::SessionCommand as ControlCommand;
 
 /// Transport type for the control channel.
 enum Transport {
@@ -249,7 +238,7 @@ impl ControlChannel {
     }
 
     /// Send an `err` response for the most recently received command (Unix only).
-    pub(crate) fn respond_err(&mut self, command: ControlCommand, message: &str) {
+    pub(crate) fn respond_err(&mut self, command: ControlCommand, message: impl fmt::Display) {
         self.response_buf.clear();
         format_err_response_into(command, message, &mut self.response_buf);
         self.respond_unix();
@@ -361,16 +350,17 @@ fn format_ok_response_into(command: ControlCommand, detail: Option<&str>, out: &
     out.push('\n');
 }
 
-fn format_err_response_into(command: ControlCommand, message: &str, out: &mut String) {
+fn format_err_response_into(command: ControlCommand, message: impl fmt::Display, out: &mut String) {
+    use std::fmt::Write as _;
+
     out.push_str("err ");
     out.push_str(command.as_str());
     out.push(' ');
-    let clean_message = if message.is_empty() {
-        "command failed"
-    } else {
-        message
-    };
-    out.push_str(clean_message);
+    let message_start = out.len();
+    write!(out, "{message}").expect("formatting a control response into a String cannot fail");
+    if out.len() == message_start {
+        out.push_str("command failed");
+    }
     out.push('\n');
 }
 
@@ -382,8 +372,8 @@ fn write_response(stream: &mut std::os::unix::net::UnixStream, response: &str) -
 impl ControlCommand {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Enable => "enable",
-            Self::Disable => "disable",
+            Self::Resume => "enable",
+            Self::Pause => "disable",
             Self::Snapshot => "snapshot",
             Self::Stop => "stop",
         }
@@ -396,9 +386,9 @@ impl FromStr for ControlCommand {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let token = s.trim();
         if token.eq_ignore_ascii_case("enable") {
-            Ok(Self::Enable)
+            Ok(Self::Resume)
         } else if token.eq_ignore_ascii_case("disable") {
-            Ok(Self::Disable)
+            Ok(Self::Pause)
         } else if token.eq_ignore_ascii_case("snapshot") {
             Ok(Self::Snapshot)
         } else if token.eq_ignore_ascii_case("stop") {
@@ -530,11 +520,11 @@ mod tests {
     fn parse_command_variants() {
         assert_eq!(
             "enable\n".parse::<ControlCommand>(),
-            Ok(ControlCommand::Enable)
+            Ok(ControlCommand::Resume)
         );
         assert_eq!(
             "DISABLE\n".parse::<ControlCommand>(),
-            Ok(ControlCommand::Disable)
+            Ok(ControlCommand::Pause)
         );
         assert_eq!(
             "  Snapshot \n".parse::<ControlCommand>(),
@@ -558,7 +548,7 @@ mod tests {
     #[test]
     fn response_formatting() {
         assert_eq!(
-            format_ok_response(ControlCommand::Enable, None),
+            format_ok_response(ControlCommand::Resume, None),
             "ok enable\n"
         );
         assert_eq!(
@@ -568,6 +558,10 @@ mod tests {
         assert_eq!(
             format_err_response(ControlCommand::Snapshot, "Failed to write output"),
             "err snapshot Failed to write output\n"
+        );
+        assert_eq!(
+            format_err_response(ControlCommand::Snapshot, ""),
+            "err snapshot command failed\n"
         );
     }
 }

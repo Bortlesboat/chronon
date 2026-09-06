@@ -25,9 +25,7 @@ pub(crate) mod value_render;
 pub(crate) use crate::profiler::PythonVersion;
 pub(crate) use args::{DumpArgs, ReplayArgs, RunArgs};
 pub(crate) use config::CaptureOptions;
-pub(crate) use enums::{
-    CoreLibMethod, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod, StatsFormat,
-};
+pub(crate) use enums::{CoreLibMethod, OutputFormat, ProfileMode, ReplayOutputFormat, StatsFormat};
 pub(crate) use labels::{LabelFromEnv, ProfileLabel};
 
 use std::num::NonZeroUsize;

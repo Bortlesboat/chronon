@@ -1,16 +1,15 @@
 use crate::capture::{
-    parse_capture_duration, parse_wait_timeout, validate_pid, CaptureConfig, CaptureOptions,
-    SamplingMode,
+    parse_capture_duration, parse_wait_timeout, validate_pid, CaptureConfig, SamplingMode,
 };
 use crate::error::{SamplingError, SnapshotError};
 use crate::loops::{AttachedSampler, SnapshotRequest};
+use crate::worker::BackgroundWorker;
 use pyo3::exceptions::{PyRuntimeError, PyTimeoutError};
 use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread::JoinHandle;
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 #[pyclass(module = "chronon.types", eq, eq_int, from_py_object)]
@@ -188,51 +187,12 @@ impl Drop for JobCompletionGuard {
 #[pyclass(module = "chronon.types", unsendable)]
 /// Handle for a background profiling job writing to a file.
 pub(crate) struct ProfileProcessJob {
+    worker: BackgroundWorker,
     pid: i32,
     output_path: PathBuf,
     shared: Arc<JobShared>,
-    cancel: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
     snapshot_tx: SyncSender<SnapshotRequest>,
     snapshot_seq: AtomicU32,
-}
-
-static JOIN_REAPER: OnceLock<Option<Sender<JoinHandle<()>>>> = OnceLock::new();
-
-fn join_reaper_sender() -> Option<Sender<JoinHandle<()>>> {
-    JOIN_REAPER
-        .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<JoinHandle<()>>();
-            let spawn = std::thread::Builder::new()
-                .name("chronon-join-reaper".to_string())
-                .spawn(move || {
-                    while let Ok(handle) = rx.recv() {
-                        let _ = handle.join();
-                    }
-                });
-            match spawn {
-                Ok(_) => Some(tx),
-                Err(_) => None,
-            }
-        })
-        .clone()
-}
-
-pub(crate) fn reap_join_handle(handle: JoinHandle<()>) {
-    if let Some(tx) = join_reaper_sender() {
-        let _ = tx.send(handle);
-    }
-}
-
-impl Drop for ProfileProcessJob {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        // Never block Python object destruction on a background profiler thread.
-        // `wait()` performs a synchronous joined shutdown when callers need completion.
-        if let Some(handle) = self.handle.take() {
-            reap_join_handle(handle);
-        }
-    }
 }
 
 #[pymethods]
@@ -259,7 +219,7 @@ impl ProfileProcessJob {
 
     /// Request cooperative cancellation of the background profiling job.
     fn cancel(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.worker.cancel();
     }
 
     /// Write a point-in-time snapshot of the profile data collected so far.
@@ -333,10 +293,7 @@ impl ProfileProcessJob {
         let shared = Arc::clone(&self.shared);
         let data = py.detach(move || shared.wait_terminal(timeout))?;
 
-        if let Some(handle) = self.handle.take() {
-            py.detach(move || handle.join())
-                .map_err(|_| PyRuntimeError::new_err("profile thread panicked"))?;
-        }
+        self.worker.join(py, "profile thread panicked")?;
 
         match data {
             JobData::Done(result) | JobData::Cancelled(Some(result)) => Ok(result),
@@ -392,7 +349,12 @@ pub(crate) fn profile_process(
     let duration = parse_capture_duration(duration_secs)?;
     let config = CaptureConfig::new(
         sample_interval_us,
-        CaptureOptions::new(mode, native, blocking, opcodes),
+        chronon::SamplingOptions {
+            mode: mode.into(),
+            native,
+            blocking,
+            opcodes,
+        },
     )?;
 
     let shared = Arc::new(JobShared::default());
@@ -441,24 +403,19 @@ pub(crate) fn profile_process(
         })
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
 
-    match startup_rx.recv() {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => {
-            let _ = handle.join();
-            return Err(error.into());
-        }
-        Err(_) => {
-            let _ = handle.join();
-            return Err(SamplingError::WorkerPanicked.into());
-        }
+    let startup = startup_rx
+        .recv()
+        .unwrap_or_else(|_| Err(SamplingError::WorkerPanicked));
+    if let Err(error) = startup {
+        let _ = handle.join();
+        return Err(error.into());
     }
 
     Ok(ProfileProcessJob {
+        worker: BackgroundWorker::new(cancel, handle),
         pid,
         output_path,
         shared,
-        cancel,
-        handle: Some(handle),
         snapshot_tx,
         snapshot_seq: AtomicU32::new(1),
     })

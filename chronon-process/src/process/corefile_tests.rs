@@ -91,7 +91,6 @@ fn rendezvous_process_for_path(path: &Path) -> CoreFileProcess {
         source_path: PathBuf::from("/tmp/test.core"),
         mmap: Arc::new(process_mmap),
         ctx: Ctx::new(goblin::container::CONTAINER, NATIVE_ENDIAN),
-        program_headers: vec![segment.clone()],
         segments: vec![segment],
         shared_libs: Vec::new(),
         elf_cache: RefCell::new(HashMap::new()),
@@ -136,11 +135,82 @@ fn nt_file_parse_keeps_offset_unit_separate_from_mapping_page_size() {
         CoreFileProcess::parse_shared_libraries_from_nt_file(&data, 1, 0x10000, NATIVE_ENDIAN)
             .unwrap();
 
-    assert_eq!(libs.len(), 1);
-    assert_eq!(libs[0].file_off_start, 0x2000);
-    assert_eq!(libs[0].page_size, 0x10000);
-    assert_eq!(libs[0].avma_start, 0x402000);
-    assert_eq!(libs[0].avma_end, 0x409000);
+    let [SharedLibrary::Mapping {
+        path,
+        avma_range,
+        file_offset,
+        page_size,
+    }] = libs.as_slice()
+    else {
+        panic!("expected one NT_FILE mapping");
+    };
+    assert_eq!(path, Path::new("/tmp/example_program"));
+    assert_eq!(*file_offset, 0x2000);
+    assert_eq!(*page_size, 0x10000);
+    assert_eq!(*avma_range, 0x402000..0x409000);
+}
+
+#[test]
+fn nt_file_parse_preserves_mapping_order_and_partial_names() {
+    for endian in [scroll::Endian::Little, scroll::Endian::Big] {
+        for names in [
+            b"/tmp/\xff.so\0\0/tmp/\xff.so".as_slice(),
+            b"/tmp/\xff.so\0\0/tmp/\xff.so\0",
+        ] {
+            let entries = [
+                [0x1000, 0x2000, 3],
+                [0x2000, 0x3000, u64::MAX],
+                [0x3000, 0x4000, 5],
+                [0x4000, 0x5000, u64::MAX],
+            ];
+            let mut data = Vec::new();
+            for value in [entries.len() as u64, 2]
+                .into_iter()
+                .chain(entries.into_iter().flatten())
+            {
+                let bytes = match endian {
+                    scroll::Endian::Little => value.to_le_bytes(),
+                    scroll::Endian::Big => value.to_be_bytes(),
+                };
+                data.extend_from_slice(&bytes);
+            }
+            let entries_end = data.len();
+            data.extend_from_slice(names);
+
+            let libraries =
+                CoreFileProcess::parse_shared_libraries_from_nt_file(&data, 2, 0x1000, endian)
+                    .unwrap();
+            assert_eq!(libraries.len(), 2);
+            for (library, (start, expected_offset)) in
+                libraries.iter().zip([(0x1000, 6), (0x3000, 10)])
+            {
+                let SharedLibrary::Mapping {
+                    path,
+                    avma_range,
+                    file_offset,
+                    page_size,
+                } = library
+                else {
+                    panic!("expected an NT_FILE mapping");
+                };
+                assert_eq!(path.as_os_str().as_bytes(), b"/tmp/\xff.so");
+                assert_eq!(*avma_range, start..start + 0x1000);
+                assert_eq!(*file_offset, expected_offset);
+                assert_eq!(*page_size, 0x1000);
+            }
+
+            let error = CoreFileProcess::parse_shared_libraries_from_nt_file(
+                &data[..entries_end - 1],
+                2,
+                0x1000,
+                endian,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidData(message) if message == "NT_FILE entries truncated")
+            );
+        }
+    }
 }
 
 #[test]
@@ -186,7 +256,6 @@ fn failed_rendezvous_walk_does_not_pollute_modules() {
         source_path: PathBuf::from("/tmp/test.core"),
         mmap: Arc::new(process_mmap),
         ctx: Ctx::new(goblin::container::CONTAINER, NATIVE_ENDIAN),
-        program_headers: vec![segment.clone()],
         segments: vec![segment],
         shared_libs: Vec::new(),
         elf_cache: RefCell::new(HashMap::new()),
@@ -210,10 +279,14 @@ fn rendezvous_walk_keeps_library_with_missing_backing_file() {
 
     let libraries = process.walk_link_map(LINK_MAP_ADDR).unwrap();
 
-    assert_eq!(libraries.len(), 1);
-    assert_eq!(libraries[0].path, missing_path);
-    assert_eq!(libraries[0].avma_start, 0x4000);
-    assert_eq!(libraries[0].avma_end, 0);
+    assert!(matches!(
+        libraries.as_slice(),
+        [SharedLibrary::Rendezvous {
+            path,
+            load_bias: 0x4000,
+            avma_end: None,
+        }] if path == &missing_path
+    ));
 }
 
 #[test]
@@ -226,10 +299,14 @@ fn rendezvous_walk_keeps_library_with_unusable_backing_file() {
 
     let libraries = process.walk_link_map(LINK_MAP_ADDR).unwrap();
 
-    assert_eq!(libraries.len(), 1);
-    assert_eq!(libraries[0].path, unusable_path);
-    assert_eq!(libraries[0].avma_start, 0x4000);
-    assert_eq!(libraries[0].avma_end, 0);
+    assert!(matches!(
+        libraries.as_slice(),
+        [SharedLibrary::Rendezvous {
+            path,
+            load_bias: 0x4000,
+            avma_end: None,
+        }] if path == &unusable_path
+    ));
 }
 
 #[test]
@@ -243,8 +320,64 @@ fn rendezvous_walk_preserves_non_utf8_library_path() {
 
     let libraries = process.walk_link_map(LINK_MAP_ADDR).unwrap();
 
-    assert_eq!(libraries.len(), 1);
-    assert_eq!(libraries[0].path, path);
-    assert_eq!(libraries[0].avma_start, 0x4000);
-    assert_eq!(libraries[0].avma_end, 0);
+    assert!(matches!(
+        libraries.as_slice(),
+        [SharedLibrary::Rendezvous {
+            path: library_path,
+            load_bias: 0x4000,
+            avma_end: None,
+        }] if library_path == &path
+    ));
+}
+
+#[test]
+fn library_fallback_uses_mapping_offsets_and_rendezvous_load_bias() {
+    use crate::{ProcessMemory, RemoteAddress};
+
+    let path = PathBuf::from("/tmp/library-fallback.so");
+    let mut process = rendezvous_process_for_path(&path);
+    let mut mmap = MmapMut::map_anon(0x200).unwrap();
+    mmap[0x100..0x104].copy_from_slice(b"data");
+    process.elf_cache.borrow_mut().insert(
+        path.clone(),
+        CachedElf {
+            mmap: mmap.make_read_only().unwrap(),
+            load_segments: vec![ProgramHeader {
+                p_type: PT_LOAD,
+                p_offset: 0x100,
+                p_vaddr: 0x2000,
+                p_filesz: 4,
+                p_memsz: 4,
+                ..ProgramHeader::default()
+            }],
+        },
+    );
+
+    for library in [
+        SharedLibrary::Mapping {
+            path: path.clone(),
+            avma_range: 0x6000..0x6004,
+            file_offset: 0x100,
+            page_size: 0x1000,
+        },
+        SharedLibrary::Rendezvous {
+            path: path.clone(),
+            load_bias: 0x4000,
+            avma_end: Some(0x6004),
+        },
+    ] {
+        process.shared_libs = vec![library];
+        let mut buf = [0; 4];
+        process.read(RemoteAddress::new(0x6000), &mut buf).unwrap();
+        assert_eq!(&buf, b"data");
+        assert!(process.read(RemoteAddress::new(0x6004), &mut buf).is_err());
+    }
+
+    process.shared_libs = vec![SharedLibrary::Rendezvous {
+        path,
+        load_bias: 0x4000,
+        avma_end: None,
+    }];
+    let mut buf = [0; 4];
+    assert!(process.read(RemoteAddress::new(0x6000), &mut buf).is_err());
 }

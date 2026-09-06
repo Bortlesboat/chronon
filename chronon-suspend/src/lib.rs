@@ -105,7 +105,6 @@
 //! Signal suppression is not currently supported by this API.
 mod error;
 mod process_exit;
-pub mod spawn_tracing;
 mod suspension;
 
 pub use error::{Error, Result};

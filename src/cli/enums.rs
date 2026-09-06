@@ -6,17 +6,6 @@
 
 use clap::ValueEnum;
 
-/// User-facing startup-probe technique for spawned targets.
-///
-/// `--native-only` overrides this and skips startup probing entirely.
-#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
-pub(crate) enum StartupMethod {
-    /// Trace exec transitions to attach at the earliest Python-ready point.
-    TraceExec,
-    /// Poll the target for Python readiness without intercepting exec.
-    Poll,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
 pub(crate) enum ProfileMode {
     /// All threads, no CPU status check (fastest)
@@ -113,38 +102,7 @@ pub(crate) enum StatsFormat {
     Json,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, ValueEnum, Default)]
-pub(crate) enum OutputFormat {
-    /// Flamegraph SVG output
-    #[default]
-    Flamegraph,
-    /// Binary profile format (for post-processing)
-    Binary,
-    /// Firefox Profiler JSON format (<https://profiler.firefox.com/>)
-    Gecko,
-    /// Speedscope JSON format (<https://www.speedscope.app/>)
-    Speedscope,
-    /// Perfetto protobuf trace (<https://ui.perfetto.dev/>)
-    Chrometrace,
-    /// Collapsed/folded stack format (for FlameGraph tools)
-    Stackcollapse,
-    /// Stream pprof windows to Grafana Pyroscope
-    Pyroscope,
-}
-
-impl From<OutputFormat> for crate::profiler::collector::CollectorFormat {
-    fn from(format: OutputFormat) -> Self {
-        match format {
-            OutputFormat::Flamegraph => Self::Flamegraph,
-            OutputFormat::Binary => Self::Binary,
-            OutputFormat::Gecko => Self::Gecko,
-            OutputFormat::Speedscope => Self::Speedscope,
-            OutputFormat::Chrometrace => Self::Chrometrace,
-            OutputFormat::Stackcollapse => Self::Stackcollapse,
-            OutputFormat::Pyroscope => Self::Pyroscope,
-        }
-    }
-}
+pub(crate) use crate::profiler::collector::OutputFormat;
 
 #[derive(Clone, Copy)]
 struct FormatMeta {

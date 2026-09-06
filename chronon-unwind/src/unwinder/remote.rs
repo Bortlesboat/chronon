@@ -6,6 +6,7 @@ use crate::cache::{
 };
 use crate::python::stack::bookmark::BookmarkOffsets;
 use crate::stats::SampleErrorKind;
+use crate::types::NativeThreadId;
 use crate::ProcessMemory;
 use crate::{Error, ErrorContext, Result};
 use chronon_process::capture::ThreadCapture;
@@ -60,6 +61,7 @@ pub(crate) struct UnwinderCore<P: ProcessMemory, C: ThreadCapture> {
     pub(crate) caches: PythonCaches,
 
     pub(crate) seen_interpreters: FxHashSet<InterpreterStateAddr>,
+    pub(crate) seen_threads: FxHashSet<NativeThreadId>,
     pub(crate) interpreter_walk: InterpreterStateWalk,
     pub(crate) thread_walk: ThreadStateWalk,
 
@@ -172,6 +174,7 @@ impl<P: ProcessMemory, C: ThreadCapture> UnwinderCore<P, C> {
             tstate_addr: ThreadStateAddr::NULL,
             caches,
             seen_interpreters: FxHashSet::default(),
+            seen_threads: FxHashSet::default(),
             interpreter_walk: InterpreterStateWalk::default(),
             thread_walk: ThreadStateWalk::default(),
             runtime,
@@ -587,7 +590,7 @@ impl CoreFileUnwinder {
             Process::CoreFile(core) => core.shared_libs(),
             _ => return Err(Error::CoreFileRequired),
         };
-        let native_unwinder = NativeUnwinder::for_core_file(shared_libs, config.native.into())?;
+        let native_unwinder = NativeUnwinder::for_core_file(shared_libs, config.native.engine)?;
         builder.build_with_native(capture, native_unwinder, config)
     }
 }
@@ -661,7 +664,7 @@ impl HybridUnwinder {
         let mut native_unwinder = NativeUnwinder::with_process(
             process,
             Some(builder.runtime_start_address.as_usize() as u64),
-            config.native.into(),
+            config.native.engine,
             processing,
         )?;
 
@@ -670,7 +673,7 @@ impl HybridUnwinder {
             pid,
             builder.handle.task(),
             Some(builder.runtime_image_base.as_usize() as u64),
-            config.native.into(),
+            config.native.engine,
             processing,
         )?;
 

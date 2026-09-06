@@ -354,7 +354,6 @@ dependencies = [
 name = "chronon-formats"
 version = "0.14.1"
 dependencies = [
- "bitflags",
  "bytes",
  "chronon-process",
  "chronon-unwind",
@@ -416,7 +415,6 @@ dependencies = [
  "chronon-native-engine",
  "chronon-process",
  "chronon-unwind",
- "nix",
  "rustc-hash",
  "stackpulse",
  "tempfile",

@@ -60,12 +60,7 @@
 //!     }
 //!
 //!     for lib in core.shared_libs() {
-//!         println!(
-//!             "{}: base=0x{:x} size=0x{:x}",
-//!             lib.path.display(),
-//!             lib.avma_start,
-//!             lib.avma_end - lib.avma_start,
-//!         );
+//!         println!("{}: {lib:?}", lib.path().display());
 //!     }
 //!
 //!     let val: u64 = core.read_u64(RemoteAddress::new(0x7f00_0000))?;
@@ -133,8 +128,8 @@ pub use error::{
 };
 pub use nix::unistd::Pid;
 pub use process::{
-    attach, command_line, environment_variables, executable_path, process_owner, Process,
-    ProcessAttachOptions, ProcessMemory, RemoteRead,
+    attach, command_line, environment_variables, executable_path, process_name, process_owner,
+    Process, ProcessAttachOptions, ProcessMemory, RemoteRead,
 };
 pub use python::{is_python_executable_name, is_python_module, lib_name_matches_libpython};
 #[cfg(target_os = "macos")]

@@ -53,7 +53,6 @@ impl StackInterner {
                 FrameKind::Native,
                 PythonFramePolicy {
                     drop_synthetic_file: false,
-                    full_path: false,
                 },
             ),
             has_gil_frame: None,
@@ -139,7 +138,7 @@ pub struct ChrometraceCollector {
     trace: TraceWriter,
     threads: LruCache<ThreadKey, ThreadTrack>,
     filters: FrameFilters,
-    opcode_labels: Option<Rc<OpcodeLabels>>,
+    opcode_labels: Option<OpcodeLabels>,
     process_names: LruCache<i32, String>,
     capture_metadata: CaptureMetadata,
     capture_metadata_written: bool,
@@ -212,7 +211,7 @@ impl ChrometraceCollector {
     }
 
     fn process_frame_list(&mut self, frame_list: &FrameList) -> io::Result<()> {
-        match self.opcode_labels.as_deref() {
+        match self.opcode_labels.as_ref() {
             Some(labels) => self.stacks.intern(
                 labels.expand_flamegraph(frame_list.iter_all_flamegraph_order()),
                 self.filters,
@@ -413,7 +412,7 @@ impl Collector for ChrometraceCollector {
         )
     }
 
-    fn finish(mut self: Box<Self>, _output: &str) -> io::Result<()> {
+    fn finish(mut self: Box<Self>) -> io::Result<()> {
         if self.sample_count == 0 {
             return Ok(());
         }
@@ -445,7 +444,7 @@ impl Collector for ChrometraceCollector {
     }
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
-        self.opcode_labels = opcode_labels.map(Rc::new);
+        self.opcode_labels = opcode_labels;
     }
 
     fn sample_count(&self) -> u64 {
@@ -456,7 +455,7 @@ impl Collector for ChrometraceCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collectors::{PreparedReplay, PreparedSampleBatch};
+    use crate::collectors::PreparedReplay;
     use chronon_process::{
         FrameInfo, HybridFrame, LocationInfo, NativeFrame, NativeFrameResolution, NativeSymbol,
         SourceLocation,
@@ -505,39 +504,41 @@ mod tests {
         ];
         let mut collector = ChrometraceCollector::new(path, 0, std::num::NonZeroU64::new(100))
             .unwrap()
-            .with_filter_python_runtime(true);
+            .with_filters(FrameFilters {
+                python_runtime: true,
+                ..Default::default()
+            });
 
         if prepared {
             let mut replay = PreparedReplay::from(collector);
-            let mut batch = PreparedSampleBatch::with_capacity(1);
             let user = replay.prepare_stack(&user_stack).unwrap().unwrap();
             let first = replay
                 .prepare_sample(1, 2, samples[0].0, samples[0].2)
                 .unwrap()
                 .unwrap();
-            batch.push(user, first).unwrap();
-            replay.collect_batch(&mut batch).unwrap();
+            replay.collect_sample(user, first).unwrap();
+            replay.flush().unwrap();
 
             let filtered = replay.prepare_stack(&filtered_stack).unwrap().unwrap();
             let second = replay
                 .prepare_sample(1, 2, samples[1].0, samples[1].2)
                 .unwrap()
                 .unwrap();
-            batch.push(filtered, second).unwrap();
-            replay.collect_batch(&mut batch).unwrap();
+            replay.collect_sample(filtered, second).unwrap();
+            replay.flush().unwrap();
 
             let third = replay
                 .prepare_sample(1, 2, samples[2].0, samples[2].2)
                 .unwrap()
                 .unwrap();
-            batch.push(user, third).unwrap();
-            replay.collect_batch(&mut batch).unwrap();
-            replay.finish(path.to_str().unwrap()).unwrap();
+            replay.collect_sample(user, third).unwrap();
+            replay.flush().unwrap();
+            replay.finish().unwrap();
         } else {
             for (timestamp, frames, status) in samples {
                 collector.collect(1, 2, timestamp, frames, status).unwrap();
             }
-            Box::new(collector).finish(path.to_str().unwrap()).unwrap();
+            Box::new(collector).finish().unwrap();
         }
 
         std::fs::read(path).unwrap()
@@ -642,7 +643,7 @@ mod tests {
                 .unwrap();
         }
         let resident_frame_count = collector.stacks.frames.frames().len();
-        Box::new(collector).finish("").unwrap();
+        Box::new(collector).finish().unwrap();
 
         // THEN
         assert!(resident_frame_count <= MAX_INTERNED_FRAMES);
@@ -680,7 +681,10 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut collector = ChrometraceCollector::new(file.path(), 0, None)
             .unwrap()
-            .with_hide_importlib(true);
+            .with_filters(FrameFilters {
+                importlib: true,
+                ..Default::default()
+            });
         collector
             .collect(
                 1,

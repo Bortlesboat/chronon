@@ -2,6 +2,55 @@ use super::*;
 use crate::native::is_fatal_native_truncation;
 use crate::IncompleteFrameWalkReason;
 
+#[test]
+#[cfg(target_os = "linux")]
+fn interpreter_prediction_failure_preserves_fallback_and_scratch() {
+    let offsets = chronon_python_engine::offsets::test_support::debug_offsets();
+    let process =
+        Process::Linux(chronon_process::LinuxProcess::new(std::process::id() as i32).unwrap());
+    let mut unwinder = RemoteUnwinder::new_for_test(process, offsets)
+        .unwrap()
+        .into_initialized();
+    unwinder.core.caches =
+        crate::cache::PythonCaches::new(unwinder.core.runtime, Some(Default::default()));
+    let read_size = RemoteInterpreterStateReadSpec::new(
+        &offsets,
+        unwinder.core.runtime,
+        unwinder.core.python_config.gc,
+    )
+    .unwrap()
+    .byte_len();
+    let interpreter = vec![0u8; read_size];
+    let addr = InterpreterStateAddr::new(interpreter.as_ptr() as usize);
+    unwinder.remember_tstate_for_interpreter(addr, ThreadStateAddr::new(1));
+    unwinder.core.interpreter_scratch = Vec::with_capacity(read_size);
+    let scratch_ptr = unwinder.core.interpreter_scratch.as_ptr();
+    let scratch_capacity = unwinder.core.interpreter_scratch.capacity();
+
+    let read = unwinder.read_interpreter_for_sample(addr).unwrap();
+    assert_eq!(read.state.interpreter_id, 0);
+    assert!(read.thread_snapshot.is_none());
+    assert!(read.code_object_generation.is_none());
+    assert_eq!(unwinder.core.interpreter_scratch.as_ptr(), scratch_ptr);
+    assert_eq!(
+        unwinder.core.interpreter_scratch.capacity(),
+        scratch_capacity
+    );
+
+    let error = unwinder
+        .read_interpreter_for_sample(InterpreterStateAddr::NULL)
+        .err()
+        .expect("invalid interpreter address must fail");
+    assert!(error
+        .to_string()
+        .contains("failed to read interpreter state at 0x0"));
+    assert_eq!(unwinder.core.interpreter_scratch.as_ptr(), scratch_ptr);
+    assert_eq!(
+        unwinder.core.interpreter_scratch.capacity(),
+        scratch_capacity
+    );
+}
+
 fn thread_id() -> NativeThreadId {
     let Ok(thread_id) = NativeThreadId::try_from(42) else {
         panic!("valid native thread id was rejected");

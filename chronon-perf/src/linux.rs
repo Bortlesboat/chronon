@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chronon_formats::collectors::{PreparedReplay, PreparedSampleBatch, PreparedStackId};
+use chronon_formats::collectors::{PreparedReplay, PreparedStackId};
 use chronon_native_engine::{
     NativeSymbol as ChrononNativeSymbol, SharedSymbolMaps, SymModule as ChrononSymModule,
     SymbolizerWrapper,
@@ -43,7 +43,6 @@ use spool::*;
 use symbolizer::*;
 
 const MICROS_PER_SECOND: u64 = 1_000_000;
-const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
 const REPLAY_PROGRESS_CHECK_STRIDE: u64 = 64;
 const REPLAY_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(80);
 
@@ -56,26 +55,11 @@ pub fn run_attach<F>(
 where
     F: Fn(PerfCollectorContext) -> Result<PreparedReplay>,
 {
-    run_attach_with_target(pid, running, options, move |_pid, _options| {
-        Ok(((), collector_factory))
-    })
-}
-
-pub fn run_attach_with_target<G, F>(
-    pid: i32,
-    running: Arc<AtomicBool>,
-    mut options: PerfRunOptions,
-    on_target: impl FnOnce(i32, &mut PerfRunOptions) -> Result<(G, F)>,
-) -> Result<PerfRunOutcome>
-where
-    F: Fn(PerfCollectorContext) -> Result<PreparedReplay>,
-{
     let pid = thread_group_id(pid);
     let pid_u32 = u32::try_from(pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid must be positive"))?;
     let effective_rate = effective_frequency(options.rate)?;
     let perf_options = recorder_options(effective_rate, &options)?;
-    let (target_guard, collector_factory) = on_target(pid, &mut options)?;
     let stackpulse_spool = SpoolCleanup::new(stackpulse_spool_path(&options.output));
 
     let mut recorder = PerfRecorder::attach(
@@ -107,7 +91,6 @@ where
     )?;
     let summary = recorder.finish()?;
     let elapsed_secs = start.elapsed().as_secs_f64();
-    drop(target_guard);
     let replay = replay_stackpulse_spool(
         stackpulse_spool.path(),
         pid,
@@ -135,16 +118,14 @@ pub fn run_spawn<F>(
 where
     F: Fn(PerfCollectorContext) -> Result<PreparedReplay>,
 {
-    run_spawn_with_target(command, running, options, move |_pid, _options| {
-        Ok(((), collector_factory))
-    })
+    run_spawn_with_target(command, running, options, move |_pid| Ok(collector_factory))
 }
 
-pub fn run_spawn_with_target<G, F>(
+pub fn run_spawn_with_target<F>(
     command: &[String],
     running: Arc<AtomicBool>,
-    mut options: PerfRunOptions,
-    on_target: impl FnOnce(i32, &mut PerfRunOptions) -> Result<(G, F)>,
+    options: PerfRunOptions,
+    on_target: impl FnOnce(i32) -> Result<F>,
 ) -> Result<PerfRunOutcome>
 where
     F: Fn(PerfCollectorContext) -> Result<PreparedReplay>,
@@ -166,7 +147,7 @@ where
     let pid = match i32::try_from(pid_u32) {
         Ok(pid) => pid,
         Err(_) => {
-            abandon_suspended_process(suspended, pid_u32);
+            drop(suspended);
             return Err(
                 io::Error::new(io::ErrorKind::InvalidData, "child pid exceeds i32::MAX").into(),
             );
@@ -187,7 +168,7 @@ where
     let (effective_rate, stackpulse_spool, mut recorder) = match setup() {
         Ok(setup) => setup,
         Err(err) => {
-            abandon_suspended_process(suspended, pid_u32);
+            drop(suspended);
             return Err(err);
         }
     };
@@ -195,15 +176,14 @@ where
         Ok(process) => process,
         Err(err) => {
             let _ = recorder.finish();
-            reap_child(pid_u32);
             return Err(command_error(program, err));
         }
     };
     // Metadata callbacks must observe the executed target, not the suspended
     // pre-exec fork that the recorder attaches to.
     let mut perf_map_cleanup = PerfMapCleanup::new(stackpulse_spool.path(), pid);
-    let (target_guard, collector_factory) = match on_target(pid, &mut options) {
-        Ok(target) => target,
+    let collector_factory = match on_target(pid) {
+        Ok(factory) => factory,
         Err(err) => {
             kill_process_tree(pid);
             let _ = process.wait();
@@ -243,7 +223,6 @@ where
     };
     let summary = recorder.finish()?;
     let elapsed_secs = start.elapsed().as_secs_f64();
-    drop(target_guard);
     let replay = replay_stackpulse_spool(
         stackpulse_spool.path(),
         pid,
@@ -260,18 +239,6 @@ where
         replay,
         effective_rate,
     })
-}
-
-fn abandon_suspended_process(suspended: SuspendedLaunchedProcess, pid: u32) {
-    drop(suspended);
-    reap_child(pid);
-}
-
-fn reap_child(pid: u32) {
-    let Ok(pid) = i32::try_from(pid) else {
-        return;
-    };
-    let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None);
 }
 
 fn command_error(

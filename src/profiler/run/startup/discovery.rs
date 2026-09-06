@@ -1,8 +1,6 @@
 //! Process introspection helpers and post-failure cleanup of spawned children.
 
-use std::io::ErrorKind;
 use std::process::Child;
-use std::time::Duration;
 
 use chronon_process::children::discover_children;
 use chronon_process::state::{
@@ -20,31 +18,12 @@ pub(super) use chronon_python_engine::startup::linux::{
 pub(super) use chronon_python_engine::startup::macos::{
     classify_process_executable, process_has_loaded_libpython,
 };
-use chronon_suspend::ProcessExit;
 
-use super::super::lifecycle::{kill_descendants, kill_direct_children_best_effort};
-use super::error::{multiple_python_children_error, StartupError};
-use super::types::{ForkedChildPolicy, StartupProbeContext, StartupResult, StartupTarget};
-
-/// Maximum retry attempts when killing a child after a failed startup probe.
-///
-/// Linux needs retries because ptrace-exit zombies can delay `waitpid`
-/// reaping.
-#[cfg(target_os = "linux")]
-const FAILED_SPAWN_CLEANUP_MAX_RETRIES: usize = 25;
-/// Delay between child-cleanup retry attempts on Linux.
-#[cfg(target_os = "linux")]
-const FAILED_SPAWN_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(10);
-/// Maximum retry attempts when killing a child after a failed startup probe.
-///
-/// macOS does not have Linux's ptrace-exit zombie issue, but SIGKILL delivery
-/// is still asynchronous. A short poll avoids false cleanup notes without
-/// adding the larger Linux retry budget to every failed startup.
-#[cfg(target_os = "macos")]
-const FAILED_SPAWN_CLEANUP_MAX_RETRIES: usize = 5;
-/// Delay between child-cleanup retry attempts on macOS.
-#[cfg(target_os = "macos")]
-const FAILED_SPAWN_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+use super::super::lifecycle::{
+    is_benign_child_cleanup_error, kill_descendants, wait_for_child_exit, FORCED_CHILD_EXIT_TIMEOUT,
+};
+use super::error::StartupError;
+use super::types::StartupResult;
 
 pub(super) fn python_child_pids(
     root_pid: i32,
@@ -113,65 +92,6 @@ pub(super) fn direct_child_looks_like_python(
     // wrapper child discovery does not discard those processes.
     chronon::is_python_process_with_options(pid, attach)
         .map_err(|source| StartupError::operation("Python runtime classification", source))
-}
-
-/// Outcome of probing a wrapper's direct children for an unwinder target.
-pub(super) enum DirectChildProbe {
-    /// Single Python child whose unwinder built successfully. Boxed because
-    /// [`StartupTarget`] carries an `AnyUnwinder` that dwarfs the other
-    /// variants.
-    Selected(Box<StartupTarget>),
-    /// Single Python child found, but unwinder creation failed (e.g. runtime
-    /// not initialised yet, or the kernel denied memory access). The caller
-    /// records the error so timeout-fallback classification matches the
-    /// non-wrapper path, and retries on the next probe iteration.
-    NotReady(chronon::Error),
-    /// No Python child to commit to yet — keep probing.
-    NoCandidates,
-}
-
-/// Look for a single obvious Python child of `root_pid`. Outcomes:
-///
-/// - exactly one Python child and we can build an unwinder for it →
-///   [`DirectChildProbe::Selected`]
-/// - exactly one Python child but unwinder creation failed →
-///   [`DirectChildProbe::NotReady`] carrying the underlying error
-/// - zero candidates → [`DirectChildProbe::NoCandidates`]
-/// - more than one Python child → `Err` (chronon profiles one process per run)
-/// - the single candidate vanished mid-probe → `Err(StartupError::ProcessGone)`
-pub(super) fn try_create_direct_child_target(
-    root_pid: i32,
-    candidates: &[i32],
-    context: StartupProbeContext<'_>,
-) -> StartupResult<DirectChildProbe> {
-    match candidates {
-        [] => Ok(DirectChildProbe::NoCandidates),
-        &[child_pid] => match context.create_unwinder(child_pid) {
-            Ok(unwinder) => Ok(DirectChildProbe::Selected(Box::new(StartupTarget::new(
-                child_pid, unwinder,
-            )))),
-            // The child was here when we scanned /proc but has already
-            // exited. Surface that directly instead of grinding on through
-            // the deadline and reporting a generic timeout.
-            Err(err) => match process_liveness(Pid::from_raw(child_pid)) {
-                Ok(ProcessLiveness::Gone) => {
-                    tracing::debug!(
-                        target: "chronon::startup::children",
-                        root_pid,
-                        child_pid,
-                        "single Python child exited before unwinder creation; reporting process_gone"
-                    );
-                    Err(StartupError::process_gone(ProcessExit::Disappeared))
-                }
-                Ok(ProcessLiveness::Alive) => Ok(DirectChildProbe::NotReady(err)),
-                Err(source) => Err(StartupError::Operation {
-                    step: "checking child liveness",
-                    source: Box::new(source),
-                }),
-            },
-        },
-        _ => Err(multiple_python_children_error(context, candidates)),
-    }
 }
 
 pub(crate) fn attached_pid_executable(
@@ -260,235 +180,23 @@ pub(super) fn program_display_name(executable: &str) -> String {
         .to_string()
 }
 
-pub(crate) fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
-    matches!(err.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound)
-        || matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ECHILD))
-}
-
-#[allow(clippy::result_large_err)]
-fn cleanup_failed_spawn_child_with_retries(
-    child: &mut Child,
-    max_retries: usize,
-    retry_interval: Duration,
-) -> Result<(), ChildCleanupError> {
-    let pid =
-        chronon_process::process_id_from_u32(child.id()).map_err(|error| ChildCleanupError {
-            process_id: Some(error.into()),
-            kill: None,
-            wait: None,
-            timed_out: false,
-        })?;
-    tracing::debug!(
-        target: "chronon::startup::cleanup",
-        pid,
-        max_retries,
-        ?retry_interval,
-        "cleaning up failed startup child"
-    );
-    match child.try_wait() {
-        Ok(Some(_)) => {
-            tracing::debug!(
-                target: "chronon::startup::cleanup",
-                pid,
-                "startup child already exited before cleanup"
-            );
-            return Ok(());
-        }
-        // ECHILD: the child was already reaped (e.g. by SpawnTraceSession::poll_event
-        // calling waitpid). This is not an error.
-        Err(ref err) if is_benign_child_cleanup_error(err) => {
-            tracing::debug!(
-                target: "chronon::startup::cleanup",
-                pid,
-                "startup child already reaped before cleanup"
-            );
-            return Ok(());
-        }
-        _ => {}
-    }
-
-    kill_descendants(pid);
-    let mut kill_error = match child.kill() {
-        Ok(()) => None,
-        // ESRCH: process is already gone, not an error.
-        Err(ref err) if is_benign_child_cleanup_error(err) => {
-            tracing::debug!(
-                target: "chronon::startup::cleanup",
-                pid,
-                "startup child already gone when attempting kill"
-            );
-            return Ok(());
-        }
-        Err(err) => Some(err),
-    };
-    let mut wait_error = None;
-
-    for _ in 0..max_retries {
-        match child.try_wait() {
-            Ok(Some(_)) => return Ok(()),
-            Ok(None) => std::thread::sleep(retry_interval),
-            Err(err) if is_benign_child_cleanup_error(&err) => return Ok(()),
-            Err(err) => {
-                wait_error = Some(err);
-                break;
-            }
-        }
-    }
-
-    let timed_out = match child.try_wait() {
-        Ok(Some(_)) => return Ok(()),
-        Ok(None) => true,
-        Err(err) => {
-            wait_error = Some(err);
-            false
-        }
-    };
-
-    let result = if kill_error.is_none() && wait_error.is_none() && !timed_out {
-        Ok(())
-    } else {
-        Err(ChildCleanupError {
-            process_id: None,
-            kill: kill_error.take(),
-            wait: wait_error,
-            timed_out,
-        })
-    };
-    match &result {
-        Ok(()) => tracing::debug!(
-            target: "chronon::startup::cleanup",
-            pid,
-            "failed startup child cleanup finished"
-        ),
-        Err(err) => {
-            tracing::debug!(
-                target: "chronon::startup::cleanup",
-                pid,
-                error = %err,
-                "failed startup child cleanup ended with errors"
-            );
-        }
-    }
-    result
-}
-
-#[derive(Debug)]
-struct ChildCleanupError {
-    process_id: Option<chronon::Error>,
-    kill: Option<std::io::Error>,
-    wait: Option<std::io::Error>,
-    timed_out: bool,
-}
-
-impl std::fmt::Display for ChildCleanupError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut separator = "";
-        if let Some(error) = &self.process_id {
-            write!(formatter, "invalid child process identifier: {error}")?;
-            separator = "; ";
-        }
-        if let Some(error) = &self.kill {
-            write!(
-                formatter,
-                "{separator}failed to kill child process: {error}"
-            )?;
-            separator = "; ";
-        }
-        if let Some(error) = &self.wait {
-            write!(
-                formatter,
-                "{separator}failed waiting for killed child: {error}"
-            )?;
-            separator = "; ";
-        }
-        if self.timed_out {
-            write!(
-                formatter,
-                "{separator}child did not exit after SIGKILL; leaving for OS reap"
-            )?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for ChildCleanupError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.process_id
-            .as_ref()
-            .map(|error| error as &(dyn std::error::Error + 'static))
-            .or_else(|| {
-                self.wait
-                    .as_ref()
-                    .or(self.kill.as_ref())
-                    .map(|error| error as &(dyn std::error::Error + 'static))
-            })
-    }
-}
-
 pub(super) fn cleanup_failed_spawn_startup_child(
     child: &mut Child,
     pid: i32,
-    err: StartupError,
-    context: StartupProbeContext<'_>,
-) -> StartupResult<StartupTarget> {
-    if matches!(err, StartupError::ProcessGone(_)) {
-        // A wrapper that backgrounded Python and then exited (`python … &`
-        // with no `wait`) hits this branch before the throttled child probe
-        // had a chance to promote the Python child. Best-effort kill any
-        // direct children we can still see — by the time we get here the
-        // wrapper may already be reaped and its children reparented to init,
-        // in which case this is a no-op.
-        if matches!(context.forked_child_policy(), ForkedChildPolicy::Follow) {
-            tracing::debug!(
-                target: "chronon::startup::cleanup",
-                pid,
-                "wrapper exited before child probe promoted; sweeping any remaining direct children before bailing"
-            );
-            kill_direct_children_best_effort(pid);
-        } else {
-            tracing::debug!(
-                target: "chronon::startup::cleanup",
-                pid,
-                "spawn startup already observed target exit; skipping redundant child cleanup"
-            );
-        }
-        return Err(err);
+    error: StartupError,
+) -> StartupError {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return error;
     }
-
-    tracing::debug!(
-        target: "chronon::startup::cleanup",
-        pid,
-        error = %err,
-        "spawn startup probing failed; cleaning up child"
-    );
-    if matches!(context.forked_child_policy(), ForkedChildPolicy::Follow) {
-        // Only wrappers have grandchildren we need to mop up. For a bare
-        // Python target, those "children" are subprocesses Python itself
-        // launched and are not ours to kill.
-        kill_direct_children_best_effort(pid);
+    kill_descendants(pid);
+    if let Err(source) = child.kill() {
+        if !is_benign_child_cleanup_error(&source) {
+            return error.with_cleanup(source);
+        }
     }
-    match cleanup_failed_spawn_child_with_retries(
-        child,
-        FAILED_SPAWN_CLEANUP_MAX_RETRIES,
-        FAILED_SPAWN_CLEANUP_RETRY_INTERVAL,
-    ) {
-        Ok(()) => {
-            tracing::debug!(
-                target: "chronon::startup::cleanup",
-                pid,
-                "failed startup child cleanup completed"
-            );
-            Err(err)
-        }
-        Err(cleanup_err) => {
-            tracing::debug!(
-                target: "chronon::startup::cleanup",
-                pid,
-                cleanup_error = %cleanup_err,
-                "failed startup child cleanup also failed"
-            );
-            Err(err.with_cleanup(cleanup_err))
-        }
+    match wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT) {
+        Ok(_) => error,
+        Err(source) => error.with_cleanup(source),
     }
 }
 
@@ -534,7 +242,7 @@ mod tests {
     #[test]
     fn any_error_is_skipped_for_gone_child() {
         assert!(should_skip_child_snapshot(
-            &StartupError::Invariant { detail: "test" },
+            &executable_error(libc::EIO),
             Some(ProcessLiveness::Gone),
         ));
     }

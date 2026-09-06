@@ -1,6 +1,6 @@
-//! Integration tests for `StackCollapseCollector`.
+//! Integration tests for `StackCountCollector`.
 
-use chronon_formats::collectors::{Collector, StackCollapseCollector};
+use chronon_formats::collectors::{Collector, FrameFilters, StackCountCollector};
 use chronon_process::FrameInfo;
 use chronon_process::ThreadStatus;
 
@@ -24,7 +24,7 @@ mod stackcollapse_collector {
     fn test_stackcollapse_single_sample() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new();
+        let mut collector = StackCountCollector::collapsed(&output_path);
         let frames = vec![
             make_frame("inner", "inner.py", 10),
             make_frame("middle", "middle.py", 20),
@@ -41,9 +41,7 @@ mod stackcollapse_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -63,16 +61,14 @@ mod stackcollapse_collector {
     fn test_stackcollapse_aggregates_identical_stacks() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new();
+        let mut collector = StackCountCollector::collapsed(&output_path);
         let frames = vec![make_frame("hot_func", "hot.py", 42)];
         let frame_list = make_frame_list(&frames);
 
         // WHEN
         collect_n_samples(&mut collector, 100, 1, &frame_list, ThreadStatus::empty());
         assert_eq!(collector.sample_count(), 100);
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -91,7 +87,7 @@ mod stackcollapse_collector {
     fn test_stackcollapse_multiple_distinct_stacks() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new();
+        let mut collector = StackCountCollector::collapsed(&output_path);
         let frames_a = vec![make_frame("func_a", "a.py", 1)];
         let frames_b = vec![make_frame("func_b", "b.py", 2)];
 
@@ -114,9 +110,7 @@ mod stackcollapse_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -150,7 +144,7 @@ mod stackcollapse_collector {
     fn test_stackcollapse_output_is_sorted() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new();
+        let mut collector = StackCountCollector::collapsed(&output_path);
         // Create stacks that sort in reverse alphabetical order of creation
         let frames_z = vec![make_frame("zzz_func", "z.py", 1)];
         let frames_a = vec![make_frame("aaa_func", "a.py", 1)];
@@ -184,9 +178,7 @@ mod stackcollapse_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN -- output should be sorted alphabetically
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -213,11 +205,11 @@ mod stackcollapse_collector {
     fn test_stackcollapse_empty_no_output() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let collector = StackCollapseCollector::new();
+        let collector = StackCountCollector::collapsed(&output_path);
 
         // WHEN
         Box::new(collector)
-            .finish(&output_path)
+            .finish()
             .expect("Should not error on empty");
 
         // THEN
@@ -235,7 +227,7 @@ mod stackcollapse_collector {
     fn test_stackcollapse_deep_stack() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new();
+        let mut collector = StackCountCollector::collapsed(&output_path);
         let frames: Vec<FrameInfo> = (0..100)
             .map(|i| make_frame(&format!("func_{i}"), &format!("file_{i}.py"), i))
             .collect();
@@ -250,9 +242,7 @@ mod stackcollapse_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -271,7 +261,7 @@ mod stackcollapse_collector {
     fn test_stackcollapse_chain_frame_list() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new();
+        let mut collector = StackCountCollector::collapsed(&output_path);
         let fresh = vec![make_frame("fresh_top", "fresh.py", 1)];
         let cached = vec![
             make_frame("cached_bottom", "cached.py", 10),
@@ -283,9 +273,7 @@ mod stackcollapse_collector {
         collector
             .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -304,7 +292,7 @@ mod stackcollapse_collector {
     fn test_stackcollapse_synthetic_frame() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new();
+        let mut collector = StackCountCollector::collapsed(&output_path);
         let frame = FrameInfo::synthetic("[Idle]");
         let frames = vec![frame];
 
@@ -318,9 +306,7 @@ mod stackcollapse_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -333,7 +319,7 @@ mod stackcollapse_collector {
     fn test_stackcollapse_single_frame_stack() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new();
+        let mut collector = StackCountCollector::collapsed(&output_path);
         let frames = vec![make_frame("only_func", "only.py", 1)];
 
         // WHEN
@@ -346,9 +332,7 @@ mod stackcollapse_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -368,7 +352,7 @@ mod stackcollapse_collector {
     fn test_stackcollapse_multiple_threads() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new();
+        let mut collector = StackCountCollector::collapsed(&output_path);
         let frames1 = vec![make_frame("thread1_func", "t1.py", 10)];
         let frames2 = vec![make_frame("thread2_func", "t2.py", 20)];
 
@@ -393,9 +377,7 @@ mod stackcollapse_collector {
                 )
                 .unwrap();
         }
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -412,7 +394,7 @@ mod stackcollapse_collector {
     fn test_stackcollapse_default_uses_basenames() {
         // GIVEN -- frames with directory paths
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new();
+        let mut collector = StackCountCollector::collapsed(&output_path);
         let frames = vec![make_frame("handler", "/usr/src/app/server.py", 42)];
 
         // WHEN
@@ -425,9 +407,7 @@ mod stackcollapse_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN -- output should contain only the basename
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -445,7 +425,11 @@ mod stackcollapse_collector {
     fn test_stackcollapse_hide_importlib_drops_importlib_frames() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new().with_hide_importlib(true);
+        let mut collector =
+            StackCountCollector::collapsed(&output_path).with_filters(FrameFilters {
+                importlib: true,
+                ..Default::default()
+            });
         let frames = importlib_mixed_frames();
 
         // WHEN
@@ -458,7 +442,7 @@ mod stackcollapse_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         // THEN
         let content = std::fs::read_to_string(&output_path).unwrap();
@@ -481,7 +465,11 @@ mod stackcollapse_collector {
     fn test_stackcollapse_all_importlib_filtered_records_nothing() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new().with_hide_importlib(true);
+        let mut collector =
+            StackCountCollector::collapsed(&output_path).with_filters(FrameFilters {
+                importlib: true,
+                ..Default::default()
+            });
         let frames = importlib_only_frames();
 
         // WHEN
@@ -497,7 +485,7 @@ mod stackcollapse_collector {
 
         // THEN — sample is dropped, count must not be inflated.
         assert_eq!(collector.sample_count(), 0);
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
         let content = std::fs::read_to_string(&output_path).unwrap_or_default();
         assert!(content.is_empty(), "no lines should be written: {content}");
     }
@@ -506,7 +494,7 @@ mod stackcollapse_collector {
     fn test_stackcollapse_full_filenames() {
         // GIVEN -- same paths, but with full_filenames enabled
         let (_temp, output_path) = temp_output_path();
-        let mut collector = StackCollapseCollector::new().with_full_filenames(true);
+        let mut collector = StackCountCollector::collapsed(&output_path).with_full_filenames(true);
         let frames = vec![make_frame("handler", "/usr/src/app/server.py", 42)];
 
         // WHEN
@@ -519,9 +507,7 @@ mod stackcollapse_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN -- output should contain the full path
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -533,8 +519,8 @@ mod stackcollapse_collector {
 
     #[test]
     fn test_stackcollapse_finish_rename_failure_preserves_dir_and_cleans_up() {
-        assert_finish_onto_directory_is_clean(|_output_path| {
-            Box::new(StackCollapseCollector::new())
+        assert_finish_onto_directory_is_clean(|output_path| {
+            Box::new(StackCountCollector::collapsed(output_path))
         });
     }
 }

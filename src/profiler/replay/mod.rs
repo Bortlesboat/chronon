@@ -13,7 +13,7 @@ pub(crate) use driver::{
     IdentityReplayPolicy, ReplayDriver, ReplayIdentity, ReplayPolicy, REPLAY_PREPARED_BATCH_LIMIT,
 };
 pub(crate) use error::ReplayError;
-pub(crate) use frame_table::{build_frame_table, build_frame_table_with_interner};
+pub(crate) use frame_table::FrameTableBuilder;
 #[cfg(test)]
 pub(crate) use merge::agreed_profiler_version;
 pub(crate) use merge::{
@@ -26,6 +26,4 @@ pub(crate) use merge::{
     MergeIdentityNamespaces, MergeReplaySummary,
 };
 pub(crate) use single::{SingleReplay, SingleReplayError};
-#[cfg(test)]
-pub(crate) use types::ReplayFrame;
 pub(crate) use types::{FrameTable, IdentityGroup, MergeReplayOptions, OutputPid};

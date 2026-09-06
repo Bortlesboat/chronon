@@ -1,20 +1,12 @@
-use chronon_formats::collectors::binary_format::{
-    LendingIterator, ProfileProcessId, ReplayCursor, ReplayRecordRef, StatusFlags,
-};
+use chronon_formats::collectors::binary_format::{ProfileProcessId, ReplayCursor, ReplayRecordRef};
 use chronon_formats::collectors::{Collector, ReplaySampleInfo};
-use chronon_unwind::{FrameInfo, FrameList};
-use chronon_unwind::{HybridFrame, NativeFrame, NativeSymbol, SourceLocation};
+use chronon_unwind::{FrameInfo, FrameList, HybridFrame};
 use chronon_unwind::{NativeThreadId, ThreadStatus};
 
 use super::error::ReplayError;
-use super::types::{ReplayFrame, ReplayNativeFrame};
 
 pub(crate) const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
 const REPLAY_PROGRESS_FLUSH_INTERVAL: u64 = 4_096;
-
-pub(crate) fn statusflags_to_threadstatus(flags: StatusFlags) -> ThreadStatus {
-    ThreadStatus::from_bits_truncate(flags.bits() as u32)
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReplayIdentity {
@@ -80,11 +72,11 @@ impl<'a, 'p, Progress: FnMut(u64)> ReplayDriver<'a, 'p, Progress> {
     pub(crate) fn run<P: ReplayPolicy>(
         &mut self,
         cursor: &mut ReplayCursor,
-        frame_table: &[ReplayFrame],
+        frame_table: &[HybridFrame],
         policy: &mut P,
     ) -> Result<(), ReplayError> {
         let mut frame_materializer = ReplayFrameMaterializer::default();
-        while let Some(result) = cursor.next() {
+        while let Some(result) = cursor.next_record() {
             let record = result?;
             match record {
                 ReplayRecordRef::Sample(sample) => {
@@ -155,9 +147,8 @@ impl<'a, 'p, Progress: FnMut(u64)> ReplayDriver<'a, 'p, Progress> {
         policy: &mut P,
         identity: ReplayIdentity,
         timestamp_us: u64,
-        status_flags: StatusFlags,
+        status: ThreadStatus,
     ) -> Result<Option<ReplaySampleInfo>, ReplayError> {
-        let status = statusflags_to_threadstatus(status_flags);
         let needs_frames = self.collector.replay_prepare_sample(
             identity.process_id,
             identity.thread_id,
@@ -176,7 +167,7 @@ impl<'a, 'p, Progress: FnMut(u64)> ReplayDriver<'a, 'p, Progress> {
         &mut self,
         frame_materializer: &mut ReplayFrameMaterializer,
         identity: ReplayIdentity,
-        frame_table: &[ReplayFrame],
+        frame_table: &[HybridFrame],
         frames: &[u32],
     ) -> Result<(), ReplayError> {
         if self.prepared.is_empty() {
@@ -203,7 +194,7 @@ struct ReplayFrameMaterializer {
 }
 
 impl ReplayFrameMaterializer {
-    fn materialize(&mut self, frame_table: &[ReplayFrame], frame_indices: &[u32]) -> &FrameList {
+    fn materialize(&mut self, frame_table: &[HybridFrame], frame_indices: &[u32]) -> &FrameList {
         if !self.initialized || self.frame_indices.as_slice() != frame_indices {
             self.frame_indices.clear();
             self.frame_indices.extend_from_slice(frame_indices);
@@ -215,7 +206,7 @@ impl ReplayFrameMaterializer {
 }
 
 pub(crate) fn materialize_frame_list(
-    frame_table: &[ReplayFrame],
+    frame_table: &[HybridFrame],
     frame_indices: &[u32],
 ) -> FrameList {
     let mut python_frames = Vec::with_capacity(frame_indices.len());
@@ -227,19 +218,18 @@ pub(crate) fn materialize_frame_list(
         let frame = frame_table
             .get(index as usize)
             .cloned()
-            .unwrap_or_else(|| ReplayFrame::Python(FrameInfo::synthetic("<?>")));
+            .unwrap_or_else(|| HybridFrame::Python(FrameInfo::synthetic("<?>")));
         match (&mut hybrid_frames, frame) {
-            (None, ReplayFrame::Python(frame)) => python_frames.push(frame),
-            (None, ReplayFrame::Native(frame)) => {
+            (None, HybridFrame::Python(frame)) => python_frames.push(frame),
+            (None, frame @ HybridFrame::Native(_)) => {
                 let mut frames = python_frames
                     .drain(..)
                     .map(HybridFrame::Python)
                     .collect::<Vec<_>>();
-                frames.push(native_frame(frame));
+                frames.push(frame);
                 hybrid_frames = Some(frames);
             }
-            (Some(frames), ReplayFrame::Python(frame)) => frames.push(HybridFrame::Python(frame)),
-            (Some(frames), ReplayFrame::Native(frame)) => frames.push(native_frame(frame)),
+            (Some(frames), frame) => frames.push(frame),
         }
     }
 
@@ -247,27 +237,4 @@ pub(crate) fn materialize_frame_list(
         Some(frames) => FrameList::from_hybrid(frames),
         None => FrameList::owned(python_frames),
     }
-}
-
-fn native_frame(frame: ReplayNativeFrame) -> HybridFrame {
-    let module = frame.file_or_module.clone();
-    HybridFrame::Native(NativeFrame {
-        pc: 0,
-        resolution: chronon_unwind::NativeFrameResolution::Symbol(
-            NativeSymbol::new(
-                frame.func_name,
-                SourceLocation {
-                    file: Some(frame.file_or_module),
-                    line: frame.line,
-                    column: frame.column,
-                    ..Default::default()
-                },
-                module,
-                0,
-            )
-            .into(),
-        ),
-        is_python_runtime: false,
-        kind: frame.kind,
-    })
 }

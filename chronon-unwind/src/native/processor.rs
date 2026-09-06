@@ -130,8 +130,13 @@ impl DeferredCaptureState {
     pub(crate) fn push(
         &mut self,
         batch: &mut CapturedSampleBatch,
-        sample: CapturedThreadSample<'_>,
+        captured: CapturedThreadSample<'_>,
     ) {
+        let CapturedThreadSample {
+            sample,
+            raw_native,
+            fatal_native_truncation,
+        } = captured;
         if batch.threads.is_empty() {
             self.strings.begin_batch(batch);
         }
@@ -159,8 +164,8 @@ impl DeferredCaptureState {
             thread_id: sample.thread_id,
             status: sample.status,
             frames: frame_start..batch.frames.len(),
-            raw_native: sample.raw_native,
-            fatal_native_truncation: sample.fatal_native_truncation,
+            raw_native,
+            fatal_native_truncation,
             incomplete_reason: sample.incomplete_reason.copied(),
             stop_state: sample.stop_state,
             #[cfg(target_os = "linux")]

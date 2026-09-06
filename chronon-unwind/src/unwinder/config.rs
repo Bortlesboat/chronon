@@ -3,9 +3,9 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use crate::native::NativeConfig;
 use crate::stats::SampleErrorStats;
 use crate::FrameCacheConfig;
+use crate::NativeConfig;
 pub use chronon_process::ProfilingMode;
 
 const DEFAULT_NATIVE_STACK_SIZE: usize = 128 * 1024;
@@ -55,8 +55,15 @@ pub struct ProfilingConfig {
     pub skip_non_matching_threads: bool,
 }
 
+impl ProfilingConfig {
+    pub fn set_mode(&mut self, mode: ProfilingMode) {
+        self.mode = mode;
+        self.skip_non_matching_threads = !matches!(mode, ProfilingMode::Wall | ProfilingMode::All);
+    }
+}
+
 /// Native (C/Rust) stack unwinding configuration.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct NativeUnwindConfig {
     /// Enable native stack unwinding.
     pub enabled: bool,
@@ -66,56 +73,13 @@ pub struct NativeUnwindConfig {
     /// read window, with later reads falling back to task memory. Core-file
     /// unwinding does not use it. Must be at most 16 MiB.
     pub stack_size: NativeStackSize,
-    /// Native symbol detail to request.
-    pub symbolization_mode: crate::native::NativeSymbolizationMode,
-    /// Expand inline call sites during native symbolization.
-    pub inline_frames: bool,
-    /// Maximum number of native frames to unwind before truncating.
-    pub max_frames: NonZeroUsize,
-    /// Drop Python runtime activations before symbolization. Hybrid merging
-    /// substitutes mapped activations first.
-    pub hide_python_runtime: bool,
+    pub engine: NativeConfig,
     /// Include pure native threads (not registered with Python) in sampling.
     ///
     /// When enabled, threads created via `pthread_create`, `std::thread`, etc.
     /// that are not registered with Python's interpreter will also be sampled
     /// with native-only stacks.
     pub include_native_threads: bool,
-}
-
-impl Default for NativeUnwindConfig {
-    fn default() -> Self {
-        let native = NativeConfig::default();
-        Self {
-            enabled: false,
-            stack_size: NativeStackSize::default(),
-            symbolization_mode: native.symbolization_mode,
-            inline_frames: native.inline_frames,
-            max_frames: native.max_frames,
-            hide_python_runtime: native.hide_python_runtime,
-            include_native_threads: false,
-        }
-    }
-}
-
-impl From<NativeUnwindConfig> for NativeConfig {
-    fn from(config: NativeUnwindConfig) -> Self {
-        let NativeUnwindConfig {
-            enabled: _,
-            stack_size: _,
-            symbolization_mode,
-            inline_frames,
-            max_frames,
-            hide_python_runtime,
-            include_native_threads: _,
-        } = config;
-        NativeConfig {
-            symbolization_mode,
-            inline_frames,
-            max_frames,
-            hide_python_runtime,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -293,8 +257,6 @@ mod tests {
     use super::{
         NativeStackSize, NativeUnwindConfig, DEFAULT_NATIVE_STACK_SIZE, MAX_NATIVE_STACK_SIZE,
     };
-    use crate::native::NativeConfig;
-    use std::num::NonZeroUsize;
 
     #[test]
     fn native_unwind_default_tracks_native_engine_default() {
@@ -302,11 +264,8 @@ mod tests {
         let native = crate::native::NativeConfig::default();
 
         assert_eq!(high_level.stack_size.get().get(), DEFAULT_NATIVE_STACK_SIZE);
-        assert_eq!(high_level.symbolization_mode, native.symbolization_mode);
-        assert_eq!(high_level.inline_frames, native.inline_frames);
-        assert_eq!(high_level.max_frames, native.max_frames);
+        assert_eq!(high_level.engine, native);
         assert!(!high_level.enabled);
-        assert!(!high_level.hide_python_runtime);
         assert!(!high_level.include_native_threads);
     }
 
@@ -333,10 +292,7 @@ mod tests {
             native: NativeUnwindConfig {
                 enabled: false,
                 stack_size: crate::NativeStackSize::default(),
-                symbolization_mode: native_defaults.symbolization_mode,
-                inline_frames: native_defaults.inline_frames,
-                max_frames: native_defaults.max_frames,
-                hide_python_runtime: native_defaults.hide_python_runtime,
+                engine: native_defaults,
                 include_native_threads: false,
             },
             python: super::PythonUnwindConfig {
@@ -354,35 +310,6 @@ mod tests {
     #[test]
     fn native_stack_size_rejects_oversized_value() {
         assert!(NativeStackSize::try_from(MAX_NATIVE_STACK_SIZE + 1).is_err());
-    }
-
-    #[test]
-    fn native_unwind_config_materializes_native_engine_config() {
-        let Ok(stack_size) = NativeStackSize::try_from(4096) else {
-            panic!("valid native stack size was rejected");
-        };
-        let Some(max_frames) = NonZeroUsize::new(2048) else {
-            panic!("valid native max frame count was rejected");
-        };
-        let config = NativeUnwindConfig {
-            enabled: true,
-            stack_size,
-            symbolization_mode: crate::native::NativeSymbolizationMode::Functions,
-            inline_frames: false,
-            max_frames,
-            hide_python_runtime: true,
-            include_native_threads: true,
-        };
-
-        let native = NativeConfig::from(config);
-
-        assert_eq!(
-            native.symbolization_mode,
-            crate::native::NativeSymbolizationMode::Functions
-        );
-        assert!(!native.inline_frames);
-        assert_eq!(native.max_frames.get(), 2048);
-        assert!(native.hide_python_runtime);
     }
 
     #[test]

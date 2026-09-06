@@ -17,7 +17,6 @@ use crate::{Error, Result};
 use bytemuck::Pod;
 use nix::unistd::Pid;
 use std::collections::HashMap;
-use std::mem;
 
 pub(crate) fn environment_variables_from_nul_separated(
     bytes: &[u8],
@@ -138,18 +137,10 @@ pub trait ProcessMemory {
     ///
     /// # Errors
     /// Returns an error if the underlying memory read fails.
-    fn read_value<T: Copy + Pod>(&self, addr: RemoteAddress) -> Result<T> {
-        let size = mem::size_of::<T>();
-        // Use stack buffer for small reads to avoid heap allocation
-        if size <= 64 {
-            let mut buf = [0u8; 64];
-            self.read(addr, &mut buf[..size])?;
-            Ok(bytemuck::pod_read_unaligned(&buf[..size]))
-        } else {
-            let mut buf = vec![0u8; size];
-            self.read(addr, &mut buf)?;
-            Ok(bytemuck::pod_read_unaligned(&buf))
-        }
+    fn read_value<T: Pod>(&self, addr: RemoteAddress) -> Result<T> {
+        let mut value = T::zeroed();
+        self.read(addr, bytemuck::bytes_of_mut(&mut value))?;
+        Ok(value)
     }
 
     /// Read a pointer-sized value, returning as `RemoteAddress`.
@@ -349,6 +340,22 @@ pub fn executable_path(pid: i32) -> Result<Option<std::path::PathBuf>> {
     {
         macos::executable_path(pid)
     }
+}
+
+pub fn process_name(pid: i32) -> Option<String> {
+    let executable = executable_path(pid).ok().flatten()?;
+    let executable = executable.to_string_lossy();
+    let displayed = std::path::Path::new(executable.as_ref())
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(executable.as_ref());
+    Some(
+        displayed
+            .strip_suffix(" (deleted)")
+            .unwrap_or(displayed)
+            .to_owned(),
+    )
 }
 
 /// Resolve the user a live process runs as, as a name (falling back to the

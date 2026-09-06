@@ -1,6 +1,7 @@
 use super::*;
 use crate::linux::test_fixtures::{fake_exec_section_info, fake_hard_case_section_info};
 use crate::linux::MappingBacking;
+use chronon_process::LinuxProcess;
 
 fn elf_section_source(path: &str, maps: &str) -> Result<ElfSectionSource> {
     let manager = ModuleManager::with_modules(ModuleManager::parse_maps(maps)?)?;
@@ -426,7 +427,29 @@ fn test_lazy_framehop_load_failure_leaves_metadata_unset_and_memoizes_path() {
 
     assert!(second.path_modules.is_none());
     assert!(second.metadata_path.is_none());
-    assert_eq!(mgr.framehop_attempted_range_len, 2);
+    assert_eq!(
+        mgr.framehop_attempted_ranges.as_slice(),
+        &[0x1000..0x2000, 0x3000..0x4000]
+    );
+}
+
+#[test]
+fn test_framehop_attempted_ranges_evict_oldest_without_spilling() {
+    let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(-1), None);
+    let capacity = FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP as u64;
+    for start in 0..capacity {
+        mgr.remember_framehop_attempted_range(start..start + 1);
+    }
+    mgr.remember_framehop_attempted_range(0..1);
+    mgr.remember_framehop_attempted_range(capacity..capacity + 1);
+
+    assert_eq!(
+        mgr.framehop_attempted_ranges.as_slice(),
+        (1..=capacity)
+            .map(|start| start..start + 1)
+            .collect::<Vec<_>>()
+    );
+    assert!(!mgr.framehop_attempted_ranges.spilled());
 }
 
 #[test]
@@ -586,14 +609,14 @@ impl LinkMapReader for UnreadableConsistencyReader {
 
 #[test]
 fn test_check_for_changes_ignores_transient_consistency_read_error() {
-    let mut mgr = ModuleManager::new(123);
+    let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(123), None);
 
     assert!(!mgr.check_for_changes_with(&UnreadableConsistencyReader));
 }
 
 #[test]
 fn test_check_for_changes_reanchors_after_old_tail_read_error() {
-    let mut mgr = ModuleManager::new(123);
+    let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(123), None);
 
     // First call seeds the initial tail baseline.
     let seed_reader = MockLinkMapReader {
@@ -625,7 +648,7 @@ fn test_check_for_changes_reanchors_after_old_tail_read_error() {
 
 #[test]
 fn test_check_for_changes_ignores_transient_old_tail_read_error() {
-    let mut mgr = ModuleManager::new(123);
+    let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(123), None);
     let seed_reader = MockLinkMapReader {
         consistent: true,
         tail: Some(0x1000),
@@ -645,7 +668,7 @@ fn test_check_for_changes_ignores_transient_old_tail_read_error() {
 
 #[test]
 fn test_check_for_changes_retries_refresh_for_fully_unreadable_chain() {
-    let mut mgr = ModuleManager::new(123);
+    let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(123), None);
     let seed_reader = MockLinkMapReader {
         consistent: true,
         tail: Some(0x1000),
@@ -677,7 +700,7 @@ fn test_check_for_changes_retries_refresh_for_fully_unreadable_chain() {
 
 #[test]
 fn test_check_for_changes_detects_append_when_old_tail_has_next() {
-    let mut mgr = ModuleManager::new(123);
+    let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(123), None);
     let seed_reader = MockLinkMapReader {
         consistent: true,
         tail: Some(0x1000),
@@ -697,7 +720,7 @@ fn test_check_for_changes_detects_append_when_old_tail_has_next() {
 
 #[test]
 fn test_check_for_changes_retries_until_successful_refresh_reanchors_tail() {
-    let mut mgr = ModuleManager::new(123);
+    let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(123), None);
     let seed_reader = MockLinkMapReader {
         consistent: true,
         tail: Some(0x1000),

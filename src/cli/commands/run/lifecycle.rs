@@ -111,11 +111,11 @@ pub(super) fn start_subprocess_tracker(
         }
     }
 
-    let mut pyroscope = config.opts.pyroscope.clone();
-    if config.has_format(OutputFormat::Pyroscope) && pyroscope.service_name.is_none() {
-        pyroscope.service_name = Some(crate::profiler::collector::pyroscope_fallback_service_name(
-            pid,
-        ));
+    let mut opts = config.opts.clone();
+    if config.has_format(OutputFormat::Pyroscope) && opts.pyroscope.service_name.is_none() {
+        opts.pyroscope.service_name = Some(
+            crate::profiler::collector::pyroscope_fallback_service_name(pid),
+        );
     }
 
     // Children bind their fan-out sockets, so create the directory before spawn.
@@ -142,14 +142,8 @@ pub(super) fn start_subprocess_tracker(
         output: config.output.clone(),
         formats: config.formats.clone(),
         rate: config.rate,
-        capture: config.opts.capture,
-        binary_compression: config.opts.binary_compression_enabled(),
-        gecko_skip_idle: config.opts.gecko_skip_idle,
+        opts,
         quiet: config.quiet,
-        full_filenames: config.opts.full_filenames,
-        labels: config.opts.labels.clone(),
-        labels_from_env: config.opts.labels_from_env.clone(),
-        pyroscope,
         poll_interval: config.poll_interval,
         startup_timeout: config.startup_timeout,
         bundle_dir: config

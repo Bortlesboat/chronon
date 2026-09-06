@@ -199,41 +199,26 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     ) -> (crate::native::CapturedSampleBatch, u32, Result<()>) {
         let mut batch = reuse;
         let outcome = self.sample_threads(false, &mut |event| {
-            let ThreadSampleEvent::Thread(sample) = event else {
+            let ThreadSampleEvent::Thread(mut sample) = event else {
                 return Ok(());
             };
-            let super::OwnedThreadSample {
-                interpreter_id,
-                thread_info,
-                stop_state,
-                raw_native,
-            } = sample;
-            if thread_info.stack.is_empty()
-                && raw_native.is_none()
-                && stop_state == crate::ThreadStopState::None
+            if sample.thread_info.stack.is_empty()
+                && sample.raw_native.is_none()
+                && sample.stop_state == crate::ThreadStopState::None
             {
                 return Ok(());
             }
+            let raw_native = sample.raw_native.take();
             state.push(
                 &mut batch,
                 crate::CapturedThreadSample {
-                    interpreter_id,
-                    thread_id: thread_info.thread_id,
-                    status: thread_info.status,
-                    frames: &thread_info.stack,
+                    sample: sample.borrowed(),
                     raw_native,
-                    fatal_native_truncation: if interpreter_id.is_some() {
+                    fatal_native_truncation: if sample.interpreter_id.is_some() {
                         crate::FatalNativeTruncation::FailSample
                     } else {
                         crate::FatalNativeTruncation::DiscardStack
                     },
-                    incomplete_reason: thread_info.incomplete_reason.as_ref(),
-                    stop_state,
-                    #[cfg(target_os = "linux")]
-                    syscall_description: thread_info
-                        .syscall
-                        .as_ref()
-                        .and_then(|syscall| syscall.description.as_deref()),
                 },
             );
             Ok(())

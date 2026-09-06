@@ -21,13 +21,14 @@ use super::{DumpOptions, DumpTarget};
 
 pub(super) fn dispatch_dump(
     out: &mut impl Write,
-    target: DumpTarget,
+    target: Result<DumpTarget, CliDiagnostic>,
     lib_method: &CoreLibMethod,
     opts: &DumpOptions,
 ) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     let _ = lib_method;
     let config = opts.capture.to_unwinder_config(ProfilingMode::All);
+    let target = target.unwrap_or_else(|diagnostic| fatal_with(diagnostic));
 
     match target {
         DumpTarget::Pid(pid) => {
@@ -54,7 +55,7 @@ pub(super) fn dispatch_dump(
 
             #[cfg(target_os = "linux")]
             {
-                use crate::profiler::dump::{dump_core_file, CoreDumpError, CoreDumpWarning};
+                use crate::profiler::dump::{dump_core_file, CoreDumpError};
                 use chronon::LibDiscoveryMethod;
 
                 let method = match lib_method {
@@ -75,8 +76,7 @@ pub(super) fn dispatch_dump(
                     config,
                     opts.display.syscalls,
                     &mut native_collector,
-                    &mut |warning| {
-                        let CoreDumpWarning::PythonAwareNativeFallback(error) = warning;
+                    &mut |error| {
                         warn_with(
                             CliDiagnostic::warning(
                                 "Python-aware core unwinding failed, so Chronon will fall back to pure native core unwinding.",
@@ -93,11 +93,11 @@ pub(super) fn dispatch_dump(
                     &mut crate::cli::syscall::warn_dump_issue,
                 );
                 match result {
-                    Ok(result) => {
+                    Ok(report) => {
                         finish_dump_report(
                             out,
                             0,
-                            result.report,
+                            report,
                             &header,
                             opts,
                             TargetRole::Primary,
@@ -155,20 +155,6 @@ pub(super) fn dispatch_dump(
                         .fix("Use `chronon dump --pid <PID>` on this platform, or analyze the core file on Linux."),
                 );
             }
-        }
-        DumpTarget::Missing => {
-            fatal_with(
-                CliDiagnostic::error("`chronon dump` needs a target to inspect.")
-                    .detail("You did not provide a PID or core file.")
-                    .fix("Pass `chronon dump [--pid] <PID>` for a live process, or `--core <PATH>` for a Linux core file."),
-            );
-        }
-        DumpTarget::Conflicting => {
-            fatal_with(
-                CliDiagnostic::error("`chronon dump` received conflicting targets.")
-                    .detail("A live PID and a core file were both provided.")
-                    .fix("Pass either a PID or `--core <PATH>`, but not both."),
-            );
         }
     }
 }

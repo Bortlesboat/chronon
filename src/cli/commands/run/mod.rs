@@ -24,17 +24,15 @@ mod session;
 mod spawn;
 mod startup;
 
-pub(crate) use config::RunConfig;
+pub(in crate::cli) use config::BundleConfig;
 pub(crate) use config::{parse_rate_arg, SampleRate};
-pub(in crate::cli) use config::{BundleConfig, RunOptions};
+pub(crate) use config::{RunConfig, RunOptions};
 
 const MAX_PYROSCOPE_RATE_HZ: u64 = 1_000_000;
 
 pub(crate) enum RunTarget {
     Attach(i32),
     Spawn(Vec<String>),
-    Missing,
-    Conflicting,
 }
 
 fn build_capture_metadata(
@@ -94,7 +92,7 @@ fn resolve_env_labels(
 /// [`attach::run_attach`] or [`spawn::run_spawn`]. Returns the spawned child's exit code when
 /// available; falls back to [`ExitCode::SUCCESS`] for attach mode and for
 /// spawned children that Chronon had to force-kill.
-pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
+pub(crate) fn run(target: Result<RunTarget, CliDiagnostic>, config: &RunConfig) -> ExitCode {
     init_ui_verbosity(if config.quiet {
         UiVerbosity::Quiet
     } else {
@@ -183,7 +181,8 @@ pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
 
     config::warn_high_overhead_config(config.rate, &config.opts);
 
-    validate_target(target, config);
+    let target = target.unwrap_or_else(|diagnostic| fatal_with(diagnostic));
+    validate_target(&target, config);
 
     if config.has_format(OutputFormat::Pyroscope) {
         if let Err(err) = config.opts.pyroscope.preflight() {
@@ -211,7 +210,7 @@ pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
         );
     }
 
-    match target {
+    match &target {
         RunTarget::Attach(pid) => {
             #[cfg(target_os = "linux")]
             if config.opts.capture.perf() {
@@ -227,29 +226,10 @@ pub(crate) fn run(target: &RunTarget, config: &RunConfig) -> ExitCode {
             }
             spawn::run_spawn(command, running, config)
         }
-        RunTarget::Missing | RunTarget::Conflicting => ExitCode::FAILURE,
     }
 }
 
 fn validate_target(target: &RunTarget, _config: &RunConfig) {
-    match target {
-        RunTarget::Missing => {
-            fatal_with(
-                CliDiagnostic::error("`chronon run` needs exactly one target to profile.")
-                    .detail("You did not provide `--pid <PID>` or a command after `--`.")
-                    .fix("Pass `--pid <PID>` to attach to a running process, or `chronon run -- <command>` to launch one."),
-            );
-        }
-        RunTarget::Conflicting => {
-            fatal_with(
-                CliDiagnostic::error("`chronon run` cannot take both `--pid` and a command.")
-                    .detail("Attach mode and spawn mode are mutually exclusive.")
-                    .fix("Choose one target style: either `--pid <PID>` or a command after `--`."),
-            );
-        }
-        RunTarget::Attach(_) | RunTarget::Spawn(_) => {}
-    }
-
     #[cfg(target_os = "linux")]
     if _config.opts.capture.perf() {
         validate_perf_config(_config);

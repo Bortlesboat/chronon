@@ -183,9 +183,6 @@ pub enum Error {
     #[error("cannot write to a core file")]
     CoreFileWriteUnsupported,
 
-    #[error("ELF cache entry is missing for {}", path.display())]
-    ElfCacheEntryMissing { path: PathBuf },
-
     #[error("process watcher descriptor {descriptor} returned invalid events {events:#x}")]
     ProcessWatcherInvalidEvents { descriptor: i32, events: i16 },
 

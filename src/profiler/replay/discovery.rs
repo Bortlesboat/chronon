@@ -8,10 +8,10 @@ use rustc_hash::FxHashSet;
 use chronon_formats::collectors::binary_format::{Error as BinaryProfileError, ProfileReader};
 
 use crate::profiler::bundle::{self as merge_bundle, read_process_metadata, MergeBundle};
-use crate::profiler::collector::{self, CollectorFormat};
+use crate::profiler::collector::{self, OutputFormat};
 use crate::profiler::PythonVersion;
 
-use super::{build_frame_table_with_interner, IdentityGroup, MergeSource};
+use super::{FrameTableBuilder, IdentityGroup, MergeSource};
 
 pub(crate) enum MergeSourceInput<'a> {
     Paths(&'a [PathBuf]),
@@ -82,7 +82,7 @@ pub(crate) enum MergeDiscoveryError {
 
 pub(crate) fn discover_merge_sources(
     input: MergeSourceInput<'_>,
-    format: CollectorFormat,
+    format: OutputFormat,
     opcodes: bool,
     on_warning: &mut impl FnMut(&str),
 ) -> Result<Vec<MergeSource>, MergeDiscoveryError> {
@@ -157,12 +157,12 @@ pub(crate) fn discover_merge_sources(
 
 fn prepare_sources(
     source_specs: Vec<SourceSpec>,
-    format: CollectorFormat,
+    format: OutputFormat,
     opcodes: bool,
     reject_empty_spools: bool,
     on_warning: &mut impl FnMut(&str),
 ) -> Result<Vec<MergeSource>, MergeDiscoveryError> {
-    let mut shared_strings = FxHashSet::default();
+    let mut frame_tables = FrameTableBuilder::default();
     let mut sources = Vec::with_capacity(source_specs.len());
     let mut empty_spools = Vec::new();
     let mut binary_python_version: Option<(PathBuf, PythonVersion)> = None;
@@ -176,7 +176,7 @@ fn prepare_sources(
             })?;
         let python_version = reader.python_version().into();
         let sample_count = reader.sample_count();
-        if sample_count > 0 && format == CollectorFormat::Binary {
+        if sample_count > 0 && format == OutputFormat::Binary {
             if let Some((first_path, first_version)) = &binary_python_version {
                 if *first_version != python_version {
                     return Err(MergeDiscoveryError::MixedPythonVersions(vec![
@@ -189,12 +189,12 @@ fn prepare_sources(
             }
         }
         let frame_table =
-            build_frame_table_with_interner(&reader, &mut shared_strings).map_err(|source| {
-                MergeDiscoveryError::FrameTable {
+            frame_tables
+                .build(&reader)
+                .map_err(|source| MergeDiscoveryError::FrameTable {
                     path: spec.path.clone(),
                     source,
-                }
-            })?;
+                })?;
         let cursor =
             reader
                 .replay_records()

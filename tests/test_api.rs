@@ -6,11 +6,11 @@ pub mod common;
 use std::path::Path;
 
 use chronon::is_python_process;
-use chronon::{Frame, SamplerBuilder, SamplerError};
+use chronon::{FrameList, FrameRef, Sampler, SamplerError, SamplingOptions};
 
 use common::{
-    accept_with_timeout, create_server_socket_ephemeral, retry_with_backoff, wait_for_signal,
-    wait_for_signals, PythonFixture,
+    accept_with_timeout, create_server_socket_ephemeral, retry_with_backoff,
+    setup_python_with_socket, wait_for_signal, wait_for_signals, PythonFixture,
 };
 
 const MAX_TRIES: usize = 10;
@@ -24,31 +24,18 @@ use rust_hybrid_fixture::{LineRange, PythonRustHybridFixture, RustHybridScenario
 mod sampler_api {
     use super::*;
 
-    /// Test `SamplerBuilder::default().attach()` basic functionality
     #[test]
     fn test_sampler_attach() {
         // GIVEN
-        let (listener, port) = create_server_socket_ephemeral();
-        let script = format!(
-            r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep(10)
-"
-        );
-        let fixture = PythonFixture::spawn_script(&script);
-        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+        let (fixture, _stream) = setup_python_with_socket(10);
 
         // WHEN
-        let result = SamplerBuilder::default().attach(fixture.pid());
+        let result = Sampler::attach(fixture.pid(), SamplingOptions::default());
 
         // THEN
         assert!(
             result.is_ok(),
-            "SamplerBuilder::attach should succeed: {:?}",
+            "Sampler::attach should succeed: {:?}",
             result.err()
         );
     }
@@ -57,25 +44,17 @@ time.sleep(10)
     #[test]
     fn test_native_blocking_is_supported() {
         // GIVEN
-        let (listener, port) = create_server_socket_ephemeral();
-        let script = format!(
-            r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep(10)
-"
-        );
-        let fixture = PythonFixture::spawn_script(&script);
-        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+        let (fixture, _stream) = setup_python_with_socket(10);
 
         // WHEN
-        let result = SamplerBuilder::default()
-            .native()
-            .blocking()
-            .attach(fixture.pid());
+        let result = Sampler::attach(
+            fixture.pid(),
+            SamplingOptions {
+                native: true,
+                blocking: true,
+                ..Default::default()
+            },
+        );
 
         // THEN
         if let Err(error) = result {
@@ -83,7 +62,6 @@ time.sleep(10)
         }
     }
 
-    /// Test `Sampler::sample()` returns a `StackTrace`
     #[test]
     fn test_sampler_sample() {
         // GIVEN
@@ -111,9 +89,7 @@ outer_function()
         let mut stream = accept_with_timeout(&listener).expect("Accept failed");
         wait_for_signal(&mut stream, b"ready").expect("Signal failed");
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            SamplerBuilder::default()
-                .attach(fixture.pid())
-                .map_err(|e| e.to_string())
+            Sampler::attach(fixture.pid(), SamplingOptions::default()).map_err(|e| e.to_string())
         })
         .expect("Failed to attach");
 
@@ -122,13 +98,15 @@ outer_function()
 
         // THEN
         assert!(
-            !trace.threads().is_empty(),
-            "StackTrace should have threads"
+            trace
+                .iter()
+                .any(|interpreter| !interpreter.threads.is_empty()),
+            "sample should have threads"
         );
         let has_deep = trace
-            .threads()
             .iter()
-            .any(|t| t.frames().iter().any(|f| f.func_name() == "deep_function"));
+            .flat_map(|interpreter| &interpreter.threads)
+            .any(|t| t.stack.iter_all().any(|f| f.func_name() == "deep_function"));
         assert!(has_deep, "Should find deep_function in stack trace");
     }
 
@@ -136,23 +114,9 @@ outer_function()
     #[test]
     fn test_sampler_python_version() {
         // GIVEN
-        let (listener, port) = create_server_socket_ephemeral();
-        let script = format!(
-            r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep(10)
-"
-        );
-        let fixture = PythonFixture::spawn_script(&script);
-        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+        let (fixture, _stream) = setup_python_with_socket(10);
         let sampler = retry_with_backoff(MAX_TRIES, || {
-            SamplerBuilder::default()
-                .attach(fixture.pid())
-                .map_err(|e| e.to_string())
+            Sampler::attach(fixture.pid(), SamplingOptions::default()).map_err(|e| e.to_string())
         })
         .expect("Failed to attach");
 
@@ -162,99 +126,6 @@ time.sleep(10)
         // THEN
         assert!(major == 3, "Major version should be 3, got {major}");
         assert!(minor >= 12, "Minor version should be >= 12, got {minor}");
-    }
-}
-
-mod frame_api {
-    use super::*;
-    use std::rc::Rc;
-
-    #[test]
-    fn test_python_frame() {
-        // GIVEN
-        let frame = Frame::Python {
-            function: Rc::from("my_function"),
-            file: Rc::from("/path/to/module.py"),
-            line: 42,
-            end_line: 45,
-            column: 4,
-            end_column: 20,
-            opcode: Some(100),
-        };
-
-        // WHEN
-        let is_native = frame.is_native();
-        let func_name = frame.func_name();
-        let file_name = frame.file_name();
-        let line = frame.line();
-        let end_line = frame.end_line();
-        let column = frame.column();
-        let end_column = frame.end_column();
-        let opcode = frame.opcode();
-
-        // THEN
-        assert!(!is_native);
-        assert_eq!(func_name, "my_function");
-        assert_eq!(file_name, "/path/to/module.py");
-        assert_eq!(line, Some(42));
-        assert_eq!(end_line, Some(45));
-        assert_eq!(column, Some(4));
-        assert_eq!(end_column, Some(20));
-        assert_eq!(opcode, Some(100));
-    }
-
-    #[test]
-    fn test_python_frame_negative_values() {
-        // GIVEN
-        let frame = Frame::Python {
-            function: Rc::from("func"),
-            file: Rc::from("file.py"),
-            line: 1,
-            end_line: -1,
-            column: -1,
-            end_column: -1,
-            opcode: None,
-        };
-
-        // WHEN
-        let end_line = frame.end_line();
-        let column = frame.column();
-        let end_column = frame.end_column();
-
-        // THEN
-        assert_eq!(end_line, None);
-        assert_eq!(column, None);
-        assert_eq!(end_column, None);
-    }
-
-    #[test]
-    fn test_native_frame() {
-        // GIVEN
-        let frame = Frame::Native {
-            function: Rc::from("malloc"),
-            module: Rc::from("/lib/libc.so.6"),
-            line: Some(123),
-        };
-
-        // WHEN
-        let is_native = frame.is_native();
-        let func_name = frame.func_name();
-        let file_name = frame.file_name();
-        let line = frame.line();
-        let end_line = frame.end_line();
-        let column = frame.column();
-        let end_column = frame.end_column();
-        let opcode = frame.opcode();
-
-        // THEN
-        assert!(is_native);
-        assert_eq!(func_name, "malloc");
-        assert_eq!(file_name, "/lib/libc.so.6");
-        assert_eq!(line, Some(123));
-        assert_eq!(end_line, None);
-        assert_eq!(column, None);
-        assert_eq!(end_column, None);
-        assert_eq!(opcode, None);
     }
 }
 
@@ -295,19 +166,7 @@ mod utility_functions {
     #[test]
     fn test_is_python_process() {
         // GIVEN
-        let (listener, port) = create_server_socket_ephemeral();
-        let script = format!(
-            r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep(10)
-"
-        );
-        let fixture = PythonFixture::spawn_script(&script);
-        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+        let (fixture, _stream) = setup_python_with_socket(10);
 
         // WHEN
         let result = retry_with_backoff(MAX_TRIES, || {
@@ -329,35 +188,53 @@ mod cache_behavior {
     #[test]
     fn test_multiple_samples_with_cache() {
         // GIVEN
-        let (listener, port) = create_server_socket_ephemeral();
-        let script = format!(
-            r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep(10)
-"
-        );
-        let fixture = PythonFixture::spawn_script(&script);
-        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+        let (fixture, _stream) = setup_python_with_socket(10);
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            SamplerBuilder::default()
-                .attach(fixture.pid())
-                .map_err(|e| e.to_string())
+            Sampler::attach(fixture.pid(), SamplingOptions::default()).map_err(|e| e.to_string())
         })
         .expect("Failed to attach");
 
-        // WHEN / THEN
-        for i in 0..5 {
-            let trace = sampler
-                .sample()
-                .unwrap_or_else(|_| panic!("Sample {i} failed"));
-            assert!(
-                !trace.threads().is_empty(),
-                "Sample {i} should have threads"
-            );
+        let retained = sampler.sample().expect("initial sample");
+        let signature = |interpreters: &[chronon::InterpreterResult]| {
+            interpreters
+                .iter()
+                .flat_map(|interpreter| {
+                    interpreter.threads.iter().map(move |thread| {
+                        (
+                            interpreter.interpreter_id,
+                            thread.thread_id,
+                            thread.status,
+                            thread
+                                .stack
+                                .iter_all()
+                                .map(|frame| {
+                                    let FrameRef::Python(frame) = frame else {
+                                        panic!("Python-only sampler returned a native frame");
+                                    };
+                                    frame.clone()
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = signature(&retained);
+        assert_eq!(
+            retained
+                .iter()
+                .map(|interpreter| interpreter.threads.len())
+                .sum::<usize>(),
+            1
+        );
+
+        // WHEN
+        for _ in 0..5 {
+            let next = sampler.sample().expect("repeated sample");
+
+            // THEN
+            assert_eq!(signature(&next), expected);
+            assert_eq!(signature(&retained), expected);
         }
     }
 }
@@ -413,24 +290,14 @@ mod native_mode {
         },
     ];
 
-    /// Line expectation for frame metadata assertions.
-    /// Currently only `Range` is used; `Exact(u32)` will be added once
-    /// line-number stability permits exact matching.
-    enum LineExpectation {
-        Range(LineRange),
-    }
-
-    // These assertion helpers mirror tests/integration/native.rs but operate
-    // on the public `Frame` API. See also: python/tests/test_integration_recording.py.
-
     fn extract_expected_subsequence<'a>(
-        frames: &'a [Frame],
+        frames: &'a FrameList,
         expected: &[ExpectedFrame],
-    ) -> Option<Vec<&'a Frame>> {
+    ) -> Option<Vec<FrameRef<'a>>> {
         let mut matched = Vec::with_capacity(expected.len());
         let mut next = 0;
 
-        for frame in frames {
+        for frame in frames.iter_all() {
             let expected_frame = expected.get(next)?;
             if frame.func_name() == expected_frame.function
                 && frame.is_native() == expected_frame.is_native
@@ -447,120 +314,57 @@ mod native_mode {
     }
 
     fn assert_native_frame_metadata(
-        frame: &Frame,
+        frame: &FrameRef<'_>,
         library_file_name: &str,
-        line_expectation: LineExpectation,
+        range: LineRange,
     ) {
-        assert!(frame.is_native(), "Expected native frame, got {:?}", frame);
-        assert_eq!(
-            frame.file_name(),
-            frame.file_name().trim(),
-            "Native module path should not contain surrounding whitespace",
-        );
+        let FrameRef::Native(native) = frame else {
+            panic!("expected native frame");
+        };
+        let symbol = native.symbol().expect("expected symbolized native frame");
+        let module = frame.module_or_unknown();
+        assert_eq!(module, module.trim());
         assert!(
-            !frame.file_name().is_empty() && !frame.file_name().contains("<unknown>"),
-            "Expected native module path, got {}",
-            frame.file_name(),
+            module.ends_with(library_file_name),
+            "unexpected native module {module}"
         );
+        let line = symbol.line().expect("expected native source line");
         assert!(
-            frame.file_name().ends_with(library_file_name),
-            "Expected native module path to end with {}, got {}",
-            library_file_name,
-            frame.file_name(),
-        );
-
-        let line = frame.line().unwrap_or_else(|| {
-            panic!(
-                "Expected native frame {} to have a line number",
-                frame.func_name()
-            )
-        }) as u32;
-        match line_expectation {
-            LineExpectation::Range(range) => {
-                assert!(
-                    range.contains(line),
-                    "Expected native frame {} line {} to be within {}..={}",
-                    frame.func_name(),
-                    line,
-                    range.start,
-                    range.end,
-                );
-            }
-        }
-    }
-
-    fn assert_python_frame_metadata(frame: &Frame, function: &str, script_path: &Path, line: u32) {
-        assert!(!frame.is_native(), "Expected Python frame, got {:?}", frame);
-        assert_eq!(frame.func_name(), function);
-        assert_eq!(
-            frame.file_name(),
-            script_path.to_string_lossy(),
-            "Expected Python frame {} to resolve to script {}",
-            function,
-            script_path.display(),
-        );
-        assert_eq!(
-            frame.line(),
-            Some(line as i32),
-            "Expected Python frame {} to resolve to line {}",
-            function,
-            line,
+            range.contains(line),
+            "expected {} line {line} within {}..={}",
+            frame.func_name(),
+            range.start,
+            range.end
         );
     }
 
-    fn assert_single_thread_hybrid_frames(fixture: &PythonRustHybridFixture, frames: &[&Frame]) {
-        let markers = fixture.source_markers();
+    fn assert_python_frame_metadata(
+        frame: &FrameRef<'_>,
+        function: &str,
+        script_path: &Path,
+        line: u32,
+    ) {
+        let FrameRef::Python(python) = frame else {
+            panic!("expected Python frame");
+        };
+        assert_eq!(
+            (
+                python.func_name.as_ref(),
+                python.file_name.as_ref(),
+                python.location.line()
+            ),
+            (function, script_path.to_str().unwrap(), Some(line as i32)),
+        );
+    }
+
+    fn assert_single_thread_hybrid_frames(
+        fixture: &PythonRustHybridFixture,
+        frames: &[FrameRef<'_>],
+    ) {
         assert_eq!(frames.len(), EXPECTED_SINGLE_THREAD_HYBRID_STACK.len());
-        assert_eq!(
-            frames
-                .iter()
-                .map(|frame| frame.func_name())
-                .collect::<Vec<_>>(),
-            EXPECTED_SINGLE_THREAD_HYBRID_STACK
-                .iter()
-                .map(|frame| frame.function)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            frames
-                .iter()
-                .map(|frame| frame.is_native())
-                .collect::<Vec<_>>(),
-            EXPECTED_SINGLE_THREAD_HYBRID_STACK
-                .iter()
-                .map(|frame| frame.is_native)
-                .collect::<Vec<_>>()
-        );
-
-        assert_native_frame_metadata(
-            frames[0],
-            fixture.library_file_name(),
-            LineExpectation::Range(markers.rust_leaf_line_range),
-        );
+        assert_hybrid_worker_frames(fixture, &frames[..4]);
         assert_python_frame_metadata(
-            frames[1],
-            "py_callback",
-            fixture.script_path(),
-            fixture.py_callback_line(),
-        );
-        assert_native_frame_metadata(
-            frames[2],
-            fixture.library_file_name(),
-            LineExpectation::Range(LineRange {
-                start: markers.rust_middle_line.saturating_sub(1),
-                end: markers.rust_middle_line,
-            }),
-        );
-        assert_native_frame_metadata(
-            frames[3],
-            fixture.library_file_name(),
-            LineExpectation::Range(LineRange {
-                start: markers.rust_entry_line.saturating_sub(1),
-                end: markers.rust_entry_line,
-            }),
-        );
-        assert_python_frame_metadata(
-            frames[4],
+            &frames[4],
             "<module>",
             fixture.script_path(),
             fixture
@@ -569,7 +373,7 @@ mod native_mode {
         );
     }
 
-    fn assert_mixed_thread_hybrid_frames(fixture: &PythonRustHybridFixture, frames: &[&Frame]) {
+    fn assert_hybrid_worker_frames(fixture: &PythonRustHybridFixture, frames: &[FrameRef<'_>]) {
         let markers = fixture.source_markers();
         assert_eq!(frames.len(), EXPECTED_MIXED_THREAD_HYBRID_STACK.len());
         assert_eq!(
@@ -594,92 +398,92 @@ mod native_mode {
         );
 
         assert_native_frame_metadata(
-            frames[0],
+            &frames[0],
             fixture.library_file_name(),
-            LineExpectation::Range(markers.rust_leaf_line_range),
+            markers.rust_leaf_line_range,
         );
         assert_python_frame_metadata(
-            frames[1],
+            &frames[1],
             "py_callback",
             fixture.script_path(),
             fixture.py_callback_line(),
         );
         assert_native_frame_metadata(
-            frames[2],
+            &frames[2],
             fixture.library_file_name(),
-            LineExpectation::Range(LineRange {
+            LineRange {
                 start: markers.rust_middle_line.saturating_sub(1),
                 end: markers.rust_middle_line,
-            }),
+            },
         );
         assert_native_frame_metadata(
-            frames[3],
+            &frames[3],
             fixture.library_file_name(),
-            LineExpectation::Range(LineRange {
+            LineRange {
                 start: markers.rust_entry_line.saturating_sub(1),
                 end: markers.rust_entry_line,
-            }),
+            },
         );
     }
 
-    fn assert_mixed_main_thread(fixture: &PythonRustHybridFixture, frames: &[Frame]) {
+    fn assert_mixed_main_thread(fixture: &PythonRustHybridFixture, frames: &FrameList) {
         let module_line = fixture
             .module_line()
-            .expect("mixed-thread fixture should have module line");
+            .expect("mixed-thread fixture module line");
         let module_frame = frames
-            .iter()
+            .iter_all()
             .find(|frame| {
-                !frame.is_native()
-                    && frame.func_name() == "<module>"
-                    && frame.line() == Some(module_line as i32)
+                frame.as_python().is_some_and(|python| {
+                    python.func_name.as_ref() == "<module>"
+                        && python.location.line() == Some(module_line as i32)
+                })
             })
-            .expect("Expected mixed-thread main thread to include <module>");
-
-        assert_python_frame_metadata(module_frame, "<module>", fixture.script_path(), module_line);
+            .expect("expected main-thread module frame");
+        assert_python_frame_metadata(
+            &module_frame,
+            "<module>",
+            fixture.script_path(),
+            module_line,
+        );
         assert!(
-            frames.iter().all(|frame| {
-                !matches!(
-                    frame.func_name(),
-                    "rust_leaf" | "rust_middle" | "rust_entry" | "py_callback"
-                )
-            }),
-            "Main Python thread should not contain Rust hybrid worker anchors: {:?}",
-            frames.iter().map(Frame::func_name).collect::<Vec<_>>(),
+            frames.iter_all().all(|frame| !matches!(
+                frame.func_name(),
+                "rust_leaf" | "rust_middle" | "rust_entry" | "py_callback"
+            )),
+            "main Python thread contains Rust hybrid worker frames",
         );
     }
 
     #[test]
     fn test_native_mode_sampling() {
         // GIVEN
-        let (listener, port) = create_server_socket_ephemeral();
-        let script = format!(
-            r"
-import socket, time
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.connect(('localhost', {port}))
-sock.sendall(b'ready\n')
-time.sleep(10)
-"
-        );
-        let fixture = PythonFixture::spawn_script(&script);
-        let mut stream = accept_with_timeout(&listener).expect("Accept failed");
-        wait_for_signal(&mut stream, b"ready").expect("Signal failed");
+        let (fixture, _stream) = setup_python_with_socket(10);
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            SamplerBuilder::default()
-                .native()
-                .attach(fixture.pid())
-                .map_err(|e| e.to_string())
+            Sampler::attach(
+                fixture.pid(),
+                SamplingOptions {
+                    native: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())
         })
         .expect("Failed to attach with native mode");
 
         // WHEN
         let trace = sampler.sample().expect("Sample failed");
-        let thread = trace.threads().first().unwrap();
-        let frames = thread.frames();
+        let thread = trace
+            .iter()
+            .flat_map(|interpreter| &interpreter.threads)
+            .next()
+            .unwrap();
+        let frames = &thread.stack;
 
         // THEN
         assert!(
-            !trace.threads().is_empty(),
+            trace
+                .iter()
+                .any(|interpreter| !interpreter.threads.is_empty()),
             "Should have at least one thread"
         );
         assert!(!frames.is_empty(), "Should have frames in native mode");
@@ -695,10 +499,14 @@ time.sleep(10)
         wait_for_signal(&mut stream, b"ready").expect("Signal failed");
 
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            SamplerBuilder::default()
-                .native()
-                .attach(fixture.pid())
-                .map_err(|e| e.to_string())
+            Sampler::attach(
+                fixture.pid(),
+                SamplingOptions {
+                    native: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())
         })
         .expect("Failed to attach with native mode");
 
@@ -706,13 +514,10 @@ time.sleep(10)
         retry_with_backoff(MAX_TRIES, || {
             let trace = sampler.sample().map_err(|e| e.to_string())?;
             let matched_frames = trace
-                .threads()
                 .iter()
+                .flat_map(|interpreter| &interpreter.threads)
                 .find_map(|thread| {
-                    extract_expected_subsequence(
-                        thread.frames(),
-                        EXPECTED_SINGLE_THREAD_HYBRID_STACK,
-                    )
+                    extract_expected_subsequence(&thread.stack, EXPECTED_SINGLE_THREAD_HYBRID_STACK)
                 })
                 .ok_or_else(|| "Expected Python/Rust hybrid frame order not found".to_string())?;
             assert_single_thread_hybrid_frames(&fixture, &matched_frames);
@@ -731,10 +536,14 @@ time.sleep(10)
         wait_for_signals(&mut stream, &[b"hybrid_ready", b"native_ready"]).expect("Signals failed");
 
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            SamplerBuilder::default()
-                .native()
-                .attach(fixture.pid())
-                .map_err(|e| e.to_string())
+            Sampler::attach(
+                fixture.pid(),
+                SamplingOptions {
+                    native: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())
         })
         .expect("Failed to attach with native mode");
 
@@ -745,30 +554,29 @@ time.sleep(10)
         retry_with_backoff(MAX_TRIES, || {
             let trace = sampler.sample().map_err(|e| e.to_string())?;
             let hybrid_frames = trace
-                .threads()
                 .iter()
+                .flat_map(|interpreter| &interpreter.threads)
                 .find_map(|thread| {
-                    extract_expected_subsequence(
-                        thread.frames(),
-                        EXPECTED_MIXED_THREAD_HYBRID_STACK,
-                    )
+                    extract_expected_subsequence(&thread.stack, EXPECTED_MIXED_THREAD_HYBRID_STACK)
                 })
                 .ok_or_else(|| "Expected mixed hybrid thread shape not found".to_string())?;
             let main_thread = trace
-                .threads()
                 .iter()
+                .flat_map(|interpreter| &interpreter.threads)
                 .find(|thread| {
-                    let frames = thread.frames();
-                    frames.iter().any(|frame| {
-                        !frame.is_native()
-                            && frame.func_name() == "<module>"
-                            && frame.file_name() == fixture.script_path().to_string_lossy()
-                            && frame.line() == Some(module_line as i32)
+                    let frames = &thread.stack;
+                    frames.iter_all().any(|frame| {
+                        frame.as_python().is_some_and(|python| {
+                            python.func_name.as_ref() == "<module>"
+                                && python.file_name.as_ref()
+                                    == fixture.script_path().to_string_lossy()
+                                && python.location.line() == Some(module_line as i32)
+                        })
                     })
                 })
                 .ok_or_else(|| "Expected mixed main thread shape not found".to_string())?;
-            assert_mixed_thread_hybrid_frames(&fixture, &hybrid_frames);
-            assert_mixed_main_thread(&fixture, main_thread.frames());
+            assert_hybrid_worker_frames(&fixture, &hybrid_frames);
+            assert_mixed_main_thread(&fixture, &main_thread.stack);
             Ok::<(), String>(())
         })
         .expect("Failed to sample expected mixed-thread Python/Rust hybrid stacks");
@@ -834,10 +642,14 @@ else:
 
         // WHEN
         let mut sampler = retry_with_backoff(MAX_TRIES, || {
-            SamplerBuilder::default()
-                .native()
-                .attach(fixture.pid())
-                .map_err(|e| e.to_string())
+            Sampler::attach(
+                fixture.pid(),
+                SamplingOptions {
+                    native: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| e.to_string())
         })
         .expect("native attach should bind the initialized libpython load instance");
 
@@ -845,6 +657,11 @@ else:
         let trace = sampler
             .sample()
             .expect("hybrid sampling should use the same initialized runtime image");
-        assert!(!trace.threads().is_empty(), "expected at least one thread");
+        assert!(
+            trace
+                .iter()
+                .any(|interpreter| !interpreter.threads.is_empty()),
+            "expected at least one thread"
+        );
     }
 }

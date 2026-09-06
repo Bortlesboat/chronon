@@ -12,21 +12,21 @@
 //! Attach a sampler and capture one snapshot of every thread:
 //!
 //! ```rust,no_run
-//! use chronon::SamplerBuilder;
+//! use chronon::{Sampler, SamplingOptions};
 //!
 //! let pid = chronon_process::process_id_from_u32(std::process::id())
 //!     .map_err(chronon::Error::from)?;
-//! let mut sampler = SamplerBuilder::default().attach(pid)?;
+//! let mut sampler = Sampler::attach(pid, SamplingOptions::default())?;
 //! let trace = sampler.sample()?;
 //!
-//! for thread in trace.threads() {
-//!     println!("Thread {} {:?}", thread.id(), thread.status());
-//!     for frame in thread.frames() {
+//! for thread in trace.iter().flat_map(|interpreter| &interpreter.threads) {
+//!     println!("Thread {} {:?}", thread.thread_id, thread.status);
+//!     for frame in thread.stack.iter_all() {
 //!         println!(
 //!             "  {} ({}:{})",
-//!             frame.func_name(),
-//!             frame.file_name(),
-//!             frame.line().unwrap_or(0),
+//!             frame.display_name(),
+//!             frame.as_python().map_or_else(|| frame.module_or_unknown(), |python| &python.file_name),
+//!             frame.as_python().and_then(|python| python.location.line()).unwrap_or(0),
 //!         );
 //!     }
 //! }
@@ -35,35 +35,36 @@
 //!
 //! # Repeated sampling
 //!
-//! Attach once with [`SamplerBuilder`] and call [`Sampler::sample`]
+//! Attach once with [`Sampler::attach`] and call [`Sampler::sample`]
 //! in a loop:
 //!
 //! ```rust,no_run
-//! use chronon::{ProfilingMode, SamplerBuilder};
+//! use chronon::{ProfilingMode, Sampler, SamplingOptions};
 //!
 //! // `All` rather than `Wall` because the loop below prints the CPU bit.
 //! // `Cpu` and `All` pay for the scheduler read that sets it; `Wall` does not.
-//! let mut sampler = SamplerBuilder::default()
-//!     .mode(ProfilingMode::All)
-//!     .blocking()
-//!     .attach(12345)?;
+//! let mut sampler = Sampler::attach(12345, SamplingOptions {
+//!     mode: ProfilingMode::All,
+//!     blocking: true,
+//!     ..Default::default()
+//! })?;
 //!
 //! let (major, minor, micro) = sampler.python_version();
 //! println!("Attached to Python {major}.{minor}.{micro}");
 //!
 //! for _ in 0..100 {
 //!     let trace = sampler.sample()?;
-//!     for thread in trace.threads() {
+//!     for thread in trace.iter().flat_map(|interpreter| &interpreter.threads) {
 //!         println!("tid={} status={:?} frames={}",
-//!             thread.id(), thread.status(), thread.frames().len());
+//!             thread.thread_id, thread.status, thread.stack.len());
 //!
-//!         for frame in thread.frames() {
+//!         for frame in thread.stack.iter_all() {
 //!             match frame {
-//!                 chronon::Frame::Python { function, file, line, .. } => {
-//!                     println!("  py: {function} ({file}:{line})");
+//!                 chronon::FrameRef::Python(python) => {
+//!                     println!("  py: {} ({}:{})", python.func_name, python.file_name, python.location.lineno);
 //!                 }
-//!                 chronon::Frame::Native { function, module, line } => {
-//!                     println!("  native: {function} [{module}:{}]", line.unwrap_or(0));
+//!                 chronon::FrameRef::Native(_) => {
+//!                     println!("  native: {} [{}]", frame.display_name(), frame.module_or_unknown());
 //!                 }
 //!             }
 //!         }
@@ -84,37 +85,39 @@
 //! GIL, GIL-requested, exception and GC bits come back under every mode.
 //!
 //! ```rust,no_run
-//! use chronon::{ProfilingMode, SamplerBuilder};
+//! use chronon::{ProfilingMode, Sampler, SamplingOptions};
 //!
-//! let mut sampler = SamplerBuilder::default()
-//!     .mode(ProfilingMode::Gil)
-//!     .attach(12345)?;
+//! let mut sampler = Sampler::attach(12345, SamplingOptions {
+//!     mode: ProfilingMode::Gil,
+//!     ..Default::default()
+//! })?;
 //! let trace = sampler.sample()?;
-//! if let Some(holder) = trace.threads().first() {
-//!     println!("GIL holder: tid={}", holder.id());
+//! if let Some(holder) = trace.iter().flat_map(|interpreter| &interpreter.threads).next() {
+//!     println!("GIL holder: tid={}", holder.thread_id);
 //! }
 //! # Ok::<(), chronon::SamplerError>(())
 //! ```
 //!
 //! # Native (C/C++/Rust) frames
 //!
-//! `.native()` captures interleaved native stack frames alongside Python
-//! frames. It can be combined with `.blocking()` just like the CLI's
+//! `SamplingOptions::native` captures interleaved native stack frames alongside Python
+//! frames. It can be combined with `blocking` just like the CLI's
 //! `--native --blocking` configuration.
 //!
 //! ```rust,no_run
-//! use chronon::SamplerBuilder;
+//! use chronon::{Sampler, SamplingOptions};
 //!
-//! let mut sampler = SamplerBuilder::default()
-//!     .native()
-//!     .attach(12345)?;
+//! let mut sampler = Sampler::attach(12345, SamplingOptions {
+//!     native: true,
+//!     ..Default::default()
+//! })?;
 //! let trace = sampler.sample()?;
 //!
-//! for thread in trace.threads() {
-//!     for frame in thread.frames() {
+//! for thread in trace.iter().flat_map(|interpreter| &interpreter.threads) {
+//!     for frame in thread.stack.iter_all() {
 //!         match frame {
-//!             chronon::Frame::Python { function, .. } => println!("  [py]     {function}"),
-//!             chronon::Frame::Native { function, .. } => println!("  [native] {function}"),
+//!             chronon::FrameRef::Python(python) => println!("  [py]     {}", python.func_name),
+//!             chronon::FrameRef::Native(_) => println!("  [native] {}", frame.display_name()),
 //!         }
 //!     }
 //! }
@@ -265,11 +268,11 @@
 //! # Error handling
 //!
 //! ```rust,no_run
-//! use chronon::{SamplerBuilder, SamplerError};
+//! use chronon::{Sampler, SamplerError};
 //!
-//! match SamplerBuilder::default().attach(12345) {
+//! match Sampler::attach(12345, Default::default()) {
 //!     Ok(mut sampler) => match sampler.sample() {
-//!         Ok(trace) => println!("sampled {} threads", trace.threads().len()),
+//!         Ok(trace) => println!("sampled {} threads", trace.iter().flat_map(|interpreter| &interpreter.threads).count()),
 //!         Err(error) => eprintln!("Sampling failed: {error}"),
 //!     },
 //!     Err(SamplerError::NotPython) => eprintln!("PID 12345 is not a Python process"),
@@ -279,17 +282,18 @@
 //! ```
 mod api;
 
-pub use api::{Error as SamplerError, Frame, Sampler, SamplerBuilder, StackTrace, Thread};
+pub use api::timing;
+pub use api::{Error as SamplerError, Sampler, SamplingOptions};
 pub use chronon_python_engine::{is_python_process, is_python_process_with_options};
 
 pub use chronon_unwind::{
     CodeTableStats, Error, FrameCacheConfig, FrameCacheStats, FrameInfo, FrameList, FrameRef,
     IncompleteFrameWalkReason, InitializedPythonUnwinder, InternerStats, InterpreterResult,
-    LocalRenderMode, LocationInfo, MergeAlignmentCause, MissCause, NativeFramehopErrorKind,
-    NativeStackSize, NativeStackSizeError, NativeSymbolizationMode, NativeThreadId,
-    NativeUnwindConfig, PhaseTimingStats, ProfilingConfig, ProfilingMode, PythonUnwindConfig,
-    PythonUnwinder, RemoteUnwinder, Result, SampleErrorKind, TLBCCacheStats, ThreadSample,
-    ThreadSelection, ThreadStatus, UnwinderConfig, UnwinderStats,
+    LocalRenderMode, LocationInfo, MergeAlignmentCause, MissCause, NativeConfig,
+    NativeFramehopErrorKind, NativeStackSize, NativeStackSizeError, NativeSymbolizationMode,
+    NativeThreadId, NativeUnwindConfig, PhaseTimingStats, ProfilingConfig, ProfilingMode,
+    PythonUnwindConfig, PythonUnwinder, RemoteUnwinder, Result, SampleErrorKind, TLBCCacheStats,
+    ThreadInfo, ThreadSample, ThreadSelection, ThreadStatus, UnwinderConfig, UnwinderStats,
 };
 
 #[cfg(target_os = "linux")]

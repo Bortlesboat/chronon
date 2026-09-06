@@ -286,10 +286,13 @@ impl HybridFixture {
             let config = UnwinderConfig {
                 native: NativeUnwindConfig {
                     enabled: true,
-                    symbolization_mode: if full_symbols {
-                        chronon::NativeSymbolizationMode::Full
-                    } else {
-                        chronon::NativeSymbolizationMode::Dynsym
+                    engine: chronon::NativeConfig {
+                        symbolization_mode: if full_symbols {
+                            chronon::NativeSymbolizationMode::Full
+                        } else {
+                            chronon::NativeSymbolizationMode::Dynsym
+                        },
+                        ..Default::default()
                     },
                     ..Default::default()
                 },

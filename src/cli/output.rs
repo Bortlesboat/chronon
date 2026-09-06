@@ -508,17 +508,6 @@ fn is_permission_denied(err: &(dyn Error + 'static)) -> bool {
     chronon_process::is_permission_denied(err)
 }
 
-fn is_not_python(err: &(dyn Error + 'static)) -> bool {
-    chronon_process::error_chain(err).any(|error| {
-        error
-            .downcast_ref::<ChrononError>()
-            .is_some_and(|error| matches!(error, ChrononError::NotPython(_)))
-            || error
-                .downcast_ref::<chronon_python_engine::Error>()
-                .is_some_and(|error| matches!(error, chronon_python_engine::Error::NotPython(_)))
-    })
-}
-
 fn walk_permission_chain(err: &(dyn Error + 'static)) -> PermissionChainInfo {
     // Pre-compute the OS error detail if available; the chain walk below
     // still collects contexts regardless.
@@ -533,25 +522,22 @@ fn walk_permission_chain(err: &(dyn Error + 'static)) -> PermissionChainInfo {
     let mut current: Option<&(dyn Error + 'static)> = Some(err);
 
     while let Some(source) = current {
-        if let Some(ChrononError::WithContext { context, .. }) =
+        let context = if let Some(ChrononError::WithContext { context, .. }) =
             source.downcast_ref::<ChrononError>()
         {
-            let trimmed = context.trim().trim_end_matches('.');
-            if !trimmed.is_empty() {
-                contexts.push(trimmed.to_string());
-            }
-        }
-        if let Some(chronon_process::Error::WithContext { context, .. }) =
+            Some(context)
+        } else if let Some(chronon_process::Error::WithContext { context, .. }) =
             source.downcast_ref::<chronon_process::Error>()
         {
-            let trimmed = context.trim().trim_end_matches('.');
-            if !trimmed.is_empty() {
-                contexts.push(trimmed.to_string());
-            }
-        }
-        if let Some(chronon_python_engine::Error::WithContext { context, .. }) =
+            Some(context)
+        } else if let Some(chronon_python_engine::Error::WithContext { context, .. }) =
             source.downcast_ref::<chronon_python_engine::Error>()
         {
+            Some(context)
+        } else {
+            None
+        };
+        if let Some(context) = context {
             let trimmed = context.trim().trim_end_matches('.');
             if !trimmed.is_empty() {
                 contexts.push(trimmed.to_string());
@@ -791,7 +777,7 @@ pub(crate) fn target_pid_diagnostic(
     err: &(dyn Error + 'static),
     pid: i32,
 ) -> CliDiagnostic {
-    if is_not_python(err) {
+    if chronon_unwind::is_not_python(err) {
         if let Some(message) = detected_unsupported_python_runtime(pid) {
             return message.into();
         }

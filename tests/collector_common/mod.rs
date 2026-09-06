@@ -119,9 +119,7 @@ pub(crate) fn leftover_temp_sidecars(path: &str) -> Vec<String> {
 
 /// Assert that finalizing a collector onto a path already occupied by a
 /// directory fails cleanly: the rename reports `IsADirectory`, the directory
-/// survives, and no temporary sidecar is orphaned. `build` constructs the
-/// collector for the (directory) destination path — collectors bind their
-/// output either at construction or at `finish`, so the path is handed in here.
+/// survives, and no temporary sidecar is orphaned.
 pub(crate) fn assert_finish_onto_directory_is_clean<F>(build: F)
 where
     F: FnOnce(&str) -> Box<dyn Collector>,
@@ -147,7 +145,7 @@ where
 
     // WHEN finish fails to rename onto the directory THEN the directory survives
     // and no sidecar leaks.
-    let err = collector.finish(&output_path).unwrap_err();
+    let err = collector.finish().unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
     assert!(std::path::Path::new(&output_path).is_dir());
     assert!(leftover_temp_sidecars(&output_path).is_empty());

@@ -179,13 +179,13 @@ impl BodyUnits<'_> {
 
     /// Take leading whole units whose escaped width is `<= width`; return the
     /// kept prefix and its unit count. Never splits a code point or escape.
-    fn take_to_width(&self, escape: Escape, quote: char, width: usize) -> (BodyOwned, usize) {
+    fn take_to_width(&self, escape: Escape, quote: char, width: usize) -> (BodyUnits<'_>, usize) {
         match self {
             BodyUnits::Text(s) => {
                 let mut used = 0;
-                let mut kept = String::new();
+                let mut end_byte = 0;
                 let mut n = 0;
-                for ch in s.chars() {
+                for (index, ch) in s.char_indices() {
                     let w = match escape {
                         Escape::None => 1,
                         _ => escaped_char_width(ch, quote),
@@ -195,13 +195,12 @@ impl BodyUnits<'_> {
                     }
                     used += w;
                     n += 1;
-                    kept.push(ch);
+                    end_byte = index + ch.len_utf8();
                 }
-                (BodyOwned::Text(kept), n)
+                (BodyUnits::Text(&s[..end_byte]), n)
             }
             BodyUnits::Bytes(b) => {
                 let mut used = 0;
-                let mut kept: Vec<u8> = Vec::new();
                 let mut n = 0;
                 for &byte in *b {
                     let w = escaped_byte_width(byte, quote);
@@ -210,25 +209,9 @@ impl BodyUnits<'_> {
                     }
                     used += w;
                     n += 1;
-                    kept.push(byte);
                 }
-                (BodyOwned::Bytes(kept), n)
+                (BodyUnits::Bytes(&b[..n]), n)
             }
-        }
-    }
-}
-
-/// Owned counterpart of [`BodyUnits`], produced by `take_to_width`.
-enum BodyOwned {
-    Text(String),
-    Bytes(Vec<u8>),
-}
-
-impl BodyOwned {
-    fn escape(&self, escape: Escape, quote: char) -> String {
-        match self {
-            BodyOwned::Text(s) => BodyUnits::Text(s).escape(escape, quote),
-            BodyOwned::Bytes(b) => BodyUnits::Bytes(b).escape(escape, quote),
         }
     }
 }

@@ -2,11 +2,11 @@
 
 use chronon::{FrameInfo, FrameRef, NativeFrame};
 use chronon_formats::collectors::is_importlib_frame;
+use chronon_formats::opcodes;
 use colored::Colorize;
 
 use super::source::SourceProvider;
 use super::PythonVersion;
-use crate::profiler::opcode_names;
 
 /// Filters applied while rendering frames for the `dump` command.
 #[derive(Copy, Clone, Default)]
@@ -28,17 +28,6 @@ impl DisplayFilters {
         self.importlib = false;
         self
     }
-}
-
-struct NativeFrameDisplay<'a> {
-    func_name: &'a str,
-    file: Option<&'a str>,
-    module: &'a str,
-    line: Option<u32>,
-    column: Option<u32>,
-    function_start_line: Option<u32>,
-    function_start_column: Option<u32>,
-    offset: Option<u64>,
 }
 
 fn format_func_name(name: &str, is_native: bool) -> String {
@@ -90,22 +79,17 @@ impl FormattedFrame {
         Self { text, has_source }
     }
 
-    pub(super) fn text(&self) -> &str {
-        &self.text
-    }
-
     pub(super) fn has_source(&self) -> bool {
         self.has_source
     }
 
-    fn into_text(self) -> String {
+    pub(super) fn into_text(self) -> String {
         self.text
     }
 }
 
 pub(super) struct FrameFormatter<'a> {
     source_provider: Option<&'a mut SourceProvider>,
-    show_source: bool,
     /// Python (major, minor) version for opcode name resolution.
     python_version: Option<PythonVersion>,
     show_opcodes: bool,
@@ -116,7 +100,6 @@ impl<'a> FrameFormatter<'a> {
     pub(super) fn new() -> Self {
         Self {
             source_provider: None,
-            show_source: false,
             python_version: None,
             show_opcodes: false,
             source_context: 0,
@@ -125,7 +108,6 @@ impl<'a> FrameFormatter<'a> {
 
     pub(super) fn with_source(mut self, provider: &'a mut SourceProvider) -> Self {
         self.source_provider = Some(provider);
-        self.show_source = true;
         self
     }
 
@@ -147,15 +129,13 @@ impl<'a> FrameFormatter<'a> {
     fn format_frame_info_detailed(&mut self, index: usize, frame: &FrameInfo) -> FormattedFrame {
         let base = self.format_frame_info_basic(index, frame);
 
-        if self.show_source {
-            if let Some(ref mut provider) = self.source_provider {
-                if let Some(source_line) = provider.get_highlighted_context(
-                    frame.file_name.as_ref(),
-                    &frame.location,
-                    self.source_context,
-                ) {
-                    return FormattedFrame::new(format!("{base}\n{source_line}"), true);
-                }
+        if let Some(ref mut provider) = self.source_provider {
+            if let Some(source_line) = provider.get_highlighted_context(
+                frame.file_name.as_ref(),
+                &frame.location,
+                self.source_context,
+            ) {
+                return FormattedFrame::new(format!("{base}\n{source_line}"), true);
             }
         }
 
@@ -173,7 +153,7 @@ impl<'a> FrameFormatter<'a> {
             (true, Some(op)) => {
                 let name = self
                     .python_version
-                    .and_then(|v| opcode_names::opcode_name(v.major, v.minor, op))
+                    .and_then(|v| opcodes::opcode_name(v.major, v.minor, op))
                     .unwrap_or_default();
                 if name.is_empty() {
                     format!(" {}", format!("opcode:{op}").bright_black().italic())
@@ -235,35 +215,16 @@ impl<'a> FrameFormatter<'a> {
     fn format_native_frame_ref(index: usize, frame: &NativeFrame) -> String {
         let frame_ref = FrameRef::Native(frame);
         let func_name = frame_ref.display_name();
-
-        Self::format_native_parts(
-            index,
-            NativeFrameDisplay {
-                func_name: func_name.as_ref(),
-                file: frame.symbol().and_then(|sym| sym.file()),
-                module: frame_ref.module_or_unknown(),
-                line: frame.symbol().and_then(|sym| sym.line()),
-                column: frame.symbol().and_then(|sym| sym.column()),
-                function_start_line: frame.symbol().and_then(|sym| sym.function_start_line()),
-                function_start_column: frame.symbol().and_then(|sym| sym.function_start_column()),
-                offset: frame.module_offset(),
-            },
-        )
-    }
-
-    fn format_native_parts(index: usize, parts: NativeFrameDisplay<'_>) -> String {
-        let NativeFrameDisplay {
-            func_name,
-            file,
-            module,
-            line,
-            column,
-            function_start_line,
-            function_start_column,
-            offset,
-        } = parts;
+        let symbol = frame.symbol();
+        let file = symbol.and_then(|sym| sym.file());
+        let module = frame_ref.module_or_unknown();
+        let line = symbol.and_then(|sym| sym.line());
+        let column = symbol.and_then(|sym| sym.column());
+        let function_start_line = symbol.and_then(|sym| sym.function_start_line());
+        let function_start_column = symbol.and_then(|sym| sym.function_start_column());
+        let offset = frame.module_offset();
         let index_display = frame_label(index);
-        let func_display = format_func_name(func_name, true);
+        let func_display = format_func_name(&func_name, true);
         let source_display = if let Some(file) = file {
             let file_display = format_file_path(file, false);
             match (line, column) {

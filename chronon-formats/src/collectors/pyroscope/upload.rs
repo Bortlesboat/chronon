@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
@@ -25,7 +26,7 @@ const USER_AGENT_VALUE: &str = concat!("chronon/", env!("CARGO_PKG_VERSION"));
 const MAX_RESPONSE_BODY_BYTES: u64 = 16 * 1024;
 const BASE_BACKOFF_MILLIS: u64 = 100;
 // Kept short so a Ctrl-C during shutdown does not block on an unreachable server.
-pub(super) const FINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const FINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Longest an upload backs off before retrying, so a hostile `Retry-After` cannot
 /// stall the run indefinitely.
@@ -38,6 +39,78 @@ pub(super) struct UploadStats {
     pub(super) failed_windows: u64,
     pub(super) succeeded_windows: u64,
     pub(super) last_error: Option<String>,
+}
+
+pub(super) struct Uploader {
+    queue: Arc<UploadQueue>,
+    worker: Option<JoinHandle<UploadStats>>,
+}
+
+impl Uploader {
+    pub(super) fn new(queue: Arc<UploadQueue>, worker: Option<JoinHandle<UploadStats>>) -> Self {
+        Self { queue, worker }
+    }
+
+    pub(super) fn enqueue(&self, snapshot: WindowSnapshot) {
+        self.queue.enqueue(snapshot);
+    }
+
+    pub(super) fn enqueue_preserving(&self, snapshot: WindowSnapshot) {
+        self.queue.enqueue_preserving(snapshot);
+    }
+
+    pub(super) fn finish(&mut self) -> io::Result<()> {
+        self.queue.close(FINAL_DRAIN_TIMEOUT);
+        let Some(uploader) = self.worker.take() else {
+            return Ok(());
+        };
+        let stats = uploader
+            .join()
+            .map_err(|_| io::Error::other("Pyroscope uploader panicked"))?;
+        if stats.dropped_windows > 0 {
+            tracing::warn!(
+                target: "chronon::pyroscope",
+                dropped_windows = stats.dropped_windows,
+                dropped_samples = stats.dropped_samples,
+                "Pyroscope upload queue dropped windows under backpressure"
+            );
+        }
+        // A single transient upload failure should not fail a run that otherwise
+        // delivered its profile; only error out when nothing reached the server.
+        if stats.succeeded_windows == 0 && (stats.failed_windows > 0 || stats.dropped_windows > 0) {
+            return Err(io::Error::other(stats.last_error.unwrap_or_else(|| {
+                format!(
+                    "Pyroscope delivered no windows: {} failed and {} were dropped before upload",
+                    stats.failed_windows, stats.dropped_windows
+                )
+            })));
+        }
+        if stats.failed_windows > 0 {
+            tracing::warn!(
+                target: "chronon::pyroscope",
+                failed_windows = stats.failed_windows,
+                succeeded_windows = stats.succeeded_windows,
+                error = stats.last_error.as_deref().unwrap_or(""),
+                "Some Pyroscope upload windows failed after retries"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued_weight(&self) -> super::units::Nanos {
+        self.queue.queued_weight()
+    }
+}
+
+impl Drop for Uploader {
+    fn drop(&mut self) {
+        if self.worker.is_none() {
+            return;
+        }
+        self.queue.abort();
+        self.worker.take();
+    }
 }
 
 /// A bounded queue of windows awaiting upload. When full it drops the oldest window
@@ -118,15 +191,10 @@ impl UploadQueue {
             if let Some((snapshot, _)) = state.items.pop_front() {
                 return Some(snapshot);
             }
-            let Some(deadline) = state.drain_deadline else {
-                state = recover_poison(self.ready.wait(state));
-                continue;
-            };
-            if state.items.is_empty() {
+            if state.drain_deadline.is_some() {
                 return None;
             }
-            let timeout = deadline.saturating_duration_since(Instant::now());
-            state = recover_poison(self.ready.wait_timeout(state, timeout)).0;
+            state = recover_poison(self.ready.wait(state));
         }
     }
 

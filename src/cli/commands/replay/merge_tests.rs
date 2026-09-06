@@ -1,7 +1,7 @@
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
-use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
+use chronon_formats::collectors::binary_format::ProfileReader;
 use chronon_formats::collectors::{
     CaptureMetadata, Collector, ProcessCaptureInfo, ReplaySampleInfo,
 };
@@ -18,8 +18,8 @@ use super::{
     run_merge_from_bundle, summarize_merged_sources, MergeBundleOutcome, MergeIdentityNamespaces,
     MergeSource,
 };
-use crate::profiler::replay::{build_frame_table, IdentityGroup};
 use crate::profiler::replay::{validate_replay_output_path, MergeReplayOptions};
+use crate::profiler::replay::{FrameTableBuilder, IdentityGroup};
 
 #[test]
 fn merged_summary_rejects_empty_sources() {
@@ -84,7 +84,7 @@ impl Collector for MergeRecordingCollector {
         Ok(())
     }
 
-    fn finish(self: Box<Self>, _output: &str) -> std::io::Result<()> {
+    fn finish(self: Box<Self>) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -128,7 +128,9 @@ fn merge_source_from_spool(
     process_name: Option<&str>,
 ) -> MergeSource {
     let reader = ProfileReader::open(path).expect("open spool");
-    let frame_table = build_frame_table(&reader).expect("build frame table");
+    let frame_table = FrameTableBuilder::default()
+        .build(&reader)
+        .expect("build frame table");
     let sample_count = reader.sample_count();
     let start_timestamp = reader.start_timestamp();
     let sample_interval = reader.sample_interval();
@@ -285,7 +287,9 @@ fn single_and_merged_replay_share_record_ingestion() {
     .expect("write spool");
 
     let reader = ProfileReader::open(&spool).expect("open spool");
-    let frame_table = build_frame_table(&reader).expect("build frame table");
+    let frame_table = FrameTableBuilder::default()
+        .build(&reader)
+        .expect("build frame table");
     let mut single = MergeRecordingCollector::default();
     replay_with_collector_hidden(&reader, &frame_table, &mut single).expect("single replay");
 
@@ -458,7 +462,7 @@ fn binary_output_samples(path: &Path) -> Vec<(u32, u64, u64)> {
     let reader = ProfileReader::open(path).expect("open merged binary");
     let mut cursor = reader.samples().expect("open sample stream");
     let mut samples = Vec::new();
-    while let Some(sample) = cursor.next() {
+    while let Some(sample) = cursor.next_sample() {
         let sample = sample.expect("read sample");
         samples.push((
             sample.process_id.as_u32(),
@@ -735,10 +739,7 @@ fn merged_binary_output_carries_capture_metadata() {
     .expect("write spool b");
 
     let output = temp_dir.path().join("merged.bin");
-    let inputs = vec![
-        spool_a.to_string_lossy().into_owned(),
-        spool_b.to_string_lossy().into_owned(),
-    ];
+    let inputs = vec![spool_a, spool_b];
     let mut sources = discover_merge_sources(
         MergeSourceInput::Paths(&inputs),
         OutputFormat::Binary,

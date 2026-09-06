@@ -31,7 +31,7 @@ impl NativeOnlyUnwinder {
         let capture_syscalls = profiling.capture_syscalls;
         let process = chronon_process::LinuxProcess::with_options(pid, attach)?;
         let native_unwinder =
-            NativeUnwinder::with_process(process.clone(), None, native.into(), processing)?;
+            NativeUnwinder::with_process(process.clone(), None, native.engine, processing)?;
         let capture = LinuxLiveCapture::with_process(process.clone(), native.stack_size.get())
             .with_syscall_capture(capture_syscalls);
         let syscall_sampler = capture_syscalls

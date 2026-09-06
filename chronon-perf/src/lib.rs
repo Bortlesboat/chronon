@@ -3,7 +3,6 @@
 //! Stackpulse-backed perf recording for `chronon run --perf`.
 
 use std::error::Error;
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +15,8 @@ pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 pub const PYTHON_PERF_SUPPORT_ENV: &str = "PYTHONPERFSUPPORT";
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("couldn't start `{program}`")]
 pub struct PerfCommandError {
     program: String,
     source: Box<dyn Error + Send + Sync>,
@@ -37,19 +37,8 @@ impl PerfCommandError {
     }
 }
 
-impl fmt::Display for PerfCommandError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "couldn't start `{}`", self.program)
-    }
-}
-
-impl Error for PerfCommandError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("couldn't write `{output}`")]
 pub struct PerfOutputError {
     output: String,
     source: Box<dyn Error + Send + Sync>,
@@ -67,18 +56,6 @@ impl PerfOutputError {
     #[must_use]
     pub fn output(&self) -> &str {
         &self.output
-    }
-}
-
-impl fmt::Display for PerfOutputError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "couldn't write `{}`", self.output)
-    }
-}
-
-impl Error for PerfOutputError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        Some(self.source.as_ref())
     }
 }
 
@@ -178,8 +155,8 @@ pub struct PerfRunOutcome {
 mod linux;
 
 pub use linux::{
-    perf_event_paranoid, preflight_spawn_command, run_attach, run_attach_with_target, run_spawn,
-    run_spawn_with_target, thread_group_id,
+    perf_event_paranoid, preflight_spawn_command, run_attach, run_spawn, run_spawn_with_target,
+    thread_group_id,
 };
 
 /// Sidecar path for the raw perf spool.

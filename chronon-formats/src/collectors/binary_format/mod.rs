@@ -3,6 +3,7 @@
 mod encoding;
 mod error;
 mod fields;
+mod frame_encoding;
 mod header;
 mod metadata;
 mod reader;
@@ -13,13 +14,14 @@ mod varint;
 mod writer;
 
 #[cfg(test)]
-use chronon_process::NativeThreadId;
+use chronon_process::{NativeThreadId, ThreadStatus};
 pub use encoding::DecodedSample;
 pub use error::{Error, Result};
-pub use reader::{LendingIterator, ProfileReader, ReaderStats, ReplayCursor, SampleCursor};
+pub use frame_encoding::FrameEncoding;
+pub use reader::{ProfileReader, ReaderStats, ReplayCursor, SampleCursor};
 pub use types::{
     FrameKind, ProfileFrame, ProfileFramePosition, ProfileProcessId, ProfileSample, RepeatRunRef,
-    ReplayRecordRef, ResolvedFrame, SampleRef, StatusCounts, StatusFlags,
+    ReplayRecordRef, ResolvedFrame, SampleRef, StatusCounts,
 };
 pub use writer::{ProfileWriter, WriteOptions};
 
@@ -38,7 +40,7 @@ fn write_test_sample<W: std::io::Write + std::io::Seek>(
     thread_id: NativeThreadId,
     process_id: ProfileProcessId,
     timestamp_us: u64,
-    status: StatusFlags,
+    status: ThreadStatus,
     frames: &[(&str, &str, i32)],
 ) -> Result<()> {
     let frame_indices = frames

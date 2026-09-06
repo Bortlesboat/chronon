@@ -75,13 +75,6 @@ fn unwinder_config_from_env() -> chronon::UnwinderConfig {
     }
 }
 
-const fn skip_non_matching_threads(mode: chronon::ProfilingMode) -> bool {
-    !matches!(
-        mode,
-        chronon::ProfilingMode::Wall | chronon::ProfilingMode::All
-    )
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error(
     "--native-only cannot be used with --mode {}. GIL and exception modes require a Python process.",
@@ -137,7 +130,7 @@ impl Default for CaptureOptions {
 impl CaptureOptions {
     #[must_use]
     pub(super) fn native_enabled(self) -> bool {
-        self.unwinder.native.enabled
+        self.stack_mode != StackMode::Python
     }
 
     #[must_use]
@@ -172,8 +165,7 @@ impl CaptureOptions {
     #[cfg(test)]
     pub(super) fn enable_native(&mut self) {
         self.stack_mode = StackMode::Hybrid;
-        self.unwinder.native.enabled = true;
-        self.unwinder.native.hide_python_runtime = true;
+        self.unwinder.native.engine.hide_python_runtime = true;
     }
 
     #[cfg(test)]
@@ -181,7 +173,7 @@ impl CaptureOptions {
         self.engine = CaptureEngine::Perf {
             include_kernel: kernel,
         };
-        self.unwinder.native.hide_python_runtime = true;
+        self.unwinder.native.engine.hide_python_runtime = true;
     }
 
     #[cfg(test)]
@@ -203,14 +195,13 @@ impl CaptureOptions {
         let Some(value) = std::num::NonZeroUsize::new(value) else {
             panic!("test native max frames must be nonzero");
         };
-        self.unwinder.native.max_frames = value;
+        self.unwinder.native.engine.max_frames = value;
         self.explicit_native_tuning.max_frames = true;
     }
 
     pub(crate) fn enable_native_only(&mut self) {
         self.stack_mode = StackMode::NativeOnly;
-        self.unwinder.native.enabled = true;
-        self.unwinder.native.hide_python_runtime = false;
+        self.unwinder.native.engine.hide_python_runtime = false;
     }
 
     #[must_use]
@@ -219,9 +210,7 @@ impl CaptureOptions {
     }
 
     pub(crate) fn set_mode(&mut self, mode: ProfileMode) {
-        self.unwinder.profiling.mode = mode.to_profiling_mode();
-        self.unwinder.profiling.skip_non_matching_threads =
-            skip_non_matching_threads(self.unwinder.profiling.mode);
+        self.unwinder.profiling.set_mode(mode.to_profiling_mode());
     }
 
     #[must_use]
@@ -235,12 +224,12 @@ impl CaptureOptions {
     pub(crate) fn native_max_frames(self) -> Option<std::num::NonZeroUsize> {
         self.explicit_native_tuning
             .max_frames
-            .then_some(self.unwinder.native.max_frames)
+            .then_some(self.unwinder.native.engine.max_frames)
     }
 
     #[must_use]
     pub(crate) fn native_symbols(self) -> chronon::NativeSymbolizationMode {
-        self.unwinder.native.symbolization_mode
+        self.unwinder.native.engine.symbolization_mode
     }
 
     #[cfg(target_os = "linux")]
@@ -251,7 +240,7 @@ impl CaptureOptions {
 
     #[must_use]
     pub(super) fn show_python_runtime(self) -> bool {
-        (self.native() || self.perf()) && !self.unwinder.native.hide_python_runtime
+        (self.native() || self.perf()) && !self.unwinder.native.engine.hide_python_runtime
     }
 
     #[must_use]
@@ -306,7 +295,7 @@ impl CaptureOptions {
 
     #[must_use]
     pub(super) fn filters_python_runtime(self) -> bool {
-        self.unwinder.native.hide_python_runtime
+        self.unwinder.native.engine.hide_python_runtime
     }
 
     #[must_use]
@@ -331,16 +320,19 @@ impl CaptureOptions {
             StackMode::Python
         };
         let mut native = chronon::NativeUnwindConfig {
-            enabled: native_enabled,
-            hide_python_runtime: (args.base.native || matches!(engine, CaptureEngine::Perf { .. }))
-                && !args.python.show_python_runtime,
+            engine: chronon::NativeConfig {
+                hide_python_runtime: (args.base.native
+                    || matches!(engine, CaptureEngine::Perf { .. }))
+                    && !args.python.show_python_runtime,
+                symbolization_mode: args.tuning.native_symbols,
+                ..Default::default()
+            },
             include_native_threads: args.native_all_threads,
             ..Default::default()
         };
-        native.symbolization_mode = args.tuning.native_symbols;
         #[cfg(target_os = "linux")]
         if args.tuning.with_gsym {
-            native.symbolization_mode = chronon::NativeSymbolizationMode::Full;
+            native.engine.symbolization_mode = chronon::NativeSymbolizationMode::Full;
         }
         let explicit_native_tuning = ExplicitNativeTuning {
             stack_size: args.tuning.native_stack_size.is_some(),
@@ -350,13 +342,36 @@ impl CaptureOptions {
             native.stack_size = stack_size;
         }
         if let Some(max_frames) = args.tuning.native_max_frames {
-            native.max_frames = max_frames;
+            native.engine.max_frames = max_frames;
         }
 
         #[cfg(target_os = "linux")]
         let generate_gsym = (args.tuning.with_gsym || gsym_generation_from_env())
             && (native_enabled || matches!(engine, CaptureEngine::Perf { .. }))
-            && native.symbolization_mode == chronon::NativeSymbolizationMode::Full;
+            && native.engine.symbolization_mode == chronon::NativeSymbolizationMode::Full;
+
+        let mut unwinder = chronon::UnwinderConfig {
+            native,
+            python: chronon::PythonUnwindConfig {
+                gc: !args.python.no_gc,
+                frame_cache: (!args.python.no_cache).then(chronon::FrameCacheConfig::default),
+                // Tracking and hiding move together: synthetics replace the
+                // bootstrap tower (rather than sit on top of it), and
+                // --show-importlib opts out of both at once for a raw view.
+                track_imports: !args.python.show_importlib,
+                ..Default::default()
+            },
+            attach: attach_options_from_env(),
+            ..Default::default()
+        };
+        chronon::SamplingOptions {
+            mode: profiling_mode,
+            native: false,
+            blocking: args.base.blocking,
+            opcodes: args.opcodes,
+        }
+        .apply_to(&mut unwinder);
+        unwinder.profiling.capture_syscalls = args.syscalls;
 
         Self {
             engine,
@@ -364,27 +379,7 @@ impl CaptureOptions {
             explicit_native_tuning,
             #[cfg(target_os = "linux")]
             generate_gsym,
-            unwinder: chronon::UnwinderConfig {
-                profiling: chronon::ProfilingConfig {
-                    mode: profiling_mode,
-                    blocking: args.base.blocking,
-                    capture_syscalls: args.syscalls,
-                    skip_non_matching_threads: skip_non_matching_threads(profiling_mode),
-                },
-                native,
-                python: chronon::PythonUnwindConfig {
-                    gc: !args.python.no_gc,
-                    opcodes: args.opcodes,
-                    frame_cache: (!args.python.no_cache).then(chronon::FrameCacheConfig::default),
-                    // Tracking and hiding move together: synthetics replace the
-                    // bootstrap tower (rather than sit on top of it), and
-                    // --show-importlib opts out of both at once for a raw view.
-                    track_imports: !args.python.show_importlib,
-                    ..Default::default()
-                },
-                attach: attach_options_from_env(),
-                collect_stats: false,
-            },
+            unwinder,
         }
     }
 
@@ -439,8 +434,8 @@ impl CaptureOptions {
             crate::profiler::gsym_cache::start_for(self.native_symbols(), self.generate_gsym);
         }
         let mut unwinder = self.unwinder;
-        unwinder.profiling.mode = mode;
-        unwinder.profiling.skip_non_matching_threads = skip_non_matching_threads(mode);
+        unwinder.native.enabled = self.native_enabled();
+        unwinder.profiling.set_mode(mode);
         unwinder
     }
 

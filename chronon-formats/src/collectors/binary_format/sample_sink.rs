@@ -1,41 +1,20 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::error::{Error, Result};
-
-static SAMPLE_SPOOL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Disk-backed sink for encoded sample bytes.
 ///
 /// Keeps peak resident memory bounded regardless of profile duration.
 pub(super) struct SampleSink {
-    path: PathBuf,
     file: File,
 }
 
 impl SampleSink {
     pub(super) fn new() -> Result<Self> {
-        let mut attempts = 0u32;
-        let temp_dir = std::env::temp_dir();
-        loop {
-            let counter = SAMPLE_SPOOL_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let pid = std::process::id();
-            let path = temp_dir.join(format!("chronon-samples-{pid}-{counter}-{attempts}.tmp"));
-            let opened = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path);
-            match opened {
-                Ok(file) => return Ok(Self { path, file }),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    attempts = attempts.saturating_add(1);
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
+        Ok(Self {
+            file: tempfile::tempfile_in(std::env::temp_dir())?,
+        })
     }
 
     pub(super) fn write_chunk(&mut self, bytes: &[u8]) -> Result<()> {
@@ -66,11 +45,5 @@ impl SampleSink {
             .map_err(|e| Error::Io(std::io::Error::other(e)))?;
         let end = out.stream_position()?;
         Ok(end.saturating_sub(start))
-    }
-}
-
-impl Drop for SampleSink {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }

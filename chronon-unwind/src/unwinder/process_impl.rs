@@ -131,7 +131,6 @@ fn thread_sample_context(
 
 struct InterpreterRead {
     state: RemoteInterpreterState,
-    buffer: Vec<u8>,
     thread_snapshot: Option<ThreadStateSnapshot>,
     code_object_generation: Option<u64>,
 }
@@ -434,9 +433,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         }
         #[cfg(target_os = "macos")]
         self.maybe_refresh_native_modules()?;
-        self.core
-            .caches
-            .begin_sample(self.native_enabled() && self.core.include_native_threads);
+        self.core.caches.begin_sample();
+        if self.native_enabled() && self.core.include_native_threads {
+            self.core.seen_threads.clear();
+        }
         let mut interpreter_walk = std::mem::take(&mut self.core.interpreter_walk);
         interpreter_walk.reset();
         let result = (|| {
@@ -479,10 +479,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         })();
         self.core.interpreter_walk = interpreter_walk;
 
-        if result.is_ok() {
-            self.core.caches.finish_sample();
-        } else {
-            self.core.caches.cancel_sample();
+        if result.is_err() {
+            self.core.seen_threads.clear();
             #[cfg(target_os = "linux")]
             self.release_outstanding_stops_after_error();
         }
@@ -500,12 +498,9 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     {
         let InterpreterRead {
             state,
-            buffer,
             mut thread_snapshot,
             code_object_generation,
         } = self.read_interpreter_for_sample(interp_addr)?;
-        // Buffer no longer needed; return it to the reusable scratch slot.
-        self.core.interpreter_scratch = buffer;
         self.update_caches_from_interpreter(state, code_object_generation)?;
 
         let Some(starting_tstate) = starting_tstate(state, self) else {
@@ -540,7 +535,9 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 )?;
 
                 if let Some(thread_id) = traversed_thread_id {
-                    self.core.caches.observe_thread(thread_id);
+                    if self.native_enabled() && self.core.include_native_threads {
+                        self.core.seen_threads.insert(thread_id);
+                    }
                 }
 
                 if let Some(thread_info) = thread_info {
@@ -581,40 +578,41 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         )?;
         let read_size = read_spec.byte_len();
 
-        // Take the reusable scratch buffer off the struct so that &mut self
-        // methods can be called freely below; the caller is responsible for
-        // returning it via self.core.interpreter_scratch = buffer.
         let mut scratch = std::mem::take(&mut self.core.interpreter_scratch);
         scratch.resize(read_size, 0);
-
-        if let Some((predicted_tstate, predicted_frame)) = self.interpreter_read_prediction(addr) {
-            if let Some(read) = self.try_read_interpreter_with_prediction(
-                addr,
-                read_spec,
-                predicted_tstate,
-                predicted_frame,
-                &mut scratch,
-            )? {
-                return Ok(read);
+        let result = (|| {
+            if let Some((predicted_tstate, predicted_frame)) =
+                self.interpreter_read_prediction(addr)
+            {
+                if let Some(read) = self.try_read_interpreter_with_prediction(
+                    addr,
+                    read_spec,
+                    predicted_tstate,
+                    predicted_frame,
+                    &mut scratch,
+                )? {
+                    return Ok(read);
+                }
             }
-        }
 
-        self.core
-            .handle
-            .read(addr.as_remote(), &mut scratch)
-            .with_context(|| {
-                format!(
-                    "failed to read interpreter state at 0x{:x}",
-                    addr.as_usize()
-                )
-            })?;
-        let state = read_spec.parse(addr, &scratch)?;
-        Ok(InterpreterRead {
-            state,
-            buffer: scratch,
-            thread_snapshot: None,
-            code_object_generation: None,
-        })
+            self.core
+                .handle
+                .read(addr.as_remote(), &mut scratch)
+                .with_context(|| {
+                    format!(
+                        "failed to read interpreter state at 0x{:x}",
+                        addr.as_usize()
+                    )
+                })?;
+            let state = read_spec.parse(addr, &scratch)?;
+            Ok(InterpreterRead {
+                state,
+                thread_snapshot: None,
+                code_object_generation: None,
+            })
+        })();
+        self.core.interpreter_scratch = scratch;
+        result
     }
 
     fn interpreter_read_prediction(
@@ -636,7 +634,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         read_spec: RemoteInterpreterStateReadSpec,
         predicted_tstate: ThreadStateAddr,
         predicted_frame: Option<FrameAddr>,
-        interpreter_buffer: &mut Vec<u8>,
+        interpreter_buffer: &mut [u8],
     ) -> Result<Option<InterpreterRead>> {
         let read_size = read_spec.byte_len();
         let thread_state_read = self.core.thread_state_read_spec;
@@ -648,6 +646,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 .transpose()?;
         let mut generation_buffer = [0u8; std::mem::size_of::<u64>()];
 
+        let mut frame_read = None;
         if let Some(frame_addr) = predicted_frame {
             let mut frame_buffer = [0u8; SIZEOF_INTERP_FRAME];
             let read_succeeded = read_frame_then_interp_then_tstate(
@@ -671,70 +670,52 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     (read_size + thread_read_len + SIZEOF_INTERP_FRAME + generation_read_len)
                         as u64,
                 );
-                let thread_snapshot = ThreadStateSnapshot::from_buffers(
-                    predicted_tstate,
-                    thread_buffer,
-                    thread_state_read,
-                    Some(FrameReadBuffer::new(frame_addr, frame_buffer)),
-                    &self.core.debug_offsets,
-                )?;
-                // Move the scratch buffer into the sample; caller returns it.
-                let state = read_spec.parse(addr, interpreter_buffer)?;
-                let buf = std::mem::take(interpreter_buffer);
-                return Ok(Some(InterpreterRead {
-                    state,
-                    buffer: buf,
-                    thread_snapshot: Some(thread_snapshot),
-                    code_object_generation: generation_address
-                        .map(|_| u64::from_ne_bytes(generation_buffer)),
-                }));
+                frame_read = Some(FrameReadBuffer::new(frame_addr, frame_buffer));
             }
         }
 
-        let read_succeeded = if let Some(generation_address) = generation_address {
-            let mut reads = [
-                RemoteRead::new(addr.as_remote(), &mut interpreter_buffer[..read_size]),
-                RemoteRead::new(
-                    predicted_tstate.as_remote(),
-                    &mut thread_buffer[..thread_read_len],
-                ),
-                RemoteRead::new(generation_address, &mut generation_buffer),
-            ];
-            self.core.handle.read_vectored(&mut reads).is_ok()
-        } else {
-            let mut reads = [
-                RemoteRead::new(addr.as_remote(), &mut interpreter_buffer[..read_size]),
-                RemoteRead::new(
-                    predicted_tstate.as_remote(),
-                    &mut thread_buffer[..thread_read_len],
-                ),
-            ];
-            self.core.handle.read_vectored(&mut reads).is_ok()
-        };
-        if !read_succeeded {
-            // Return the scratch buffer to the struct since we won't be
-            // returning it via InterpreterRead.
-            self.core.interpreter_scratch = std::mem::take(interpreter_buffer);
-            return Ok(None);
+        if frame_read.is_none() {
+            let read_succeeded = if let Some(generation_address) = generation_address {
+                let mut reads = [
+                    RemoteRead::new(addr.as_remote(), &mut interpreter_buffer[..read_size]),
+                    RemoteRead::new(
+                        predicted_tstate.as_remote(),
+                        &mut thread_buffer[..thread_read_len],
+                    ),
+                    RemoteRead::new(generation_address, &mut generation_buffer),
+                ];
+                self.core.handle.read_vectored(&mut reads).is_ok()
+            } else {
+                let mut reads = [
+                    RemoteRead::new(addr.as_remote(), &mut interpreter_buffer[..read_size]),
+                    RemoteRead::new(
+                        predicted_tstate.as_remote(),
+                        &mut thread_buffer[..thread_read_len],
+                    ),
+                ];
+                self.core.handle.read_vectored(&mut reads).is_ok()
+            };
+            if !read_succeeded {
+                return Ok(None);
+            }
+
+            let generation_read_len = generation_address.map_or(0, |_| generation_buffer.len());
+            self.core.record_memory_reads(
+                2 + u64::from(generation_address.is_some()),
+                (read_size + thread_read_len + generation_read_len) as u64,
+            );
         }
 
-        let generation_read_len = generation_address.map_or(0, |_| generation_buffer.len());
-        self.core.record_memory_reads(
-            2 + u64::from(generation_address.is_some()),
-            (read_size + thread_read_len + generation_read_len) as u64,
-        );
         let thread_snapshot = ThreadStateSnapshot::from_buffers(
             predicted_tstate,
             thread_buffer,
             thread_state_read,
-            None,
+            frame_read,
             &self.core.debug_offsets,
         )?;
         let state = read_spec.parse(addr, interpreter_buffer)?;
-        let buf = std::mem::take(interpreter_buffer);
         Ok(Some(InterpreterRead {
             state,
-            buffer: buf,
             thread_snapshot: Some(thread_snapshot),
             code_object_generation: generation_address
                 .map(|_| u64::from_ne_bytes(generation_buffer)),

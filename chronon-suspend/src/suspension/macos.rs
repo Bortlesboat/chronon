@@ -81,15 +81,14 @@ impl ProcessController {
         Ok(())
     }
     pub fn stop_thread(&mut self, tid: u32) -> Result<ThreadStopped> {
-        if let Some(ThreadState::Stopped { generation }) = self.threads.get(&tid) {
-            trace!(target: "chronon::mach::thread", tid, "thread already stopped");
-            return Ok(ThreadStopped::new(tid, *generation, self.controller_id));
-        }
-
-        if !self.threads.contains_key(&tid) {
+        let Some(state) = self.threads.get_mut(&tid) else {
             return Err(Error::ThreadNotFound {
                 tid: NativeThreadId::try_from(tid)?,
             });
+        };
+        if let ThreadState::Stopped { generation } = state {
+            trace!(target: "chronon::mach::thread", tid, "thread already stopped");
+            return Ok(ThreadStopped::new(tid, *generation, self.controller_id));
         }
 
         let generation = self.next_stop_generation;
@@ -108,14 +107,8 @@ impl ProcessController {
             });
         }
 
-        if let Some(state) = self.threads.get_mut(&tid) {
-            *state = ThreadState::Stopped { generation };
-            let token = ThreadStopped::new(tid, generation, self.controller_id);
-            return Ok(token);
-        }
-        Err(Error::ThreadNotFound {
-            tid: NativeThreadId::try_from(tid)?,
-        })
+        *state = ThreadState::Stopped { generation };
+        Ok(ThreadStopped::new(tid, generation, self.controller_id))
     }
     pub fn continue_thread(
         &mut self,
@@ -137,12 +130,9 @@ impl ProcessController {
         }
         let tid = stopped.tid();
         let generation = stopped.generation();
-        let info = self.threads.get(&tid).copied();
 
-        match info {
-            Some(ThreadState::Stopped {
-                generation: current_generation,
-            }) if current_generation == generation => {
+        match self.threads.get_mut(&tid) {
+            Some(state) if *state == (ThreadState::Stopped { generation }) => {
                 trace!(target: "chronon::mach::thread", tid, "resuming thread");
                 let kr = resume(tid);
                 if kr != KERN_SUCCESS {
@@ -152,15 +142,10 @@ impl ProcessController {
                         code: kr,
                     });
                 }
-                if let Some(state) = self.threads.get_mut(&tid) {
-                    *state = ThreadState::Running;
-                }
+                *state = ThreadState::Running;
                 Ok(())
             }
-            Some(_) => Err(Error::StaleThreadStopToken {
-                tid: u64::from(tid),
-            }),
-            None => Err(Error::StaleThreadStopToken {
+            _ => Err(Error::StaleThreadStopToken {
                 tid: u64::from(tid),
             }),
         }

@@ -5,12 +5,9 @@
 //! The unwinder reuses its caches and scratch buffers across repeated samples.
 
 mod error;
-mod types;
-
-use std::rc::Rc;
+pub mod timing;
 
 pub use error::Error;
-pub use types::{Frame, StackTrace, Thread};
 
 use error::{map_attach_error, map_sample_error, Result};
 
@@ -19,93 +16,27 @@ use crate::{
     PythonUnwinder, UnwinderConfig,
 };
 
-/// Builder for configuring a `Sampler`.
-pub struct SamplerBuilder {
-    config: UnwinderConfig,
+#[derive(Clone, Copy, Default)]
+pub struct SamplingOptions {
+    pub mode: ProfilingMode,
+    pub native: bool,
+    pub blocking: bool,
+    pub opcodes: bool,
 }
 
-impl Default for SamplerBuilder {
-    fn default() -> Self {
+impl SamplingOptions {
+    fn unwinder_config(self) -> UnwinderConfig {
         let mut config = UnwinderConfig::default();
         config.python.frame_cache = Some(crate::FrameCacheConfig::default());
-        Self { config }
-    }
-}
-
-impl SamplerBuilder {
-    /// Enable native (C/C++/Rust) stack unwinding.
-    #[must_use]
-    pub fn native(mut self) -> Self {
-        self.config.native.enabled = true;
-        self
+        self.apply_to(&mut config);
+        config
     }
 
-    /// Set sampling mode.
-    #[must_use]
-    pub fn mode(mut self, mode: ProfilingMode) -> Self {
-        self.config.profiling.mode = mode;
-        self.config.profiling.skip_non_matching_threads =
-            !matches!(mode, ProfilingMode::Wall | ProfilingMode::All);
-        self
-    }
-
-    /// Enable blocking mode: suspend all threads during each sample.
-    ///
-    /// This prevents "torn stacks" - inconsistent stack traces caused by threads
-    /// moving while being sampled. Python stores call stacks as linked lists
-    /// (`f_back` pointers), and reading requires multiple syscalls. Without
-    /// suspension, the program continues executing between reads, causing data
-    /// races that corrupt frame pointers mid-read.
-    ///
-    /// # Platform Behavior
-    ///
-    /// - **macOS**: Uses `task_suspend()` for atomic all-thread suspension
-    /// - **Linux**: Uses batched ptrace SEIZE+INTERRUPT for all threads
-    ///
-    /// # Performance
-    ///
-    /// Blocking mode adds ~100μs overhead per sample on Linux, ~10μs on macOS.
-    /// The target process is completely paused during sampling.
-    ///
-    /// # Example
-    ///
-    /// ```rust,no_run
-    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// use chronon::SamplerBuilder;
-    ///
-    /// let pid = 1234;
-    /// let mut sampler = SamplerBuilder::default()
-    ///     .blocking()  // Enable blocking mode
-    ///     .attach(pid)?;
-    /// # Ok(())
-    /// # }
-    /// ```
-    #[must_use]
-    pub fn blocking(mut self) -> Self {
-        self.config.profiling.blocking = true;
-        self
-    }
-
-    /// Enable bytecode opcode collection.
-    ///
-    /// When enabled, the sampler captures the bytecode opcode being executed
-    /// at each sample point. This enables instruction-level profiling.
-    ///
-    /// The API exposes raw opcode numbers. CLI output can resolve names for
-    /// supported CPython versions using hardcoded per-version tables.
-    #[must_use]
-    pub fn opcodes(mut self) -> Self {
-        self.config.python.opcodes = true;
-        self
-    }
-
-    /// Attach to a process.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if attachment fails or the configuration is invalid.
-    pub fn attach(self, pid: i32) -> Result<Sampler> {
-        Sampler::attach_with_config(pid, self)
+    pub fn apply_to(self, config: &mut UnwinderConfig) {
+        config.profiling.set_mode(self.mode);
+        config.profiling.blocking = self.blocking;
+        config.native.enabled = self.native;
+        config.python.opcodes = self.opcodes;
     }
 }
 
@@ -140,18 +71,14 @@ impl SamplerUnwinder {
 
 /// Main entry point for stack sampling.
 ///
-/// Owns the unwinder state and the most recent public stack trace.
+/// Owns the unwinder state and its frame caches.
 pub struct Sampler {
-    /// Internal unwinder selected from the builder's native mode.
     unwinder: SamplerUnwinder,
-    /// Pre-allocated result buffer.
-    result: StackTrace,
 }
 
 impl Sampler {
-    /// Attach with custom configuration.
-    fn attach_with_config(pid: i32, config: SamplerBuilder) -> Result<Self> {
-        let unwinder_config = config.config;
+    pub fn attach(pid: i32, options: SamplingOptions) -> Result<Self> {
+        let unwinder_config = options.unwinder_config();
         let thread_selection = unwinder_config.profiling.mode.into();
 
         let unwinder = if unwinder_config.native.enabled {
@@ -168,32 +95,13 @@ impl Sampler {
             ))
         };
 
-        Ok(Self {
-            unwinder,
-            result: StackTrace::default(),
-        })
+        Ok(Self { unwinder })
     }
 
-    /// Sample all threads once.
-    ///
-    /// Returns a reference to the internal buffer - valid until next `sample()`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the sampling operation fails.
-    #[inline]
-    pub fn sample(&mut self) -> Result<&StackTrace> {
-        self.result.clear();
-        let results = self.unwinder.get_stack_trace().map_err(map_sample_error)?;
-
-        for interp in &results {
-            for thread_info in &interp.threads {
-                self.result
-                    .push_thread(Self::convert_thread_info(thread_info));
-            }
-        }
-
-        Ok(&self.result)
+    /// Returns a complete batch in interpreter/thread order. Cached frame storage
+    /// remains shared; retaining a batch does not prevent subsequent sampling.
+    pub fn sample(&mut self) -> Result<Vec<crate::InterpreterResult>> {
+        self.unwinder.get_stack_trace().map_err(map_sample_error)
     }
 
     /// Get the Python version of the attached process.
@@ -203,50 +111,6 @@ impl Sampler {
     pub fn python_version(&self) -> (u32, u32, u32) {
         self.unwinder.python_version()
     }
-
-    /// Convert internal `ThreadInfo` to public Thread.
-    #[inline]
-    fn convert_thread_info(info: &chronon_unwind::ThreadInfo) -> Thread {
-        let mut frames = Vec::with_capacity(info.stack.len());
-
-        for frame_ref in info.stack.iter_all() {
-            let frame = match frame_ref {
-                crate::FrameRef::Python(pf) => Frame::Python {
-                    function: pf.func_name.clone(),
-                    file: pf.file_name.clone(),
-                    line: pf.location.lineno,
-                    end_line: pf.location.end_lineno,
-                    column: pf.location.column,
-                    end_column: pf.location.end_column,
-                    opcode: pf.opcode,
-                },
-                crate::FrameRef::Native(nf) => {
-                    let native_ref = crate::FrameRef::Native(nf);
-                    Frame::Native {
-                        function: nf.symbol().map_or_else(
-                            || native_ref.display_name().into_owned().into(),
-                            |symbol| Rc::clone(&symbol.name),
-                        ),
-                        module: nf.symbol().map_or_else(
-                            || native_ref.module_or_unknown().into(),
-                            |symbol| Rc::clone(symbol.module_rc()),
-                        ),
-                        line: nf
-                            .symbol()
-                            .and_then(|symbol| symbol.line())
-                            .and_then(|line| i32::try_from(line).ok()),
-                    }
-                }
-            };
-            frames.push(frame);
-        }
-
-        Thread {
-            id: info.thread_id.as_u64(),
-            status: info.status,
-            frames,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -254,8 +118,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sampler_builder_defaults_to_python_only_config() {
-        let config = SamplerBuilder::default().config;
+    fn sampling_defaults_to_python_only_config() {
+        let config = SamplingOptions::default().unwinder_config();
 
         assert!(!config.native.enabled);
         assert!(config.python.frame_cache.is_some());
@@ -263,24 +127,30 @@ mod tests {
     }
 
     #[test]
-    fn sampler_builder_native_and_cpu_mode_map_into_unwinder_config() {
-        let config = SamplerBuilder::default()
-            .native()
-            .mode(ProfilingMode::Cpu)
-            .blocking()
-            .opcodes()
-            .config;
-
-        assert!(config.native.enabled);
-        assert!(config.profiling.skip_non_matching_threads);
-        assert_eq!(config.profiling.mode, ProfilingMode::Cpu);
-        assert!(config.profiling.blocking);
-        assert!(config.python.opcodes);
-        assert!(config.python.frame_cache.is_some());
+    fn sampling_options_preserve_custom_unwinder_settings() {
+        let options = SamplingOptions {
+            mode: ProfilingMode::Cpu,
+            native: true,
+            blocking: true,
+            opcodes: true,
+        };
+        let mut customized = UnwinderConfig::default();
+        customized.python.gc = true;
+        customized.python.track_imports = true;
+        customized.profiling.capture_syscalls = true;
+        customized.collect_stats = true;
+        let mut expected = customized;
+        expected.profiling.mode = ProfilingMode::Cpu;
+        expected.profiling.skip_non_matching_threads = true;
+        expected.profiling.blocking = true;
+        expected.native.enabled = true;
+        expected.python.opcodes = true;
+        options.apply_to(&mut customized);
+        assert_eq!(customized, expected);
     }
 
     #[test]
-    fn sampler_builder_mode_round_trips_and_keeps_every_thread_for_wall_and_all() {
+    fn sampling_modes_derive_thread_selection() {
         for mode in [
             ProfilingMode::Wall,
             ProfilingMode::Cpu,
@@ -288,8 +158,11 @@ mod tests {
             ProfilingMode::All,
             ProfilingMode::Exception,
         ] {
-            let builder = SamplerBuilder::default().mode(mode);
-            let config = builder.config;
+            let config = SamplingOptions {
+                mode,
+                ..Default::default()
+            }
+            .unwinder_config();
             assert_eq!(config.profiling.mode, mode);
             // Wall and All both keep every thread; the difference between them is
             // the scheduler read, not the selection.

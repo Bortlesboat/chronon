@@ -10,10 +10,9 @@ use std::io::{Seek, Write};
 use tempfile::NamedTempFile;
 
 use chronon_formats::collectors::binary_format::{
-    FrameKind, LendingIterator, ProfileFramePosition, ProfileProcessId, ProfileReader,
-    ProfileWriter, StatusFlags, WriteOptions,
+    FrameKind, ProfileFramePosition, ProfileProcessId, ProfileReader, ProfileWriter, WriteOptions,
 };
-use chronon_process::NativeThreadId;
+use chronon_process::{NativeThreadId, ThreadStatus};
 
 const TEST_PROCESS_ID: u32 = 1;
 
@@ -31,7 +30,7 @@ trait TestWriterExt {
         thread_id: NativeThreadId,
         process_id: ProfileProcessId,
         timestamp_us: u64,
-        status: StatusFlags,
+        status: ThreadStatus,
         frames: &[(&str, &str, i32)],
     ) -> chronon_formats::collectors::binary_format::Result<()>;
 }
@@ -42,7 +41,7 @@ impl<W: Write + Seek> TestWriterExt for ProfileWriter<W> {
         thread_id: NativeThreadId,
         process_id: ProfileProcessId,
         timestamp_us: u64,
-        status: StatusFlags,
+        status: ThreadStatus,
         frames: &[(&str, &str, i32)],
     ) -> chronon_formats::collectors::binary_format::Result<()> {
         let frame_indices = frames
@@ -92,7 +91,7 @@ fn make_frame<'a>(filename: &'a str, funcname: &'a str, lineno: i32) -> (&'a str
 struct TestSample {
     thread_id: u64,
     process_id: u32,
-    status: StatusFlags,
+    status: ThreadStatus,
     frames: Vec<(String, String, i32)>, // (filename, funcname, lineno)
 }
 
@@ -100,7 +99,7 @@ impl TestSample {
     fn new(
         thread_id: u64,
         process_id: u32,
-        status: StatusFlags,
+        status: ThreadStatus,
         frames: Vec<(&str, &str, i32)>,
     ) -> Self {
         Self {
@@ -159,7 +158,7 @@ fn roundtrip(
     let mut read_samples = Vec::new();
 
     let mut cursor = reader.samples().expect("open sample stream");
-    while let Some(Ok(sample)) = cursor.next() {
+    while let Some(Ok(sample)) = cursor.next_sample() {
         let frames: Vec<(String, String, i32)> = sample
             .frames
             .iter()
@@ -245,7 +244,7 @@ fn test_single_sample_single_frame() {
     let samples = vec![TestSample::new(
         12345,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![make_frame("test.py", "myfunc", 42)],
     )];
 
@@ -262,7 +261,7 @@ fn test_single_sample_multi_frame() {
     let samples = vec![TestSample::new(
         100,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![
             make_frame("inner.py", "inner", 10),
             make_frame("middle.py", "middle", 20),
@@ -286,7 +285,7 @@ fn test_multiple_samples_same_stack() {
             TestSample::new(
                 1,
                 TEST_PROCESS_ID,
-                StatusFlags::HAS_GIL,
+                ThreadStatus::HAS_GIL,
                 vec![make_frame("hot.py", "hot_func", 99)],
             )
         })
@@ -325,7 +324,7 @@ fn test_multiple_samples_varying_stacks() {
                     (filename, funcname, j * 10 + i)
                 })
                 .collect();
-            TestSample::new(1, TEST_PROCESS_ID, StatusFlags::empty(), frames)
+            TestSample::new(1, TEST_PROCESS_ID, ThreadStatus::empty(), frames)
         })
         .collect();
 
@@ -346,7 +345,7 @@ fn test_thread_ids_preserved() {
             TestSample::new(
                 tid,
                 TEST_PROCESS_ID,
-                StatusFlags::empty(),
+                ThreadStatus::empty(),
                 vec![make_frame("t.py", "f", 10)],
             )
         })
@@ -369,7 +368,7 @@ fn test_process_ids_preserved() {
             TestSample::new(
                 1,
                 process_id,
-                StatusFlags::empty(),
+                ThreadStatus::empty(),
                 vec![make_frame("i.py", "f", 10)],
             )
         })
@@ -386,15 +385,15 @@ fn test_process_ids_preserved() {
 fn test_status_flags_preserved() {
     // GIVEN
     let statuses = vec![
-        StatusFlags::empty(),
-        StatusFlags::HAS_GIL,
-        StatusFlags::ON_CPU,
-        StatusFlags::UNKNOWN,
-        StatusFlags::GIL_REQUESTED,
-        StatusFlags::HAS_EXCEPTION,
-        StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
-        StatusFlags::HAS_GIL | StatusFlags::HAS_EXCEPTION,
-        StatusFlags::HAS_GIL | StatusFlags::ON_CPU | StatusFlags::GIL_REQUESTED,
+        ThreadStatus::empty(),
+        ThreadStatus::HAS_GIL,
+        ThreadStatus::ON_CPU,
+        ThreadStatus::UNKNOWN,
+        ThreadStatus::GIL_REQUESTED,
+        ThreadStatus::HAS_EXCEPTION,
+        ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU,
+        ThreadStatus::HAS_GIL | ThreadStatus::HAS_EXCEPTION,
+        ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU | ThreadStatus::GIL_REQUESTED,
     ];
     let samples: Vec<TestSample> = statuses
         .iter()
@@ -427,19 +426,19 @@ fn test_multiple_threads_per_sample() {
         samples.push(TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::HAS_GIL,
+            ThreadStatus::HAS_GIL,
             vec![make_frame("t1.py", "t1", 10)],
         ));
         samples.push(TestSample::new(
             2,
             TEST_PROCESS_ID,
-            StatusFlags::ON_CPU,
+            ThreadStatus::ON_CPU,
             vec![make_frame("t2.py", "t2", 20)],
         ));
         samples.push(TestSample::new(
             3,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("t3.py", "t3", 30)],
         ));
     }
@@ -459,13 +458,13 @@ fn test_multiple_processes_per_sample() {
         samples.push(TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("p1.py", "p1", 10)],
         ));
         samples.push(TestSample::new(
             2,
             2,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("p2.py", "p2", 20)],
         ));
     }
@@ -493,7 +492,7 @@ fn test_same_thread_id_different_processes() {
         samples.push(TestSample::new(
             1, // Same thread_id
             process_id,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame(filename, funcname, 10 + i)],
         ));
     }
@@ -554,7 +553,7 @@ fn test_deep_call_stack() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         frames,
     )];
 
@@ -575,7 +574,7 @@ fn test_line_numbers_preserved() {
         let samples = vec![TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("l.py", "f", lineno)],
         )];
 
@@ -607,7 +606,7 @@ fn test_zstd_compression_roundtrip() {
                     (filename, funcname, j * 10 + i + 1)
                 })
                 .collect();
-            TestSample::new(1, TEST_PROCESS_ID, StatusFlags::empty(), frames)
+            TestSample::new(1, TEST_PROCESS_ID, ThreadStatus::empty(), frames)
         })
         .collect();
 
@@ -628,7 +627,7 @@ fn test_sample_interval_preserved() {
         let samples = [TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("i.py", "f", 1)],
         )];
 
@@ -678,7 +677,7 @@ fn test_unicode_filenames() {
         let samples = vec![TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![(filename, "func", 1)],
         )];
 
@@ -705,7 +704,7 @@ fn test_unicode_funcnames() {
         let samples = vec![TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![("test.py", funcname, 1)],
         )];
 
@@ -733,7 +732,7 @@ fn test_special_char_filenames() {
         let samples = vec![TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![(filename, "func", 1)],
         )];
 
@@ -762,7 +761,7 @@ fn test_special_funcnames() {
         let samples = vec![TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![("test.py", funcname, 1)],
         )];
 
@@ -781,7 +780,7 @@ fn test_long_filename() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![(&long_file, "func", 1)],
     )];
 
@@ -799,7 +798,7 @@ fn test_long_funcname() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![("test.py", &long_func, 1)],
     )];
 
@@ -816,7 +815,7 @@ fn test_empty_funcname() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![("test.py", "", 1)],
     )];
 
@@ -836,7 +835,7 @@ fn test_large_sample_count() {
             TestSample::new(
                 1,
                 TEST_PROCESS_ID,
-                StatusFlags::empty(),
+                ThreadStatus::empty(),
                 vec![("test.py", "func", (i % 100) + 1)],
             )
         })
@@ -875,7 +874,7 @@ fn test_stack_full_encoding() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         frames,
     )];
 
@@ -895,7 +894,7 @@ fn test_stack_repeat_encoding() {
             TestSample::new(
                 1,
                 TEST_PROCESS_ID,
-                StatusFlags::empty(),
+                ThreadStatus::empty(),
                 vec![make_frame("repeat.py", "repeat_func", 42)],
             )
         })
@@ -959,7 +958,7 @@ fn test_stack_suffix_encoding() {
                 };
                 frames.push((filename, funcname, j + 1));
             }
-            TestSample::new(1, TEST_PROCESS_ID, StatusFlags::empty(), frames)
+            TestSample::new(1, TEST_PROCESS_ID, ThreadStatus::empty(), frames)
         })
         .collect();
 
@@ -978,19 +977,19 @@ fn test_stack_pop_push_encoding() {
 
     let samples = vec![
         // Initial stack
-        TestSample::new(1, TEST_PROCESS_ID, StatusFlags::empty(), vec![base_frame]),
+        TestSample::new(1, TEST_PROCESS_ID, ThreadStatus::empty(), vec![base_frame]),
         // Call deeper
         TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("call1.py", "call1", 20), base_frame],
         ),
         // Call even deeper
         TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![
                 make_frame("call2.py", "call2", 30),
                 make_frame("call1.py", "call1", 20),
@@ -1001,11 +1000,11 @@ fn test_stack_pop_push_encoding() {
         TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("call1.py", "call1", 25), base_frame],
         ),
         // Return to base
-        TestSample::new(1, TEST_PROCESS_ID, StatusFlags::empty(), vec![base_frame]),
+        TestSample::new(1, TEST_PROCESS_ID, ThreadStatus::empty(), vec![base_frame]),
     ];
 
     // WHEN
@@ -1025,7 +1024,7 @@ fn test_mixed_encodings() {
         samples.push(TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("hot.py", "hot", 1)],
         ));
     }
@@ -1049,7 +1048,7 @@ fn test_mixed_encodings() {
         samples.push(TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![(filename, funcname, i + 1)],
         ));
     }
@@ -1059,7 +1058,7 @@ fn test_mixed_encodings() {
         samples.push(TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("hot.py", "hot", 1)],
         ));
     }
@@ -1077,14 +1076,14 @@ fn test_alternating_threads_status_changes() {
     let mut samples = Vec::new();
     for i in 0..50 {
         let status1 = if i % 2 == 0 {
-            StatusFlags::HAS_GIL
+            ThreadStatus::HAS_GIL
         } else {
-            StatusFlags::empty()
+            ThreadStatus::empty()
         };
         let status2 = if i % 3 == 0 {
-            StatusFlags::ON_CPU
+            ThreadStatus::ON_CPU
         } else {
-            StatusFlags::HAS_GIL
+            ThreadStatus::HAS_GIL
         };
         samples.push(TestSample::new(
             1,
@@ -1119,11 +1118,11 @@ fn test_random_samples_stress() {
         "func0", "func1", "func2", "func3", "func4", "func5", "func6", "func7", "func8", "func9",
     ];
     let statuses = [
-        StatusFlags::empty(),
-        StatusFlags::HAS_GIL,
-        StatusFlags::ON_CPU,
-        StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
-        StatusFlags::HAS_EXCEPTION,
+        ThreadStatus::empty(),
+        ThreadStatus::HAS_GIL,
+        ThreadStatus::ON_CPU,
+        ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU,
+        ThreadStatus::HAS_EXCEPTION,
     ];
 
     let mut samples = Vec::new();
@@ -1198,7 +1197,7 @@ fn test_rle_stress() {
             samples.push(TestSample::new(
                 1,
                 TEST_PROCESS_ID,
-                StatusFlags::empty(),
+                ThreadStatus::empty(),
                 stack.clone(),
             ));
         }
@@ -1229,11 +1228,11 @@ fn test_multi_thread_stress() {
             let tid = thread_ids[(r2 as usize) % thread_ids.len()];
             #[allow(clippy::manual_is_multiple_of)]
             let status = if r2 % 3 == 0 {
-                StatusFlags::HAS_GIL
+                ThreadStatus::HAS_GIL
             } else if r2 % 3 == 1 {
-                StatusFlags::ON_CPU
+                ThreadStatus::ON_CPU
             } else {
-                StatusFlags::empty()
+                ThreadStatus::empty()
             };
             let depth = ((r2 >> 8) % 5) + 1;
 
@@ -1291,7 +1290,7 @@ fn assert_release_base_metadata(reader: &ProfileReader) {
 fn assert_release_base_samples(reader: &ProfileReader) {
     let mut samples = Vec::new();
     let mut cursor = reader.samples().expect("open release-base samples");
-    while let Some(sample) = cursor.next() {
+    while let Some(sample) = cursor.next_sample() {
         samples.push(sample.expect("decode release-base sample").to_owned());
     }
     assert_eq!(samples.len(), 2);
@@ -1300,13 +1299,13 @@ fn assert_release_base_samples(reader: &ProfileReader) {
     assert_eq!(samples[0].timestamp_us, 1_700_000_000_001_000);
     assert_eq!(
         samples[0].status,
-        StatusFlags::HAS_GIL | StatusFlags::ON_CPU
+        ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU
     );
     assert_eq!(&*samples[0].frames, &[0, 1]);
     assert_eq!(samples[1].timestamp_us, 1_700_000_000_002_000);
     assert_eq!(
         samples[1].status,
-        StatusFlags::HAS_EXCEPTION | StatusFlags::IN_GC
+        ThreadStatus::HAS_EXCEPTION | ThreadStatus::IN_GC
     );
     assert_eq!(&*samples[1].frames, &[0, 1]);
 }
@@ -1337,7 +1336,7 @@ fn test_read_uncompressed_profile() {
             TestSample::new(
                 1,
                 TEST_PROCESS_ID,
-                StatusFlags::HAS_GIL,
+                ThreadStatus::HAS_GIL,
                 vec![make_frame("uncomp.py", "func", i)],
             )
         })
@@ -1362,7 +1361,7 @@ fn test_read_compressed_profile() {
             TestSample::new(
                 1,
                 TEST_PROCESS_ID,
-                StatusFlags::HAS_GIL,
+                ThreadStatus::HAS_GIL,
                 vec![make_frame("comp.py", "func", i)],
             )
         })
@@ -1400,7 +1399,7 @@ fn test_timestamp_preservation() {
                 native_thread_id(1),
                 profile_process_id(TEST_PROCESS_ID),
                 *ts,
-                StatusFlags::empty(),
+                ThreadStatus::empty(),
                 &[("test.py", "func", 10)],
             )
             .expect("write profile sample");
@@ -1410,7 +1409,7 @@ fn test_timestamp_preservation() {
     let reader = ProfileReader::open(&path).expect("Failed to open");
     let mut read_timestamps = Vec::new();
     let mut cursor = reader.samples().expect("open sample stream");
-    while let Some(Ok(sample)) = cursor.next() {
+    while let Some(Ok(sample)) = cursor.next_sample() {
         read_timestamps.push(sample.timestamp_us);
     }
 
@@ -1442,7 +1441,7 @@ fn test_timestamp_preservation_with_rle() {
                 native_thread_id(1),
                 profile_process_id(TEST_PROCESS_ID),
                 ts,
-                StatusFlags::empty(),
+                ThreadStatus::empty(),
                 &[("rle.py", "rle_func", 42)],
             )
             .expect("write profile sample");
@@ -1452,7 +1451,7 @@ fn test_timestamp_preservation_with_rle() {
     let reader = ProfileReader::open(&path).expect("Failed to open");
     let mut read_timestamps = Vec::new();
     let mut cursor = reader.samples().expect("open sample stream");
-    while let Some(Ok(sample)) = cursor.next() {
+    while let Some(Ok(sample)) = cursor.next_sample() {
         read_timestamps.push(sample.timestamp_us);
     }
 
@@ -1476,7 +1475,7 @@ fn test_reader_start_timestamp_accessor() {
             native_thread_id(1),
             profile_process_id(TEST_PROCESS_ID),
             5_000_000,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             &[("t.py", "f", 1)],
         )
         .expect("write profile sample");
@@ -1505,7 +1504,7 @@ fn test_reader_sample_interval_accessor() {
             native_thread_id(1),
             profile_process_id(TEST_PROCESS_ID),
             1_000_000,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             &[("t.py", "f", 1)],
         )
         .expect("write profile sample");
@@ -1536,7 +1535,7 @@ fn test_reader_strings_accessor() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![
             make_frame("unique_file.py", "unique_func", 1),
             make_frame("another_file.py", "another_func", 2),
@@ -1561,7 +1560,7 @@ fn test_reader_frames_accessor() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![
             make_frame("f1.py", "func1", 10),
             make_frame("f2.py", "func2", 20),
@@ -1586,7 +1585,7 @@ fn test_reader_sample_count_accessor() {
             TestSample::new(
                 1,
                 TEST_PROCESS_ID,
-                StatusFlags::empty(),
+                ThreadStatus::empty(),
                 vec![make_frame("t.py", "f", i)],
             )
         })
@@ -1607,13 +1606,13 @@ fn test_reader_stats() {
         TestSample::new(
             1,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("a.py", "a", 1)],
         ),
         TestSample::new(
             2,
             TEST_PROCESS_ID,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             vec![make_frame("b.py", "b", 2)],
         ),
     ];
@@ -1709,7 +1708,7 @@ fn test_error_truncated_file() {
                     native_thread_id(1),
                     profile_process_id(TEST_PROCESS_ID),
                     1_000_000 + i * 1000,
-                    StatusFlags::empty(),
+                    ThreadStatus::empty(),
                     &[("test.py", "func", lineno)],
                 )
                 .expect("write profile sample");
@@ -1750,7 +1749,7 @@ fn test_boundary_empty_profile() {
     assert_eq!(reader.sample_count(), 0);
     assert_eq!(reader.stats().thread_count, 0);
     let mut cursor = reader.samples().expect("open sample stream");
-    assert!(cursor.next().is_none());
+    assert!(cursor.next_sample().is_none());
 }
 
 #[test]
@@ -1759,7 +1758,7 @@ fn test_boundary_max_line_number() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![make_frame("test.py", "func", i32::MAX)],
     )];
 
@@ -1776,7 +1775,7 @@ fn test_boundary_min_line_number() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![make_frame("test.py", "func", i32::MIN)],
     )];
 
@@ -1794,7 +1793,7 @@ fn test_boundary_large_thread_id() {
     let samples = vec![TestSample::new(
         large_tid,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![make_frame("test.py", "func", 1)],
     )];
 
@@ -1808,11 +1807,11 @@ fn test_boundary_large_thread_id() {
 #[test]
 fn test_boundary_all_status_flags() {
     // GIVEN A sample with all status flags set
-    let all_flags = StatusFlags::HAS_GIL
-        | StatusFlags::ON_CPU
-        | StatusFlags::GIL_REQUESTED
-        | StatusFlags::HAS_EXCEPTION
-        | StatusFlags::UNKNOWN;
+    let all_flags = ThreadStatus::HAS_GIL
+        | ThreadStatus::ON_CPU
+        | ThreadStatus::GIL_REQUESTED
+        | ThreadStatus::HAS_EXCEPTION
+        | ThreadStatus::UNKNOWN;
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
@@ -1835,7 +1834,7 @@ fn test_boundary_very_long_strings() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![(long_filename.as_str(), long_funcname.as_str(), 1)],
     )];
 
@@ -1853,7 +1852,7 @@ fn test_boundary_empty_strings() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![("", "", 1)],
     )];
 
@@ -1871,7 +1870,7 @@ fn test_boundary_single_frame_zero_depth() {
     let samples = vec![TestSample::new(
         1,
         TEST_PROCESS_ID,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         vec![make_frame("single.py", "single", 1)],
     )];
 
@@ -1916,7 +1915,7 @@ fn test_native_frame_kind_roundtrips_correctly() {
             native_thread_id(1),
             profile_process_id(TEST_PROCESS_ID),
             1_000_000,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             &[python_idx, native_idx],
         )
         .expect("write profile sample");
@@ -1925,7 +1924,10 @@ fn test_native_frame_kind_roundtrips_correctly() {
     // WHEN: We read back
     let reader = ProfileReader::open(&path).expect("open reader");
     let mut cursor = reader.samples().expect("open sample stream");
-    let sample = cursor.next().expect("sample record").expect("read sample");
+    let sample = cursor
+        .next_sample()
+        .expect("sample record")
+        .expect("read sample");
 
     // THEN: Frame kinds are preserved
     let python_frame = reader
@@ -1989,7 +1991,7 @@ fn test_same_name_different_kind_interned_separately() {
             native_thread_id(1),
             profile_process_id(TEST_PROCESS_ID),
             1_000_000,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             &[python_idx, native_idx],
         )
         .expect("write profile sample");
@@ -1997,7 +1999,10 @@ fn test_same_name_different_kind_interned_separately() {
 
     let reader = ProfileReader::open(&path).expect("open reader");
     let mut cursor = reader.samples().expect("open sample stream");
-    let sample = cursor.next().expect("sample record").expect("read sample");
+    let sample = cursor
+        .next_sample()
+        .expect("sample record")
+        .expect("read sample");
 
     let f0 = reader
         .frames()

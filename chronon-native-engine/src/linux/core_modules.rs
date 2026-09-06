@@ -16,6 +16,7 @@ use crate::{is_python_module, path_to_name, ModuleSource};
 use chronon_process::process::corefile::SharedLibrary;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,8 +35,8 @@ impl CoreModuleLoader {
     /// Create a module loader from core file's shared library list.
     ///
     /// Handles two kinds of `SharedLibrary` entries:
-    /// - **Per-mapping entries** (from NT_FILE): `is_rendezvous == false`, used directly
-    /// - **Per-library entries** (from rendezvous): `is_rendezvous == true`, expanded
+    /// - `Mapping` entries (from NT_FILE), used directly
+    /// - `Rendezvous` entries (from link_map), expanded
     ///   into per-segment mappings from ELF PT_LOAD segments
     ///
     /// # Errors
@@ -66,48 +67,57 @@ impl CoreModuleLoader {
         elf_cache: &mut HashMap<PathBuf, Arc<ElfSectionInfo>>,
     ) {
         for lib in libs {
-            let result = if !lib.is_rendezvous {
-                // Per-mapping entry (from NT_FILE): use directly
-                Self::load_mapping_module(lib, modules, elf_cache)
-            } else {
-                // Per-library entry (from rendezvous): expand to per-segment
-                Self::load_library_modules(lib, modules, elf_cache)
+            let result = match lib {
+                SharedLibrary::Mapping {
+                    path,
+                    avma_range,
+                    file_offset,
+                    page_size,
+                } => Self::load_mapping_module(
+                    path,
+                    avma_range,
+                    *file_offset,
+                    *page_size,
+                    modules,
+                    elf_cache,
+                ),
+                SharedLibrary::Rendezvous {
+                    path, load_bias, ..
+                } => Self::load_library_modules(path, *load_bias, modules, elf_cache),
             };
             if let Err(e) = result {
                 tracing::debug!(
                     name: "Core module load failed",
                     "CoreModuleLoader: Failed to load {}: {}",
-                    lib.path.display(),
+                    lib.path().display(),
                     e
                 );
             }
         }
     }
 
-    /// Load a single per-mapping module (from NT_FILE entry).
-    ///
-    /// The SharedLibrary already has avma_start, avma_end, and file_off_start.
-    /// We just need to find the matching PT_LOAD segment and compute bases.
     fn load_mapping_module(
-        lib: &SharedLibrary,
+        path: &Path,
+        avma_range: &Range<u64>,
+        file_offset: u64,
+        page_size: u64,
         modules: &mut Vec<ModuleInfo>,
         elf_cache: &mut HashMap<PathBuf, Arc<ElfSectionInfo>>,
     ) -> Result<()> {
-        let path = &lib.path;
         let section_info = Self::load_or_get_elf_sections(path, elf_cache)?;
         let name = path_to_name(path);
         let is_python = is_python_module(&name);
         let layout = elf_loader::ElfImageLayout::new(&section_info);
         let resolved = layout.resolve_mapping_with_page_size(
-            lib.file_off_start,
-            lib.avma_start,
-            lib.avma_end.saturating_sub(lib.avma_start),
-            lib.page_size,
+            file_offset,
+            avma_range.start,
+            avma_range.end.saturating_sub(avma_range.start),
+            page_size,
         );
         let (image_base, is_executable) = if let Some(resolved) = resolved {
             (Some(resolved.image_base), resolved.is_executable)
         } else if section_info.load_segments.is_empty() {
-            let base_avma = lib.avma_start.wrapping_sub(lib.file_off_start);
+            let base_avma = avma_range.start.wrapping_sub(file_offset);
             (
                 Some(ModuleImageBase::new(base_avma, section_info.base_svma)),
                 true,
@@ -118,10 +128,10 @@ impl CoreModuleLoader {
 
         modules.push(ModuleInfo {
             name,
-            path: path.clone(),
-            avma_range: lib.avma_start..lib.avma_end,
+            path: path.to_path_buf(),
+            avma_range: avma_range.clone(),
             image_base,
-            file_off_start: lib.file_off_start,
+            file_off_start: file_offset,
             is_python,
             is_executable,
             backing: MappingBacking::Linked,
@@ -135,15 +145,14 @@ impl CoreModuleLoader {
     ///
     /// Expands a single library entry into one ModuleInfo per PT_LOAD segment.
     fn load_library_modules(
-        lib: &SharedLibrary,
+        path: &Path,
+        load_bias: u64,
         modules: &mut Vec<ModuleInfo>,
         elf_cache: &mut HashMap<PathBuf, Arc<ElfSectionInfo>>,
     ) -> Result<()> {
-        let path = &lib.path;
         let section_info = Self::load_or_get_elf_sections(path, elf_cache)?;
         let name = path_to_name(path);
         let is_python = is_python_module(&name);
-        let load_bias = lib.avma_start; // rendezvous base_addr is the load bias
         let layout = elf_loader::ElfImageLayout::new(&section_info);
 
         for seg in &section_info.load_segments {
@@ -158,7 +167,7 @@ impl CoreModuleLoader {
 
             modules.push(ModuleInfo {
                 name: name.clone(),
-                path: path.clone(),
+                path: path.to_path_buf(),
                 avma_range: avma_start..avma_end,
                 image_base,
                 file_off_start,
@@ -257,13 +266,13 @@ mod tests {
 
     #[test]
     fn test_core_module_loader_rejects_invalid_module_range() {
-        let lib = SharedLibrary {
+        let start = 0x4000;
+        let end = 0x2000;
+        let lib = SharedLibrary::Mapping {
             path: std::env::current_exe().unwrap(),
-            avma_start: 0x4000,
-            avma_end: 0x2000,
-            file_off_start: 0,
+            avma_range: start..end,
+            file_offset: 0,
             page_size: 0x1000,
-            is_rendezvous: false,
         };
 
         let error = match CoreModuleLoader::from_shared_libs(&[lib]) {
@@ -284,21 +293,17 @@ mod tests {
     fn test_core_module_loader_rejects_overlapping_module_ranges() {
         let path = std::env::current_exe().unwrap();
         let libs = [
-            SharedLibrary {
+            SharedLibrary::Mapping {
                 path: path.clone(),
-                avma_start: 0x2000,
-                avma_end: 0x4000,
-                file_off_start: 0,
+                avma_range: 0x2000..0x4000,
+                file_offset: 0,
                 page_size: 0x1000,
-                is_rendezvous: false,
             },
-            SharedLibrary {
+            SharedLibrary::Mapping {
                 path,
-                avma_start: 0x3000,
-                avma_end: 0x5000,
-                file_off_start: 0,
+                avma_range: 0x3000..0x5000,
+                file_offset: 0,
                 page_size: 0x1000,
-                is_rendezvous: false,
             },
         ];
 
@@ -332,20 +337,41 @@ mod tests {
         let path = PathBuf::from("/tmp/libshared-page.so");
         let section_info = shared_page_section_info();
         let mut elf_cache = HashMap::from([(path.clone(), Arc::clone(&section_info))]);
-        let lib = SharedLibrary {
+        let lib = SharedLibrary::Mapping {
             path,
-            avma_start: 0x5555_5556_8000,
-            avma_end: 0x5555_5556_9000,
-            file_off_start: 0x13000,
+            avma_range: 0x5555_5556_8000..0x5555_5556_9000,
+            file_offset: 0x13000,
             page_size: 0x1000,
-            is_rendezvous: false,
         };
         let mut modules = Vec::new();
 
-        CoreModuleLoader::load_mapping_module(&lib, &mut modules, &mut elf_cache).unwrap();
+        CoreModuleLoader::load_all_modules(&[lib], &mut modules, &mut elf_cache);
 
         assert_eq!(modules.len(), 1);
         assert_eq!(modules[0].image_base, None);
+    }
+
+    #[test]
+    fn test_rendezvous_expands_load_segments_from_load_bias() {
+        let path = PathBuf::from("/tmp/libshared-page.so");
+        let section_info = shared_page_section_info();
+        let mut elf_cache = HashMap::from([(path.clone(), section_info)]);
+        let library = SharedLibrary::Rendezvous {
+            path,
+            load_bias: 0x4000,
+            avma_end: None,
+        };
+        let mut modules = Vec::new();
+
+        CoreModuleLoader::load_all_modules(&[library], &mut modules, &mut elf_cache);
+
+        assert_eq!(modules.len(), 2);
+        assert_eq!(modules[0].avma_range, 0x4000..0x17c04);
+        assert_eq!(modules[0].file_off_start, 0);
+        assert!(!modules[0].is_executable);
+        assert_eq!(modules[1].avma_range, 0x18c10..0x58cc0);
+        assert_eq!(modules[1].file_off_start, 0x13c10);
+        assert!(modules[1].is_executable);
     }
 
     #[test]

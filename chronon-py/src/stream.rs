@@ -1,16 +1,13 @@
-use crate::capture::{
-    parse_capture_duration, validate_pid, CaptureConfig, CaptureOptions, SamplingMode,
-};
+use crate::capture::{parse_capture_duration, validate_pid, CaptureConfig, SamplingMode};
 use crate::convert::{snapshot_threads_from, StreamInterners, ThreadSnapshot};
 use crate::error::SamplingError;
-use crate::job::reap_join_handle;
 use crate::loops::sample_until_stream;
+use crate::worker::BackgroundWorker;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use std::thread::JoinHandle;
 
 const STREAM_CHANNEL_CAPACITY: usize = 128;
 
@@ -38,9 +35,8 @@ impl SampleRecord {
 #[pyclass(module = "chronon.types", unsendable)]
 /// Iterator/context manager that yields live `SampleRecord` values.
 pub(crate) struct ProcessRecordStream {
-    cancel: Arc<AtomicBool>,
+    worker: BackgroundWorker,
     receiver: Option<Receiver<Result<SampleRecord, SamplingError>>>,
-    handle: Option<JoinHandle<()>>,
 }
 
 #[pymethods]
@@ -81,12 +77,12 @@ impl ProcessRecordStream {
             Ok(Ok(record)) => Ok(Some(record)),
             Ok(Err(error)) => {
                 self.receiver.take();
-                self.join_worker(py)?;
+                self.worker.join(py, "sampling thread panicked")?;
                 Err(error.into())
             }
             Err(_) => {
                 self.receiver.take();
-                self.join_worker(py)?;
+                self.worker.join(py, "sampling thread panicked")?;
                 Ok(None)
             }
         }
@@ -94,15 +90,12 @@ impl ProcessRecordStream {
 
     /// Stop the stream and wait for the background sampling thread to exit.
     fn close(&mut self, py: Python<'_>) -> PyResult<()> {
-        if let Some(handle) = self.close_without_join() {
-            py.detach(move || handle.join())
-                .map_err(|_| PyRuntimeError::new_err("sampling thread panicked"))?;
-        }
-        Ok(())
+        self.close_receiver();
+        self.worker.join(py, "sampling thread panicked")
     }
 
     fn __repr__(&self) -> String {
-        let state = if self.handle.is_some() {
+        let state = if self.worker.is_open() {
             "open"
         } else {
             "closed"
@@ -112,27 +105,16 @@ impl ProcessRecordStream {
 }
 
 impl ProcessRecordStream {
-    fn join_worker(&mut self, py: Python<'_>) -> PyResult<()> {
-        if let Some(handle) = self.handle.take() {
-            py.detach(move || handle.join())
-                .map_err(|_| PyRuntimeError::new_err("sampling thread panicked"))?;
-        }
-        Ok(())
-    }
-
-    fn close_without_join(&mut self) -> Option<JoinHandle<()>> {
-        self.cancel.store(true, Ordering::Relaxed);
+    fn close_receiver(&mut self) {
+        self.worker.cancel();
         // Drop the receiver first to unblock the sender.
         self.receiver.take();
-        self.handle.take()
     }
 }
 
 impl Drop for ProcessRecordStream {
     fn drop(&mut self) {
-        if let Some(handle) = self.close_without_join() {
-            reap_join_handle(handle);
-        }
+        self.close_receiver();
     }
 }
 
@@ -164,7 +146,12 @@ pub(crate) fn stream_process(
     validate_pid(pid)?;
     let config = CaptureConfig::new(
         sample_interval_us,
-        CaptureOptions::new(mode, native, blocking, opcodes),
+        chronon::SamplingOptions {
+            mode: mode.into(),
+            native,
+            blocking,
+            opcodes,
+        },
     )?;
     let duration = parse_capture_duration(duration_secs)?;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -197,8 +184,7 @@ pub(crate) fn stream_process(
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
 
     Ok(ProcessRecordStream {
-        cancel,
+        worker: BackgroundWorker::new(cancel, handle),
         receiver: Some(receiver),
-        handle: Some(handle),
     })
 }

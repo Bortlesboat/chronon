@@ -14,7 +14,7 @@ mod common;
 #[cfg(target_os = "linux")]
 #[path = "common/core_file.rs"]
 mod core_file;
-use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
+use chronon_formats::collectors::binary_format::ProfileReader;
 use chronon_formats::collectors::{BinaryCollector, Collector};
 use chronon_unwind::ThreadStatus;
 use chronon_unwind::{FrameInfo, FrameList, LocationInfo};
@@ -291,7 +291,7 @@ fn binary_sample_preview(reader: &ProfileReader, limit: usize) -> String {
     let mut preview_count = 0;
 
     while preview_count < limit {
-        let Some(sample) = cursor.next() else {
+        let Some(sample) = cursor.next_sample() else {
             break;
         };
 
@@ -370,7 +370,7 @@ fn binary_profile_summary(
     let mut cursor = reader.samples().expect("open sample stream");
     let mut matching_samples = 0;
 
-    while let Some(sample) = cursor.next() {
+    while let Some(sample) = cursor.next_sample() {
         let sample = sample.expect("Failed to decode binary sample");
         if binary_sample_has_function(&reader, &sample, expected_func) {
             matching_samples += 1;
@@ -421,7 +421,7 @@ fn binary_sample_counts_by_thread_for_function(
     let mut counts = HashMap::new();
     let mut cursor = reader.samples().expect("open sample stream");
 
-    while let Some(sample) = cursor.next() {
+    while let Some(sample) = cursor.next_sample() {
         let sample = sample.expect("Failed to decode binary sample");
         if binary_sample_has_function(&reader, &sample, expected_func) {
             *counts.entry(sample.thread_id.as_u64()).or_insert(0) += 1;
@@ -493,24 +493,22 @@ fn build_native_program(source_name: &str, source: &str) -> (PathBuf, TempDir) {
     (bin, temp_dir)
 }
 
-fn build_forking_wrapper(child_count: usize) -> (PathBuf, TempDir) {
+fn build_forking_wrapper() -> (PathBuf, TempDir) {
     build_native_program(
         "forking_wrapper.c",
-        &format!(
-            "#include <sys/wait.h>\n#include <unistd.h>\n\
-             int main(int argc, char **argv) {{\n\
-                 if (argc != 3) return 2;\n\
-                 for (int i = 0; i < {child_count}; i++) {{\n\
-                     if (fork() == 0) {{\n\
-                         char *args[] = {{argv[1], argv[2], 0}};\n\
-                         execv(argv[1], args);\n\
-                         _exit(127);\n\
-                     }}\n\
-                 }}\n\
-                 while (wait(0) > 0) {{}}\n\
-                 return 0;\n\
-             }}\n"
-        ),
+        r#"#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    if (fork() == 0) {
+        char *args[] = {argv[1], argv[2], 0};
+        execv(argv[1], args);
+        _exit(127);
+    }
+    while (wait(0) > 0) {}
+    return 0;
+}
+"#,
     )
 }
 
@@ -884,7 +882,7 @@ mod replay_command {
                 .expect("Failed to write sample");
         }
         Box::new(collector)
-            .finish(path.to_str().expect("UTF-8 test path"))
+            .finish()
             .expect("Failed to finish binary spool");
     }
 
@@ -3083,7 +3081,7 @@ mod run_spawn_process {
     fn assert_spawn_forking_native_wrapper_with_options(extra_args: &[&str], context: &str) {
         let python = common::python_path();
         let (listener, port) = create_server_socket_ephemeral();
-        let (wrapper_path, temp_dir) = build_forking_wrapper(1);
+        let (wrapper_path, temp_dir) = build_forking_wrapper();
         let script_path = temp_dir.path().join("test_script.py");
         let sleep_secs = if is_binary_run_args(extra_args) {
             BINARY_CONTROL_TARGET_SLEEP_SECS
@@ -3108,229 +3106,6 @@ mod run_spawn_process {
             ],
             "Forked wrapper Python process did not connect",
             "Forked wrapper Python process did not send ready",
-        );
-    }
-
-    fn assert_spawn_wrapper_ignores_short_lived_child_churn(extra_args: &[&str], context: &str) {
-        let python = common::python_path();
-        let (listener, port) = create_server_socket_ephemeral();
-        let (wrapper_path, wrapper_dir) = build_native_program(
-            "churning_wrapper.c",
-            r#"#include <sys/wait.h>
-#include <unistd.h>
-
-static int spawn_child(const char *program, char *const argv[]) {
-    pid_t pid = fork();
-    if (pid < 0) return -1;
-    if (pid == 0) {
-        execv(program, argv);
-        _exit(127);
-    }
-    return 0;
-}
-
-int main(int argc, char **argv) {
-    if (argc != 4) return 2;
-
-    char *python_args[] = {argv[1], argv[2], 0};
-    if (spawn_child(argv[1], python_args) != 0) return 3;
-
-    int failed = 0;
-    for (int i = 0; i < 8; i++) {
-        char *churn_args[] = {argv[3], 0};
-        if (spawn_child(argv[3], churn_args) != 0) {
-            failed = 1;
-            break;
-        }
-    }
-
-    int status = 0;
-    while (wait(&status) > 0) {
-        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) failed = 1;
-    }
-    return failed;
-}
-"#,
-        );
-        let (churn_path, _churn_dir) =
-            build_native_program("short_lived.c", "int main(void) { return 0; }\n");
-        let temp_dir = wrapper_dir;
-        let script_path = temp_dir.path().join("test_script.py");
-        write_script(&script_path, &socket_ready_profiled_sleep_script(port, 30));
-
-        run_spawn_test(
-            extra_args,
-            context,
-            &temp_dir,
-            &listener,
-            &[
-                wrapper_path.to_str().unwrap(),
-                &python,
-                script_path.to_str().unwrap(),
-                churn_path.to_str().unwrap(),
-            ],
-            "Python child of churning wrapper did not connect",
-            "Python child of churning wrapper did not send ready",
-        );
-    }
-
-    struct MultiForkingNativeWrapper {
-        // Held to keep the scripts on disk for the duration of the test.
-        _temp_dir: TempDir,
-        output_path: PathBuf,
-        command: Vec<String>,
-    }
-
-    impl MultiForkingNativeWrapper {
-        fn output_path_string(&self) -> String {
-            self.output_path.to_string_lossy().into_owned()
-        }
-
-        fn command_args(&self) -> Vec<&str> {
-            self.command.iter().map(String::as_str).collect()
-        }
-    }
-
-    fn multi_forking_native_wrapper(_context: &str) -> Option<MultiForkingNativeWrapper> {
-        let python = common::python_path();
-        let (wrapper_path, temp_dir) = build_forking_wrapper(3);
-        let output_path = temp_dir.path().join("profile.svg");
-        let script_path = temp_dir.path().join("child.py");
-
-        std::fs::write(
-            &script_path,
-            r"
-import time
-
-def profiled_sleep():
-    time.sleep(30)
-
-profiled_sleep()
-",
-        )
-        .expect("Failed to write child script");
-
-        Some(MultiForkingNativeWrapper {
-            command: vec![
-                wrapper_path.to_string_lossy().into_owned(),
-                python,
-                script_path.to_string_lossy().into_owned(),
-            ],
-            _temp_dir: temp_dir,
-            output_path,
-        })
-    }
-
-    #[cfg(unix)]
-    fn process_group_exists_by_signal(process_group: u32) -> bool {
-        // SAFETY: signal 0 performs an existence/permission check and does
-        // not alter any process in the group.
-        let result = unsafe { libc::kill(-(process_group as i32), 0) };
-        result == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn process_group_has_live_members(process_group: u32) -> bool {
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return process_group_exists_by_signal(process_group);
-        };
-
-        entries.filter_map(Result::ok).any(|entry| {
-            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                return false;
-            };
-            // The command name is parenthesized and may contain spaces or
-            // parentheses. Fields after the final `) ` are state, parent PID,
-            // and process group respectively.
-            let Some((_, fields)) = stat.rsplit_once(") ") else {
-                return false;
-            };
-            let mut fields = fields.split_whitespace();
-            let Some(state) = fields.next() else {
-                return false;
-            };
-            let Some(group) = fields.nth(1).and_then(|field| field.parse::<u32>().ok()) else {
-                return false;
-            };
-
-            group == process_group && state != "Z" && state != "X"
-        })
-    }
-
-    #[cfg(all(unix, not(target_os = "linux")))]
-    fn process_group_has_live_members(process_group: u32) -> bool {
-        process_group_exists_by_signal(process_group)
-    }
-
-    #[cfg(unix)]
-    fn wait_for_process_group_exit(process_group: u32) -> bool {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while process_group_has_live_members(process_group) && std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        !process_group_has_live_members(process_group)
-    }
-
-    #[cfg(unix)]
-    fn assert_multi_forking_native_wrapper_always_errors(extra_args: &[&str], context: &str) {
-        let Some(fixture) = multi_forking_native_wrapper(context) else {
-            return;
-        };
-
-        let output_path_str = fixture.output_path_string();
-        let command = fixture.command_args();
-        let stderr_file = NamedTempFile::new().expect("Failed to create stderr file");
-        let mut cmd = Command::new(chronon_binary_path());
-        cmd.arg("run")
-            .args(STRESS_RESILIENT_STARTUP_ARGS)
-            .args(extra_args)
-            .arg("-o")
-            .arg(&output_path_str)
-            .arg("-d")
-            .arg("2")
-            .arg("--")
-            .args(&command)
-            .stdout(Stdio::null())
-            .stderr(stderr_file.reopen().expect("Failed to reopen stderr file"));
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-
-        let mut child = cmd.spawn().expect("Failed to spawn chronon");
-        let process_group = child.id();
-        let status = child.wait().expect("Failed to wait for chronon");
-        let no_survivors = wait_for_process_group_exit(process_group);
-        // Keep the assertion failure from leaking the exact processes it is
-        // meant to detect.
-        if !no_survivors {
-            kill_process_group(process_group);
-        }
-        let stderr = std::fs::read(stderr_file.path()).expect("Failed to read chronon stderr");
-        let output = std::process::Output {
-            status,
-            stdout: Vec::new(),
-            stderr,
-        };
-
-        assert!(
-            !output.status.success(),
-            "{context}: expected chronon to reject ambiguous Python children\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_stderr_contains(
-            &output,
-            "multiple Python child processes",
-            "multi-child wrapper should always error",
-        );
-        assert_stderr_contains(
-            &output,
-            "Restructure the wrapper",
-            "multi-child wrapper error should tell the user how to recover",
-        );
-        assert!(
-            no_survivors,
-            "{context}: chronon left processes alive in process group {process_group}"
         );
     }
 
@@ -3671,10 +3446,10 @@ profiled_sleep()
 
     #[test]
     #[cfg(unix)]
-    fn test_run_spawn_executable_python_script_with_poll_startup() {
+    fn test_run_spawn_executable_python_script_with_legacy_startup_method() {
         assert_spawn_executable_python_script_with_options(
-            &["--startup-method", "poll"],
-            "Spawn directly executable Python script with polling startup",
+            &["--startup-method", "trace-exec"],
+            "Spawn directly executable Python script with legacy startup option",
         );
     }
 
@@ -3734,32 +3509,8 @@ profiled_sleep()
     }
 
     #[test]
-    fn test_run_spawn_follows_forked_python_native_wrapper_with_poll_startup() {
-        assert_spawn_forking_native_wrapper_with_options(
-            &["--startup-method", "poll", "--startup-timeout", "10s"],
-            "Spawn Python through forking native wrapper with polling startup",
-        );
-    }
-
-    #[test]
-    fn test_run_spawn_wrapper_ignores_short_lived_child_churn_with_poll_startup() {
-        assert_spawn_wrapper_ignores_short_lived_child_churn(
-            &["--startup-method", "poll"],
-            "Spawn Python through polling wrapper with short-lived child churn",
-        );
-    }
-
-    #[test]
-    fn test_run_spawn_wrapper_ignores_short_lived_child_churn_with_traced_startup() {
-        assert_spawn_wrapper_ignores_short_lived_child_churn(
-            &[],
-            "Spawn Python through traced wrapper with short-lived child churn",
-        );
-    }
-
-    #[test]
     #[cfg(unix)]
-    fn test_run_spawn_follows_forked_python_native_wrapper_with_trace_blocking_native() {
+    fn test_run_spawn_follows_forked_python_native_wrapper_with_blocking_native() {
         assert_spawn_forking_native_wrapper_with_options(
             &[
                 "-f",
@@ -3769,43 +3520,7 @@ profiled_sleep()
                 "--startup-timeout",
                 "10s",
             ],
-            "Spawn Python through forking native wrapper with traced startup, blocking, and native frames",
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn test_run_spawn_follows_forked_python_native_wrapper_with_poll_blocking_native() {
-        assert_spawn_forking_native_wrapper_with_options(
-            &[
-                "-f",
-                "binary",
-                "--blocking",
-                "--native",
-                "--startup-method",
-                "poll",
-                "--startup-timeout",
-                "10s",
-            ],
-            "Spawn Python through forking native wrapper with polling, blocking, and native frames",
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn test_run_rejects_multi_forking_native_wrapper() {
-        assert_multi_forking_native_wrapper_always_errors(
-            &[],
-            "Reject ambiguous multi-fork native wrapper",
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn test_run_rejects_multi_forking_native_wrapper_with_poll_startup() {
-        assert_multi_forking_native_wrapper_always_errors(
-            &["--startup-method", "poll"],
-            "Reject ambiguous multi-fork native wrapper with polling startup",
+            "Spawn Python through forking native wrapper with blocking and native frames",
         );
     }
 

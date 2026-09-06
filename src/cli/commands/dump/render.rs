@@ -119,8 +119,7 @@ pub(super) fn render_python_results(
                         &thread.stack,
                         thread.python_frame_locals.as_deref(),
                         filters,
-                        opts.capture.locals_mode().is_some(),
-                        opts.capture.locals_mode() == Some(chronon::LocalRenderMode::Verbose),
+                        opts.capture.locals_mode(),
                     );
                     RenderedThread {
                         thread_id: thread.thread_id,
@@ -142,14 +141,9 @@ fn render_python_stack(
     stack: &FrameList,
     all_python_locals: Option<&[chronon_unwind::FrameLocals]>,
     filters: DisplayFilters,
-    show_locals: bool,
-    locals_no_truncate: bool,
+    locals_mode: Option<chronon::LocalRenderMode>,
 ) -> Vec<String> {
-    let visible_frame_count = stack
-        .iter_all()
-        .filter(|frame| !FrameFormatter::should_skip_frame_ref_with_filter(frame, filters))
-        .count();
-    let mut rendered = Vec::with_capacity(visible_frame_count);
+    let mut rendered = Vec::with_capacity(stack.len());
     let mut python_locals_index = 0usize;
 
     // python_locals_index advances for every non-synthetic Python frame even
@@ -170,21 +164,19 @@ fn render_python_stack(
         }
 
         let rendered_frame = formatter.format_frame_ref_detailed(rendered.len(), &frame);
-        let mut block = rendered_frame.text().to_owned();
-        if show_locals {
-            if let Some(frame_locals) = locals_for_frame {
-                let local_lines = crate::cli::commands::dump_locals::format_frame_locals(
-                    frame_locals,
-                    rendered.len() + 1 == visible_frame_count,
-                    locals_no_truncate,
-                );
-                if !local_lines.is_empty() {
+        let has_source = rendered_frame.has_source();
+        let mut block = rendered_frame.into_text();
+        if let (Some(mode), Some(frame_locals)) = (locals_mode, locals_for_frame) {
+            let local_lines = crate::cli::commands::dump_locals::format_frame_locals(
+                frame_locals,
+                mode == chronon::LocalRenderMode::Verbose,
+            );
+            if !local_lines.is_empty() {
+                block.push('\n');
+                if has_source {
                     block.push('\n');
-                    if rendered_frame.has_source() {
-                        block.push('\n');
-                    }
-                    block.push_str(&local_lines.join("\n"));
                 }
+                block.push_str(&local_lines.join("\n"));
             }
         }
         rendered.push(block);

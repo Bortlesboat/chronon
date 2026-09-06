@@ -1,38 +1,19 @@
 //! CLI adaptation for merged-replay input discovery.
 
-use std::path::PathBuf;
-
 use crate::cli::output::{warn_with, CliDiagnostic};
 use crate::cli::OutputFormat;
-use crate::profiler::bundle::MergeBundle;
-use crate::profiler::replay::{
-    self as profiler_replay, MergeDiscoveryError, MergeSource,
-    MergeSourceInput as ProfilerMergeSourceInput,
-};
+pub(super) use crate::profiler::replay::MergeSourceInput;
+use crate::profiler::replay::{self as profiler_replay, MergeDiscoveryError, MergeSource};
 
 use super::merge::{mixed_python_version_diagnostic, preview_with_remainder};
 use super::single::replay_open_diagnostic;
-
-#[derive(Clone, Copy)]
-pub(super) enum MergeSourceInput<'a> {
-    Paths(&'a [String]),
-    Bundle(&'a MergeBundle),
-}
 
 pub(super) fn discover_merge_sources(
     input: MergeSourceInput<'_>,
     format: OutputFormat,
     opcodes: bool,
 ) -> Result<Vec<MergeSource>, CliDiagnostic> {
-    let paths;
-    let input = match input {
-        MergeSourceInput::Paths(raw) => {
-            paths = raw.iter().map(PathBuf::from).collect::<Vec<_>>();
-            ProfilerMergeSourceInput::Paths(&paths)
-        }
-        MergeSourceInput::Bundle(bundle) => ProfilerMergeSourceInput::Bundle(bundle),
-    };
-    profiler_replay::discover_merge_sources(input, format.into(), opcodes, &mut |warning| {
+    profiler_replay::discover_merge_sources(input, format, opcodes, &mut |warning| {
         warn_with(CliDiagnostic::warning(warning));
     })
     .map_err(|error| discovery_error_diagnostic(&error))

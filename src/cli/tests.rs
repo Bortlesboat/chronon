@@ -6,7 +6,7 @@ use clap::{error::ErrorKind, Parser, ValueEnum};
 use super::commands::dump::DumpTarget;
 use super::commands::run::{BundleConfig, RunTarget};
 use super::enums::LocalsDisplayMode;
-use super::{CaptureOptions, Cli, Commands, OutputFormat, ProfileMode, StartupMethod, StatsFormat};
+use super::{CaptureOptions, Cli, Commands, OutputFormat, ProfileMode, StatsFormat};
 
 #[test]
 fn native_only_marks_native_unwinding_enabled() {
@@ -22,15 +22,15 @@ fn native_runtime_prefilter_follows_hybrid_display_flag() {
     let mut capture = CaptureOptions::default();
     capture.enable_native();
     let hidden = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
-    assert!(hidden.native.hide_python_runtime);
+    assert!(hidden.native.engine.hide_python_runtime);
 
-    capture.unwinder_mut().native.hide_python_runtime = false;
+    capture.unwinder_mut().native.engine.hide_python_runtime = false;
     let shown = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
-    assert!(!shown.native.hide_python_runtime);
+    assert!(!shown.native.engine.hide_python_runtime);
 
     capture.enable_native_only();
     let native_only = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
-    assert!(!native_only.native.hide_python_runtime);
+    assert!(!native_only.native.engine.hide_python_runtime);
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn native_tuning_maps_to_native_unwind_config() {
     let config = capture.to_unwinder_config(chronon::ProfilingMode::Wall);
 
     assert_eq!(config.native.stack_size.get().get(), 65_536);
-    assert_eq!(config.native.max_frames.get(), 2_048);
+    assert_eq!(config.native.engine.max_frames.get(), 2_048);
 }
 
 #[test]
@@ -373,7 +373,6 @@ fn run_cli_rejects_perf_conflicting_flags() {
         &["--native-max-frames", "16"],
         &["--syscalls"],
         &["--show-importlib"],
-        &["--startup-method", "poll"],
         &["--startup-timeout", "1s"],
         &["--mode", "wall"],
         &["--control", "fifo:/tmp/chronon-test"],
@@ -530,13 +529,13 @@ fn run_cli_accepts_no_cache() {
     let config = args.resolve().config;
 
     assert!(!config.opts.capture.cache_frames());
-    assert!(!config
+    assert!(config
         .opts
         .capture
         .to_unwinder_config(chronon::ProfilingMode::Wall)
         .python
         .frame_cache
-        .is_some());
+        .is_none());
 }
 
 #[test]
@@ -649,14 +648,28 @@ fn run_cli_preserves_command_target_validation() {
     let Commands::Run(args) = cli.command else {
         panic!("expected run command");
     };
-    assert!(matches!(args.resolve().target, RunTarget::Missing));
+    assert_eq!(
+        args.resolve()
+            .target
+            .err()
+            .expect("missing target")
+            .to_string(),
+        "`chronon run` needs exactly one target to profile."
+    );
 
     let cli = Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--", "python"])
         .expect("conflicting run targets should preserve the command diagnostic");
     let Commands::Run(args) = cli.command else {
         panic!("expected run command");
     };
-    assert!(matches!(args.resolve().target, RunTarget::Conflicting));
+    assert_eq!(
+        args.resolve()
+            .target
+            .err()
+            .expect("conflicting targets")
+            .to_string(),
+        "`chronon run` cannot take both `--pid` and a command."
+    );
 }
 
 #[test]
@@ -700,7 +713,7 @@ fn run_cli_passes_command_flags_after_separator() {
     let Commands::Run(args) = cli.command else {
         panic!("expected run command");
     };
-    let RunTarget::Spawn(command) = args.resolve().target else {
+    let Ok(RunTarget::Spawn(command)) = args.resolve().target else {
         panic!("expected spawn target");
     };
     assert_eq!(
@@ -723,7 +736,7 @@ fn run_cli_collects_hyphen_args_after_first_positional() {
     let Commands::Run(args) = cli.command else {
         panic!("expected run command");
     };
-    let RunTarget::Spawn(command) = args.resolve().target else {
+    let Ok(RunTarget::Spawn(command)) = args.resolve().target else {
         panic!("expected spawn target");
     };
     assert_eq!(
@@ -737,16 +750,33 @@ fn run_cli_collects_hyphen_args_after_first_positional() {
 }
 
 #[test]
-fn run_cli_accepts_poll_startup_method() {
-    let cli = Cli::try_parse_from(["chronon", "run", "--startup-method", "poll", "--", "python"])
-        .expect("run CLI should accept --startup-method poll");
-
-    let Commands::Run(args) = cli.command else {
-        panic!("expected run command");
-    };
-    let config = args.resolve().config;
-
-    assert_eq!(config.startup_method, StartupMethod::Poll);
+fn run_cli_accepts_ignored_startup_method_without_consuming_target_arguments() {
+    for option in [
+        vec![],
+        vec!["--startup-method", "poll"],
+        vec!["--startup-method", "trace-exec"],
+        vec!["--startup-method=trace-exec"],
+        vec!["--startup-method", "arbitrary"],
+        vec!["--startup-method", ""],
+        vec!["--startup-method="],
+        vec!["--startup-method=-x"],
+        vec!["--startup-method", "é💚"],
+    ] {
+        let cli = Cli::try_parse_from(["chronon", "run"].into_iter().chain(option).chain([
+            "--",
+            "python",
+            "-c",
+            "print(42)",
+        ]))
+        .expect("legacy startup option should parse");
+        let Commands::Run(args) = cli.command else {
+            panic!("expected run command");
+        };
+        let Ok(RunTarget::Spawn(command)) = args.resolve().target else {
+            panic!("expected spawn target");
+        };
+        assert_eq!(command, ["python", "-c", "print(42)"]);
+    }
 }
 
 #[test]
@@ -799,12 +829,12 @@ fn dump_cli_accepts_no_cache() {
     let opts = args.resolve().options;
 
     assert!(!opts.capture.cache_frames());
-    assert!(!opts
+    assert!(opts
         .capture
         .to_unwinder_config(chronon::ProfilingMode::All)
         .python
         .frame_cache
-        .is_some());
+        .is_none());
 }
 
 #[test]
@@ -1112,7 +1142,14 @@ fn dump_cli_preserves_command_target_validation() {
     let Commands::Dump(args) = cli.command else {
         panic!("expected dump command");
     };
-    assert!(matches!(args.resolve().target, DumpTarget::Missing));
+    assert_eq!(
+        args.resolve()
+            .target
+            .err()
+            .expect("missing target")
+            .to_string(),
+        "`chronon dump` needs a target to inspect."
+    );
 }
 
 #[test]
@@ -1128,7 +1165,7 @@ fn dump_cli_accepts_positional_pid() {
     let target = args.resolve().target;
 
     // THEN the positional PID resolves to the dump target
-    assert!(matches!(target, DumpTarget::Pid(1234)));
+    assert!(matches!(target, Ok(DumpTarget::Pid(1234))));
 }
 
 #[test]
@@ -1156,7 +1193,7 @@ fn dump_cli_accepts_subprocesses_with_positional_pid() {
     };
     let args = args.resolve();
 
-    assert!(matches!(args.target, DumpTarget::Pid(1234)));
+    assert!(matches!(args.target, Ok(DumpTarget::Pid(1234))));
     assert!(args.options.subprocesses);
 }
 

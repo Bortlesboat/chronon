@@ -4,61 +4,17 @@ use std::io;
 
 use chronon_process::{FrameInfo, FrameList, FrameRef, NativeFrame};
 
-use super::thread::{self, ThreadData as InternalThreadData};
-use super::{Category, GeckoCollector, StackIdx, StringIdx};
+use super::thread::{GeckoFrame, ThreadData as InternalThreadData};
+use super::{Category, GeckoCollector, StackIdx};
 
 impl GeckoCollector {
     pub(super) fn build_stack_idx<'a>(
         thread: &mut InternalThreadData,
-        frame_data: impl DoubleEndedIterator<Item = &'a FrameData>,
+        frame_data: impl DoubleEndedIterator<Item = &'a GeckoFrame>,
     ) -> io::Result<Option<StackIdx>> {
         let mut prefix: Option<StackIdx> = None;
-        for fd in frame_data.rev() {
-            prefix = Some(match fd {
-                FrameData::Python {
-                    name_idx,
-                    file_idx,
-                    line,
-                    column,
-                } => thread.intern_stack_frame(
-                    thread::GeckoFrameArgs {
-                        name_idx: *name_idx,
-                        file_idx: *file_idx,
-                        resource_name_idx: *file_idx,
-                        line: *line,
-                        column: *column,
-                        func_line: *line,
-                        func_column: None,
-                        address: None,
-                        category: Category::Python,
-                    },
-                    prefix,
-                )?,
-                FrameData::Native {
-                    name_idx,
-                    file_idx,
-                    resource_name_idx,
-                    line,
-                    column,
-                    function_start_line,
-                    function_start_column,
-                    address,
-                    category,
-                } => thread.intern_stack_frame(
-                    thread::GeckoFrameArgs {
-                        name_idx: *name_idx,
-                        file_idx: *file_idx,
-                        resource_name_idx: *resource_name_idx,
-                        line: *line,
-                        column: *column,
-                        func_line: *function_start_line,
-                        func_column: *function_start_column,
-                        address: *address,
-                        category: *category,
-                    },
-                    prefix,
-                )?,
-            });
+        for frame in frame_data.rev() {
+            prefix = Some(thread.intern_stack_frame(*frame, prefix)?);
         }
         Ok(prefix)
     }
@@ -66,7 +22,7 @@ impl GeckoCollector {
     fn collect_frame_data_into<'a>(
         &mut self,
         frames: impl Iterator<Item = FrameRef<'a>>,
-        out: &mut Vec<FrameData>,
+        out: &mut Vec<GeckoFrame>,
     ) -> io::Result<()> {
         out.clear();
         let (lower_bound, _) = frames.size_hint();
@@ -88,7 +44,7 @@ impl GeckoCollector {
     pub(super) fn collect_frame_list_data(
         &mut self,
         frame_list: &FrameList,
-        out: &mut Vec<FrameData>,
+        out: &mut Vec<GeckoFrame>,
     ) -> io::Result<()> {
         match self.opcode_labels.clone() {
             Some(labels) => {
@@ -98,37 +54,33 @@ impl GeckoCollector {
         }
     }
 
-    fn python_frame_data(&mut self, frame: &FrameInfo) -> io::Result<FrameData> {
+    fn python_frame_data(&mut self, frame: &FrameInfo) -> io::Result<GeckoFrame> {
         let name_idx = self.strings.intern(&frame.func_name)?;
         let file_idx = if self.options.full_filenames || frame.basename_start() == 0 {
             self.strings.intern(&frame.file_name)?
         } else {
             self.strings.intern_str(frame.basename())?
         };
-        Ok(FrameData::Python {
+        Ok(GeckoFrame {
             name_idx,
             file_idx,
+            resource_name_idx: file_idx,
             line: frame.location.line(),
             column: frame.location.column(),
+            func_line: frame.location.line(),
+            func_column: None,
+            address: None,
+            category: Category::Python,
         })
     }
 
-    fn native_frame_data(&mut self, frame: &NativeFrame) -> io::Result<FrameData> {
+    fn native_frame_data(&mut self, frame: &NativeFrame) -> io::Result<GeckoFrame> {
         let category = if matches!(frame.kind, chronon_process::NativeFrameKind::Kernel) {
             Category::Kernel
         } else {
             Category::Native
         };
-        let (
-            name_idx,
-            file_idx,
-            resource_name_idx,
-            line,
-            column,
-            function_start_line,
-            function_start_column,
-            address,
-        ) = if let Some(sym) = frame.symbol() {
+        if let Some(sym) = frame.symbol() {
             let name_idx = self.strings.intern(&sym.name)?;
             let (resource_name_idx, file_idx) = if self.options.full_filenames {
                 let resource_name_idx = self.strings.intern(sym.module_rc())?;
@@ -158,16 +110,17 @@ impl GeckoCollector {
                 .function_start_column()
                 .and_then(|column| i32::try_from(column).ok());
             let address = Some(sym.offset);
-            (
+            Ok(GeckoFrame {
                 name_idx,
                 file_idx,
                 resource_name_idx,
                 line,
                 column,
-                function_start_line,
-                function_start_column,
+                func_line: function_start_line,
+                func_column: function_start_column,
                 address,
-            )
+                category,
+            })
         } else {
             let name = FrameRef::Native(frame).display_name();
             let name_idx = self.strings.intern_str(name.as_ref())?;
@@ -175,50 +128,17 @@ impl GeckoCollector {
                 Some(module) => self.strings.intern_str(module)?,
                 None => self.strings.intern_str("<unknown>")?,
             };
-            (
+            Ok(GeckoFrame {
                 name_idx,
-                module_idx,
-                module_idx,
-                None,
-                None,
-                None,
-                None,
-                frame.module_offset(),
-            )
-        };
-
-        Ok(FrameData::Native {
-            name_idx,
-            file_idx,
-            resource_name_idx,
-            line,
-            column,
-            function_start_line,
-            function_start_column,
-            address,
-            category,
-        })
+                file_idx: module_idx,
+                resource_name_idx: module_idx,
+                line: None,
+                column: None,
+                func_line: None,
+                func_column: None,
+                address: frame.module_offset(),
+                category,
+            })
+        }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum FrameData {
-    Python {
-        name_idx: StringIdx,
-        file_idx: StringIdx,
-        /// `None` when the source position is unknown.
-        line: Option<i32>,
-        column: Option<i32>,
-    },
-    Native {
-        name_idx: StringIdx,
-        file_idx: StringIdx,
-        resource_name_idx: StringIdx,
-        line: Option<i32>,
-        column: Option<i32>,
-        function_start_line: Option<i32>,
-        function_start_column: Option<i32>,
-        address: Option<u64>,
-        category: Category,
-    },
 }

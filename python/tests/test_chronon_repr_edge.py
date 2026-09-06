@@ -64,8 +64,6 @@ while True:
             # Python API contracts, not implementation details.
             same_frame = sampled_sample[0]
             assert sampled_frame == same_frame
-            assert hash(sampled_frame) == hash(same_frame)
-            assert same_frame in {sampled_frame}
             assert {sampled_frame: "value"}[same_frame] == "value"
             assert sampled_sample[-1] == list(sampled_sample)[-1]
             with pytest.raises(IndexError):
@@ -86,10 +84,18 @@ while True:
             assert first_sample == next(iter(profile))
             assert operator.length_hint(profile_iter) == len(profile) - 1
 
+            expected_frames = list(first_sample)
+            retained_iter = iter(first_sample)
+            del first_sample
+            assert list(retained_iter) == expected_frames
+            assert operator.length_hint(retained_iter) == 0
             for _ in range(2):
-                assert isinstance(same_frame.function, str)
-                assert isinstance(same_frame.file, str)
-                assert isinstance(same_frame.line, int)
+                with pytest.raises(StopIteration):
+                    next(retained_iter)
+
+            assert isinstance(same_frame.function, str)
+            assert isinstance(same_frame.file, str)
+            assert isinstance(same_frame.line, int)
 
 
 class TestSampleRepr:

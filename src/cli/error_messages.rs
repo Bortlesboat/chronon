@@ -5,6 +5,7 @@
 //!   2. Why did it happen? (the cause / constraint)
 //!   3. What should they try next? (the fix)
 
+pub(crate) use chronon_process::process_name;
 use std::path::Path;
 
 /// Platform-specific guidance for permission-denied failures.
@@ -67,14 +68,6 @@ pub(crate) fn program_display_name(executable: &str) -> String {
         .filter(|name| !name.is_empty())
         .unwrap_or(executable)
         .to_string()
-}
-
-/// Resolve a concise process name for CLI output.
-#[must_use]
-pub(crate) fn process_name(pid: i32) -> Option<String> {
-    let executable = chronon_process::executable_path(pid).ok().flatten()?;
-    let name = program_display_name(&executable.to_string_lossy());
-    Some(name.strip_suffix(" (deleted)").unwrap_or(&name).to_owned())
 }
 
 #[cfg(test)]

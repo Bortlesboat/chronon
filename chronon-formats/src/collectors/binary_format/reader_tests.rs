@@ -2,7 +2,7 @@ use super::*;
 use crate::collectors::binary_format::encoding::{encode_sample, flush_rle, ThreadEncoderState};
 use crate::collectors::binary_format::write_test_sample;
 use crate::collectors::binary_format::writer::{ProfileWriter, WriteOptions};
-use crate::collectors::binary_format::StatusFlags;
+use chronon_process::ThreadStatus;
 use std::io::Cursor;
 
 fn tid(value: u64) -> chronon_process::NativeThreadId {
@@ -30,7 +30,7 @@ fn create_test_profile(test_name: &str) -> (ProfileReader, std::path::PathBuf) {
             tid(123),
             pid(1),
             1_001_000,
-            StatusFlags::HAS_GIL,
+            ThreadStatus::HAS_GIL,
             &[("test.py", "main", 10), ("helper.py", "helper", 20)],
         )
         .expect("write profile sample");
@@ -39,7 +39,7 @@ fn create_test_profile(test_name: &str) -> (ProfileReader, std::path::PathBuf) {
             tid(456),
             pid(1),
             1_002_000,
-            StatusFlags::ON_CPU,
+            ThreadStatus::ON_CPU,
             &[("other.py", "other", 30)],
         )
         .expect("write profile sample");
@@ -74,7 +74,7 @@ fn test_complete_cross_endian_profile() {
             tid(0x0102_0304_0506_0708),
             pid(0x1112_1314),
             1_000_250,
-            StatusFlags::HAS_GIL | StatusFlags::ON_CPU,
+            ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU,
             &[("worker.py", "run", 42)],
         )
         .unwrap();
@@ -116,13 +116,13 @@ fn test_complete_cross_endian_profile() {
     assert_eq!(reader.frames().len(), 1);
 
     let mut samples = reader.samples().unwrap();
-    let sample = samples.next().unwrap().unwrap();
+    let sample = samples.next_sample().unwrap().unwrap();
     assert_eq!(sample.thread_id, tid(0x0102_0304_0506_0708));
     assert_eq!(sample.process_id, pid(0x1112_1314));
     assert_eq!(sample.timestamp_us, 1_000_250);
-    assert_eq!(sample.status, StatusFlags::HAS_GIL | StatusFlags::ON_CPU);
+    assert_eq!(sample.status, ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU);
     assert_eq!(sample.frames, [0]);
-    assert!(samples.next().is_none());
+    assert!(samples.next_sample().is_none());
 }
 
 #[test]
@@ -239,7 +239,7 @@ fn rejects_frame_string_index_outside_table() {
             tid(1),
             pid(1),
             1,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             &[("test.py", "main", 1)],
         )
         .unwrap();
@@ -278,7 +278,7 @@ fn test_reader_compression_type_zstd() {
             tid(1),
             pid(1),
             1_001_000,
-            StatusFlags::empty(),
+            ThreadStatus::empty(),
             &[("a.py", "f", 1)],
         )
         .expect("write profile sample");
@@ -302,17 +302,17 @@ fn test_iter_samples() {
     let (reader, path) = create_test_profile("iter_samples");
 
     let mut cursor = reader.samples().expect("open sample stream");
-    let first_sample = cursor.next().unwrap().unwrap();
+    let first_sample = cursor.next_sample().unwrap().unwrap();
     assert_eq!(first_sample.thread_id.as_u64(), 123);
     assert_eq!(first_sample.process_id.as_u32(), 1);
     assert_eq!(first_sample.frames.len(), 2);
 
-    let second_sample = cursor.next().unwrap().unwrap();
+    let second_sample = cursor.next_sample().unwrap().unwrap();
     assert_eq!(second_sample.thread_id.as_u64(), 456);
     assert_eq!(second_sample.process_id.as_u32(), 1);
     assert_eq!(second_sample.frames.len(), 1);
 
-    assert!(cursor.next().is_none());
+    assert!(cursor.next_sample().is_none());
 
     std::fs::remove_file(&path).ok();
 }
@@ -330,7 +330,7 @@ fn test_replay_records_preserve_repeat_boundaries() {
             tid(7),
             pid(1),
             1_001_000,
-            StatusFlags::HAS_GIL,
+            ThreadStatus::HAS_GIL,
             &[("test.py", "func", 1)],
         )
         .expect("write profile sample");
@@ -339,7 +339,7 @@ fn test_replay_records_preserve_repeat_boundaries() {
             tid(7),
             pid(1),
             1_002_000,
-            StatusFlags::HAS_GIL,
+            ThreadStatus::HAS_GIL,
             &[("test.py", "func", 1)],
         )
         .expect("write profile sample");
@@ -348,7 +348,7 @@ fn test_replay_records_preserve_repeat_boundaries() {
             tid(7),
             pid(1),
             1_003_000,
-            StatusFlags::ON_CPU,
+            ThreadStatus::ON_CPU,
             &[("test.py", "func", 1)],
         )
         .expect("write profile sample");
@@ -368,7 +368,7 @@ fn test_replay_records_preserve_repeat_boundaries() {
     assert!(has_record);
     let (mut cursor, has_record) = cursor.prime().unwrap();
     assert!(has_record);
-    match cursor.next().unwrap().unwrap() {
+    match cursor.next_record().unwrap().unwrap() {
         ReplayRecordRef::Sample(_) => {}
         ReplayRecordRef::Repeat(_) => panic!("expected single sample"),
     }
@@ -376,7 +376,7 @@ fn test_replay_records_preserve_repeat_boundaries() {
     assert!(has_record);
     let (mut cursor, has_record) = cursor.prime().unwrap();
     assert!(has_record);
-    match cursor.next().unwrap().unwrap() {
+    match cursor.next_record().unwrap().unwrap() {
         ReplayRecordRef::Repeat(run) => {
             assert_eq!(run.thread_id.as_u64(), 7);
             assert_eq!(run.process_id.as_u32(), 1);
@@ -384,12 +384,12 @@ fn test_replay_records_preserve_repeat_boundaries() {
             assert_eq!(run.entries.len(), 2);
             assert_eq!(run.entries[0].timestamp_us, 1_002_000);
             assert_eq!(run.entries[1].timestamp_us, 1_003_000);
-            assert_eq!(run.entries[0].status, StatusFlags::HAS_GIL);
-            assert_eq!(run.entries[1].status, StatusFlags::ON_CPU);
+            assert_eq!(run.entries[0].status, ThreadStatus::HAS_GIL);
+            assert_eq!(run.entries[1].status, ThreadStatus::ON_CPU);
         }
         ReplayRecordRef::Sample(_) => panic!("expected repeat run"),
     }
-    assert!(cursor.next().is_none());
+    assert!(cursor.next_record().is_none());
     let (cursor, has_record) = cursor.prime().unwrap();
     assert!(!has_record);
     let (_, has_record) = cursor.prime().unwrap();
@@ -423,7 +423,7 @@ fn sample_cursor_does_not_yield_sample_after_invalid_frame_error() {
         tid(7),
         pid(1),
         1_000,
-        StatusFlags::HAS_GIL,
+        ThreadStatus::HAS_GIL,
         &[7],
         &mut ThreadEncoderState::default(),
     )
@@ -433,10 +433,36 @@ fn sample_cursor_does_not_yield_sample_after_invalid_frame_error() {
     };
 
     assert!(matches!(
-        cursor.next(),
+        cursor.next_sample(),
         Some(Err(Error::InvalidFrameIndex { index: 7, count: 0 }))
     ));
-    assert!(cursor.next().is_none());
+    assert!(cursor.next_sample().is_none());
+}
+
+#[test]
+fn replay_cursor_truncates_unknown_status_bits_in_single_and_repeat_records() {
+    for byte in 0..=u8::MAX {
+        let records = vec![
+            1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 7, byte, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+            0, 0, 1, 3, byte,
+        ];
+        let mut cursor = ReplayCursor {
+            core: IteratorCore::new(Box::new(Cursor::new(records)), 0, false, 1),
+            primed: None,
+        };
+        let ReplayRecordRef::Sample(sample) = cursor.next_record().unwrap().unwrap() else {
+            panic!("expected single sample");
+        };
+        assert_eq!(sample.status.bits(), u32::from(byte & 0x3f));
+        assert_eq!(sample.timestamp_us, 7);
+        let ReplayRecordRef::Repeat(run) = cursor.next_record().unwrap().unwrap() else {
+            panic!("expected repeat run");
+        };
+        assert_eq!(run.entries.len(), 1);
+        assert_eq!(run.entries[0].status.bits(), u32::from(byte & 0x3f));
+        assert_eq!(run.entries[0].timestamp_us, 10);
+        assert!(cursor.next_record().is_none());
+    }
 }
 
 #[test]
@@ -449,12 +475,12 @@ fn test_replay_records_chunk_large_repeat_runs() {
         tid(7),
         pid(1),
         1_000,
-        StatusFlags::HAS_GIL,
+        ThreadStatus::HAS_GIL,
         &[42],
         &mut state,
     )
     .unwrap();
-    state.pending_rle = vec![(1_000, StatusFlags::HAS_GIL); MAX_REPEAT_RUN_LEN + 3];
+    state.pending_rle = vec![(1_000, ThreadStatus::HAS_GIL); MAX_REPEAT_RUN_LEN + 3];
     flush_rle(&mut buf, tid(7), pid(1), &mut state).unwrap();
 
     let mut cursor = ReplayCursor {
@@ -462,7 +488,7 @@ fn test_replay_records_chunk_large_repeat_runs() {
         primed: None,
     };
 
-    match cursor.next().unwrap().unwrap() {
+    match cursor.next_record().unwrap().unwrap() {
         ReplayRecordRef::Sample(sample) => {
             assert_eq!(sample.thread_id.as_u64(), 7);
             assert_eq!(sample.frames, &[42]);
@@ -470,7 +496,7 @@ fn test_replay_records_chunk_large_repeat_runs() {
         ReplayRecordRef::Repeat(_) => panic!("expected single sample"),
     }
 
-    match cursor.next().unwrap().unwrap() {
+    match cursor.next_record().unwrap().unwrap() {
         ReplayRecordRef::Repeat(run) => {
             assert_eq!(run.thread_id.as_u64(), 7);
             assert_eq!(run.entries.len(), MAX_REPEAT_RUN_LEN);
@@ -478,7 +504,7 @@ fn test_replay_records_chunk_large_repeat_runs() {
         ReplayRecordRef::Sample(_) => panic!("expected repeat chunk"),
     }
 
-    match cursor.next().unwrap().unwrap() {
+    match cursor.next_record().unwrap().unwrap() {
         ReplayRecordRef::Repeat(run) => {
             assert_eq!(run.thread_id.as_u64(), 7);
             assert_eq!(run.entries.len(), 3);
@@ -488,7 +514,7 @@ fn test_replay_records_chunk_large_repeat_runs() {
         ReplayRecordRef::Sample(_) => panic!("expected repeat chunk"),
     }
 
-    assert!(cursor.next().is_none());
+    assert!(cursor.next_record().is_none());
 }
 
 #[test]
@@ -589,7 +615,7 @@ fn test_empty_profile() {
     assert!(reader.frames().is_empty());
 
     let mut cursor = reader.samples().expect("open sample stream");
-    assert!(cursor.next().is_none());
+    assert!(cursor.next_sample().is_none());
 
     std::fs::remove_file(&temp_path).ok();
 }
@@ -646,7 +672,7 @@ fn test_buffer_boundary_retry() {
                 tid(1),
                 pid(1),
                 i * 1000,
-                StatusFlags::HAS_GIL,
+                ThreadStatus::HAS_GIL,
                 &frames,
             )
             .expect("write profile sample");
@@ -657,7 +683,7 @@ fn test_buffer_boundary_retry() {
                 tid(1),
                 pid(1),
                 i * 1000,
-                StatusFlags::ON_CPU,
+                ThreadStatus::ON_CPU,
                 &[("file.py", "func", 999)],
             )
             .expect("write profile sample");
@@ -673,7 +699,7 @@ fn test_buffer_boundary_retry() {
     let ref_reader = ProfileReader::open(&ref_path).unwrap();
     let mut ref_cursor = ref_reader.samples().expect("open sample stream");
     let mut ref_samples = Vec::new();
-    while let Some(Ok(sample)) = ref_cursor.next() {
+    while let Some(Ok(sample)) = ref_cursor.next_sample() {
         ref_samples.push(sample.to_owned());
     }
 
@@ -698,7 +724,7 @@ fn test_buffer_boundary_retry() {
     };
 
     let mut trickle_samples = Vec::new();
-    while let Some(Ok(sample)) = trickle_cursor.next() {
+    while let Some(Ok(sample)) = trickle_cursor.next_sample() {
         trickle_samples.push(sample.to_owned());
     }
 

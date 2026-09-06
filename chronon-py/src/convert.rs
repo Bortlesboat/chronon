@@ -1,5 +1,5 @@
 use crate::thread_flags::{impl_thread_flag_getters, py_bool, repr_fields};
-use chronon_formats::collectors::binary_format::StatusFlags;
+use chronon::ThreadStatus;
 use pyo3::prelude::*;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -75,7 +75,7 @@ impl FrameSnapshot {
 pub(crate) struct ThreadSnapshot {
     #[pyo3(get)]
     id: u64,
-    flags: StatusFlags,
+    flags: ThreadStatus,
     #[pyo3(get)]
     frames: Vec<FrameSnapshot>,
 }
@@ -91,38 +91,126 @@ impl_thread_flag_getters!(ThreadSnapshot, flags;
     }
 );
 
-fn snapshot_frame_from(frame: &chronon::Frame, interners: &mut StreamInterners) -> FrameSnapshot {
+fn snapshot_frame_from(
+    frame: chronon::FrameRef<'_>,
+    interners: &mut StreamInterners,
+) -> FrameSnapshot {
+    let (file, line) = match &frame {
+        chronon::FrameRef::Python(frame) => {
+            (frame.file_name.as_ref(), frame.location.lineno.max(-1))
+        }
+        chronon::FrameRef::Native(native) => (
+            frame.module_or_unknown(),
+            native
+                .symbol()
+                .and_then(|symbol| symbol.line())
+                .and_then(|line| i32::try_from(line).ok())
+                .unwrap_or(-1),
+        ),
+    };
     FrameSnapshot {
-        function: interners.intern(frame.func_name()),
-        file: interners.intern(frame.file_name()),
-        line: frame.line().unwrap_or(-1),
+        function: interners.intern(&frame.display_name()),
+        file: interners.intern(file),
+        line,
         is_native: frame.is_native(),
     }
 }
 
 fn snapshot_thread_from(
-    thread: &chronon::Thread,
+    thread: &chronon::ThreadInfo,
     interners: &mut StreamInterners,
 ) -> ThreadSnapshot {
     let frames = thread
-        .frames()
-        .iter()
+        .stack
+        .iter_all()
         .map(|frame| snapshot_frame_from(frame, interners))
         .collect();
 
     ThreadSnapshot {
-        id: thread.id(),
-        flags: thread.status().into(),
+        id: thread.thread_id.as_u64(),
+        flags: ThreadStatus::from_bits_truncate(thread.status.bits()),
         frames,
     }
 }
 
 pub(crate) fn snapshot_threads_from(
-    threads: &[chronon::Thread],
+    interpreters: &[chronon::InterpreterResult],
     interners: &mut StreamInterners,
 ) -> Vec<ThreadSnapshot> {
-    threads
+    interpreters
         .iter()
+        .flat_map(|interpreter| &interpreter.threads)
         .map(|thread| snapshot_thread_from(thread, interners))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chronon::{
+        FrameInfo, FrameList, InterpreterResult, NativeThreadId, ThreadInfo, ThreadStatus,
+    };
+    use chronon_process::{HybridFrame, NativeFrame, NativeFrameKind, NativeFrameResolution};
+
+    #[test]
+    fn raw_snapshots_preserve_order_empty_threads_and_reuse_strings() {
+        let mut python = FrameInfo::synthetic("work");
+        python.file_name = "worker.py".into();
+        python.location.lineno = 12;
+        let thread = |id, stack| ThreadInfo {
+            thread_id: NativeThreadId::try_from(id).unwrap(),
+            status: ThreadStatus::default(),
+            stack,
+            incomplete_reason: None,
+            python_frame_locals: None,
+            #[cfg(target_os = "linux")]
+            syscall: None,
+        };
+        let interpreters = vec![
+            InterpreterResult {
+                interpreter_id: 1,
+                threads: vec![thread(
+                    21u64,
+                    FrameList::from_hybrid(vec![
+                        HybridFrame::Python(python),
+                        HybridFrame::Native(NativeFrame {
+                            pc: 0x1234,
+                            resolution: NativeFrameResolution::Unknown,
+                            is_python_runtime: false,
+                            kind: NativeFrameKind::Native,
+                        }),
+                    ]),
+                )],
+            },
+            InterpreterResult {
+                interpreter_id: 2,
+                threads: vec![thread(22u64, FrameList::owned(vec![]))],
+            },
+        ];
+        let mut interners = StreamInterners::with_capacity(4);
+        let first = snapshot_threads_from(&interpreters, &mut interners);
+        let second = snapshot_threads_from(&interpreters, &mut interners);
+        let [populated, empty] = first.as_slice() else {
+            panic!("expected both threads");
+        };
+        assert_eq!((populated.id, empty.id), (21, 22));
+        assert_eq!(populated.flags, ThreadStatus::default());
+        assert_eq!(empty.flags, ThreadStatus::default());
+        assert!(empty.frames.is_empty());
+        assert_eq!(populated.frames.len(), 2);
+        for (frame, expected) in populated.frames.iter().zip([
+            ("work", "worker.py", 12, false),
+            ("<0x1234>", "<unknown>", -1, true),
+        ]) {
+            assert_eq!(
+                (frame.function(), frame.file(), frame.line, frame.is_native),
+                expected
+            );
+        }
+        assert!(first == second);
+        for (left, right) in first[0].frames.iter().zip(&second[0].frames) {
+            assert!(Arc::ptr_eq(&left.function, &right.function));
+            assert!(Arc::ptr_eq(&left.file, &right.file));
+        }
+    }
 }

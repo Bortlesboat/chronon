@@ -1,5 +1,4 @@
 use super::linux_backend::build_id_relative_path;
-use super::linux_gsym_cache::BuildRequestError;
 use super::{
     build_native_symbol, with_path_suffix, GsymBuildRequest, GsymCacheSession, ImageKey,
     ResolvedImage, SymbolizerWrapper, SymbolsBuilder, SymbolsRc,
@@ -15,7 +14,7 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct BorrowedString(usize, usize);
@@ -203,7 +202,7 @@ impl SymbolizerWrapper {
         }
 
         let expected_build_id = self.expected_build_id(path, image_base, backing);
-        let cache_session = self.gsym_cache.clone();
+        let cache_session = self.gsym_client.session().cloned();
         let cache_build_id = cache_session.as_ref().and_then(|_| {
             expected_build_id
                 .as_deref()
@@ -285,12 +284,7 @@ impl SymbolizerWrapper {
     }
 
     fn schedule_gsym_build(&mut self, path: &Path, backing: MappingBacking) {
-        if backing != MappingBacking::Linked
-            || !self
-                .gsym_cache
-                .as_ref()
-                .is_some_and(GsymCacheSession::builds_enabled)
-        {
+        if backing != MappingBacking::Linked || !self.gsym_client.builds_enabled() {
             return;
         }
         let Some(build_id) = self
@@ -300,39 +294,8 @@ impl SymbolizerWrapper {
         else {
             return;
         };
-        self.pending_gsym_builds
-            .push_back(GsymBuildRequest::new(build_id, path.to_path_buf()));
-    }
-
-    pub(super) fn request_pending_gsym_builds(&mut self) {
-        if self.pending_gsym_builds.is_empty()
-            || self
-                .gsym_build_retry_at
-                .is_some_and(|retry_at| Instant::now() < retry_at)
-        {
-            return;
-        }
-        let Some(session) = self.gsym_cache.take() else {
-            self.pending_gsym_builds.clear();
-            return;
-        };
-        while let Some(request) = self.pending_gsym_builds.pop_front() {
-            match session.request_build(request) {
-                Err(BuildRequestError::Full(request)) => {
-                    self.pending_gsym_builds.push_front(request);
-                    break;
-                }
-                Err(BuildRequestError::Disconnected) => {
-                    self.pending_gsym_builds.clear();
-                    self.gsym_build_retry_at = None;
-                    return;
-                }
-                Ok(()) => {}
-            }
-        }
-        self.gsym_build_retry_at =
-            (!self.pending_gsym_builds.is_empty()).then(|| Instant::now() + Duration::from_secs(1));
-        self.gsym_cache = Some(session);
+        self.gsym_client
+            .enqueue_build(GsymBuildRequest::new(build_id, path.to_path_buf()));
     }
 
     pub(super) fn symbolize_with_gsym(&mut self, image: &ResolvedImage) -> Option<SymbolsRc> {

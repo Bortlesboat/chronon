@@ -190,14 +190,9 @@ const SUBCLASS_MASK: u64 = PY_TPFLAGS_LONG_SUBCLASS
 
 pub(super) struct Renderer<'a, P: ProcessMemory> {
     handle: &'a P,
-    offsets: &'a PyDebugOffsets,
-    policy: RenderPolicy,
+    adapter: PythonGraphAdapter<'a>,
     quota: TraversalQuota,
     frame_nodes: usize,
-    object_type_cache: RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
-    path_flavor_cache: RefCell<HashMap<RemoteAddress, Option<printers::PathFlavor>>>,
-    path_repr_cache: RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
-    slot_attrs_cache: RefCell<HashMap<RemoteAddress, object_slots::SlotAttrRead>>,
 }
 
 impl<'a, P: ProcessMemory> Renderer<'a, P> {
@@ -211,14 +206,16 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
         );
         Self {
             handle,
-            offsets,
-            policy,
+            adapter: PythonGraphAdapter {
+                offsets,
+                policy,
+                object_type_cache: RefCell::new(HashMap::new()),
+                path_flavor_cache: RefCell::new(HashMap::new()),
+                path_repr_cache: RefCell::new(HashMap::new()),
+                slot_attrs_cache: RefCell::new(HashMap::new()),
+            },
             quota,
             frame_nodes: 0,
-            object_type_cache: RefCell::new(HashMap::new()),
-            path_flavor_cache: RefCell::new(HashMap::new()),
-            path_repr_cache: RefCell::new(HashMap::new()),
-            slot_attrs_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -227,7 +224,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
     /// shows a "more locals omitted" marker.
     #[must_use]
     pub(super) fn frame_budget_exhausted(&self) -> bool {
-        self.frame_nodes >= self.policy.max_frame_nodes
+        self.frame_nodes >= self.adapter.policy.max_frame_nodes
     }
 
     pub(super) fn render(&mut self, addr: RemoteAddress) -> (NodeKind, Preview) {
@@ -241,22 +238,17 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             );
         }
 
-        let adapter = PythonGraphAdapter {
-            offsets: self.offsets,
-            policy: self.policy,
-            object_type_cache: &self.object_type_cache,
-            path_flavor_cache: &self.path_flavor_cache,
-            path_repr_cache: &self.path_repr_cache,
-            slot_attrs_cache: &self.slot_attrs_cache,
-        };
         // Cap this value's node budget to what the frame has left, so one huge
         // value cannot overrun the per-frame total.
         let mut quota = self.quota;
-        quota.max_nodes = quota
-            .max_nodes
-            .min(self.policy.max_frame_nodes.saturating_sub(self.frame_nodes));
+        quota.max_nodes = quota.max_nodes.min(
+            self.adapter
+                .policy
+                .max_frame_nodes
+                .saturating_sub(self.frame_nodes),
+        );
         let mut planner = GraphPlanner::new(quota);
-        let graph = match planner.plan(self.handle, &adapter, addr) {
+        let graph = match planner.plan(self.handle, &self.adapter, addr) {
             Ok(g) => g,
             Err(_) => {
                 self.frame_nodes = self.frame_nodes.saturating_add(planner.visited_nodes());
@@ -276,7 +268,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             .unwrap_or(NodeKind::Generic);
 
         let mut builder = PreviewBuilder::new(self.quota.max_depth);
-        let preview = builder.build(self.handle, &adapter, &graph, root);
+        let preview = builder.build(self.handle, &self.adapter, &graph, root);
         (kind, preview)
     }
 }
@@ -370,10 +362,10 @@ fn is_dict_like<P: ProcessMemory>(
 struct PythonGraphAdapter<'a> {
     offsets: &'a PyDebugOffsets,
     policy: RenderPolicy,
-    object_type_cache: &'a RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
-    path_flavor_cache: &'a RefCell<HashMap<RemoteAddress, Option<printers::PathFlavor>>>,
-    path_repr_cache: &'a RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
-    slot_attrs_cache: &'a RefCell<HashMap<RemoteAddress, object_slots::SlotAttrRead>>,
+    object_type_cache: RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
+    path_flavor_cache: RefCell<HashMap<RemoteAddress, Option<printers::PathFlavor>>>,
+    path_repr_cache: RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
+    slot_attrs_cache: RefCell<HashMap<RemoteAddress, object_slots::SlotAttrRead>>,
 }
 
 impl PythonGraphAdapter<'_> {
@@ -474,7 +466,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                     handle,
                     self.offsets,
                     addr,
-                    self.slot_attrs_cache,
+                    &self.slot_attrs_cache,
                     self.policy.object_attr_limits(),
                 )
                 .ok()
@@ -522,7 +514,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 handle,
                 self.offsets,
                 addr,
-                self.slot_attrs_cache,
+                &self.slot_attrs_cache,
                 self.policy.render_mode,
                 self.policy.object_attr_limits(),
             )?

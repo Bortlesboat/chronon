@@ -3,7 +3,7 @@
 use colored::{Color, Colorize};
 
 use super::output::{write_status, write_status_line};
-use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
+use crate::profiler::unwinder::InitializedAnyUnwinder;
 
 use serde_json::json;
 
@@ -162,22 +162,6 @@ impl SamplingStatsSummary {
         }
     }
 
-    fn success_label(&self) -> &'static str {
-        "Successful attempts:"
-    }
-
-    fn failure_label(&self) -> &'static str {
-        "Failed attempts:"
-    }
-
-    fn extra_basic_stat(&self) -> Option<(&'static str, u64)> {
-        Some(("Collected records:", self.collected_samples))
-    }
-
-    fn sample_count_for_rate(&self) -> u64 {
-        self.collected_samples
-    }
-
     fn success_rate(&self) -> f64 {
         if self.counts.total_attempts > 0 {
             self.counts.successful_count as f64 / self.counts.total_attempts as f64 * 100.0
@@ -204,14 +188,10 @@ impl SamplingStatsSummary {
 
     fn sample_rate_hz(&self) -> f64 {
         if self.wall_time_secs > 0.0 {
-            self.sample_count_for_rate() as f64 / self.wall_time_secs
+            self.collected_samples as f64 / self.wall_time_secs
         } else {
             0.0
         }
-    }
-
-    fn sample_rate_display_parts(&self) -> (&'static str, &'static str) {
-        ("Sample record rate:", "records/sec")
     }
 
     fn work_efficiency(&self) -> f64 {
@@ -354,9 +334,7 @@ pub(super) fn sampling_stats_summary_json(stats: &SamplingStatsSummary) -> serde
         },
     });
 
-    if let Some((_, collected_records)) = stats.extra_basic_stat() {
-        value["basic_statistics"]["collected_records"] = json!(collected_records);
-    }
+    value["basic_statistics"]["collected_records"] = json!(stats.collected_samples);
 
     if stats.impact.show {
         let phase_breakdown: Vec<_> = stats
@@ -390,12 +368,12 @@ pub(super) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
         Color::Magenta,
     );
     print_stat(
-        stats.success_label(),
+        "Successful attempts:",
         format!("{}", stats.counts.successful_count),
         Color::Green,
     );
     print_stat(
-        stats.failure_label(),
+        "Failed attempts:",
         format!("{}", stats.counts.failed_count),
         Color::Red,
     );
@@ -406,9 +384,11 @@ pub(super) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
             Color::Yellow,
         );
     }
-    if let Some((label, value)) = stats.extra_basic_stat() {
-        print_stat(label, value, Color::Magenta);
-    }
+    print_stat(
+        "Collected records:",
+        stats.collected_samples,
+        Color::Magenta,
+    );
 
     let success_rate = stats.success_rate();
     statusln!(
@@ -422,7 +402,6 @@ pub(super) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     let average_call_time_us = stats.average_call_time_us();
     let work_rate_hz = stats.work_rate_hz();
     let sample_rate_hz = stats.sample_rate_hz();
-    let (sample_rate_label, sample_rate_unit) = stats.sample_rate_display_parts();
     let work_efficiency = stats.work_efficiency();
     let efficiency_color = if work_efficiency >= 80.0 {
         Color::Green
@@ -444,8 +423,8 @@ pub(super) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
         Color::Magenta,
     );
     print_stat(
-        sample_rate_label,
-        format!("{sample_rate_hz:.1} {sample_rate_unit}"),
+        "Sample record rate:",
+        format!("{sample_rate_hz:.1} records/sec"),
         Color::Magenta,
     );
     print_stat(

@@ -1,8 +1,4 @@
 //! Shared frame metadata and interning for structured collectors.
-//!
-//! This layer owns only sampled Python/native metadata and its content-based
-//! interner. Collector-specific frame kinds, synthetic-file policy, and path
-//! rendering policy are supplied explicitly by each collector.
 
 use std::io;
 use std::rc::Rc;
@@ -15,7 +11,6 @@ use super::frame_key::{intern_frame, FrameKeyRef, FrameKeyTable, StringHashCache
 #[derive(Clone, Copy)]
 pub(super) struct PythonFramePolicy {
     pub(super) drop_synthetic_file: bool,
-    pub(super) full_path: bool,
 }
 
 pub(super) struct FrameMetadata<K> {
@@ -86,12 +81,7 @@ impl<K: Copy> FrameInternTable<K> {
                     if policy.drop_synthetic_file && frame.is_synthetic() {
                         (None, 0)
                     } else {
-                        let basename_start = if policy.full_path {
-                            0
-                        } else {
-                            frame.basename_start()
-                        };
-                        (Some(frame.file_name.clone()), basename_start)
+                        (Some(frame.file_name.clone()), frame.basename_start())
                     };
                 frames.push(FrameMetadata {
                     name: frame.func_name.clone(),

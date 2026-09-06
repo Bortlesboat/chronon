@@ -703,12 +703,38 @@ mod tests {
         // The counted marker is a separate span *after* the closing quote.
         let pv = str_scalar("AAAA", Omitted::Count(59));
         assert_eq!(plain(&pv, 80), "\"AAAA\"...(+59)");
+
+        let pv = str_scalar("é🦀\nrest", Omitted::Count(59));
+        for (budget, expected) in [
+            (11, "\"é\"...(+65)"),
+            (13, "\"é🦀\"...(+64)"),
+            (14, "\"é🦀\\n\"...(+63)"),
+        ] {
+            assert_eq!(plain(&pv, budget), expected);
+        }
+        assert_eq!(
+            plain(&str_scalar("\u{202e}rest", Omitted::Count(59)), 11),
+            "\"\"...(+64)"
+        );
     }
 
     #[test]
     fn bytes_render_as_b_literal() {
         let pv = Preview::Scalar(ScalarPreview::Bytes(Bounded::complete(vec![0xff, b'A'])));
         assert_eq!(plain(&pv, 80), "b\"\\xffA\"");
+
+        let pv = Preview::Scalar(ScalarPreview::Bytes(Bounded::partial(
+            vec![0xff, b'A', b'\n'],
+            Omitted::Count(9),
+        )));
+        for (budget, expected) in [
+            (14, "b\"\"...(+12)"),
+            (16, "b\"\\xffA\"...(+10)"),
+            (17, "b\"\\xffA\"...(+10)"),
+            (18, "b\"\\xffA\\n\"...(+9)"),
+        ] {
+            assert_eq!(plain(&pv, budget), expected);
+        }
     }
 
     #[test]

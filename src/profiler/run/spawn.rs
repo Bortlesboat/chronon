@@ -16,47 +16,27 @@ use super::lifecycle::{
     check_early_child_exit, child_pid, kill_child, shutdown_profiled_child,
     shutdown_profiled_child_with_reaped_root_exit, EarlyChildExitError,
 };
-use super::startup::{
-    run_spawn_startup, run_untraced_spawn_startup, StartupError, StartupProbeContext, StartupTarget,
-};
+use super::startup::{run_spawn_startup, StartupError, StartupProbeContext, StartupTarget};
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum SpawnStartup {
-    TraceExec,
-    Poll,
-    Direct,
-}
-
-impl SpawnStartup {
-    #[must_use]
-    pub(crate) fn for_stack_mode(self, stack_mode: StackMode) -> Self {
-        if stack_mode == StackMode::NativeOnly {
-            Self::Direct
-        } else {
-            self
-        }
-    }
-}
-
-pub(crate) struct SpawnRequest {
-    executable: String,
-    args: Vec<String>,
+pub(crate) struct SpawnRequest<'a> {
+    executable: &'a str,
+    args: &'a [String],
     launch_kind: ExecutableKind,
-    startup: SpawnStartup,
+    stack_mode: StackMode,
 }
 
-impl SpawnRequest {
-    pub(crate) fn new(command: &[String], startup: SpawnStartup) -> Self {
+impl<'a> SpawnRequest<'a> {
+    pub(crate) fn new(command: &'a [String], stack_mode: StackMode) -> Self {
         debug_assert!(
             !command.is_empty(),
             "SpawnRequest requires at least one command element"
         );
-        let executable = command[0].clone();
-        let args = command[1..].to_vec();
-        let launch_kind = if matches!(startup, SpawnStartup::Direct) {
+        let executable = command[0].as_str();
+        let args = &command[1..];
+        let launch_kind = if stack_mode == StackMode::NativeOnly {
             ExecutableKind::Unknown
         } else {
-            match resolve_executable(&executable) {
+            match resolve_executable(executable) {
                 Some(path) => classify_executable_path(&path).unwrap_or(ExecutableKind::Unknown),
                 None => ExecutableKind::Unknown,
             }
@@ -65,38 +45,29 @@ impl SpawnRequest {
             executable,
             args,
             launch_kind,
-            startup,
+            stack_mode,
         }
     }
 
     pub(crate) fn executable(&self) -> &str {
-        &self.executable
+        self.executable
     }
 
     pub(crate) fn args(&self) -> &[String] {
-        &self.args
+        self.args
     }
 
     pub(crate) fn launch_kind(&self) -> ExecutableKind {
         self.launch_kind
     }
 
-    pub(crate) fn startup(&self) -> SpawnStartup {
-        self.startup
-    }
-
     pub(crate) fn spawn(&self) -> std::io::Result<Child> {
-        let mut command = Command::new(&self.executable);
+        let mut command = Command::new(self.executable);
         command
-            .args(&self.args)
+            .args(self.args)
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if matches!(self.startup, SpawnStartup::TraceExec) {
-            chronon_suspend::spawn_tracing::prepare_command_for_traced_startup(&mut command);
-        }
 
         command.spawn()
     }
@@ -126,14 +97,12 @@ pub(crate) enum SpawnBootstrapError {
     Startup {
         #[source]
         source: StartupError,
-        exit: Option<ProcessExit>,
     },
     #[error("the spawned process exited before profiling initialization completed")]
     InitializeAfterExit {
         #[source]
         source: chronon::Error,
         status: std::process::ExitStatus,
-        exit: Option<ProcessExit>,
     },
     #[error("could not initialize profiling for process {pid}")]
     Initialize {
@@ -156,10 +125,11 @@ pub(crate) enum SpawnBootstrapError {
 impl SpawnBootstrapError {
     pub(crate) fn process_exit(&self) -> Option<ProcessExit> {
         match self {
-            Self::Startup { exit, .. }
-            | Self::InitializeAfterExit { exit, .. }
-            | Self::Initialize { exit, .. }
-            | Self::InitializeWait { exit, .. } => *exit,
+            Self::Startup { source } => source.process_exit(),
+            Self::InitializeAfterExit { status, .. } => {
+                Some(ProcessExit::from_exit_status(*status))
+            }
+            Self::Initialize { exit, .. } | Self::InitializeWait { exit, .. } => *exit,
             Self::EarlyExit(EarlyChildExitError::Exited { exit, .. }) => *exit,
             Self::Spawn(_)
             | Self::ProcessId(_)
@@ -202,17 +172,14 @@ impl BootstrappedTarget {
     }
 }
 
-pub(crate) fn bootstrap_spawn_target<'a>(
-    request: &'a SpawnRequest,
-    prepare: impl FnOnce() -> (
-        chronon::UnwinderConfig,
-        StartupProbeContext<'a>,
-        chronon::ProfilingMode,
-        chronon::ThreadSelection,
-    ),
+pub(crate) fn bootstrap_spawn_target(
+    request: &SpawnRequest<'_>,
+    unwinder_config: chronon::UnwinderConfig,
+    startup_context: StartupProbeContext<'_>,
+    requested_mode: chronon::ProfilingMode,
+    thread_selection: chronon::ThreadSelection,
     mut on_event: impl FnMut(SpawnBootstrapEvent),
 ) -> Result<BootstrappedTarget, SpawnBootstrapError> {
-    let use_traced_startup = matches!(request.startup(), SpawnStartup::TraceExec);
     let mut child = request.spawn().map_err(SpawnBootstrapError::Spawn)?;
     let pid = child_pid(&child).map_err(|error| {
         kill_child(&mut child);
@@ -226,7 +193,6 @@ pub(crate) fn bootstrap_spawn_target<'a>(
     );
 
     on_event(SpawnBootstrapEvent::Attaching { pid });
-    let (unwinder_config, startup_context, requested_mode, thread_selection) = prepare();
     tracing::debug!(
         target: "chronon::startup::spawn",
         pid,
@@ -234,7 +200,7 @@ pub(crate) fn bootstrap_spawn_target<'a>(
         "spawn profiling mode resolved"
     );
 
-    let startup_target = if matches!(request.startup(), SpawnStartup::Direct) {
+    let startup_target = if request.stack_mode == StackMode::NativeOnly {
         std::thread::sleep(Duration::from_millis(50));
         check_early_child_exit(&mut child)?;
         tracing::debug!(
@@ -249,31 +215,13 @@ pub(crate) fn bootstrap_spawn_target<'a>(
             })?;
         StartupTarget::new(pid, unwinder)
     } else {
-        let startup_result = if use_traced_startup {
-            tracing::debug!(
-                target: "chronon::startup::spawn",
-                pid,
-                "handoff to traced spawn startup sequence"
-            );
-            run_spawn_startup(&mut child, startup_context)
-        } else {
-            tracing::debug!(
-                target: "chronon::startup::spawn",
-                pid,
-                "handoff to untraced spawn startup sequence"
-            );
-            run_untraced_spawn_startup(&mut child, startup_context)
-        };
-        startup_result.map_err(|source| {
-            let exit = source.process_exit();
-            SpawnBootstrapError::Startup { source, exit }
-        })?
+        run_spawn_startup(&mut child, startup_context)
+            .map_err(|source| SpawnBootstrapError::Startup { source })?
     };
 
     let StartupTarget {
         pid: target_pid,
         unwinder: uninit_unwinder,
-        recorded_startup_exit,
     } = startup_target;
     if target_pid != pid {
         on_event(SpawnBootstrapEvent::Following {
@@ -299,55 +247,20 @@ pub(crate) fn bootstrap_spawn_target<'a>(
             unwinder
         }
         Err(source) => {
-            let failure = match child.try_wait() {
-                Ok(Some(status)) => SpawnBootstrapError::InitializeAfterExit {
-                    source,
-                    status,
-                    exit: None,
-                },
+            let wait_result = child.try_wait();
+            let shutdown_exit = shutdown_profiled_child(&mut child, target_pid);
+            return Err(match wait_result {
+                Ok(Some(status)) => SpawnBootstrapError::InitializeAfterExit { source, status },
                 Ok(None) => SpawnBootstrapError::Initialize {
                     pid: target_pid,
                     source,
-                    exit: None,
+                    exit: shutdown_exit,
                 },
                 Err(wait_error) => SpawnBootstrapError::InitializeWait {
                     source: wait_error,
                     initialize: source,
-                    exit: None,
+                    exit: shutdown_exit,
                 },
-            };
-            let shutdown_exit = shutdown_profiled_child(&mut child, target_pid);
-            let recovered_exit = match &failure {
-                SpawnBootstrapError::InitializeAfterExit { status, .. } => {
-                    Some(ProcessExit::from_exit_status(*status))
-                }
-                _ => None,
-            }
-            .or(shutdown_exit)
-            .or(recorded_startup_exit);
-            return Err(match failure {
-                SpawnBootstrapError::InitializeAfterExit { source, status, .. } => {
-                    SpawnBootstrapError::InitializeAfterExit {
-                        source,
-                        status,
-                        exit: recovered_exit,
-                    }
-                }
-                SpawnBootstrapError::Initialize { pid, source, .. } => {
-                    SpawnBootstrapError::Initialize {
-                        pid,
-                        source,
-                        exit: recovered_exit,
-                    }
-                }
-                SpawnBootstrapError::InitializeWait {
-                    source, initialize, ..
-                } => SpawnBootstrapError::InitializeWait {
-                    source,
-                    initialize,
-                    exit: recovered_exit,
-                },
-                _ => unreachable!("initialization failure classification is exhaustive"),
             });
         }
     };

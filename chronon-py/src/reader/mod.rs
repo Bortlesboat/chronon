@@ -4,6 +4,7 @@
 
 use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::IntoPyDict;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,15 +23,10 @@ fn labels_to_dict<'py>(
     py: Python<'py>,
     labels: &std::collections::BTreeMap<String, String>,
 ) -> PyResult<pyo3::Bound<'py, pyo3::types::PyDict>> {
-    use pyo3::types::IntoPyDict;
     labels
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .into_py_dict(py)
-}
-
-fn make_sample_iter(shared: Arc<SharedProfileData>) -> Result<SampleIter, ProfileError> {
-    SampleIter::new(shared)
 }
 
 mod heatmap;
@@ -55,33 +51,34 @@ impl Profile {
 impl Profile {
     #[getter]
     fn python_version(&self) -> (u8, u8, u8) {
-        self.shared.python_version
+        self.shared.reader.python_version()
     }
 
     #[getter]
     fn start_timestamp_us(&self) -> u64 {
-        self.shared.start_timestamp_us
+        self.shared.reader.start_timestamp()
     }
 
     #[getter]
     fn sample_interval_us(&self) -> Option<u64> {
         self.shared
-            .sample_interval_us
+            .reader
+            .sample_interval()
             .map(std::num::NonZeroU64::get)
     }
 
     #[getter]
     fn sample_count(&self) -> u64 {
-        self.shared.sample_count
+        u64::from(self.shared.reader.sample_count())
     }
 
     /// Version of Chronon that captured the profile, when recorded.
     #[getter]
-    fn profiler_version(&self) -> Option<String> {
+    fn profiler_version(&self) -> Option<&str> {
         self.shared
             .reader
             .capture_metadata()
-            .and_then(|metadata| metadata.profiler_version.clone())
+            .and_then(|metadata| metadata.profiler_version.as_deref())
     }
 
     /// Labels of the first recorded process as a dict, empty when none were set.
@@ -138,7 +135,7 @@ impl Profile {
     }
 
     fn __iter__(&self) -> Result<SampleIter, ProfileError> {
-        make_sample_iter(Arc::clone(&self.shared))
+        SampleIter::new(Arc::clone(&self.shared))
     }
 
     fn has_opcodes(&self) -> bool {
@@ -158,33 +155,26 @@ impl Profile {
                 "thread_id requires anchor_source_file",
             ));
         }
-        let shared = Arc::clone(&self.shared);
-        let source_file = source_file.to_owned();
-        let anchor_source_file = anchor_source_file.map(ToOwned::to_owned);
-        py.detach(move || {
-            compute_heatmap_payload(
-                &shared,
-                &source_file,
-                anchor_source_file.as_deref(),
-                thread_id,
-            )
+        py.detach(|| {
+            compute_heatmap_payload(&self.shared, source_file, anchor_source_file, thread_id)
         })
     }
 
     fn __len__(&self) -> PyResult<usize> {
-        usize::try_from(self.shared.sample_count)
+        usize::try_from(self.shared.reader.sample_count())
             .map_err(|_| PyOverflowError::new_err("profile sample count exceeds platform usize"))
     }
 
     fn __repr__(&self) -> String {
         format!(
             "Profile(python={}.{}.{}, samples={}, interval={})",
-            self.shared.python_version.0,
-            self.shared.python_version.1,
-            self.shared.python_version.2,
-            self.shared.sample_count,
+            self.shared.reader.python_version().0,
+            self.shared.reader.python_version().1,
+            self.shared.reader.python_version().2,
+            self.shared.reader.sample_count(),
             self.shared
-                .sample_interval_us
+                .reader
+                .sample_interval()
                 .map_or_else(|| "unspecified".to_string(), |value| format!("{value}us"))
         )
     }

@@ -1,8 +1,9 @@
 use super::common::{normalize_index, SharedProfileData};
 use crate::error::ProfileError;
 use crate::thread_flags::{impl_thread_flag_getters, repr_fields};
+use chronon::ThreadStatus;
 use chronon_formats::collectors::binary_format::{
-    LendingIterator, ProfileSample, ResolvedFrame, SampleCursor, StatusCounts, StatusFlags,
+    ProfileSample, ResolvedFrame, SampleCursor, StatusCounts,
 };
 use pyo3::exceptions::{PyOverflowError, PyRuntimeError};
 use pyo3::prelude::*;
@@ -164,9 +165,9 @@ impl_thread_flag_getters!(Sample, sample.status;
         self.sample.process_id.as_u32()
     }
 
-    fn __iter__(&self) -> FrameIter {
+    fn __iter__(slf: Py<Self>) -> FrameIter {
         FrameIter {
-            sample: self.clone(),
+            sample: slf,
             index: 0,
         }
     }
@@ -191,11 +192,10 @@ impl_thread_flag_getters!(Sample, sample.status;
     }
 );
 
-#[pyclass(module = "chronon.types", from_py_object)]
-#[derive(Clone)]
+#[pyclass(module = "chronon.types")]
 /// Iterator over the frames in a stored sample.
 pub(crate) struct FrameIter {
-    pub(super) sample: Sample,
+    pub(super) sample: Py<Sample>,
     pub(super) index: usize,
 }
 
@@ -206,17 +206,19 @@ impl FrameIter {
     }
 
     fn __next__(&mut self) -> Result<Option<Frame>, ProfileError> {
-        let frames = &self.sample.sample.frames;
+        let sample = self.sample.get();
+        let frames = &sample.sample.frames;
         if self.index >= frames.len() {
             return Ok(None);
         }
         let frame_idx = frames[self.index];
         self.index += 1;
-        self.sample.resolve_frame(frame_idx).map(Some)
+        sample.resolve_frame(frame_idx).map(Some)
     }
 
     fn __length_hint__(&self) -> PyResult<usize> {
         self.sample
+            .get()
             .sample
             .frames
             .len()
@@ -394,7 +396,7 @@ impl SampleIter {
 
 impl SampleIter {
     fn next_owned(&mut self) -> Result<Option<ProfileSample>, ProfileError> {
-        match self.stream.next() {
+        match self.stream.next_sample() {
             Some(sample) => Ok(Some(sample?.to_owned())),
             None => Ok(None),
         }
@@ -422,7 +424,7 @@ impl SampleIter {
     }
 
     fn __length_hint__(&self) -> PyResult<usize> {
-        let sample_count = usize::try_from(self.shared.sample_count)
+        let sample_count = usize::try_from(self.shared.reader.sample_count())
             .map_err(|_| PyOverflowError::new_err("profile sample count exceeds platform usize"))?;
         sample_count.checked_sub(self.yielded).ok_or_else(|| {
             PyRuntimeError::new_err("sample iterator position exceeds profile sample count")

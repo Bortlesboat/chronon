@@ -83,6 +83,7 @@ mod loops;
 mod reader;
 mod stream;
 mod thread_flags;
+mod worker;
 
 /// Python module for chronon profiler.
 #[pymodule]

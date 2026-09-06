@@ -223,7 +223,7 @@ fn is_process_metadata_path(path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".process.meta"))
 }
 
-fn bundle_process_spools(bundle_dir: &Path) -> io::Result<Vec<PathBuf>> {
+fn bundle_process_spools(bundle_dir: &Path) -> io::Result<Vec<(PathBuf, i32)>> {
     let mut spools = Vec::new();
 
     for entry in std::fs::read_dir(bundle_dir)? {
@@ -241,13 +241,13 @@ fn bundle_process_spools(bundle_dir: &Path) -> io::Result<Vec<PathBuf>> {
         if pid_part.contains('.') || !matches!(extension, "bin" | "chronon") {
             continue;
         }
-        if pid_from_bundle_process_spool_name(file_name).is_none() {
+        let Some(pid) = pid_from_bundle_process_spool_name(file_name) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid process spool filename: {}", path.display()),
             ));
-        }
-        spools.push(path);
+        };
+        spools.push((path, pid));
     }
 
     spools.sort();
@@ -425,18 +425,12 @@ pub(crate) fn build_manifest_from_bundle(
     final_output: Option<&str>,
 ) -> io::Result<MergeManifest> {
     let mut processes = Vec::new();
-    for spool in bundle_process_spools(bundle_dir)? {
+    for (spool, spool_pid) in bundle_process_spools(bundle_dir)? {
         let metadata = read_process_metadata(&spool)?;
         let Some(file_name) = spool.file_name().and_then(OsStr::to_str) else {
             continue;
         };
         let spool_name = file_name.to_string();
-        let spool_pid = pid_from_bundle_process_spool_name(file_name).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid process spool filename: {}", spool.display()),
-            )
-        })?;
         let process = match metadata {
             Some(meta) => MergeManifestProcess::from_metadata(meta, spool_name),
             None => MergeManifestProcess {

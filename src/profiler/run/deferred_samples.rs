@@ -155,7 +155,7 @@ mod tests {
             Ok(())
         }
 
-        fn finish(self: Box<Self>, _output: &str) -> io::Result<()> {
+        fn finish(self: Box<Self>) -> io::Result<()> {
             Ok(())
         }
 

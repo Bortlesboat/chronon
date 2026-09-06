@@ -143,27 +143,15 @@ impl Error {
     #[must_use]
     pub fn is_native_python_merge_alignment_failed(&self) -> bool {
         chronon_process::error_chain(self).any(|error| {
-            error.is::<Self>()
-                && error.downcast_ref::<Self>().is_some_and(|error| {
-                    matches!(error, Self::NativePythonMergeAlignmentFailed { .. })
-                })
+            error
+                .downcast_ref::<Self>()
+                .is_some_and(|error| matches!(error, Self::NativePythonMergeAlignmentFailed { .. }))
         })
     }
 
     #[must_use]
     pub fn is_not_python(&self) -> bool {
-        chronon_process::error_chain(self).any(|error| {
-            error
-                .downcast_ref::<Self>()
-                .is_some_and(|error| match error {
-                    Self::NotPython(_) => true,
-                    Self::Python(source) => source.is_not_python(),
-                    _ => false,
-                })
-                || error
-                    .downcast_ref::<chronon_python_engine::Error>()
-                    .is_some_and(chronon_python_engine::Error::is_not_python)
-        })
+        is_not_python(self)
     }
 
     #[must_use]
@@ -176,6 +164,18 @@ impl Error {
             }
         })
     }
+}
+
+#[must_use]
+pub fn is_not_python(err: &(dyn StdError + 'static)) -> bool {
+    chronon_process::error_chain(err).any(|error| {
+        error
+            .downcast_ref::<Error>()
+            .is_some_and(|error| matches!(error, Error::NotPython(_)))
+            || error
+                .downcast_ref::<chronon_python_engine::Error>()
+                .is_some_and(|error| matches!(error, chronon_python_engine::Error::NotPython(_)))
+    })
 }
 
 struct SpanTraceSuffix<'a>(&'a SpanTrace);
@@ -198,6 +198,64 @@ impl From<std::io::Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn not_python_classification_follows_typed_sources() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("foreign error")]
+        struct ForeignError(#[source] Error);
+
+        let cases: [(Box<dyn StdError + Send + Sync>, bool); 7] = [
+            (Box::new(Error::NotPython("missing runtime".into())), true),
+            (
+                Box::new(chronon_python_engine::Error::NotPython(
+                    "missing runtime".into(),
+                )),
+                true,
+            ),
+            (
+                Box::new(
+                    Error::from(
+                        chronon_python_engine::Error::NotPython("missing runtime".into())
+                            .with_context("python context"),
+                    )
+                    .with_context("unwind context"),
+                ),
+                true,
+            ),
+            (
+                Box::new(ForeignError(Error::NotPython("missing runtime".into()))),
+                true,
+            ),
+            (
+                Box::new(Error::InvalidData("Not a Python process".into())),
+                false,
+            ),
+            (
+                Box::new(
+                    chronon_python_engine::Error::InvalidData("Not a Python process".into())
+                        .with_context("Not a Python process"),
+                ),
+                false,
+            ),
+            (
+                Box::new(ForeignError(Error::InvalidData(
+                    "Not a Python process".into(),
+                ))),
+                false,
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(is_not_python(error.as_ref()), expected, "{error:?}");
+            let error = Error::WithContext {
+                context: "outer context".into(),
+                source: error,
+                span_trace: SpanTrace::capture(),
+            };
+            assert_eq!(error.is_not_python(), expected, "{error:?}");
+        }
+    }
 
     #[test]
     fn nested_engine_wrappers_preserve_process_classification() {

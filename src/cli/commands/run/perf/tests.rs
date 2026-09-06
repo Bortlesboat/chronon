@@ -1,7 +1,7 @@
 use std::io;
 use std::time::Duration;
 
-use crate::cli::{OutputFormat, StartupMethod};
+use crate::cli::OutputFormat;
 
 use super::{
     exit_code_from_perf_status, high_perf_loss_diagnostic, options_from_config,
@@ -23,7 +23,6 @@ fn quiet_config() -> RunConfig {
         opts: Default::default(),
         startup_timeout: Duration::from_secs(5),
         bundle: None,
-        startup_method: StartupMethod::TraceExec,
     }
 }
 
@@ -60,6 +59,8 @@ fn command_permission_error_is_not_classified_as_perf_permission_error() {
         )),
     );
 
+    assert_eq!(err.to_string(), "couldn't start `target`");
+    assert!(std::error::Error::source(&err).is_some_and(|source| source.is::<io::Error>()));
     let rendered = perf_error_diagnostic(Box::new(err), true).render();
 
     assert!(rendered.contains("Chronon couldn't start `target`."));
@@ -146,6 +147,8 @@ fn perf_output_permission_error_uses_output_diagnostic() {
         )),
     );
 
+    assert_eq!(err.to_string(), "couldn't write `profile.svg`");
+    assert!(std::error::Error::source(&err).is_some_and(|source| source.is::<io::Error>()));
     let rendered = perf_error_diagnostic(Box::new(err), true).render();
 
     assert!(rendered.contains("couldn't write `profile.svg`"));

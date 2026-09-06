@@ -15,7 +15,6 @@ use std::path::Path;
 use std::rc::Rc;
 use wholesym::SymbolMap as WholeSymbolMap;
 
-#[cfg(target_os = "linux")]
 pub(super) struct MemSymTable {
     pub(super) funcs: SymEntries,
     pub(super) names: SymbolNames,
@@ -34,13 +33,11 @@ impl MappedBuildId {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(super) enum SymEntries {
     Compact(Box<[MemSymEntry]>),
     Wide(Box<[SymEntry<u64>]>),
 }
 
-#[cfg(target_os = "linux")]
 pub(super) struct SymEntry<A> {
     pub(super) address: Range<A>,
     pub(super) name: Range<u32>,
@@ -51,29 +48,24 @@ pub(super) struct ElfFunction<'a> {
     name: &'a str,
 }
 
-#[cfg(target_os = "linux")]
 pub(super) type MemSymEntry = SymEntry<u32>;
 
-#[cfg(target_os = "linux")]
 pub(super) trait SymAddr: Copy + Ord + Into<u64> {
     fn next(self) -> Self;
 }
 
-#[cfg(target_os = "linux")]
 impl SymAddr for u32 {
     fn next(self) -> Self {
         self.saturating_add(1)
     }
 }
 
-#[cfg(target_os = "linux")]
 impl SymAddr for u64 {
     fn next(self) -> Self {
         self.saturating_add(1)
     }
 }
 
-#[cfg(target_os = "linux")]
 impl<A> SymEntry<A>
 where
     A: SymAddr + TryFrom<u64>,
@@ -88,13 +80,11 @@ where
     }
 }
 
-#[cfg(target_os = "linux")]
 pub(super) enum SymbolNames {
     Mapped(Mmap),
     Owned(Box<str>),
 }
 
-#[cfg(target_os = "linux")]
 impl SymbolNames {
     fn store(&self) -> &[u8] {
         match self {
@@ -108,12 +98,10 @@ impl SymbolNames {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn name_bytes<'a>(store: &'a [u8], name: &Range<u32>) -> Option<&'a [u8]> {
     store.get(name.start as usize..name.end as usize)
 }
 
-#[cfg(target_os = "linux")]
 pub(super) fn symbol_name_offset(data: &[u8], name: &str) -> Option<Range<u32>> {
     let base = data.as_ptr() as usize;
     let start = (name.as_ptr() as usize).checked_sub(base)?;
@@ -124,7 +112,6 @@ pub(super) fn symbol_name_offset(data: &[u8], name: &str) -> Option<Range<u32>> 
     Some(u32::try_from(start).ok()?..u32::try_from(end).ok()?)
 }
 
-#[cfg(target_os = "linux")]
 impl MemSymTable {
     pub(super) fn build(symbols: crate::linux::elf_loader::MemFuncSyms) -> Option<Self> {
         let crate::linux::elf_loader::MemFuncSyms {
@@ -251,7 +238,6 @@ impl MemSymTable {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn canonicalize_address_ranges<T, A>(
     entries: &mut Vec<T>,
     address: impl Fn(&T) -> &Range<A>,
@@ -284,7 +270,6 @@ where
     Some(())
 }
 
-#[cfg(target_os = "linux")]
 fn function_entries<A>(funcs: Vec<ElfFunction<'_>>, names: &mut String) -> Option<Vec<SymEntry<A>>>
 where
     A: SymAddr + TryFrom<u64>,
@@ -299,7 +284,6 @@ where
     Some(entries)
 }
 
-#[cfg(target_os = "linux")]
 fn lookup_entry<'names, A: SymAddr>(
     funcs: &[SymEntry<A>],
     names: &'names SymbolNames,
@@ -316,7 +300,6 @@ fn lookup_entry<'names, A: SymAddr>(
     names.get(&entry.name)
 }
 
-#[cfg(target_os = "linux")]
 fn elf_symbol_entry<'data>(symbol: impl object::ObjectSymbol<'data>) -> Option<ElfFunction<'data>> {
     use object::{SymbolKind, SymbolSection};
 
@@ -338,14 +321,12 @@ fn elf_symbol_entry<'data>(symbol: impl object::ObjectSymbol<'data>) -> Option<E
     })
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
 pub(super) enum ElfSymbolScope {
     Dynamic,
     All,
 }
 
-#[cfg(target_os = "linux")]
 impl ElfSymbolScope {
     pub(super) fn for_direct_mode(mode: NativeSymbolizationMode) -> Option<Self> {
         match mode {
@@ -356,7 +337,6 @@ impl ElfSymbolScope {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn visit_elf_functions<'data>(
     object: &object::File<'data>,
     scope: ElfSymbolScope,
@@ -378,7 +358,6 @@ fn visit_elf_functions<'data>(
     Some(())
 }
 
-#[cfg(target_os = "linux")]
 fn borrowed_elf_entries<'data, A>(
     object: &object::File<'data>,
     scope: ElfSymbolScope,
@@ -405,7 +384,6 @@ where
     Some(entries.into_boxed_slice())
 }
 
-#[cfg(target_os = "linux")]
 fn collect_elf_functions<'data>(
     object: &object::File<'data>,
     scope: ElfSymbolScope,
@@ -419,13 +397,11 @@ fn collect_elf_functions<'data>(
     Some(functions)
 }
 
-#[cfg(target_os = "linux")]
 #[cfg(test)]
 pub(super) fn elf_function_table(path: &Path, scope: ElfSymbolScope) -> Option<MemSymTable> {
     elf_function_table_for_image(path, scope, None)
 }
 
-#[cfg(target_os = "linux")]
 fn elf_function_table_for_image(
     path: &Path,
     scope: ElfSymbolScope,
@@ -505,7 +481,6 @@ impl SymbolizerWrapper {
             })
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn lookup_function_symbol(
         &mut self,
         image: &ResolvedImage,
@@ -520,7 +495,6 @@ impl SymbolizerWrapper {
             .map(wholesym::samply_symbols::demangle_any)
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn ensure_function_symbols_loaded(
         &mut self,
         path: &Path,
@@ -611,7 +585,6 @@ impl SymbolizerWrapper {
     /// For a deleted module, recover its build ID from memory and load the
     /// matching debug file into the wholesym map cache. Caches None outcomes
     /// too so we don't retry every sample.
-    #[cfg(target_os = "linux")]
     pub(super) fn ensure_memory_symbol_map(
         &mut self,
         path: &Path,
@@ -664,7 +637,6 @@ impl SymbolizerWrapper {
         self.ensure_memory_symbol_map_loaded(path, image_base);
     }
 
-    #[cfg(target_os = "linux")]
     fn ensure_memory_symbol_map_loaded(&mut self, path: &Path, image_base: ModuleImageBase) {
         let should_attempt = self.image_states.get(path).is_none_or(|state| {
             state.symbol_map.get().is_none()
@@ -702,7 +674,6 @@ impl SymbolizerWrapper {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn fail_symbol_map(&mut self, path: &Path) {
         self.image_state_mut(path).symbol_map.store_failure();
     }
@@ -710,7 +681,6 @@ impl SymbolizerWrapper {
     /// Recover a module's build ID from memory and ask wholesym for the matching
     /// debug file. Registers `LibraryInfo` first so debuginfod/`.build-id`
     /// lookups can use the build ID.
-    #[cfg(target_os = "linux")]
     fn recover_symbol_map_from_memory(
         &mut self,
         path: &Path,

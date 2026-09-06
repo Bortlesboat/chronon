@@ -5,12 +5,10 @@
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
 use std::{fmt, process};
 
 use chronon_process::state::{process_liveness, ProcessLiveness};
 use chronon_process::Pid;
-use chronon_python_engine::startup::ExecutableKind;
 use colored::Colorize;
 
 use crate::cli::child_command::subprocess_mode_tag;
@@ -98,26 +96,15 @@ fn short_subprocess_attach_reason(pid: i32, err: &chronon::Error) -> String {
     err.to_string()
 }
 
-fn short_subprocess_startup_reason(
-    error: &startup::StartupError,
-    startup_timeout: Duration,
-) -> (i32, String) {
+fn short_subprocess_startup_reason(error: &startup::StartupError) -> (i32, String) {
     match error {
         startup::StartupError::ProcessGone(_) => (
             SUBPROCESS_EXIT_TARGET_GONE,
             "exited before Chronon could attach".to_string(),
         ),
-        startup::StartupError::TimedOut { .. } => (
-            SUBPROCESS_EXIT_ATTACH_FAILED,
-            format!("attach failed: startup timed out after {startup_timeout:?}"),
-        ),
         startup::StartupError::Operation { step, source } => (
             SUBPROCESS_EXIT_ATTACH_FAILED,
             format!("attach failed: {step} failed: {source}"),
-        ),
-        startup::StartupError::Invariant { detail } => (
-            SUBPROCESS_EXIT_ATTACH_FAILED,
-            format!("attach failed: invalid startup state: {detail}"),
         ),
         startup::StartupError::ChildStatus { source } => (
             SUBPROCESS_EXIT_ATTACH_FAILED,
@@ -145,13 +132,7 @@ fn short_subprocess_startup_reason(
             SUBPROCESS_EXIT_ATTACH_FAILED,
             "attach failed: permission denied".to_string(),
         ),
-        startup::StartupError::Cleanup { startup, .. } => {
-            short_subprocess_startup_reason(startup, startup_timeout)
-        }
-        startup::StartupError::Trace(error) => (
-            SUBPROCESS_EXIT_ATTACH_FAILED,
-            format!("attach failed: {error}"),
-        ),
+        startup::StartupError::Cleanup { startup, .. } => short_subprocess_startup_reason(startup),
         startup::StartupError::ChildDiscovery { source, .. } => (
             SUBPROCESS_EXIT_ATTACH_FAILED,
             format!("attach failed: process tree discovery failed: {source}"),
@@ -258,7 +239,6 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
     let executable = startup::attached_pid_executable(pid);
     let startup_context = startup::context_from_capture(
         &executable,
-        ExecutableKind::Unknown,
         config.opts.capture,
         unwinder_config,
         config.startup_timeout,
@@ -269,7 +249,7 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
         match startup::run_attached_pid_startup_raw(pid, startup_context) {
             Ok(unwinder) => unwinder,
             Err(err) => {
-                let (code, message) = short_subprocess_startup_reason(&err, config.startup_timeout);
+                let (code, message) = short_subprocess_startup_reason(&err);
                 exit_internal_subprocess(pid, config.opts.capture, code, message);
             }
         }

@@ -27,7 +27,6 @@ struct PerfProgressState {
 
 struct PerfReplayProgressState {
     pb: Option<ProgressBar>,
-    last_position: u64,
 }
 
 pub(super) fn perf_progress_callback(config: &RunConfig) -> Option<PerfProgressCallback> {
@@ -36,10 +35,10 @@ pub(super) fn perf_progress_callback(config: &RunConfig) -> Option<PerfProgressC
     }
 
     let detailed = config.stats_format.is_some();
-    let state = Arc::new(Mutex::new(PerfProgressState {
+    let state = Mutex::new(PerfProgressState {
         last_update: Instant::now(),
         tick: 0,
-    }));
+    });
 
     Some(Arc::new(move |snapshot| {
         let mut state = state
@@ -63,10 +62,7 @@ pub(super) fn perf_replay_progress_callback(
 
     let output = config.output.clone();
     let format_label = config.primary_format().label().to_string();
-    let state = Arc::new(Mutex::new(PerfReplayProgressState {
-        pb: None,
-        last_position: 0,
-    }));
+    let state = Mutex::new(PerfReplayProgressState { pb: None });
 
     Some(Arc::new(move |snapshot| {
         let mut state = state
@@ -95,13 +91,13 @@ fn print_perf_replay_progress(
             format_label.bright_black()
         ));
         state.pb = Some(new_perf_replay_progress_bar(snapshot.total_samples));
-        state.last_position = 0;
     }
 
     if let Some(pb) = state.pb.as_ref() {
         let position = snapshot.processed_samples.min(snapshot.total_samples);
-        if position >= state.last_position {
-            pb.inc(position - state.last_position);
+        let previous_position = pb.position();
+        if position >= previous_position {
+            pb.inc(position - previous_position);
         } else {
             pb.set_position(position);
         }
@@ -109,7 +105,6 @@ fn print_perf_replay_progress(
             "{} output, {} filtered",
             snapshot.output_samples, snapshot.filtered_stack_samples
         ));
-        state.last_position = position;
         if snapshot.finished {
             pb.finish_and_clear();
         }
@@ -117,7 +112,6 @@ fn print_perf_replay_progress(
 
     if snapshot.finished {
         state.pb = None;
-        state.last_position = 0;
     }
 }
 

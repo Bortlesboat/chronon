@@ -17,10 +17,7 @@ pub(crate) trait InitUnwinder {
     fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
     where
         F: FnMut(ThreadSample<'_>) -> Result<()>;
-    fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats>;
-    fn get_stats(&self) -> Result<&UnwinderStats>;
     fn python_version(&self) -> std::result::Result<PythonVersion, chronon::Error>;
-    fn supports_exception_detection(&self) -> bool;
     /// Get the target process ID.
     fn pid(&self) -> i32;
 }
@@ -39,9 +36,6 @@ pub(crate) enum InitializedAnyUnwinder {
     NativeOnly(Box<NativeOnlyUnwinder>),
 }
 
-/// Run the same expression against whichever unwinder is held, for the calls
-/// that read the same on all three. The methods that still match by hand below
-/// are the ones where native-only genuinely answers differently.
 macro_rules! dispatch {
     ($target:expr, |$unwinder:ident| $call:expr) => {
         match $target {
@@ -53,6 +47,26 @@ macro_rules! dispatch {
 }
 
 impl InitializedAnyUnwinder {
+    pub(crate) fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats> {
+        match self {
+            InitializedAnyUnwinder::Python(u) => u.frame_cache_stats(),
+            InitializedAnyUnwinder::Hybrid(u) => u.frame_cache_stats(),
+            InitializedAnyUnwinder::NativeOnly(_) => None,
+        }
+    }
+
+    pub(crate) fn get_stats(&self) -> Result<&UnwinderStats> {
+        dispatch!(self, |u| u.get_stats())
+    }
+
+    pub(crate) fn supports_exception_detection(&self) -> bool {
+        match self {
+            InitializedAnyUnwinder::Python(u) => u.debug_offsets().supports_exception_detection(),
+            InitializedAnyUnwinder::Hybrid(u) => u.debug_offsets().supports_exception_detection(),
+            InitializedAnyUnwinder::NativeOnly(_) => false,
+        }
+    }
+
     pub(crate) fn deferred_native_setup(&self) -> Option<chronon_unwind::DeferredNativeSetup> {
         match self {
             InitializedAnyUnwinder::Hybrid(unwinder) => unwinder.deferred_native_setup(),
@@ -170,7 +184,7 @@ impl AnyUnwinder {
     ) -> Result<Self> {
         if config.native.enabled {
             #[cfg(target_os = "linux")]
-            crate::profiler::gsym_cache::start_for(config.native.symbolization_mode, false);
+            crate::profiler::gsym_cache::start_for(config.native.engine.symbolization_mode, false);
             Ok(AnyUnwinder::Hybrid(Box::new(attach(pid, config)?)))
         } else {
             Ok(AnyUnwinder::Python(Box::new(PythonUnwinder::with_config(
@@ -197,7 +211,7 @@ impl AnyUnwinder {
         create: fn(i32, UnwinderConfig) -> Result<NativeOnlyUnwinder>,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
-        crate::profiler::gsym_cache::start_for(config.native.symbolization_mode, false);
+        crate::profiler::gsym_cache::start_for(config.native.engine.symbolization_mode, false);
         Ok(AnyUnwinder::NativeOnly(Box::new(create(pid, config)?)))
     }
 
@@ -229,28 +243,8 @@ impl InitUnwinder for InitializedAnyUnwinder {
         dispatch!(self, |u| u.for_each_thread_sample(callback))
     }
 
-    fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats> {
-        match self {
-            InitializedAnyUnwinder::Python(u) => u.frame_cache_stats(),
-            InitializedAnyUnwinder::Hybrid(u) => u.frame_cache_stats(),
-            InitializedAnyUnwinder::NativeOnly(_) => None,
-        }
-    }
-
-    fn get_stats(&self) -> Result<&UnwinderStats> {
-        dispatch!(self, |u| u.get_stats())
-    }
-
     fn python_version(&self) -> std::result::Result<PythonVersion, chronon::Error> {
         dispatch!(self, |u| InitUnwinder::python_version(u.as_ref()))
-    }
-
-    fn supports_exception_detection(&self) -> bool {
-        match self {
-            InitializedAnyUnwinder::Python(u) => u.debug_offsets().supports_exception_detection(),
-            InitializedAnyUnwinder::Hybrid(u) => u.debug_offsets().supports_exception_detection(),
-            InitializedAnyUnwinder::NativeOnly(_) => false,
-        }
     }
 
     fn pid(&self) -> i32 {
@@ -270,20 +264,8 @@ impl<C: ThreadCapture> InitUnwinder for RemoteUnwinder<Process, C, Initialized> 
         RemoteUnwinder::for_each_thread_sample(self, callback)
     }
 
-    fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats> {
-        RemoteUnwinder::frame_cache_stats(self)
-    }
-
-    fn get_stats(&self) -> Result<&UnwinderStats> {
-        RemoteUnwinder::get_stats(self)
-    }
-
     fn python_version(&self) -> std::result::Result<PythonVersion, chronon::Error> {
         PythonVersion::try_from(RemoteUnwinder::python_version(self))
-    }
-
-    fn supports_exception_detection(&self) -> bool {
-        self.debug_offsets().supports_exception_detection()
     }
 
     fn pid(&self) -> i32 {
@@ -305,20 +287,8 @@ macro_rules! impl_native_only_init_unwinder {
                 self.sample_all_threads(callback)
             }
 
-            fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats> {
-                None
-            }
-
-            fn get_stats(&self) -> Result<&UnwinderStats> {
-                <$unwinder>::get_stats(self)
-            }
-
             fn python_version(&self) -> std::result::Result<PythonVersion, chronon::Error> {
                 Ok(PythonVersion::default())
-            }
-
-            fn supports_exception_detection(&self) -> bool {
-                false
             }
 
             fn pid(&self) -> i32 {

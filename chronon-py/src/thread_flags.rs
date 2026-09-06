@@ -1,4 +1,4 @@
-use chronon_formats::collectors::binary_format::StatusFlags;
+use chronon::ThreadStatus;
 
 #[inline]
 pub(crate) const fn py_bool(b: bool) -> &'static str {
@@ -10,15 +10,15 @@ pub(crate) const fn py_bool(b: bool) -> &'static str {
 }
 
 #[inline]
-pub(crate) fn repr_fields(status: StatusFlags) -> String {
+pub(crate) fn repr_fields(status: ThreadStatus) -> String {
     format!(
         "has_gil={}, on_cpu={}, cpu_unknown={}, gil_requested={}, has_exception={}, in_gc={}",
-        py_bool(status.contains(StatusFlags::HAS_GIL)),
-        py_bool(status.contains(StatusFlags::ON_CPU)),
-        py_bool(status.contains(StatusFlags::UNKNOWN)),
-        py_bool(status.contains(StatusFlags::GIL_REQUESTED)),
-        py_bool(status.contains(StatusFlags::HAS_EXCEPTION)),
-        py_bool(status.contains(StatusFlags::IN_GC))
+        py_bool(status.contains(ThreadStatus::HAS_GIL)),
+        py_bool(status.contains(ThreadStatus::ON_CPU)),
+        py_bool(status.contains(ThreadStatus::UNKNOWN)),
+        py_bool(status.contains(ThreadStatus::GIL_REQUESTED)),
+        py_bool(status.contains(ThreadStatus::HAS_EXCEPTION)),
+        py_bool(status.contains(ThreadStatus::IN_GC))
     )
 }
 
@@ -28,32 +28,32 @@ macro_rules! impl_thread_flag_getters {
         impl $ty {
             #[getter]
             fn has_gil(&self) -> bool {
-                self.$($status).+.contains(StatusFlags::HAS_GIL)
+                self.$($status).+.contains(ThreadStatus::HAS_GIL)
             }
 
             #[getter]
             fn on_cpu(&self) -> bool {
-                self.$($status).+.contains(StatusFlags::ON_CPU)
+                self.$($status).+.contains(ThreadStatus::ON_CPU)
             }
 
             #[getter]
             fn cpu_unknown(&self) -> bool {
-                self.$($status).+.contains(StatusFlags::UNKNOWN)
+                self.$($status).+.contains(ThreadStatus::UNKNOWN)
             }
 
             #[getter]
             fn gil_requested(&self) -> bool {
-                self.$($status).+.contains(StatusFlags::GIL_REQUESTED)
+                self.$($status).+.contains(ThreadStatus::GIL_REQUESTED)
             }
 
             #[getter]
             fn has_exception(&self) -> bool {
-                self.$($status).+.contains(StatusFlags::HAS_EXCEPTION)
+                self.$($status).+.contains(ThreadStatus::HAS_EXCEPTION)
             }
 
             #[getter]
             fn in_gc(&self) -> bool {
-                self.$($status).+.contains(StatusFlags::IN_GC)
+                self.$($status).+.contains(ThreadStatus::IN_GC)
             }
 
             $($methods)*

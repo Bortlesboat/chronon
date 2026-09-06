@@ -189,7 +189,7 @@ fn runtime_filter_does_not_apply_in_native_only_mode() {
 fn runtime_filter_is_disabled_when_runtime_frames_are_requested() {
     let mut capture = CaptureOptions::default();
     capture.enable_native();
-    capture.unwinder_mut().native.hide_python_runtime = false;
+    capture.unwinder_mut().native.engine.hide_python_runtime = false;
     let opts = DumpOptions {
         display: DumpDisplayOptions::default(),
         capture,

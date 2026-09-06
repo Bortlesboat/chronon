@@ -134,13 +134,7 @@ impl From<chronon::SamplerError> for SamplingError {
                 message: permission_denied_message(&source),
                 source: Arc::new(source),
             },
-            chronon::SamplerError::NotPython => {
-                Self::NotPython(concat!(
-                    "The target process is not a Python interpreter. ",
-                    "Chronon's default mode reads Python stack frames, so it only works once a Python runtime is present. ",
-                    "Enable native profiling to profile non-Python code instead."
-                ).to_string())
-            }
+            error @ chronon::SamplerError::NotPython => Self::NotPython(error.to_string()),
             chronon::SamplerError::Internal(error) => Self::Internal(Arc::new(error)),
             error => Self::Api(Arc::new(error)),
         }
@@ -198,7 +192,19 @@ mod tests {
         let error = SamplingError::from(chronon::SamplerError::NotPython);
 
         assert!(matches!(&error, SamplingError::NotPython(_)));
-        assert!(error.to_string().contains("not a Python interpreter"));
+        assert_eq!(
+            error.to_string(),
+            concat!(
+                "The target process is not a Python interpreter. ",
+                "Chronon's default mode reads Python stack frames, so it only works once a Python runtime is present. ",
+                "Enable native profiling to profile non-Python code instead."
+            )
+        );
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let error = pyo3::PyErr::from(error);
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        });
     }
 
     #[test]

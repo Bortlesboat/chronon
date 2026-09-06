@@ -4,7 +4,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use chronon::{InitializedPythonUnwinder, InterpreterResult, PythonUnwinder, UnwinderConfig};
-use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
+use chronon_formats::collectors::binary_format::ProfileReader;
 use chronon_formats::collectors::{BinaryCollector, Collector};
 
 use super::support::*;
@@ -101,13 +101,13 @@ level1()
         )
         .expect("collect cached frame list");
     Box::new(collector)
-        .finish(output)
+        .finish()
         .expect("finish binary collector");
 
     let reader = ProfileReader::open(output).expect("open cached frame profile");
     let mut samples = reader.samples().expect("open cached frame samples");
     let sample = samples
-        .next()
+        .next_sample()
         .expect("cached sample")
         .expect("read cached sample");
     let names: Vec<_> = sample

@@ -1,9 +1,10 @@
 use crate::capture::CaptureConfig;
 use crate::error::{SamplingError, SnapshotError};
 use chronon_formats::collectors::binary_format::{
-    ProfileFramePosition, ProfileProcessId, ProfileWriter, WriteOptions,
+    FrameEncoding, ProfileProcessId, ProfileWriter, WriteOptions,
 };
 use std::io::{Seek, Write};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
@@ -22,11 +23,6 @@ impl SnapshotRequest {
     }
 }
 
-fn elapsed_timestamp_us(start_timestamp_us: u64, start: Instant) -> u64 {
-    let elapsed = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-    start_timestamp_us.saturating_add(elapsed)
-}
-
 fn epoch_micros_now() -> Result<u64, SystemTimeError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -36,7 +32,7 @@ fn epoch_micros_now() -> Result<u64, SystemTimeError> {
 fn sampling_loop_tick(
     pid: i32,
     cancel: &AtomicBool,
-    start: Instant,
+    clock: &chronon::timing::SampleClock,
     duration: Option<Duration>,
     interval: Duration,
     needs_sleep: &mut bool,
@@ -44,7 +40,7 @@ fn sampling_loop_tick(
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
-    if duration.is_some_and(|duration| start.elapsed() >= duration) {
+    if clock.expired(duration) {
         return Ok(false);
     }
     if chronon_process::state::process_liveness(chronon_process::Pid::from_raw(pid))
@@ -77,48 +73,24 @@ fn record_sample_failure(
     })
 }
 
-fn frame_position(frame: &chronon::Frame) -> ProfileFramePosition {
-    ProfileFramePosition {
-        lineno: frame.line().unwrap_or(-1),
-        end_lineno: frame.end_line().unwrap_or(-1),
-        column: frame.column().unwrap_or(-1),
-        end_column: frame.end_column().unwrap_or(-1),
-        opcode: frame.opcode(),
-    }
-}
-
 fn write_thread_sample<W: Write + Seek>(
     writer: &mut ProfileWriter<W>,
     process_id: ProfileProcessId,
-    thread_id: chronon::NativeThreadId,
-    thread: &chronon::Thread,
+    thread: &chronon::ThreadInfo,
     timestamp_us: u64,
-    include_positions: bool,
+    encoding: FrameEncoding,
     frame_indices: &mut Vec<u32>,
 ) -> chronon_formats::collectors::binary_format::Result<()> {
     frame_indices.clear();
-    for frame in thread.frames() {
-        let position = if include_positions {
-            frame_position(frame)
-        } else {
-            ProfileFramePosition::line_only(frame.line().unwrap_or(-1))
-        };
-        let frame_index = if frame.is_native() {
-            writer.intern_native_frame_with_position(
-                frame.file_name(),
-                frame.func_name(),
-                position,
-            )?
-        } else {
-            writer.intern_frame_with_position(frame.file_name(), frame.func_name(), position)?
-        };
+    for frame in thread.stack.iter_all() {
+        let (_, frame_index) = writer.intern_frame_ref(&frame, encoding)?;
         frame_indices.push(frame_index);
     }
     writer.write_sample_raw(
-        thread_id,
+        thread.thread_id,
         process_id,
         timestamp_us,
-        thread.status().into(),
+        chronon::ThreadStatus::from_bits_truncate(thread.status.bits()),
         frame_indices,
     )
 }
@@ -127,7 +99,7 @@ fn build_writer(
     pid: i32,
     sampler: &chronon::Sampler,
     output_path: &Path,
-    config: CaptureConfig,
+    sample_interval_us: NonZeroU64,
     compression: bool,
 ) -> Result<(ProfileWriter<std::io::BufWriter<std::fs::File>>, u64), SamplingError> {
     let start_timestamp_us =
@@ -139,7 +111,7 @@ fn build_writer(
     };
     let mut writer = ProfileWriter::create(output_path, options)?;
     writer.set_start_timestamp(start_timestamp_us);
-    writer.set_sample_interval(Some(config.sample_interval_us()));
+    writer.set_sample_interval(Some(sample_interval_us));
     let (major, minor, micro) = sampler.python_version();
     let version_component = |component, value| {
         u8::try_from(value).map_err(|_| SamplingError::PythonVersionOutOfRange { component, value })
@@ -160,37 +132,40 @@ enum SamplingEvent<'a> {
     Tick,
     Sample {
         timestamp_us: u64,
-        threads: &'a [chronon::Thread],
+        interpreters: &'a [chronon::InterpreterResult],
     },
 }
 
 fn run_sampling_loop(
     pid: i32,
     sampler: &mut chronon::Sampler,
-    config: CaptureConfig,
+    sample_interval_us: NonZeroU64,
     cancel: &AtomicBool,
     duration: Option<Duration>,
     start_timestamp_us: u64,
     mut handle: impl FnMut(SamplingEvent<'_>) -> Result<bool, SamplingError>,
 ) -> Result<(), SamplingError> {
-    let interval = Duration::from_micros(config.sample_interval_us().get());
-    let start = Instant::now();
+    let interval = Duration::from_micros(sample_interval_us.get());
+    let clock = chronon::timing::SampleClock {
+        started_at: Instant::now(),
+        start_timestamp_us,
+    };
     let mut consecutive_failures = 0;
     let mut needs_sleep = false;
 
     loop {
-        if !sampling_loop_tick(pid, cancel, start, duration, interval, &mut needs_sleep)?
+        if !sampling_loop_tick(pid, cancel, &clock, duration, interval, &mut needs_sleep)?
             || !handle(SamplingEvent::Tick)?
         {
             break;
         }
 
         match sampler.sample() {
-            Ok(trace) => {
+            Ok(interpreters) => {
                 consecutive_failures = 0;
                 if !handle(SamplingEvent::Sample {
-                    timestamp_us: elapsed_timestamp_us(start_timestamp_us, start),
-                    threads: trace.threads(),
+                    timestamp_us: clock.saturating_timestamp(),
+                    interpreters: &interpreters,
                 })? {
                     break;
                 }
@@ -205,16 +180,18 @@ fn run_sampling_loop(
 pub(crate) struct AttachedSampler {
     pid: i32,
     sampler: chronon::Sampler,
-    config: CaptureConfig,
+    sample_interval_us: NonZeroU64,
+    include_positions: bool,
 }
 
 impl AttachedSampler {
     pub(crate) fn attach(pid: i32, config: CaptureConfig) -> Result<Self, SamplingError> {
-        let sampler = config.sampler_builder().attach(pid)?;
+        let sampler = chronon::Sampler::attach(pid, config.options)?;
         Ok(Self {
             pid,
             sampler,
-            config,
+            sample_interval_us: config.sample_interval_us(),
+            include_positions: config.options.opcodes,
         })
     }
 
@@ -231,17 +208,18 @@ impl AttachedSampler {
             self.pid,
             &self.sampler,
             output_path,
-            self.config,
+            self.sample_interval_us,
             compression,
         )?;
-        let record_opcodes = self.config.record_opcodes();
-        let mut sample_count = 0u64;
+        let encoding = FrameEncoding::Module {
+            include_positions: self.include_positions,
+        };
         let mut frame_indices = Vec::new();
 
         run_sampling_loop(
             self.pid,
             &mut self.sampler,
-            self.config,
+            self.sample_interval_us,
             cancel,
             duration,
             start_timestamp_us,
@@ -256,23 +234,20 @@ impl AttachedSampler {
                     }
                     SamplingEvent::Sample {
                         timestamp_us,
-                        threads,
+                        interpreters,
                     } => {
-                        for thread in threads {
-                            let thread_id = chronon::NativeThreadId::try_from(thread.id())
-                                .map_err(|error| {
-                                    SamplingError::Internal(std::sync::Arc::new(error.into()))
-                                })?;
+                        for thread in interpreters
+                            .iter()
+                            .flat_map(|interpreter| &interpreter.threads)
+                        {
                             write_thread_sample(
                                 &mut writer,
                                 process_id,
-                                thread_id,
                                 thread,
                                 timestamp_us,
-                                record_opcodes,
+                                encoding,
                                 &mut frame_indices,
                             )?;
-                            sample_count = sample_count.saturating_add(1);
                         }
                     }
                 }
@@ -284,6 +259,7 @@ impl AttachedSampler {
             let _ = request.response.send(Err(SnapshotError::JobEnded));
         }
 
+        let sample_count = u64::from(writer.sample_count());
         writer.finish()?;
         Ok(sample_count)
     }
@@ -294,16 +270,16 @@ pub(crate) fn sample_until_stream(
     config: CaptureConfig,
     cancel: &AtomicBool,
     duration: Option<Duration>,
-    mut emit: impl FnMut(u64, &[chronon::Thread]) -> bool,
+    mut emit: impl FnMut(u64, &[chronon::InterpreterResult]) -> bool,
 ) -> Result<(), SamplingError> {
-    let mut sampler = config.sampler_builder().attach(pid)?;
+    let mut sampler = chronon::Sampler::attach(pid, config.options)?;
 
     let start_timestamp_us =
         epoch_micros_now().map_err(|error| SamplingError::Clock(std::sync::Arc::new(error)))?;
     run_sampling_loop(
         pid,
         &mut sampler,
-        config,
+        config.sample_interval_us(),
         cancel,
         duration,
         start_timestamp_us,
@@ -311,8 +287,8 @@ pub(crate) fn sample_until_stream(
             SamplingEvent::Tick => Ok(true),
             SamplingEvent::Sample {
                 timestamp_us,
-                threads,
-            } => Ok(emit(timestamp_us, threads)),
+                interpreters,
+            } => Ok(emit(timestamp_us, interpreters)),
         },
     )
 }

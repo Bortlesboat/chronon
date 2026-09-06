@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chronon_formats::collectors::{CaptureMetadata, Collector};
 
@@ -9,18 +9,17 @@ use crate::profiler::bundle::{
     spool_path_for_process, write_manifest, write_process_metadata, BundleConfig, MergeBundle,
     ProcessMetadata,
 };
-use crate::profiler::collector::{
-    self, CollectorFormat, OwnedRunCollectorRequest, RunCollectorOptions,
-};
+use crate::profiler::collector::{OutputFormat, OwnedRunCollectorRequest, RunCollectorOptions};
 use crate::profiler::replay::MergeReplayOptions;
+use crate::profiler::run::native_pipeline::{NativePipeline, NativePipelineError};
+use crate::profiler::run::sampling::SamplingCollector;
 use crate::profiler::run::snapshot::MergeSnapshotter;
 use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
 const MICROS_PER_SECOND: u64 = 1_000_000;
 
 pub(crate) struct SessionClock {
-    pub(crate) started_at: Instant,
-    pub(crate) start_timestamp_us: u64,
+    pub(crate) sample_clock: chronon::timing::SampleClock,
     pub(crate) sample_interval_us: Option<NonZeroU64>,
 }
 
@@ -43,8 +42,10 @@ impl SessionClock {
         let sample_interval_us = samples_per_second
             .and_then(|rate| NonZeroU64::new((MICROS_PER_SECOND / rate.get()).max(1)));
         Ok(Self {
-            started_at,
-            start_timestamp_us,
+            sample_clock: chronon::timing::SampleClock {
+                started_at,
+                start_timestamp_us,
+            },
             sample_interval_us,
         })
     }
@@ -53,11 +54,16 @@ impl SessionClock {
 pub(crate) struct SessionOutputPlan<'a> {
     collector_output: String,
     bundle: Option<&'a BundleConfig>,
-    merge_root_bundle_dir: Option<&'a Path>,
+    formats: &'a [OutputFormat],
 }
 
 impl<'a> SessionOutputPlan<'a> {
-    pub(crate) fn new(pid: i32, output: &str, bundle: Option<&'a BundleConfig>) -> Self {
+    pub(crate) fn new(
+        pid: i32,
+        output: &str,
+        bundle: Option<&'a BundleConfig>,
+        requested_formats: &'a [OutputFormat],
+    ) -> Self {
         let merge_root_bundle_dir = bundle
             .filter(|bundle| bundle.is_merge_root())
             .map(BundleConfig::bundle_dir);
@@ -71,7 +77,11 @@ impl<'a> SessionOutputPlan<'a> {
         Self {
             collector_output,
             bundle,
-            merge_root_bundle_dir,
+            formats: if merge_root_bundle_dir.is_some() {
+                &[OutputFormat::Binary]
+            } else {
+                requested_formats
+            },
         }
     }
 
@@ -80,7 +90,13 @@ impl<'a> SessionOutputPlan<'a> {
     }
 
     pub(crate) fn merge_root_bundle_dir(&self) -> Option<&'a Path> {
-        self.merge_root_bundle_dir
+        self.bundle
+            .filter(|bundle| bundle.is_merge_root())
+            .map(BundleConfig::bundle_dir)
+    }
+
+    pub(crate) fn formats(&self) -> &[OutputFormat] {
+        self.formats
     }
 
     pub(crate) fn snapshot_spool(&self, pid: i32) -> Option<std::path::PathBuf> {
@@ -91,7 +107,7 @@ impl<'a> SessionOutputPlan<'a> {
     pub(crate) fn merge_snapshotter(
         &self,
         output: &str,
-        settings: impl FnOnce(&BundleConfig) -> (CollectorFormat, bool, MergeReplayOptions),
+        settings: impl FnOnce(&BundleConfig) -> (OutputFormat, bool, MergeReplayOptions),
     ) -> Option<MergeSnapshotter> {
         let bundle = self.bundle.filter(|bundle| bundle.is_merge_root())?;
         let snapshot_dir = live_snapshot_dir(bundle.bundle_dir());
@@ -108,11 +124,11 @@ impl<'a> SessionOutputPlan<'a> {
 }
 
 pub(crate) struct PreparedRunCollector {
-    pub(crate) clock: SessionClock,
-    pub(crate) collector: PreparedCollector,
+    clock: SessionClock,
+    collector: PreparedCollector,
 }
 
-pub(crate) enum PreparedCollector {
+enum PreparedCollector {
     Inline(Box<dyn Collector>),
     Deferred(
         Box<(
@@ -120,6 +136,47 @@ pub(crate) enum PreparedCollector {
             chronon_unwind::DeferredNativeSetup,
         )>,
     ),
+}
+
+impl PreparedRunCollector {
+    pub(crate) fn start(
+        self,
+        _pid: i32,
+        _sample_interval: Option<Duration>,
+        capture_metadata: &CaptureMetadata,
+        weighted_deferred: bool,
+        on_warning: impl FnOnce(String),
+    ) -> Result<(SessionClock, SamplingCollector), NativePipelineError> {
+        let collector = match self.collector {
+            PreparedCollector::Inline(mut collector) => {
+                collector.set_capture_metadata(capture_metadata);
+                SamplingCollector::Inline {
+                    collector,
+                    #[cfg(target_os = "linux")]
+                    deferred: crate::profiler::run::DeferredSamples::new(
+                        _pid,
+                        _sample_interval
+                            .and_then(|interval| u64::try_from(interval.as_micros()).ok()),
+                        weighted_deferred,
+                    ),
+                }
+            }
+            PreparedCollector::Deferred(prepared) => {
+                let (request, setup) = *prepared;
+                let (pipeline, warning) = NativePipeline::start(
+                    request,
+                    setup,
+                    capture_metadata.clone(),
+                    weighted_deferred,
+                )?;
+                if let Some(warning) = warning {
+                    on_warning(warning);
+                }
+                SamplingCollector::Deferred(pipeline)
+            }
+        };
+        Ok((self.clock, collector))
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -132,53 +189,29 @@ pub(crate) enum PrepareRunCollectorError {
     Collector(#[source] std::io::Error),
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "session setup requires these independent inputs"
-)]
-pub(crate) fn prepare_run_collector<I>(
+pub(crate) fn prepare_run_collector(
     pid: i32,
     output: &SessionOutputPlan<'_>,
     samples_per_second: Option<NonZeroU64>,
     unwinder: &InitializedAnyUnwinder,
-    requested_formats: I,
-    primary_format: CollectorFormat,
     options: impl FnOnce() -> RunCollectorOptions,
     opcodes: bool,
     on_warning: &mut impl FnMut(&str),
-) -> Result<PreparedRunCollector, PrepareRunCollectorError>
-where
-    I: ExactSizeIterator<Item = CollectorFormat> + Clone,
-{
+) -> Result<PreparedRunCollector, PrepareRunCollectorError> {
     let clock = SessionClock::start(samples_per_second)?;
     let python_version = unwinder
         .python_version()
         .map_err(PrepareRunCollectorError::PythonVersion)?;
-    let opcode_format = if output.merge_root_bundle_dir.is_some() {
-        CollectorFormat::Binary
-    } else {
-        requested_formats
-            .clone()
-            .find(|format| !matches!(format, CollectorFormat::Binary))
-            .unwrap_or(primary_format)
-    };
     let options = options();
-
-    let formats = if output.merge_root_bundle_dir.is_some() {
-        vec![CollectorFormat::Binary]
-    } else {
-        requested_formats.collect()
-    };
 
     let request = OwnedRunCollectorRequest {
         pid,
         output: output.collector_output().to_owned(),
-        formats,
+        formats: output.formats().to_vec(),
         python_version,
-        start_timestamp_us: clock.start_timestamp_us,
+        start_timestamp_us: clock.sample_clock.start_timestamp_us,
         sample_interval_us: clock.sample_interval_us,
         options,
-        opcode_format,
         opcodes,
     };
     let collector = if let Some(setup) = unwinder.deferred_native_setup() {
@@ -210,32 +243,6 @@ pub(crate) fn install_capture_metadata(
         pid,
         capture_metadata,
     )
-}
-
-pub(crate) fn merge_replay_options(
-    bundle: &BundleConfig,
-    hide_importlib: bool,
-    gecko_skip_idle: bool,
-    full_filenames: bool,
-    binary_compression: bool,
-) -> MergeReplayOptions {
-    MergeReplayOptions {
-        downsample_stride: bundle.merge_root_downsample(),
-        collector: collector::ReplayOptions {
-            filters: chronon_formats::collectors::FrameFilters {
-                importlib: hide_importlib,
-                ..Default::default()
-            },
-            gecko_skip_idle,
-            full_filenames,
-            binary_compression,
-        },
-    }
-}
-
-pub(crate) enum OutputFinalization {
-    Written,
-    Empty,
 }
 
 pub(crate) fn prepare_merge_bundle(bundle_dir: &Path) -> std::io::Result<()> {
@@ -292,4 +299,29 @@ pub(crate) enum AssembleMergeBundleError {
 
 pub(crate) fn clear_live_snapshots(bundle_dir: &Path) {
     let _ = std::fs::remove_dir_all(live_snapshot_dir(bundle_dir));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_merge_roots_replace_requested_outputs_with_binary_spools() {
+        let formats = [OutputFormat::Gecko, OutputFormat::Pyroscope];
+        let root = BundleConfig::merge_root("profile.json", None);
+        let child = BundleConfig::child_spool(root.bundle_dir().to_path_buf());
+        for (bundle, expected_output, expected_formats) in [
+            (None, "profile.json", formats.as_slice()),
+            (Some(&child), "profile.json", formats.as_slice()),
+            (
+                Some(&root),
+                "profile.json.chronon.d/process.42.bin",
+                [OutputFormat::Binary].as_slice(),
+            ),
+        ] {
+            let plan = SessionOutputPlan::new(42, "profile.json", bundle, &formats);
+            assert_eq!(plan.collector_output(), expected_output);
+            assert_eq!(plan.formats(), expected_formats);
+        }
+    }
 }

@@ -10,7 +10,7 @@ use crate::{Error, ErrorContext, Result};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
 use chronon_process::RemoteAddress;
-use chronon_python_engine::intern::{CodeId, CodeMeta};
+use chronon_python_engine::intern::{CodeId, CodeMeta, CodeTable};
 use chronon_python_engine::objects::code::parse_linetable;
 use chronon_python_engine::objects::remote::{RemoteCodeObject, TlbcArrayError};
 use chronon_python_engine::objects::{read_py_bytes_raw, read_py_unicode_raw};
@@ -252,6 +252,39 @@ fn calculate_bytecode_offset<P: ProcessMemory, C: ThreadCapture, S>(
     .map_err(|_| Error::InvalidData("bytecode instruction offset exceeds isize".to_string()))
 }
 
+fn code_location(
+    code_table: &mut CodeTable,
+    code_id: CodeId,
+    bytecode_offset: usize,
+) -> LocationInfo {
+    if let Some(cached_info) = code_table.get_location(code_id, bytecode_offset) {
+        return *cached_info;
+    }
+
+    let meta = code_table
+        .meta(code_id)
+        .expect("code id came from this table");
+    let parsed = parse_linetable(bytecode_offset, &meta.linetable, meta.first_lineno);
+    debug_log!(
+        "Line table parse result",
+        "parse_code_object: parse_linetable {}",
+        if parsed.is_some() {
+            "succeeded"
+        } else {
+            "failed"
+        }
+    );
+
+    let info = parsed.unwrap_or(LocationInfo {
+        lineno: -1,
+        end_lineno: -1,
+        column: -1,
+        end_column: -1,
+    });
+    code_table.insert_location(code_id, bytecode_offset, info);
+    info
+}
+
 /// Parse a code object from remote memory and extract frame information.
 ///
 /// # Errors
@@ -308,53 +341,16 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
     // in normal operation, but the subtraction returns isize for safety.
     let addrq_usize = addrq as usize;
 
-    let location = if let Some(cached_info) = unwinder
-        .core
-        .caches
-        .code_table()
-        .get_location(code_id, addrq_usize)
-    {
-        *cached_info
-    } else {
-        let mut info = LocationInfo::default();
-        let meta = unwinder
-            .core
-            .caches
-            .code_table()
-            .meta(code_id)
-            .expect("code id came from this table");
-        let ok = parse_linetable(addrq_usize, &meta.linetable, meta.first_lineno, &mut info);
-        debug_log!(
-            "Line table parse result",
-            "parse_code_object: parse_linetable {}",
-            if ok { "succeeded" } else { "failed" }
-        );
-
-        if !ok {
-            info.lineno = -1;
-            info.end_lineno = -1;
-            info.column = -1;
-            info.end_column = -1;
-        }
-
-        unwinder
-            .core
-            .caches
-            .code_table_mut()
-            .insert_location(code_id, addrq_usize, info);
-
-        info
-    };
+    let location = code_location(unwinder.core.caches.code_table_mut(), code_id, addrq_usize);
 
     let opcode_obj = if unwinder.core.python_config.opcodes {
-        match unwinder.core.handle.read_memory(instruction_pointer, 2) {
-            Ok(data) => {
-                let instruction_word = u16::from_ne_bytes([data[0], data[1]]);
-                // Opcode is in low byte, high byte contains inline cache/operand data
-                Some((instruction_word & 0xFF) as u8)
-            }
-            Err(_) => None,
-        }
+        // Opcode is in low byte, high byte contains inline cache/operand data
+        unwinder
+            .core
+            .handle
+            .read_value::<u16>(instruction_pointer)
+            .ok()
+            .map(|instruction_word| (instruction_word & 0xFF) as u8)
     } else {
         None
     };

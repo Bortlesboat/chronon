@@ -7,11 +7,12 @@ use std::time::Duration;
 
 use colored::Colorize;
 
+use crate::cli::commands::run::RunOptions;
 use crate::cli::output::{
     symbols, write_status_line, INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV,
     PYROSCOPE_BASIC_AUTH_ENV, PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
 };
-use crate::cli::{CaptureOptions, LabelFromEnv, OutputFormat, ProfileLabel, ProfileMode};
+use crate::cli::{CaptureOptions, OutputFormat, ProfileMode};
 use crate::profiler::bundle as merge_bundle;
 use crate::pyroscope::{PyroscopeAuth, PyroscopeOptions};
 use chronon_process::children;
@@ -36,21 +37,9 @@ pub(crate) struct SubprocessConfig {
     pub(crate) formats: Vec<OutputFormat>,
     /// Target sample rate per captured thread.
     pub(crate) rate: crate::cli::commands::run::SampleRate,
-    /// Shared capture options copied from the parent profiling session.
-    pub(crate) capture: CaptureOptions,
-    /// Compress binary output with zstd (`--format binary` only).
-    pub(crate) binary_compression: bool,
-    /// Skip idle threads in Gecko output.
-    pub(crate) gecko_skip_idle: bool,
+    pub(crate) opts: RunOptions,
     /// Suppress status/progress output in spawned child profilers.
     pub(crate) quiet: bool,
-    /// Show full file paths instead of basenames in output.
-    pub(crate) full_filenames: bool,
-    /// Invocation-level `KEY=VALUE` labels.
-    pub(crate) labels: Vec<ProfileLabel>,
-    /// `(label name, target env var)` pairs.
-    pub(crate) labels_from_env: Vec<LabelFromEnv>,
-    pub(crate) pyroscope: PyroscopeOptions,
     /// Polling interval for subprocess discovery.
     pub(crate) poll_interval: Duration,
     /// Startup attach/probe timeout.
@@ -142,14 +131,14 @@ pub(crate) fn build_profiler_command(
 ) -> Command {
     let mut cmd = Command::new(chronon_exe);
     let bundle_dir = config.bundle_dir.as_ref();
-    let (child_formats, child_capture) = match bundle_dir {
+    let (child_formats, child_capture): (&[OutputFormat], _) = match bundle_dir {
         Some(_) if config.formats.contains(&OutputFormat::Gecko) => {
-            let mut capture = config.capture;
+            let mut capture = config.opts.capture;
             capture.set_mode(ProfileMode::All);
-            (vec![OutputFormat::Binary], capture)
+            (&[OutputFormat::Binary], capture)
         }
-        Some(_) => (vec![OutputFormat::Binary], config.capture),
-        None => (config.formats.clone(), config.capture),
+        Some(_) => (&[OutputFormat::Binary], config.opts.capture),
+        None => (&config.formats, config.opts.capture),
     };
 
     cmd.arg("run")
@@ -169,7 +158,7 @@ pub(crate) fn build_profiler_command(
             config.startup_timeout,
         ));
 
-    for format in &child_formats {
+    for format in child_formats {
         cmd.arg("--format").arg(format.cli_name());
     }
 
@@ -183,22 +172,22 @@ pub(crate) fn build_profiler_command(
 
     if child_formats.contains(&OutputFormat::Binary) {
         cmd.arg("--binary-compression")
-            .arg(config.binary_compression.to_string());
+            .arg(config.opts.binary_compression_enabled().to_string());
     }
-    if config.gecko_skip_idle && child_formats.contains(&OutputFormat::Gecko) {
+    if config.opts.gecko_skip_idle && child_formats.contains(&OutputFormat::Gecko) {
         cmd.arg("--gecko-skip-idle");
     }
-    if config.full_filenames {
+    if config.opts.full_filenames {
         cmd.arg("--full-filenames");
     }
-    for label in &config.labels {
+    for label in &config.opts.labels {
         cmd.arg("--label").arg(label.to_string());
     }
-    for selector in &config.labels_from_env {
+    for selector in &config.opts.labels_from_env {
         cmd.arg("--label-from-env").arg(selector.to_string());
     }
     if child_formats.contains(&OutputFormat::Pyroscope) {
-        append_pyroscope_run_flags(&config.pyroscope, &mut cmd);
+        append_pyroscope_run_flags(&config.opts.pyroscope, &mut cmd);
     }
     if config.quiet {
         cmd.arg("--quiet");
@@ -252,7 +241,7 @@ pub(crate) fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> io::R
         target: "chronon::subprocess",
         child_pid,
         output = %output,
-        mode = subprocess_mode_tag(config.capture),
+        mode = subprocess_mode_tag(config.opts.capture),
         "spawning internal subprocess profiler"
     );
 

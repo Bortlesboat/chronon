@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use rustc_hash::FxHashMap;
 
@@ -17,14 +17,13 @@ use super::config::PyroscopeConfig;
 use super::encode::{compact_window, FrameInterner};
 use super::error::{PyroscopeConfigError, PyroscopeError, Result as PyroscopeResult};
 use super::units::{FrameId, Micros};
-use super::upload::{build_client, uploader_loop, UploadQueue, UploadStats, FINAL_DRAIN_TIMEOUT};
+use super::upload::{build_client, uploader_loop, UploadQueue, Uploader};
 use super::window::{
     sample_span_start, WindowAccumulator, WindowSnapshot, MAX_SAMPLE_GAP_INTERVALS,
 };
 
 pub struct PyroscopeCollector {
-    queue: Arc<UploadQueue>,
-    uploader: Option<JoinHandle<UploadStats>>,
+    uploads: Uploader,
     interner: FrameInterner,
     stack_buf: Vec<FrameId>,
     // Windows stay open until every thread of a sampling round has been able to
@@ -64,8 +63,7 @@ impl PyroscopeCollector {
             .map_err(PyroscopeError::UploaderThread)?;
 
         Ok(Self {
-            queue,
-            uploader: Some(uploader),
+            uploads: Uploader::new(queue, Some(uploader)),
             interner: FrameInterner::new(filters, full_filenames),
             stack_buf: Vec::with_capacity(64),
             windows: BTreeMap::new(),
@@ -198,7 +196,7 @@ impl PyroscopeCollector {
         };
         let duration = end.saturating_sub(window.start).max(Micros(1));
         let (frames, stacks) = compact_window(&self.interner.frames, window.stacks);
-        self.queue.enqueue_preserving(WindowSnapshot {
+        self.uploads.enqueue_preserving(WindowSnapshot {
             start: window.start,
             duration,
             sample_interval: self.sample_interval.as_nanos(),
@@ -251,7 +249,7 @@ impl PyroscopeCollector {
             return;
         }
         let (frames, stacks) = compact_window(&self.interner.frames, window.stacks);
-        self.queue.enqueue(WindowSnapshot {
+        self.uploads.enqueue(WindowSnapshot {
             start: window.start,
             duration: self.upload_interval,
             sample_interval: self.sample_interval.as_nanos(),
@@ -264,51 +262,7 @@ impl PyroscopeCollector {
     fn finish_uploads(mut self) -> io::Result<()> {
         self.flush_all_windows();
         self.flush_late_correction();
-        self.queue.close(FINAL_DRAIN_TIMEOUT);
-        let Some(uploader) = self.uploader.take() else {
-            return Ok(());
-        };
-        let stats = uploader
-            .join()
-            .map_err(|_| io::Error::other("Pyroscope uploader panicked"))?;
-        if stats.dropped_windows > 0 {
-            tracing::warn!(
-                target: "chronon::pyroscope",
-                dropped_windows = stats.dropped_windows,
-                dropped_samples = stats.dropped_samples,
-                "Pyroscope upload queue dropped windows under backpressure"
-            );
-        }
-        // A single transient upload failure should not fail a run that otherwise
-        // delivered its profile; only error out when nothing reached the server.
-        if stats.succeeded_windows == 0 && (stats.failed_windows > 0 || stats.dropped_windows > 0) {
-            return Err(io::Error::other(stats.last_error.unwrap_or_else(|| {
-                format!(
-                    "Pyroscope delivered no windows: {} failed and {} were dropped before upload",
-                    stats.failed_windows, stats.dropped_windows
-                )
-            })));
-        }
-        if stats.failed_windows > 0 {
-            tracing::warn!(
-                target: "chronon::pyroscope",
-                failed_windows = stats.failed_windows,
-                succeeded_windows = stats.succeeded_windows,
-                error = stats.last_error.as_deref().unwrap_or(""),
-                "Some Pyroscope upload windows failed after retries"
-            );
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PyroscopeCollector {
-    fn drop(&mut self) {
-        if self.uploader.is_none() {
-            return;
-        }
-        self.queue.abort();
-        self.uploader.take();
+        self.uploads.finish()
     }
 }
 
@@ -338,7 +292,7 @@ impl Collector for PyroscopeCollector {
         false
     }
 
-    fn finish(self: Box<Self>, _output: &str) -> io::Result<()> {
+    fn finish(self: Box<Self>) -> io::Result<()> {
         (*self).finish_uploads()
     }
 
@@ -415,8 +369,7 @@ mod tests {
             start_line: 0,
         });
         PyroscopeCollector {
-            queue: Arc::new(UploadQueue::new(64)),
-            uploader: None,
+            uploads: Uploader::new(Arc::new(UploadQueue::new(64)), None),
             interner,
             stack_buf: Vec::with_capacity(64),
             windows: BTreeMap::new(),
@@ -438,7 +391,7 @@ mod tests {
             .values()
             .flat_map(|window| window.stacks.values().copied())
             .sum();
-        open.get() + collector.queue.queued_weight().get()
+        open.get() + collector.uploads.queued_weight().get()
     }
 
     #[test]

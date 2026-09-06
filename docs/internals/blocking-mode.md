@@ -159,5 +159,5 @@ is no native capture and therefore no automatic suspension.
 
 - [Sampling Python](sampling-python.md)
 - [Native Stack Unwinding](native-unwinding.md)
-- [Process Lifecycle](process-lifecycle.md#ptrace-across-the-lifecycle) -- Ptrace during spawn startup (TRACEME/TRACEEXEC), distinct from the SEIZE-based suspension described here
+- [Process Lifecycle](process-lifecycle.md#startup-polling) -- Runtime discovery through startup polling before sampling begins
 - [Profiling Modes](../guide/concepts.md#profiling-modes-and-thread-state)

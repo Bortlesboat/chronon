@@ -19,7 +19,8 @@ use crate::cli::output::{
     ensure_process_exists, fatal_with, symbols, write_status_line, CliDiagnostic,
 };
 use crate::cli::PythonVersion;
-use crate::profiler::perf::{collector_factory, PerfCollectorRequest, PerfOutput};
+use crate::profiler::collector::CollectorOptions;
+use crate::profiler::perf::{collector_factory, PerfCollectorRequest};
 
 use diagnostics::{
     is_replay_cancelled, perf_error_diagnostic, replay_cancelled, warn_if_python_perf_map_missing,
@@ -93,12 +94,12 @@ pub(super) fn run_spawn(
         .and_then(|program| detect_python_version_from_executable(program))
         .and_then(python_version_tuple)
         .unwrap_or_default();
-    let result = chronon_perf::run_spawn_with_target(command, running, options, |pid, _options| {
+    let result = chronon_perf::run_spawn_with_target(command, running, options, |pid| {
         print_attaching(pid);
         let capture_metadata = super::build_capture_metadata(pid, config)?;
         let collector_factory =
             collector_factory(collector_request(config, python_version, capture_metadata));
-        Ok(((), collector_factory))
+        Ok(collector_factory)
     });
 
     match result {
@@ -128,11 +129,11 @@ pub(super) fn validate_spawn_command(
 }
 
 fn options_from_config(config: &RunConfig) -> Result<PerfRunOptions, CliDiagnostic> {
-    perf_format(config.primary_format()).ok_or_else(|| {
-        CliDiagnostic::error("`--perf` requires a local output format.").fix(
+    if config.primary_format() == crate::cli::OutputFormat::Pyroscope {
+        return Err(CliDiagnostic::error("`--perf` requires a local output format.").fix(
             "Choose one of flamegraph, binary, gecko, speedscope, chrometrace, or stackcollapse.",
-        )
-    })?;
+        ));
+    }
     #[cfg(target_os = "linux")]
     crate::profiler::gsym_cache::start_for(
         config.opts.capture.native_symbols(),
@@ -166,12 +167,16 @@ fn collector_request(
 ) -> PerfCollectorRequest<'_> {
     PerfCollectorRequest {
         output: &config.output,
-        format: perf_format(config.primary_format()).expect("perf output was validated"),
-        binary_compression: config.opts.binary_compression_enabled(),
-        gecko_skip_idle: config.opts.gecko_skip_idle,
-        full_filenames: config.opts.full_filenames,
-        show_python_runtime: config.opts.capture.show_python_runtime(),
-        hide_importlib: config.opts.capture.hide_importlib(),
+        format: config.primary_format(),
+        options: CollectorOptions {
+            binary_compression: config.opts.binary_compression_enabled(),
+            gecko_skip_idle: config.opts.gecko_skip_idle,
+            full_filenames: config.opts.full_filenames,
+            filters: chronon_formats::collectors::FrameFilters {
+                python_runtime: !config.opts.capture.show_python_runtime(),
+                importlib: config.opts.capture.hide_importlib(),
+            },
+        },
         python_version,
         capture_metadata,
     }
@@ -201,18 +206,6 @@ fn print_perf_mode_banner(config: &RunConfig) {
         "{} Perf mode: {scope}",
         symbols::BULLET.blue()
     ));
-}
-
-fn perf_format(format: crate::cli::OutputFormat) -> Option<PerfOutput> {
-    Some(match format {
-        crate::cli::OutputFormat::Flamegraph => PerfOutput::Flamegraph,
-        crate::cli::OutputFormat::Binary => PerfOutput::Binary,
-        crate::cli::OutputFormat::Gecko => PerfOutput::Gecko,
-        crate::cli::OutputFormat::Speedscope => PerfOutput::Speedscope,
-        crate::cli::OutputFormat::Chrometrace => PerfOutput::Chrometrace,
-        crate::cli::OutputFormat::Stackcollapse => PerfOutput::Stackcollapse,
-        crate::cli::OutputFormat::Pyroscope => return None,
-    })
 }
 
 #[cfg(test)]

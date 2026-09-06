@@ -3,10 +3,10 @@ use std::path::Path;
 use chronon_formats::collectors::binary_format::{Error as BinaryProfileError, ProfileReader};
 use chronon_formats::collectors::Collector;
 
-use crate::profiler::collector::{self, CollectorFormat, ReplayOptions};
+use crate::profiler::collector::{self, CollectorOptions, OutputFormat};
 
 use super::{
-    build_frame_table, validate_replay_output_path, FrameTable, IdentityReplayPolicy, ReplayDriver,
+    validate_replay_output_path, FrameTable, FrameTableBuilder, IdentityReplayPolicy, ReplayDriver,
     ReplayError, ReplayOutputError, REPLAY_PREPARED_BATCH_LIMIT,
 };
 
@@ -51,10 +51,10 @@ impl SingleReplay {
 
     pub(crate) fn prepare(
         &self,
-        format: CollectorFormat,
+        format: OutputFormat,
         output: &str,
         opcodes: bool,
-        options: &ReplayOptions,
+        options: &CollectorOptions,
         warning: &mut impl FnMut(&str),
     ) -> Result<PreparedSingleReplay, SingleReplayError> {
         let python_version = self.reader.python_version().into();
@@ -77,7 +77,9 @@ impl SingleReplay {
             collector.set_capture_metadata(metadata);
         }
 
-        let frame_table = build_frame_table(&self.reader).map_err(SingleReplayError::FrameTable)?;
+        let frame_table = FrameTableBuilder::default()
+            .build(&self.reader)
+            .map_err(SingleReplayError::FrameTable)?;
         Ok(PreparedSingleReplay {
             collector,
             frame_table,

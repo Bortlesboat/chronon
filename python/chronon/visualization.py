@@ -50,25 +50,11 @@ def _load_static_file(filename: str) -> str:
 
 
 def _get_opcode_mapping() -> OpcodeMapping:
-    """Get opcode name and deopt mappings for JavaScript consumption.
-
-    Uses Python's opcode module to get accurate names including
-    specialized opcodes (Python 3.11+).
-
-    Returns:
-        A dict with keys:
-        - 'names': Dict mapping opcode numbers to opcode names
-        - 'deopt': Dict mapping specialized opcode numbers to base opcode numbers
-    """
-    # Build opcode name mapping
     names = dict(enumerate(opcode_module.opname))
-
-    # Add specialized opcodes if available (Python 3.11+)
     if hasattr(opcode_module, "_specialized_opmap"):
         for name, op in opcode_module._specialized_opmap.items():
             names[op] = name
 
-    # Build deopt mapping for specialized opcodes
     deopt: OpcodeDeopt = {}
     if hasattr(opcode_module, "_specializations") and hasattr(
         opcode_module, "_specialized_opmap"
@@ -243,8 +229,9 @@ def render_heatmap_html(
     )
     self_total = sum(self_file_times.values()) if self_file_times else 0
 
-    # Get opcode mapping for specialization detection (needed for inline highlights)
     opcode_mapping = _get_opcode_mapping()
+    opcode_names = opcode_mapping["names"]
+    opcode_deopt = opcode_mapping["deopt"]
 
     # Split source into lines
     lines = source_code.split("\n")
@@ -408,7 +395,7 @@ def render_heatmap_html(
             # Collect all highlights: [(col, end_col, is_specialized, count)]
             highlights = []
             for opcode, data in line_opcodes[lineno].items():
-                is_specialized = opcode in opcode_mapping["deopt"]
+                is_specialized = opcode in opcode_deopt
                 for pos_key, count in data["positions"].items():
                     # pos_key is "col,end_col" string from Rust
                     col, end_col = map(int, pos_key.split(","))
@@ -417,13 +404,12 @@ def render_heatmap_html(
 
             if highlights:
                 highlights.sort(key=lambda x: (x[0], -x[1]))
-                chars = list(line_content)
                 result_parts = []
                 i = 0
-                while i < len(chars):
+                while i < len(line_content):
                     found_highlight = None
                     for h in highlights:
-                        if h[0] == i and h[1] <= len(chars):
+                        if h[0] == i and h[1] <= len(line_content):
                             found_highlight = h
                             break
                     if found_highlight:
@@ -433,28 +419,19 @@ def render_heatmap_html(
                             if is_spec
                             else "code-highlight"
                         )
-                        span_text = html.escape("".join(chars[col:end_col]))
+                        span_text = html.escape(line_content[col:end_col])
                         result_parts.append(
                             f'<span class="{span_class}">{span_text}</span>'
                         )
                         i = end_col
                     else:
-                        result_parts.append(html.escape(chars[i]))
+                        result_parts.append(html.escape(line_content[i]))
                         i += 1
                 spec_highlighted_code = "".join(result_parts)
 
         if has_line_opcodes:
-            # Data from Rust is already in correct format: opcode -> {count, positions: {"col,end_col": count}}
-            serializable_opcodes = {}
-            for opcode, data in line_opcodes[lineno].items():
-                serializable_opcodes[str(opcode)] = {
-                    "count": data["count"],
-                    "positions": data[
-                        "positions"
-                    ],  # Already in string format from Rust
-                }
             # quote=True escapes " as &quot; so JSON can be safely embedded in HTML attributes
-            opcodes_json = html.escape(json.dumps(serializable_opcodes), quote=True)
+            opcodes_json = html.escape(json.dumps(line_opcodes[lineno]), quote=True)
             bytecode_toggle_html = f'<button class="bytecode-toggle" onclick="chrononToggleBytecode(this)" data-lineno="{lineno}"><span class="toggle-icon">▶</span></button>'
 
         # Escape the spec_highlighted_code for use in data attribute
@@ -523,13 +500,8 @@ def render_heatmap_html(
 
     html_parts.append("</div>")  # chronon-profile
 
-    # Generate opcode mapping for JavaScript
-    opcode_names_json = json.dumps(
-        {str(k): v for k, v in opcode_mapping["names"].items()}
-    )
-    opcode_deopt_json = json.dumps(
-        {str(k): v for k, v in opcode_mapping["deopt"].items()}
-    )
+    opcode_names_json = json.dumps(opcode_names)
+    opcode_deopt_json = json.dumps(opcode_deopt)
 
     # Add JavaScript from external file
     html_parts.append(
@@ -542,242 +514,8 @@ def render_heatmap_html(
     <script src="https://cdn.jsdelivr.net/npm/d3-flame-graph@4.1.3/dist/d3-flamegraph.min.js"></script>
     <link rel="stylesheet" type="text/css" href="https://cdn.jsdelivr.net/npm/d3-flame-graph@4.1.3/dist/d3-flamegraph.css">
     <script>
-    (function() {{
-        var chrononFlamegraphs = window.chrononFlamegraphs || {{}};
-        window.chrononFlamegraphs = chrononFlamegraphs;
-
-        // Custom color palette - warm tones for hot code paths
-        var colorPalette_{widget_id.replace("-", "")} = [
-            '#4a90d9', '#5b9bd5', '#6ba6d1', '#7bb1cd', '#8bbcc9',  // blues
-            '#9cc7c5', '#acd2c1', '#bcddbd', '#cce8b9', '#dcf3b5',  // teals to greens
-            '#ffe066', '#ffcc66', '#ffb366', '#ff9966', '#ff8066',  // yellows to oranges
-            '#ff6666', '#ff5c5c', '#ff5252', '#ef5350', '#e53935'   // reds
-        ];
-
-        function colorMapper_{widget_id.replace("-", "")}(d, originalColor) {{
-            // Use depth-based coloring with some randomness for visual distinction
-            var depth = d.depth || 0;
-            var hash = 0;
-            var name = d.data ? d.data.name : (d.name || '');
-            for (var i = 0; i < name.length; i++) {{
-                hash = ((hash << 5) - hash) + name.charCodeAt(i);
-                hash = hash & hash;
-            }}
-            var index = Math.abs(hash + depth * 3) % colorPalette_{widget_id.replace("-", "")}.length;
-            return colorPalette_{widget_id.replace("-", "")}[index];
-        }}
-
-        chrononFlamegraphs['{widget_id}'] = {{
-            data: {flamegraph_json},
-            chart: null,
-            initialized: false,
-            isInverted: false,
-            invertedData: null
-        }};
-
-        function initFlamegraph_{widget_id.replace("-", "")}() {{
-            var state = chrononFlamegraphs['{widget_id}'];
-            if (!state || state.initialized) return;
-
-            var container = document.getElementById('{flamegraph_container_id}');
-            if (!container) return;
-
-            try {{
-                var width = Math.max(container.clientWidth || 800, 400);
-
-                state.chart = flamegraph()
-                    .width(width)
-                    .cellHeight(20)
-                    .transitionDuration(300)
-                    .minFrameSize(3)
-                    .sort(true)
-                    .selfValue(false)
-                    .setColorMapper(colorMapper_{widget_id.replace("-", "")})
-                    .title("");
-
-                d3.select(container)
-                    .datum(state.data)
-                    .call(state.chart);
-
-                state.initialized = true;
-            }} catch (e) {{
-                console.error('Flamegraph init error:', e);
-                container.innerHTML = '<div style="padding:20px;color:#666;">Error rendering flamegraph</div>';
-            }}
-        }}
-
-        // Initialize when tab becomes visible
-        window.chrononInitFlamegraph = function(widgetId) {{
-            if (widgetId === '{widget_id}') {{
-                requestAnimationFrame(function() {{
-                    initFlamegraph_{widget_id.replace("-", "")}();
-                }});
-            }}
-        }};
-
-        // Generate inverted flamegraph data
-        function generateInvertedData(data) {{
-            var invertedRoot = {{
-                name: data.name,
-                value: data.value,
-                children: {{}}
-            }};
-
-            function getNodeKey(node) {{
-                return node.name || 'unknown';
-            }}
-
-            function accumulateNode(parent, frame, leafValue) {{
-                var key = getNodeKey(frame);
-                if (!parent.children[key]) {{
-                    parent.children[key] = {{
-                        name: frame.name,
-                        value: 0,
-                        children: {{}}
-                    }};
-                }}
-                parent.children[key].value += leafValue;
-                return parent.children[key];
-            }}
-
-            function processLeaf(path, leafValue) {{
-                if (!path || path.length === 0) return;
-                var parent = invertedRoot;
-                // Start from the leaf and go up
-                for (var i = path.length - 1; i >= 0; i--) {{
-                    parent = accumulateNode(parent, path[i], leafValue);
-                }}
-            }}
-
-            function traverse(path, node) {{
-                var children = node.children || [];
-                var childValue = children.reduce(function(sum, c) {{ return sum + c.value; }}, 0);
-                var selfValue = node.value - childValue;
-
-                if (selfValue > 0) {{
-                    processLeaf(path.concat([node]), selfValue);
-                }}
-
-                children.forEach(function(child) {{
-                    traverse(path.concat([node]), child);
-                }});
-            }}
-
-            function convertToArray(node) {{
-                if (node.children && typeof node.children === 'object' && !Array.isArray(node.children)) {{
-                    node.children = Object.values(node.children);
-                    node.children.sort(function(a, b) {{ return b.value - a.value; }});
-                    node.children.forEach(convertToArray);
-                }}
-                return node;
-            }}
-
-            var children = data.children || [];
-            if (children.length === 0) {{
-                processLeaf([data], data.value);
-            }} else {{
-                children.forEach(function(child) {{
-                    traverse([], child);
-                }});
-            }}
-
-            return convertToArray(invertedRoot);
-        }}
-
-        // Flamegraph API
-        window.chrononResetFlamegraph = function(widgetId) {{
-            var state = chrononFlamegraphs[widgetId];
-            if (state && state.chart) {{
-                state.chart.resetZoom();
-            }}
-        }};
-
-        window.chrononSearchFlamegraph = function(widgetId, term) {{
-            var state = chrononFlamegraphs[widgetId];
-            if (!state || !state.chart) return;
-
-            var container = document.getElementById(widgetId + '-flamegraph');
-            if (!container) return;
-
-            // Clear previous search highlighting
-            d3.select(container).selectAll('rect')
-                .classed('search-match', false)
-                .classed('search-dim', false);
-
-            if (!term || term.trim().length === 0) {{
-                return;
-            }}
-
-            var searchTerm = term.trim().toLowerCase();
-            var matchCount = 0;
-
-            d3.select(container).selectAll('rect').each(function(d) {{
-                if (d && d.data) {{
-                    var name = (d.data.name || '').toLowerCase();
-                    var matches = name.includes(searchTerm);
-
-                    if (matches) {{
-                        matchCount++;
-                        d3.select(this).classed('search-match', true);
-                    }} else {{
-                        d3.select(this).classed('search-dim', true);
-                    }}
-                }}
-            }});
-
-            // Update search input styling
-            var searchInput = container.parentElement.querySelector('.flamegraph-search');
-            if (searchInput) {{
-                searchInput.classList.remove('has-matches', 'no-matches');
-                searchInput.classList.add(matchCount > 0 ? 'has-matches' : 'no-matches');
-            }}
-        }};
-
-        window.chrononToggleInvert = function(widgetId) {{
-            if (widgetId !== '{widget_id}') return;
-
-            var state = chrononFlamegraphs[widgetId];
-            if (!state) return;
-
-            state.isInverted = !state.isInverted;
-
-            // Update button state
-            var btn = document.getElementById(widgetId + '-invert-btn');
-            if (btn) {{
-                btn.classList.toggle('active', state.isInverted);
-            }}
-
-            // Generate inverted data on first use
-            if (state.isInverted && !state.invertedData) {{
-                state.invertedData = generateInvertedData(state.data);
-            }}
-
-            // Re-render with appropriate data
-            var container = document.getElementById(widgetId + '-flamegraph');
-            if (!container) return;
-
-            container.innerHTML = '';
-            state.initialized = false;
-
-            var dataToRender = state.isInverted ? state.invertedData : state.data;
-            var width = Math.max(container.clientWidth || 800, 400);
-
-            state.chart = flamegraph()
-                .width(width)
-                .cellHeight(20)
-                .transitionDuration(300)
-                .minFrameSize(3)
-                .sort(true)
-                .selfValue(false)
-                .inverted(state.isInverted)
-                .setColorMapper(colorMapper_{widget_id.replace("-", "")})
-                .title("");
-
-            d3.select(container)
-                .datum(dataToRender)
-                .call(state.chart);
-        }};
-    }})();
+    {_load_static_file("flamegraph.js")}
+    chrononSetupFlamegraph({json.dumps(widget_id)}, {flamegraph_json});
     </script>
     """)
 

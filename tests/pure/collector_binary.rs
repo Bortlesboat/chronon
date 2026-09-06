@@ -1,8 +1,8 @@
 //! Integration tests for `BinaryCollector`.
 
-use chronon_formats::collectors::binary_format::{LendingIterator, ProfileReader};
+use chronon_formats::collectors::binary_format::ProfileReader;
 use chronon_formats::collectors::{
-    BinaryCollector, Collector, PreparedReplay, PreparedSampleBatch, SampleRun,
+    BinaryCollector, Collector, FrameFilters, PreparedReplay, SampleRun,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon_process::HybridFrame;
@@ -73,33 +73,85 @@ mod binary_collector {
     }
 
     #[test]
-    fn prepared_replay_writes_binary_samples() {
-        let (_temp, output_path) = temp_output_path();
-        let collector = new_binary_collector(&output_path);
-        let mut replay = PreparedReplay::from(collector);
-        let stack = replay
-            .prepare_stack(&make_frame_list(&[make_frame("prepared", "test.py", 42)]))
-            .unwrap()
-            .unwrap();
-        let mut batch = PreparedSampleBatch::with_capacity(2);
-        for timestamp_us in [1_000_000, 1_001_000] {
-            let sample = replay
-                .prepare_sample(1, 2, timestamp_us, ThreadStatus::ON_CPU)
-                .unwrap()
-                .unwrap();
-            batch.push(stack, sample).unwrap();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn prepared_binary_matches_live_with_filtered_and_mixed_stacks() {
+        let directory = tempfile::tempdir().unwrap();
+        let direct_path = directory.path().join("direct.bin");
+        let prepared_path = directory.path().join("prepared.bin");
+        let build = |path: &std::path::Path| {
+            new_binary_collector(path.to_str().unwrap()).with_filters(FrameFilters {
+                python_runtime: true,
+                importlib: true,
+            })
+        };
+        let mut direct = build(&direct_path);
+        let mut prepared = PreparedReplay::from(build(&prepared_path));
+        let mut python = make_frame("work", "/src/worker.py", 12);
+        python.opcode = Some(44);
+        let import = make_frame("bootstrap", "<frozen importlib._bootstrap>", 1);
+        let mut kernel = make_hybrid_native_frame_with_details(NativeFrameDetails {
+            name: "kernel_work",
+            module: "kernel",
+            file: Some("worker.c"),
+            line: Some(20),
+            column: Some(4),
+            function_start_line: Some(18),
+            function_start_column: None,
+            offset: 0,
+            pc: 0x4321,
+        });
+        if let HybridFrame::Native(frame) = &mut kernel {
+            frame.kind = chronon_process::NativeFrameKind::Kernel;
         }
-
-        replay.collect_batch(&mut batch).unwrap();
-        replay.finish(&output_path).unwrap();
-
-        assert_eq!(ProfileReader::open(&output_path).unwrap().sample_count(), 2);
+        let stacks = [
+            FrameList::owned(vec![]),
+            FrameList::owned(vec![import.clone()]),
+            FrameList::from_hybrid(vec![
+                HybridFrame::Python(python),
+                HybridFrame::Python(import),
+                make_hybrid_native_frame_with_runtime_symbol(
+                    "runtime",
+                    "python",
+                    Some(1),
+                    0x1234,
+                    true,
+                ),
+                kernel,
+                make_hybrid_native_frame_no_symbol(0x5678),
+            ]),
+        ];
+        for (index, frames) in stacks.iter().enumerate() {
+            let stack = prepared.prepare_stack(frames).unwrap();
+            for offset in [0, 1] {
+                let timestamp = 1_000_000 + index as u64 * 1000 + offset;
+                direct
+                    .collect(1, 2, timestamp, frames, ThreadStatus::ON_CPU)
+                    .unwrap();
+                if let Some(stack) = stack {
+                    let sample = prepared
+                        .prepare_sample(1, 2, timestamp, ThreadStatus::ON_CPU)
+                        .unwrap()
+                        .unwrap();
+                    prepared.collect_sample(stack, sample).unwrap();
+                }
+            }
+        }
+        Box::new(direct).finish().unwrap();
+        prepared.finish().unwrap();
+        assert_eq!(
+            std::fs::read(&direct_path).unwrap(),
+            std::fs::read(prepared_path).unwrap()
+        );
+        assert_eq!(ProfileReader::open(direct_path).unwrap().sample_count(), 2);
     }
 
     #[test]
     fn binary_collector_writes_sample_runs() {
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_binary_collector(&output_path);
+        let mut collector = new_binary_collector(&output_path).with_filters(FrameFilters {
+            importlib: true,
+            ..FrameFilters::default()
+        });
         collector
             .collect_run(
                 1,
@@ -113,8 +165,21 @@ mod binary_collector {
                 &make_frame_list(&[make_frame("weighted", "test.py", 42)]),
             )
             .unwrap();
+        collector
+            .collect_run(
+                1,
+                2,
+                SampleRun {
+                    first_timestamp_us: 1_003_000,
+                    last_timestamp_us: 1_005_000,
+                    count: 3,
+                    status: ThreadStatus::ON_CPU,
+                },
+                &make_frame_list(&[make_frame("bootstrap", "<frozen importlib._bootstrap>", 1)]),
+            )
+            .unwrap();
 
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         assert_eq!(ProfileReader::open(&output_path).unwrap().sample_count(), 3);
     }
@@ -148,7 +213,7 @@ mod binary_collector {
         collector.snapshot(snapshot).expect("write snapshot");
         assert_eq!(ProfileReader::open(snapshot).unwrap().sample_count(), 1);
 
-        Box::new(collector).finish(output).expect("finish profile");
+        Box::new(collector).finish().expect("finish profile");
         assert_eq!(ProfileReader::open(output).unwrap().sample_count(), 1);
     }
 
@@ -199,16 +264,14 @@ mod binary_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.stats().compression, "zstd");
         let mut cursor = reader.samples().expect("open sample stream");
         let mut count = 0;
-        while let Some(Ok(_)) = cursor.next() {
+        while let Some(Ok(_)) = cursor.next_sample() {
             count += 1;
         }
         assert_eq!(count, 1);
@@ -238,16 +301,14 @@ mod binary_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.stats().compression, "none");
         let mut cursor = reader.samples().expect("open sample stream");
         let mut count = 0;
-        while let Some(Ok(_)) = cursor.next() {
+        while let Some(Ok(_)) = cursor.next_sample() {
             count += 1;
         }
         assert_eq!(count, 1);
@@ -270,15 +331,13 @@ mod binary_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.sample_count(), 1);
         let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
+        let sample = cursor.next_sample().unwrap().unwrap();
         assert_eq!(sample.thread_id.as_u64(), 12345);
         assert_eq!(sample.frames.len(), 1);
         let funcname = reader
@@ -306,15 +365,13 @@ mod binary_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.sample_count(), 1);
         let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
+        let sample = cursor.next_sample().unwrap().unwrap();
         assert_eq!(sample.thread_id.as_u64(), 9999);
         assert_eq!(sample.process_id.as_u32() as i32, process_id);
         assert_eq!(sample.frames.len(), 1);
@@ -348,14 +405,12 @@ mod binary_collector {
         collector
             .collect(1, 12345, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
+        let sample = cursor.next_sample().unwrap().unwrap();
         let frame = reader
             .frames()
             .get(sample.frames[0] as usize)
@@ -392,16 +447,14 @@ mod binary_collector {
                 )
                 .unwrap();
         }
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.sample_count(), 20);
         let (mut t100, mut t200) = (0, 0);
         let mut cursor = reader.samples().expect("open sample stream");
-        while let Some(Ok(sample)) = cursor.next() {
+        while let Some(Ok(sample)) = cursor.next_sample() {
             match sample.thread_id.as_u64() {
                 100 => t100 += 1,
                 200 => t200 += 1,
@@ -432,14 +485,12 @@ mod binary_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
+        let sample = cursor.next_sample().unwrap().unwrap();
         let funcnames: Vec<String> = sample
             .frames
             .iter()
@@ -460,7 +511,10 @@ mod binary_collector {
     fn test_binary_hide_importlib_drops_importlib_frames() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_binary_collector(&output_path).with_hide_importlib(true);
+        let mut collector = new_binary_collector(&output_path).with_filters(FrameFilters {
+            importlib: true,
+            ..Default::default()
+        });
         let frames = importlib_mixed_frames();
 
         // WHEN
@@ -473,7 +527,7 @@ mod binary_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         // THEN
         let funcnames = read_sample_funcnames(&output_path);
@@ -500,7 +554,10 @@ mod binary_collector {
     fn test_binary_all_importlib_filtered_emits_no_sample() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_binary_collector(&output_path).with_hide_importlib(true);
+        let mut collector = new_binary_collector(&output_path).with_filters(FrameFilters {
+            importlib: true,
+            ..Default::default()
+        });
         let frames = importlib_only_frames();
 
         // WHEN
@@ -514,19 +571,19 @@ mod binary_collector {
             )
             .unwrap();
         assert_eq!(collector.sample_count(), 0);
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         // THEN
         let reader = ProfileReader::open(&output_path).unwrap();
         let mut cursor = reader.samples().expect("open sample stream");
-        assert!(cursor.next().is_none());
+        assert!(cursor.next_sample().is_none());
     }
 
     /// Read the first sample's frame func names from a binary profile.
     fn read_sample_funcnames(path: &str) -> Vec<String> {
         let reader = ProfileReader::open(path).unwrap();
         let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
+        let sample = cursor.next_sample().unwrap().unwrap();
         sample
             .frames
             .iter()
@@ -555,14 +612,12 @@ mod binary_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
+        let sample = cursor.next_sample().unwrap().unwrap();
         let funcnames: Vec<String> = sample
             .frames
             .iter()
@@ -590,16 +645,14 @@ mod binary_collector {
 
         // WHEN
         collect_n_samples(&mut collector, 1000, 1, &frame_list, ThreadStatus::empty());
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         assert_eq!(reader.sample_count(), 1000);
         let mut cursor = reader.samples().expect("open sample stream");
         let mut count = 0;
-        while let Some(Ok(_)) = cursor.next() {
+        while let Some(Ok(_)) = cursor.next_sample() {
             count += 1;
         }
         assert_eq!(count, 1000);
@@ -634,7 +687,7 @@ mod binary_collector {
                 )
                 .unwrap();
         }
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         let reader = ProfileReader::open(&output_path).unwrap();
         let mut cursor = reader.samples().unwrap();
@@ -647,13 +700,13 @@ mod binary_collector {
             ("b.py", "same", 20),
             ("b.py", "changed", 20),
         ] {
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
             let frame = reader.resolve(sample.frames[0]).unwrap();
             assert_eq!(frame.file_name, file);
             assert_eq!(frame.func_name, func);
             assert_eq!(frame.line, line);
         }
-        assert!(cursor.next().is_none());
+        assert!(cursor.next_sample().is_none());
     }
 
     #[test]
@@ -673,14 +726,12 @@ mod binary_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
+        let sample = cursor.next_sample().unwrap().unwrap();
         let funcname = reader
             .resolve(sample.frames[0])
             .expect("Invalid string")
@@ -705,14 +756,12 @@ mod binary_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
+        let sample = cursor.next_sample().unwrap().unwrap();
         let frame = reader
             .frames()
             .get(sample.frames[0] as usize)
@@ -737,14 +786,12 @@ mod binary_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
+        let sample = cursor.next_sample().unwrap().unwrap();
         let frame = reader
             .frames()
             .get(sample.frames[0] as usize)
@@ -769,14 +816,12 @@ mod binary_collector {
         collector
             .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
         let mut cursor = reader.samples().expect("open sample stream");
-        let sample = cursor.next().unwrap().unwrap();
+        let sample = cursor.next_sample().unwrap().unwrap();
 
         let funcnames: Vec<String> = sample
             .frames
@@ -799,7 +844,7 @@ mod binary_collector {
 
     #[test]
     fn test_binary_status_flags_preserved() {
-        use chronon_formats::collectors::binary_format::StatusFlags;
+        use chronon_process::ThreadStatus;
 
         // GIVEN
         let (_temp, output_path) = temp_output_path();
@@ -815,6 +860,7 @@ mod binary_collector {
             ThreadStatus::HAS_EXCEPTION,
             ThreadStatus::IN_GC,
             ThreadStatus::GIL_REQUESTED,
+            ThreadStatus::from_bits_retain(0x8000_00c1),
             ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU | ThreadStatus::IN_GC,
             ThreadStatus::HAS_GIL
                 | ThreadStatus::ON_CPU
@@ -829,9 +875,7 @@ mod binary_collector {
                 .collect(1, 1, 1_000_000 + i as u64 * 1000, &frame_list, status)
                 .unwrap();
         }
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
@@ -839,17 +883,14 @@ mod binary_collector {
         let expected_count = statuses.len() as u32;
         assert_eq!(reader.sample_count(), expected_count);
 
-        let expected_flags: Vec<StatusFlags> = statuses
+        let expected_flags: Vec<ThreadStatus> = statuses
             .iter()
-            .map(|&ts| {
-                // Status flags use only low 6 bits; truncation from u32 to u8 is safe
-                StatusFlags::from_bits_truncate(ts.bits() as u8)
-            })
+            .map(|&ts| ThreadStatus::from_bits_truncate(ts.bits()))
             .collect();
 
-        let mut read_flags: Vec<StatusFlags> = Vec::new();
+        let mut read_flags: Vec<ThreadStatus> = Vec::new();
         let mut cursor = reader.samples().expect("open sample stream");
-        while let Some(Ok(sample)) = cursor.next() {
+        while let Some(Ok(sample)) = cursor.next_sample() {
             read_flags.push(sample.status);
         }
 
@@ -861,7 +902,7 @@ mod binary_collector {
 
     #[test]
     fn test_binary_status_flags_with_rle() {
-        use chronon_formats::collectors::binary_format::StatusFlags;
+        use chronon_process::ThreadStatus;
 
         // GIVEN
         // RLE encoding path: identical stacks with varying status flags
@@ -884,25 +925,20 @@ mod binary_collector {
                 .collect(1, 1, 1_000_000 + i * 1000, &frame_list, status)
                 .unwrap();
         }
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let reader = ProfileReader::open(&output_path).expect("Failed to open");
 
-        let mut read_flags: Vec<StatusFlags> = Vec::new();
+        let mut read_flags: Vec<ThreadStatus> = Vec::new();
         let mut cursor = reader.samples().expect("open sample stream");
-        while let Some(Ok(sample)) = cursor.next() {
+        while let Some(Ok(sample)) = cursor.next_sample() {
             read_flags.push(sample.status);
         }
 
-        let expected: Vec<StatusFlags> = expected_flags
+        let expected: Vec<ThreadStatus> = expected_flags
             .iter()
-            .map(|&ts| {
-                // Status flags use only low 6 bits; truncation from u32 to u8 is safe
-                StatusFlags::from_bits_truncate(ts.bits() as u8)
-            })
+            .map(|&ts| ThreadStatus::from_bits_truncate(ts.bits()))
             .collect();
 
         assert_eq!(
@@ -931,14 +967,12 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
 
             let funcnames: Vec<String> = sample
                 .frames
@@ -978,14 +1012,12 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
 
             let funcnames: Vec<String> = sample
                 .frames
@@ -1020,14 +1052,12 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
 
             let funcnames: Vec<String> = sample
                 .frames
@@ -1063,14 +1093,12 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
 
             let funcnames: Vec<String> = sample
                 .frames
@@ -1104,15 +1132,13 @@ mod binary_collector {
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
             assert_eq!(collector.sample_count(), 0);
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN — empty stack must not produce a phantom zero-frame entry
             // in the spool. Replay would otherwise see meaningless samples.
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            assert!(cursor.next().is_none());
+            assert!(cursor.next_sample().is_none());
         }
 
         #[test]
@@ -1133,14 +1159,12 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
             let frame = reader
                 .frames()
                 .get(sample.frames[0] as usize)
@@ -1165,14 +1189,12 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
 
             let funcnames: Vec<String> = sample
                 .frames
@@ -1207,14 +1229,12 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
             let filename = reader
                 .resolve(sample.frames[0])
                 .expect("Invalid string")
@@ -1243,13 +1263,11 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
             let frame = reader.resolve(sample.frames[0]).expect("Invalid frame");
 
             assert_eq!(frame.file_name, "/work/src/native.c");
@@ -1270,14 +1288,12 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
             let resolved = reader.resolve(sample.frames[0]).expect("Invalid string");
             let funcname = resolved.func_name;
             let filename = resolved.file_name;
@@ -1304,14 +1320,12 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
             let resolved = reader.resolve(sample.frames[0]).expect("Invalid string");
             let funcname = resolved.func_name;
             let filename = resolved.file_name;
@@ -1351,14 +1365,12 @@ mod binary_collector {
             collector
                 .collect(1, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
-            Box::new(collector)
-                .finish(&output_path)
-                .expect("Failed to finish");
+            Box::new(collector).finish().expect("Failed to finish");
 
             // THEN
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");
-            let sample = cursor.next().unwrap().unwrap();
+            let sample = cursor.next_sample().unwrap().unwrap();
             assert_eq!(sample.frames.len(), 100);
         }
     }

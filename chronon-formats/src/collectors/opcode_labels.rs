@@ -28,29 +28,24 @@ const SYNTHETIC_LOCATION: LocationInfo = LocationInfo {
 /// Templates share `Rc<str>` pointers across samples.
 #[derive(Clone)]
 pub struct OpcodeLabels {
-    templates: [FrameInfo; 256],
+    templates: Rc<[FrameInfo; 256]>,
 }
 
 impl OpcodeLabels {
-    /// Build labels from a name table (typically from `opcode_names::opcode_table()`).
+    /// Build labels from a versioned opcode name table.
     pub fn new(names: &OpcodeNameTable) -> Self {
-        let labels: [Rc<str>; 256] = std::array::from_fn(|i| {
-            Rc::from(match names[i] {
-                Some(name) => format!("opcode:{name}"),
-                None => format!("opcode:{i}"),
-            })
-        });
-
         let synthetic_file: Rc<str> = SYNTHETIC_FILENAME.into();
-
-        let templates: [FrameInfo; 256] = std::array::from_fn(|i| FrameInfo {
+        let templates = Rc::new(std::array::from_fn(|i| FrameInfo {
             file_name: synthetic_file.clone(),
             location: SYNTHETIC_LOCATION,
-            func_name: labels[i].clone(),
+            func_name: Rc::from(match names[i] {
+                Some(name) => format!("opcode:{name}"),
+                None => format!("opcode:{i}"),
+            }),
             opcode: None,
             entry_frame: Default::default(),
             basename_start: 0,
-        });
+        }));
 
         Self { templates }
     }
@@ -192,15 +187,18 @@ mod tests {
     }
 
     #[test]
-    fn expands_python_only_stacks_in_stack_order() {
+    fn cloned_labels_share_templates_and_expand_python_frames() {
         let labels = OpcodeLabels::new(&name_table());
+        let shared = labels.clone();
+        assert!(Rc::ptr_eq(&labels.templates, &shared.templates));
+        drop(labels);
         let frames = FrameList::owned(vec![
             python_frame("inner", Some(85)),
             python_frame("outer", Some(149)),
         ]);
 
         assert_eq!(
-            names_stack(&labels, &frames),
+            names_stack(&shared, &frames),
             vec!["opcode:LOAD_FAST", "inner", "opcode:RESUME", "outer",]
         );
     }

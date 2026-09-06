@@ -123,7 +123,7 @@ For hybrid Python + native stack behavior and trade-offs, see
     `--blocking`, `--native`, `--native-only`, `--native-all-threads`,
     `--native-symbols`, `--native-max-frames`,
     `--no-gc`, `--no-cache`, `--opcodes`,
-    `--show-importlib`, `--control`, `--startup-method`,
+    `--show-importlib`, `--control`,
     `--startup-timeout`, `--poll-interval`, `--merge`, and
     `--merge-downsample`. Unprivileged runs usually need
     `kernel.perf_event_paranoid=-1` or CAP_PERFMON; failures can also
@@ -210,8 +210,8 @@ For recursive child-process behavior and output naming, see
 | `--merge` | off | Merge a subprocess tree into one final profile (requires `--subprocesses`) |
 | `--merge-downsample <N>` | off | Keep every Nth logical sample per process in merged output (requires `--merge`) |
 | `--poll-interval <DURATION>` | `500ms` | How often to scan for new child processes. Accepts unit suffixes (`500ms`, `1s`); bare numbers are milliseconds. |
-| `--startup-timeout <DURATION>` | `500ms` | How long to wait after the initial traced attach for the target's Python runtime to become ready. Accepts unit suffixes; bare numbers are milliseconds. Increase for targets with heavy import paths (large ML stacks). |
-| `--startup-method <METHOD>` | `trace-exec` | Use `trace-exec` to follow exec transitions or `poll` to wait without intercepting exec |
+| `--startup-timeout <DURATION>` | `500ms` | How long to poll for the target's Python runtime to become discoverable. Accepts unit suffixes; bare numbers are milliseconds. |
+| `--startup-method <METHOD>` | — | Accepted and ignored for compatibility; startup always polls for Python readiness |
 
 
 ### Control channel options

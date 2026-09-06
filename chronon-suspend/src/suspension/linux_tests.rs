@@ -59,6 +59,85 @@ fn continue_rejects_wrong_controller_thread_and_generation() {
     controller.threads.clear();
 }
 
+#[test]
+fn drained_owned_stops_use_the_requested_thread_and_generation() {
+    let tid = 101;
+    let wait_pid = Pid::from_raw(202);
+    let mut controller = ProcessController::new(tid);
+    for (status, expected_reason) in [
+        (
+            WaitStatus::PtraceEvent(wait_pid, Signal::SIGTRAP, PTRACE_EVENT_STOP),
+            StopReason::Interrupted,
+        ),
+        (
+            WaitStatus::Stopped(wait_pid, Signal::SIGTRAP),
+            StopReason::Trap,
+        ),
+        (
+            WaitStatus::Stopped(wait_pid, Signal::SIGUSR1),
+            StopReason::Signal(Signal::SIGUSR1),
+        ),
+        (
+            WaitStatus::PtraceEvent(wait_pid, Signal::SIGTRAP, libc::PTRACE_EVENT_EXEC),
+            StopReason::Trap,
+        ),
+    ] {
+        controller
+            .threads
+            .insert(tid, ThreadState::PendingStop { generation: 7 });
+        controller.dispatch_drain_status(tid, status).unwrap();
+        let Some(ThreadState::Stopped { reason, generation }) = controller.threads.get(&tid) else {
+            panic!("drain did not claim the pending stop");
+        };
+        assert_eq!(*generation, 7);
+        assert!(matches!(
+            (reason, expected_reason),
+            (StopReason::Interrupted, StopReason::Interrupted)
+                | (StopReason::Trap, StopReason::Trap)
+                | (
+                    StopReason::Signal(Signal::SIGUSR1),
+                    StopReason::Signal(Signal::SIGUSR1)
+                )
+        ));
+        assert_eq!(controller.threads.len(), 1);
+    }
+    controller.threads.clear();
+
+    controller
+        .threads
+        .insert(0, ThreadState::PendingStop { generation: 9 });
+    assert!(controller
+        .dispatch_drain_status(0, WaitStatus::Stopped(wait_pid, Signal::SIGTRAP))
+        .is_err());
+    assert!(matches!(
+        controller.threads.get(&0),
+        Some(ThreadState::Stopped { generation: 9, .. })
+    ));
+    controller.threads.clear();
+}
+
+#[test]
+fn drained_terminal_status_uses_the_wait_pid() {
+    let tid = 101;
+    let root_tid = 202;
+    let mut controller = ProcessController::new(root_tid);
+    controller
+        .threads
+        .insert(tid, ThreadState::Running { generation: 0 });
+    controller
+        .threads
+        .insert(root_tid, ThreadState::Running { generation: 0 });
+
+    controller
+        .dispatch_drain_status(tid, WaitStatus::Exited(Pid::from_raw(root_tid), 17))
+        .unwrap();
+
+    assert_eq!(controller.root_process_exit, Some(ProcessExit::Exited(17)));
+    assert!(controller.threads.contains_key(&tid));
+    assert!(!controller.threads.contains_key(&root_tid));
+    controller.threads.clear();
+}
+
 fn can_ptrace() -> bool {
     if let Ok(scope) = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope") {
         if let Ok(level) = scope.trim().parse::<i32>() {
@@ -113,6 +192,52 @@ fn assert_stop_timeout(err: Error, tid: i32) {
         }
         other => panic!("expected stop timeout error, got {other:?}"),
     }
+}
+
+#[test]
+fn seize_exited_thread_is_not_a_permission_error() {
+    let _serial = test_serial_guard();
+    let mut fixture = ChildGuard::spawn_sleep();
+    let pid = fixture.pid();
+    fixture.child.kill().expect("kill child");
+    nix::sys::wait::waitid(
+        nix::sys::wait::Id::Pid(Pid::from_raw(pid)),
+        WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT,
+    )
+    .expect("wait for child exit without reaping");
+
+    let mut controller = ProcessController::new(pid);
+    let outcome = controller
+        .seize_one_thread(pid)
+        .expect("skip exited thread");
+    assert!(matches!(outcome, SeizeOutcome::Gone));
+    assert!(controller.threads.is_empty());
+    assert!(matches!(
+        controller.seize_all_threads(),
+        Err(Error::Process(chronon_process::Error::ProcessNotFound { pid: exited }))
+            if exited == pid
+    ));
+}
+
+#[test]
+fn seize_live_traced_thread_preserves_permission_error() {
+    let _serial = test_serial_guard();
+    let fixture = ChildGuard::spawn_sleep();
+    let pid = fixture.pid();
+    let mut owner = ProcessController::new(pid);
+    owner.seize_all_threads().expect("seize child");
+
+    let mut other = ProcessController::new(pid);
+    assert!(matches!(
+        other.seize_one_thread(pid),
+        Err(Error::Process(chronon_process::Error::PermissionDenied {
+            cause: chronon_process::PermissionDeniedCause::Denied,
+            ..
+        }))
+    ));
+    assert!(other.threads.is_empty());
+    assert_eq!(tracer_pid(pid), nix::unistd::gettid().as_raw());
+    owner.detach().expect("detach child");
 }
 
 /// Shared setup: spawn a sleep child, seize it, inject a simulated slow

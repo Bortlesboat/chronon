@@ -25,6 +25,50 @@ fn decode_sample_into<S: BuildHasher>(
 }
 
 #[test]
+fn status_wire_bits_and_unknown_bit_truncation() {
+    for (status, byte) in [
+        (ThreadStatus::HAS_GIL, 0x01),
+        (ThreadStatus::ON_CPU, 0x02),
+        (ThreadStatus::UNKNOWN, 0x04),
+        (ThreadStatus::GIL_REQUESTED, 0x08),
+        (ThreadStatus::HAS_EXCEPTION, 0x10),
+        (ThreadStatus::IN_GC, 0x20),
+    ] {
+        assert_eq!(status.bits(), byte);
+    }
+    assert_eq!(ThreadStatus::all().bits(), 0x3f);
+
+    for byte in 0..=u8::MAX {
+        let status = ThreadStatus::from_bits_retain(u32::from(byte) | (1 << 31));
+        let mut encoded = Vec::new();
+        let mut encoder = ThreadEncoderState::default();
+        encode_sample(&mut encoded, tid(1), pid(1), 7, status, &[42], &mut encoder).unwrap();
+        assert_eq!(
+            encoded,
+            [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 7, byte, 1, 42]
+        );
+        let repeat_start = encoded.len();
+        encode_sample(&mut encoded, tid(1), pid(1), 3, status, &[42], &mut encoder).unwrap();
+        flush_rle(&mut encoded, tid(1), pid(1), &mut encoder).unwrap();
+        assert_eq!(
+            encoded[repeat_start..],
+            [1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, byte]
+        );
+
+        let mut cursor = ReadCursor::new(&encoded);
+        let mut states = HashMap::new();
+        let mut samples = Vec::new();
+        for timestamp in [7, 10] {
+            decode_sample_into(&mut cursor, 0, &mut states, false, &mut samples).unwrap();
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].timestamp_us, timestamp);
+            assert_eq!(samples[0].status.bits(), u32::from(byte & 0x3f));
+        }
+        assert_eq!(cursor.pos(), encoded.len());
+    }
+}
+
+#[test]
 fn test_choose_encoding_empty_prev() {
     assert_eq!(
         choose_encoding_choice(&[], &[1, 2, 3]),
@@ -115,7 +159,7 @@ fn record_prefix_rejects_invalid_identities() {
 fn test_full_roundtrip() {
     let frames = vec![1, 2, 3];
     let mut buf = Vec::new();
-    encode_full(&mut buf, 123, 1, 1000, StatusFlags::HAS_GIL, &frames).unwrap();
+    encode_full(&mut buf, 123, 1, 1000, ThreadStatus::HAS_GIL, &frames).unwrap();
 
     let mut cursor = ReadCursor::new(&buf);
     let mut states = FxHashMap::default();
@@ -128,7 +172,7 @@ fn test_full_roundtrip() {
             thread_id: tid(123),
             process_id: pid(1),
             timestamp_us: 1000,
-            status: StatusFlags::HAS_GIL,
+            status: ThreadStatus::HAS_GIL,
         }
     );
     assert_eq!(states[&thread_key(123)].current_stack, &[1, 2, 3]);
@@ -148,15 +192,15 @@ fn test_repeat_roundtrip() {
         123,
         1,
         1000,
-        StatusFlags::HAS_GIL,
+        ThreadStatus::HAS_GIL,
         &state.prev_stack,
     )
     .unwrap();
 
     // Repeated samples (RLE)
-    state.pending_rle.push((100, StatusFlags::ON_CPU));
-    state.pending_rle.push((100, StatusFlags::ON_CPU));
-    state.pending_rle.push((100, StatusFlags::HAS_GIL));
+    state.pending_rle.push((100, ThreadStatus::ON_CPU));
+    state.pending_rle.push((100, ThreadStatus::ON_CPU));
+    state.pending_rle.push((100, ThreadStatus::HAS_GIL));
     flush_rle(&mut buf, tid(123), pid(1), &mut state).unwrap();
 
     let mut cursor = ReadCursor::new(&buf);
@@ -171,7 +215,7 @@ fn test_repeat_roundtrip() {
             thread_id: tid(123),
             process_id: pid(1),
             timestamp_us: 1000,
-            status: StatusFlags::HAS_GIL,
+            status: ThreadStatus::HAS_GIL,
         }
     );
     assert_eq!(states[&thread_key(123)].current_stack, &[1, 2, 3]);
@@ -185,7 +229,7 @@ fn test_repeat_roundtrip() {
             thread_id: tid(123),
             process_id: pid(1),
             timestamp_us: 1100,
-            status: StatusFlags::ON_CPU,
+            status: ThreadStatus::ON_CPU,
         }
     );
     assert_eq!(
@@ -194,7 +238,7 @@ fn test_repeat_roundtrip() {
             thread_id: tid(123),
             process_id: pid(1),
             timestamp_us: 1200,
-            status: StatusFlags::ON_CPU,
+            status: ThreadStatus::ON_CPU,
         }
     );
     assert_eq!(
@@ -203,7 +247,7 @@ fn test_repeat_roundtrip() {
             thread_id: tid(123),
             process_id: pid(1),
             timestamp_us: 1300,
-            status: StatusFlags::HAS_GIL,
+            status: ThreadStatus::HAS_GIL,
         }
     );
     // All REPEAT samples share the same stack (unchanged in current_stack).
@@ -216,11 +260,11 @@ fn test_suffix_roundtrip() {
     let mut buf = Vec::new();
 
     // First sample: [1, 2, 3] (full stack)
-    encode_full(&mut buf, 100, 1, 1000, StatusFlags::empty(), &[1, 2, 3]).unwrap();
+    encode_full(&mut buf, 100, 1, 1000, ThreadStatus::empty(), &[1, 2, 3]).unwrap();
 
     // Second sample: [4, 5, 2, 3] - keeps 2,3 at bottom, adds 4,5 at top
     // This should use SUFFIX encoding (shared=2, new=[4, 5])
-    encode_suffix(&mut buf, 100, 1, 500, StatusFlags::HAS_GIL, 2, &[4, 5]).unwrap();
+    encode_suffix(&mut buf, 100, 1, 500, ThreadStatus::HAS_GIL, 2, &[4, 5]).unwrap();
 
     let mut cursor = ReadCursor::new(&buf);
     let mut states = FxHashMap::default();
@@ -233,7 +277,7 @@ fn test_suffix_roundtrip() {
             thread_id: tid(100),
             process_id: pid(1),
             timestamp_us: 1000,
-            status: StatusFlags::empty(),
+            status: ThreadStatus::empty(),
         }
     );
     assert_eq!(states[&thread_key(100)].current_stack, &[1, 2, 3]);
@@ -246,7 +290,7 @@ fn test_suffix_roundtrip() {
             thread_id: tid(100),
             process_id: pid(1),
             timestamp_us: 1500,
-            status: StatusFlags::HAS_GIL,
+            status: ThreadStatus::HAS_GIL,
         }
     );
     assert_eq!(states[&thread_key(100)].current_stack, &[4, 5, 2, 3]);
@@ -258,11 +302,11 @@ fn test_pop_push_roundtrip() {
     let mut buf = Vec::new();
 
     // First sample: [1, 2, 3, 4] (innermost-first)
-    encode_full(&mut buf, 200, 1, 2000, StatusFlags::empty(), &[1, 2, 3, 4]).unwrap();
+    encode_full(&mut buf, 200, 1, 2000, ThreadStatus::empty(), &[1, 2, 3, 4]).unwrap();
 
     // Second sample: [5, 6, 3, 4] - pops 1,2 from top, pushes 5,6
     // pop_count=2, new_frames=[5, 6], shared via bottom
-    encode_pop_push(&mut buf, 200, 1, 300, StatusFlags::ON_CPU, 2, &[5, 6]).unwrap();
+    encode_pop_push(&mut buf, 200, 1, 300, ThreadStatus::ON_CPU, 2, &[5, 6]).unwrap();
 
     let mut cursor = ReadCursor::new(&buf);
     let mut states = FxHashMap::default();
@@ -275,7 +319,7 @@ fn test_pop_push_roundtrip() {
             thread_id: tid(200),
             process_id: pid(1),
             timestamp_us: 2000,
-            status: StatusFlags::empty(),
+            status: ThreadStatus::empty(),
         }
     );
     assert_eq!(states[&thread_key(200)].current_stack, &[1, 2, 3, 4]);
@@ -288,7 +332,7 @@ fn test_pop_push_roundtrip() {
             thread_id: tid(200),
             process_id: pid(1),
             timestamp_us: 2300,
-            status: StatusFlags::ON_CPU,
+            status: ThreadStatus::ON_CPU,
         }
     );
     assert_eq!(states[&thread_key(200)].current_stack, &[5, 6, 3, 4]);
@@ -306,7 +350,7 @@ fn test_encode_sample_chooses_optimal_encoding() {
         tid(1),
         pid(1),
         100,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         &[10, 20, 30],
         &mut state,
     )
@@ -319,7 +363,7 @@ fn test_encode_sample_chooses_optimal_encoding() {
         tid(1),
         pid(1),
         100,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         &[10, 20, 30],
         &mut state,
     )
@@ -332,7 +376,7 @@ fn test_encode_sample_chooses_optimal_encoding() {
         tid(1),
         pid(1),
         100,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         &[10, 20, 30],
         &mut state,
     )
@@ -345,7 +389,7 @@ fn test_encode_sample_chooses_optimal_encoding() {
         tid(1),
         pid(1),
         100,
-        StatusFlags::empty(),
+        ThreadStatus::empty(),
         &[40, 50, 60],
         &mut state,
     )
@@ -357,7 +401,7 @@ fn test_encode_sample_chooses_optimal_encoding() {
 #[test]
 fn test_decode_empty_stack() {
     let mut buf = Vec::new();
-    encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &[]).unwrap();
+    encode_full(&mut buf, 1, 1, 100, ThreadStatus::empty(), &[]).unwrap();
 
     let mut cursor = ReadCursor::new(&buf);
     let mut states = FxHashMap::default();
@@ -370,7 +414,7 @@ fn test_decode_empty_stack() {
             thread_id: tid(1),
             process_id: pid(1),
             timestamp_us: 100,
-            status: StatusFlags::empty(),
+            status: ThreadStatus::empty(),
         }
     );
     assert!(states[&thread_key(1)].current_stack.is_empty());
@@ -379,7 +423,7 @@ fn test_decode_empty_stack() {
 #[test]
 fn rejects_timestamp_overflow() {
     let mut buf = Vec::new();
-    encode_full(&mut buf, 1, 1, u64::MAX, StatusFlags::empty(), &[99]).unwrap();
+    encode_full(&mut buf, 1, 1, u64::MAX, ThreadStatus::empty(), &[99]).unwrap();
     let mut cursor = ReadCursor::new(&buf);
     let mut states = FxHashMap::default();
 
@@ -396,7 +440,7 @@ fn test_decode_large_frame_indices() {
     // Test with frame indices that require multi-byte varint
     let mut buf = Vec::new();
     let frames = vec![1000, 50000, 1_000_000];
-    encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &frames).unwrap();
+    encode_full(&mut buf, 1, 1, 100, ThreadStatus::empty(), &frames).unwrap();
 
     let mut cursor = ReadCursor::new(&buf);
     let mut states = FxHashMap::default();
@@ -409,7 +453,7 @@ fn test_decode_large_frame_indices() {
             thread_id: tid(1),
             process_id: pid(1),
             timestamp_us: 100,
-            status: StatusFlags::empty(),
+            status: ThreadStatus::empty(),
         }
     );
     assert_eq!(
@@ -422,9 +466,9 @@ fn test_decode_large_frame_indices() {
 fn test_multiple_threads_independent_state() {
     let mut buf = Vec::new();
 
-    encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &[1, 2]).unwrap();
-    encode_full(&mut buf, 2, 1, 200, StatusFlags::HAS_GIL, &[3, 4, 5]).unwrap();
-    encode_full(&mut buf, 1, 1, 150, StatusFlags::ON_CPU, &[6, 7]).unwrap();
+    encode_full(&mut buf, 1, 1, 100, ThreadStatus::empty(), &[1, 2]).unwrap();
+    encode_full(&mut buf, 2, 1, 200, ThreadStatus::HAS_GIL, &[3, 4, 5]).unwrap();
+    encode_full(&mut buf, 1, 1, 150, ThreadStatus::ON_CPU, &[6, 7]).unwrap();
 
     let mut cursor = ReadCursor::new(&buf);
     let mut states = FxHashMap::default();
@@ -437,7 +481,7 @@ fn test_multiple_threads_independent_state() {
             thread_id: tid(1),
             process_id: pid(1),
             timestamp_us: 100,
-            status: StatusFlags::empty(),
+            status: ThreadStatus::empty(),
         }
     );
     assert_eq!(states[&thread_key(1)].current_stack, &[1, 2]);
@@ -450,7 +494,7 @@ fn test_multiple_threads_independent_state() {
             thread_id: tid(2),
             process_id: pid(1),
             timestamp_us: 200,
-            status: StatusFlags::HAS_GIL,
+            status: ThreadStatus::HAS_GIL,
         }
     );
     assert_eq!(states[&thread_key(2)].current_stack, &[3, 4, 5]);
@@ -463,7 +507,7 @@ fn test_multiple_threads_independent_state() {
             thread_id: tid(1),
             process_id: pid(1),
             timestamp_us: 250,
-            status: StatusFlags::ON_CPU,
+            status: ThreadStatus::ON_CPU,
         }
     );
     assert_eq!(states[&thread_key(1)].current_stack, &[6, 7]);
@@ -475,7 +519,7 @@ fn test_suffix_error_on_invalid_shared_count() {
     let mut buf = Vec::new();
 
     // First sample with 2 frames
-    encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &[1, 2]).unwrap();
+    encode_full(&mut buf, 1, 1, 100, ThreadStatus::empty(), &[1, 2]).unwrap();
 
     // Manually craft invalid SUFFIX with shared_count=5 (exceeds stack depth of 2)
     buf.extend_from_slice(&1u64.to_le_bytes()); // thread_id
@@ -503,7 +547,7 @@ fn test_pop_push_error_on_invalid_pop_count() {
     let mut buf = Vec::new();
 
     // First sample with 2 frames
-    encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &[1, 2]).unwrap();
+    encode_full(&mut buf, 1, 1, 100, ThreadStatus::empty(), &[1, 2]).unwrap();
 
     // Manually craft invalid POP_PUSH with pop_count=5 (exceeds stack depth of 2)
     buf.extend_from_slice(&1u64.to_le_bytes()); // thread_id
@@ -530,7 +574,7 @@ fn test_pop_push_error_on_invalid_pop_count() {
 fn test_decode_sample_into_restores_pos_on_truncation() {
     // GIVEN
     let mut buf = Vec::new();
-    encode_full(&mut buf, 1, 1, 100, StatusFlags::empty(), &[10, 20, 30]).unwrap();
+    encode_full(&mut buf, 1, 1, 100, ThreadStatus::empty(), &[10, 20, 30]).unwrap();
     // Truncate mid-record: past the 13-byte fixed header but inside
     // the variable-length varint section.
     let truncated = &buf[..16];
@@ -561,14 +605,14 @@ fn test_decode_sample_into_restores_pos_on_truncation() {
 fn test_decode_repeat_does_not_corrupt_state_on_truncation() {
     // GIVEN
     let mut buf = Vec::new();
-    encode_full(&mut buf, 1, 1, 1000, StatusFlags::empty(), &[1, 2, 3]).unwrap();
+    encode_full(&mut buf, 1, 1, 1000, ThreadStatus::empty(), &[1, 2, 3]).unwrap();
     let mut enc_state = ThreadEncoderState {
         prev_stack: vec![1, 2, 3],
         ..Default::default()
     };
-    enc_state.pending_rle.push((100, StatusFlags::ON_CPU));
-    enc_state.pending_rle.push((200, StatusFlags::HAS_GIL));
-    enc_state.pending_rle.push((300, StatusFlags::empty()));
+    enc_state.pending_rle.push((100, ThreadStatus::ON_CPU));
+    enc_state.pending_rle.push((200, ThreadStatus::HAS_GIL));
+    enc_state.pending_rle.push((300, ThreadStatus::empty()));
     flush_rle(&mut buf, tid(1), pid(1), &mut enc_state).unwrap();
     let full_len = buf.len();
 
@@ -611,7 +655,7 @@ fn test_encode_sample_flushes_large_repeat_runs_in_bounded_chunks() {
         tid(7),
         pid(1),
         1000,
-        StatusFlags::HAS_GIL,
+        ThreadStatus::HAS_GIL,
         &[42],
         &mut state,
     )
@@ -622,7 +666,7 @@ fn test_encode_sample_flushes_large_repeat_runs_in_bounded_chunks() {
             tid(7),
             pid(1),
             1000,
-            StatusFlags::HAS_GIL,
+            ThreadStatus::HAS_GIL,
             &[42],
             &mut state,
         )

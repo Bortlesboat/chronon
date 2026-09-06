@@ -47,12 +47,10 @@ pub(crate) struct DumpOptions {
 pub(crate) enum DumpTarget {
     Pid(i32),
     Core(PathBuf),
-    Missing,
-    Conflicting,
 }
 
 pub(crate) fn run(
-    target: DumpTarget,
+    target: Result<DumpTarget, crate::cli::output::CliDiagnostic>,
     lib_method: &CoreLibMethod,
     opts: &DumpOptions,
 ) -> io::Result<()> {

@@ -11,8 +11,7 @@ use super::commands;
 use super::config::CaptureOptions;
 use super::duration::{parse_positive_millis_default, parse_seconds_default, DurationParseError};
 use super::enums::{
-    CoreLibMethod, LocalsDisplayMode, OutputFormat, ProfileMode, ReplayOutputFormat, StartupMethod,
-    StatsFormat,
+    CoreLibMethod, LocalsDisplayMode, OutputFormat, ProfileMode, ReplayOutputFormat, StatsFormat,
 };
 use super::output::{
     fatal_with, internal_subprocess_profiler_active, CliDiagnostic, PYROSCOPE_BASIC_AUTH_ENV,
@@ -187,7 +186,6 @@ pub(crate) struct RunCaptureArgs {
             "native_max_frames",
             "syscalls",
             "show_importlib",
-            "startup_method",
             "startup_timeout",
             "control",
             "merge",
@@ -592,9 +590,13 @@ pub(crate) struct RunArgs {
     )]
     startup_timeout: Duration,
 
-    /// How to wait for the spawned target to become ready for profiling
-    #[arg(long, value_enum, default_value_t = StartupMethod::TraceExec, help_heading = "Advanced", value_name = "METHOD")]
-    startup_method: StartupMethod,
+    #[arg(
+        long = "startup-method",
+        hide = true,
+        value_name = "METHOD",
+        value_parser = |_: &str| Ok::<(), String>(())
+    )]
+    _startup_method: Option<()>,
 }
 
 #[derive(Args)]
@@ -744,12 +746,12 @@ pub(crate) struct ReplayArgs {
 }
 
 pub(crate) struct ResolvedRunArgs {
-    pub(crate) target: commands::run::RunTarget,
+    pub(crate) target: Result<commands::run::RunTarget, crate::cli::output::CliDiagnostic>,
     pub(crate) config: commands::run::RunConfig,
 }
 
 pub(crate) struct ResolvedDumpArgs {
-    pub(crate) target: commands::dump::DumpTarget,
+    pub(crate) target: Result<commands::dump::DumpTarget, crate::cli::output::CliDiagnostic>,
     pub(crate) lib_method: CoreLibMethod,
     pub(crate) options: commands::dump::DumpOptions,
 }
@@ -800,13 +802,16 @@ impl RunArgs {
             },
             startup_timeout: self.startup_timeout,
             bundle,
-            startup_method: self.startup_method,
         };
         let target = match (self.pid, self.command.is_empty()) {
-            (Some(pid), true) => commands::run::RunTarget::Attach(pid),
-            (None, false) => commands::run::RunTarget::Spawn(self.command),
-            (None, true) => commands::run::RunTarget::Missing,
-            (Some(_), false) => commands::run::RunTarget::Conflicting,
+            (Some(pid), true) => Ok(commands::run::RunTarget::Attach(pid)),
+            (None, false) => Ok(commands::run::RunTarget::Spawn(self.command)),
+            (None, true) => Err(crate::cli::output::CliDiagnostic::error("`chronon run` needs exactly one target to profile.")
+                .detail("You did not provide `--pid <PID>` or a command after `--`.")
+                .fix("Pass `--pid <PID>` to attach to a running process, or `chronon run -- <command>` to launch one.")),
+            (Some(_), false) => Err(crate::cli::output::CliDiagnostic::error("`chronon run` cannot take both `--pid` and a command.")
+                .detail("Attach mode and spawn mode are mutually exclusive.")
+                .fix("Choose one target style: either `--pid <PID>` or a command after `--`.")),
         };
         ResolvedRunArgs { target, config }
     }
@@ -832,10 +837,14 @@ impl DumpArgs {
         };
         let pid = self.pid.or(self.pid_positional);
         let target = match (pid, self.core) {
-            (Some(pid), None) => commands::dump::DumpTarget::Pid(pid),
-            (None, Some(core)) => commands::dump::DumpTarget::Core(core),
-            (None, None) => commands::dump::DumpTarget::Missing,
-            (Some(_), Some(_)) => commands::dump::DumpTarget::Conflicting,
+            (Some(pid), None) => Ok(commands::dump::DumpTarget::Pid(pid)),
+            (None, Some(core)) => Ok(commands::dump::DumpTarget::Core(core)),
+            (None, None) => Err(crate::cli::output::CliDiagnostic::error("`chronon dump` needs a target to inspect.")
+                .detail("You did not provide a PID or core file.")
+                .fix("Pass `chronon dump [--pid] <PID>` for a live process, or `--core <PATH>` for a Linux core file.")),
+            (Some(_), Some(_)) => Err(crate::cli::output::CliDiagnostic::error("`chronon dump` received conflicting targets.")
+                .detail("A live PID and a core file were both provided.")
+                .fix("Pass either a PID or `--core <PATH>`, but not both.")),
         };
         ResolvedDumpArgs {
             target,

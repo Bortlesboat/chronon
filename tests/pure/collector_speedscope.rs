@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use chronon_formats::collectors::{Collector, SpeedscopeCollector};
+use chronon_formats::collectors::{Collector, FrameFilters, SpeedscopeCollector};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon_process::FrameList;
 use chronon_process::ThreadStatus;
@@ -33,9 +33,7 @@ mod speedscope_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -67,9 +65,7 @@ mod speedscope_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -93,9 +89,7 @@ mod speedscope_collector {
 
         // WHEN
         collect_n_samples(&mut collector, 10, 1, &frame_list, ThreadStatus::empty());
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -124,7 +118,10 @@ mod speedscope_collector {
     fn test_speedscope_hide_importlib_drops_importlib_frames() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_speedscope_collector(&output_path).with_hide_importlib(true);
+        let mut collector = new_speedscope_collector(&output_path).with_filters(FrameFilters {
+            importlib: true,
+            ..Default::default()
+        });
         let frames = importlib_mixed_frames();
 
         // WHEN
@@ -137,7 +134,7 @@ mod speedscope_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         // THEN
         let json = read_json_file(&output_path);
@@ -163,9 +160,7 @@ mod speedscope_collector {
 
         // WHEN
         collect_n_samples(&mut collector, 10, 1, &frame_list, ThreadStatus::empty());
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -197,9 +192,7 @@ mod speedscope_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -254,9 +247,7 @@ mod speedscope_collector {
         collector
             .collect(0, 1, 1_005_000, &list_a, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -300,9 +291,7 @@ mod speedscope_collector {
                 )
                 .unwrap();
         }
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -331,9 +320,7 @@ mod speedscope_collector {
                 .collect(0, 200, 1_000_000 + i * 1000, &list2, ThreadStatus::empty())
                 .unwrap();
         }
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -366,9 +353,7 @@ mod speedscope_collector {
         collector
             .collect(111, 111, 1_001_000, &main_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -399,9 +384,7 @@ mod speedscope_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -423,7 +406,7 @@ mod speedscope_collector {
         let collector = new_speedscope_collector(&output_path);
 
         // WHEN
-        let result = Box::new(collector).finish(&output_path);
+        let result = Box::new(collector).finish();
 
         // THEN
         assert!(
@@ -463,9 +446,7 @@ mod speedscope_collector {
                     .is_some_and(|name| name.to_string_lossy().starts_with(&spool_prefix))
             })
             .expect("owned spool directory should exist during collection");
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         assert!(!spool_dir.exists());
@@ -496,9 +477,7 @@ mod speedscope_collector {
             &frame_list,
             ThreadStatus::empty(),
         );
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -569,9 +548,7 @@ mod speedscope_collector {
         collector
             .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         let json = read_json_file(&output_path);
         let frames = json["shared"]["frames"].as_array().expect("frames array");
@@ -631,9 +608,7 @@ mod speedscope_collector {
                 )
                 .unwrap();
         }
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         let json = read_json_file(&output_path);
         let shared_frames = json["shared"]["frames"].as_array().expect("frames array");
@@ -664,9 +639,7 @@ mod speedscope_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN -- frame file should be basename only
         let json = read_json_file(&output_path);
@@ -699,9 +672,7 @@ mod speedscope_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN -- frame file should be the full path
         let json = read_json_file(&output_path);
@@ -742,9 +713,7 @@ mod speedscope_collector {
         collector
             .collect(0, 1, 1_500_000, &list_b, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         let json = read_json_file(&output_path);
         let profile = &json["profiles"][0];
@@ -780,9 +749,7 @@ mod speedscope_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         let json = read_json_file(&output_path);
         let profile = &json["profiles"][0];

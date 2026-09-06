@@ -133,6 +133,7 @@ pub fn write_resolved_frame_collapsed_with_labels(
 /// placement, empty-stack handling, and aggregation.
 pub fn fold_collapsed<'a, S, I, F>(
     counts: &mut HashMap<String, u64, S>,
+    stack: &mut String,
     frames: I,
     mut write_frame: F,
 ) where
@@ -140,17 +141,21 @@ pub fn fold_collapsed<'a, S, I, F>(
     I: IntoIterator<Item = ResolvedFrame<'a>>,
     F: FnMut(&ResolvedFrame<'a>, &mut String),
 {
-    let mut stack = String::new();
+    stack.clear();
     let mut emitted_any = false;
     for frame in frames {
         if emitted_any {
             stack.push(';');
         }
-        write_frame(&frame, &mut stack);
+        write_frame(&frame, stack);
         emitted_any = true;
     }
     if emitted_any {
-        *counts.entry(stack).or_insert(0) += 1;
+        if let Some(count) = counts.get_mut(stack.as_str()) {
+            *count += 1;
+        } else {
+            counts.insert(stack.clone(), 1);
+        }
     }
 }
 
@@ -287,6 +292,7 @@ mod tests {
             resolved_frame(FrameKind::Native, "/lib/libc.so", "poll\nwait", 42),
         ];
         let mut counts = HashMap::new();
+        let mut stack = String::new();
 
         let write_frame = |frame: &ResolvedFrame<'_>, buf: &mut String| {
             write_resolved_frame_collapsed_with_labels(
@@ -300,12 +306,17 @@ mod tests {
                 buf,
             );
         };
-        fold_collapsed(&mut counts, frames, write_frame);
-        fold_collapsed(&mut counts, frames, write_frame);
+        fold_collapsed(&mut counts, &mut stack, frames, write_frame);
+        let storage = (stack.as_ptr(), stack.capacity());
+        fold_collapsed(&mut counts, &mut stack, frames, write_frame);
+        assert_eq!((stack.as_ptr(), stack.capacity()), storage);
 
         assert_eq!(
-            counts.get("main%3Bloop (main.py:10);poll%0Await [libc.so:42]"),
-            Some(&2)
+            counts,
+            HashMap::from([(
+                "main%3Bloop (main.py:10);poll%0Await [libc.so:42]".to_owned(),
+                2
+            )])
         );
     }
 
@@ -313,8 +324,9 @@ mod tests {
     fn test_fold_resolved_frames_preserves_empty_rendered_frame() {
         let frames = [resolved_frame(FrameKind::Python, "", "", 0)];
         let mut counts = HashMap::new();
+        let mut stack = String::new();
 
-        fold_collapsed(&mut counts, frames, |frame, buf| {
+        fold_collapsed(&mut counts, &mut stack, frames, |frame, buf| {
             write_resolved_frame_collapsed_with_labels(
                 frame,
                 frame.func_name,
@@ -323,6 +335,9 @@ mod tests {
             );
         });
 
-        assert_eq!(counts.get(""), Some(&1));
+        fold_collapsed(&mut counts, &mut stack, [], |_, _| {
+            panic!("empty stacks must not render a frame")
+        });
+        assert_eq!(counts, HashMap::from([(String::new(), 1)]));
     }
 }

@@ -28,59 +28,28 @@ impl From<SamplingMode> for chronon::ProfilingMode {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct CaptureOptions {
-    mode: SamplingMode,
-    native: bool,
-    blocking: bool,
-    opcodes: bool,
-}
-
-impl CaptureOptions {
-    pub(crate) fn new(mode: SamplingMode, native: bool, blocking: bool, opcodes: bool) -> Self {
-        Self {
-            mode,
-            native,
-            blocking,
-            opcodes,
+impl From<chronon::ProfilingMode> for SamplingMode {
+    fn from(mode: chronon::ProfilingMode) -> Self {
+        match mode {
+            chronon::ProfilingMode::Wall | chronon::ProfilingMode::All => Self::All,
+            chronon::ProfilingMode::Cpu => Self::CpuOnly,
+            chronon::ProfilingMode::Gil => Self::GilOnly,
+            chronon::ProfilingMode::Exception => Self::Exception,
         }
-    }
-
-    pub(crate) fn sampler_builder(self) -> chronon::SamplerBuilder {
-        let mut builder = chronon::SamplerBuilder::default().mode(self.mode.into());
-        if self.native {
-            builder = builder.native();
-        }
-        if self.blocking {
-            builder = builder.blocking();
-        }
-        if self.opcodes {
-            builder = builder.opcodes();
-        }
-        builder
-    }
-
-    pub(crate) fn mode(self) -> SamplingMode {
-        self.mode
-    }
-
-    pub(crate) fn native(self) -> bool {
-        self.native
-    }
-
-    pub(crate) fn blocking(self) -> bool {
-        self.blocking
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct CaptureConfig {
     sample_interval_us: NonZeroU64,
-    options: CaptureOptions,
+    pub(crate) options: chronon::SamplingOptions,
 }
 
 impl CaptureConfig {
-    pub(crate) fn new(sample_interval_us: u64, options: CaptureOptions) -> PyResult<Self> {
+    pub(crate) fn new(
+        sample_interval_us: u64,
+        options: chronon::SamplingOptions,
+    ) -> PyResult<Self> {
         let sample_interval_us = NonZeroU64::new(sample_interval_us)
             .ok_or_else(|| PyValueError::new_err("sample_interval_us must be greater than zero"))?;
         Ok(Self {
@@ -91,14 +60,6 @@ impl CaptureConfig {
 
     pub(crate) fn sample_interval_us(self) -> NonZeroU64 {
         self.sample_interval_us
-    }
-
-    pub(crate) fn record_opcodes(self) -> bool {
-        self.options.opcodes
-    }
-
-    pub(crate) fn sampler_builder(self) -> chronon::SamplerBuilder {
-        self.options.sampler_builder()
     }
 }
 
@@ -154,31 +115,7 @@ mod tests {
         ];
         for (mode, expected) in cases {
             assert_eq!(chronon::ProfilingMode::from(mode), expected);
-        }
-    }
-
-    #[test]
-    fn capture_options_preserve_settings() {
-        let modes = [
-            SamplingMode::All,
-            SamplingMode::CpuOnly,
-            SamplingMode::GilOnly,
-            SamplingMode::Exception,
-        ];
-
-        for mode in modes {
-            for flags in 0..8 {
-                let native = flags & 1 != 0;
-                let blocking = flags & 2 != 0;
-                let opcodes = flags & 4 != 0;
-                let options = CaptureOptions::new(mode, native, blocking, opcodes);
-                let config = CaptureConfig::new(1, options).expect("valid capture config");
-
-                assert_eq!(options.mode(), mode);
-                assert_eq!(options.native(), native);
-                assert_eq!(options.blocking(), blocking);
-                assert_eq!(config.record_opcodes(), opcodes);
-            }
+            assert_eq!(SamplingMode::from(expected), mode);
         }
     }
 }

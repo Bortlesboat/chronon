@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use chronon_process::ThreadStatus;
 use rustc_hash::FxHashMap;
 
 use super::super::thread_key::ThreadKey;
@@ -19,7 +20,6 @@ use super::metadata;
 use super::tables;
 use super::types::{
     ProfileFrame, RepeatRunRef, ReplayRecordRef, ResolvedFrame, SampleRef, StackEncoding,
-    StatusFlags,
 };
 use super::varint::{self, ReadCursor};
 use crate::collectors::capture::CaptureMetadata;
@@ -264,13 +264,13 @@ impl ProfileReader {
     /// Returns a [`SampleCursor`] that yields [`SampleRef`] values whose
     /// frame slices borrow from internal decoder state — zero per-sample
     /// heap allocation. Call [`SampleRef::to_owned`] when the data must
-    /// outlive the next [`LendingIterator::next`] call.
+    /// outlive the next [`SampleCursor::next_sample`] call.
     ///
     /// # Usage
     ///
     /// ```ignore
     /// let mut cursor = reader.samples()?;
-    /// while let Some(Ok(sample)) = cursor.next() {
+    /// while let Some(Ok(sample)) = cursor.next_sample() {
     ///     // sample.frames is &[u32] — zero allocation
     /// }
     /// ```
@@ -354,23 +354,6 @@ pub struct ReaderStats {
     pub compression: &'static str,
 }
 
-/// An iterator that can yield items borrowing from its own state —
-/// something `std::iter::Iterator` still can't do after 10 years.
-///
-/// The standard `Iterator` trait requires `Item` to be independent of
-/// `&mut self`, so returning references into the iterator's own buffers
-/// is impossible without this.  GATs (stable since 1.65) finally let us
-/// tie the item lifetime to the borrow of `self`.
-pub trait LendingIterator {
-    /// The item type, parameterised over the borrow lifetime.
-    type Item<'a>
-    where
-        Self: 'a;
-
-    /// Advance and return the next item, borrowing from `self`.
-    fn next(&mut self) -> Option<Self::Item<'_>>;
-}
-
 /// Lending cursor over samples.
 ///
 /// Avoids per-sample heap allocation: frame indices are borrowed from
@@ -379,10 +362,8 @@ pub struct SampleCursor {
     core: IteratorCore,
 }
 
-impl LendingIterator for SampleCursor {
-    type Item<'a> = Result<SampleRef<'a>>;
-
-    fn next(&mut self) -> Option<Self::Item<'_>> {
+impl SampleCursor {
+    pub fn next_sample(&mut self) -> Option<Result<SampleRef<'_>>> {
         let decoded = match self.core.next_decoded()? {
             Ok(d) => d,
             Err(e) => return Some(Err(e)),
@@ -408,7 +389,7 @@ impl ReplayCursor {
     /// Decode enough input to determine whether another replay record is available.
     ///
     /// The returned cursor preserves the decoded record for
-    /// [`LendingIterator::next`]. Consuming `self` ensures a decode failure also
+    /// [`Self::next_record`]. Consuming `self` ensures a decode failure also
     /// consumes the unusable cursor instead of allowing a later call to mistake
     /// the failure for EOF.
     pub fn prime(mut self) -> Result<(Self, bool)> {
@@ -424,12 +405,8 @@ impl ReplayCursor {
             None => Ok((self, false)),
         }
     }
-}
 
-impl LendingIterator for ReplayCursor {
-    type Item<'a> = Result<ReplayRecordRef<'a>>;
-
-    fn next(&mut self) -> Option<Self::Item<'_>> {
+    pub fn next_record(&mut self) -> Option<Result<ReplayRecordRef<'_>>> {
         let kind = match self.primed.take() {
             Some(kind) => kind,
             None => match self.core.decode_next_record()? {
@@ -620,7 +597,7 @@ impl IteratorCore {
                         Ok(status) => Ok::<_, Error>((
                             cursor.pos(),
                             delta,
-                            StatusFlags::from_bits_truncate(status),
+                            ThreadStatus::from_bits_truncate(u32::from(status)),
                         )),
                         Err(err) => Err(err),
                     },

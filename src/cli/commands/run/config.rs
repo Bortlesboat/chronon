@@ -9,36 +9,50 @@ use crate::cli::duration::{
     parse_scaled_decimal, split_suffix, ScaledDecimalError, NANOS_PER_SECOND,
 };
 use crate::cli::output::{fatal_with, warn_with, CliDiagnostic};
-use crate::cli::{
-    CaptureOptions, LabelFromEnv, OutputFormat, ProfileLabel, StartupMethod, StatsFormat,
-};
+use crate::cli::{CaptureOptions, LabelFromEnv, OutputFormat, ProfileLabel, StatsFormat};
 pub(in crate::cli) use crate::profiler::bundle::BundleConfig;
-use crate::profiler::run::SpawnStartup;
+use crate::profiler::collector::CollectorOptions;
+use crate::profiler::replay::MergeReplayOptions;
 use crate::pyroscope::PyroscopeOptions;
 
 /// Options for run command.
-#[derive(Default)]
-pub(in crate::cli) struct RunOptions {
+#[derive(Clone, Default)]
+pub(crate) struct RunOptions {
     /// Shared capture options (mode, native, blocking, opcode capture, etc.).
-    pub(in crate::cli) capture: CaptureOptions,
+    pub(crate) capture: CaptureOptions,
     /// Explicit binary compression selection, or `None` for the default.
-    pub(in crate::cli) binary_compression: Option<bool>,
+    pub(crate) binary_compression: Option<bool>,
     /// Skip idle threads in Gecko output.
-    pub(in crate::cli) gecko_skip_idle: bool,
+    pub(crate) gecko_skip_idle: bool,
     /// Show full file paths instead of basenames in output.
-    pub(in crate::cli) full_filenames: bool,
+    pub(crate) full_filenames: bool,
     /// Invocation-level `KEY=VALUE` labels to stash in the profile.
-    pub(in crate::cli) labels: Vec<ProfileLabel>,
+    pub(crate) labels: Vec<ProfileLabel>,
     /// `(label name, target env var)` pairs resolved from the target's
     /// environment at capture time and added as labels.
-    pub(in crate::cli) labels_from_env: Vec<LabelFromEnv>,
-    pub(in crate::cli) pyroscope: PyroscopeOptions,
+    pub(crate) labels_from_env: Vec<LabelFromEnv>,
+    pub(crate) pyroscope: PyroscopeOptions,
 }
 
 impl RunOptions {
     #[must_use]
     pub(in crate::cli) fn binary_compression_enabled(&self) -> bool {
         self.binary_compression.unwrap_or(true)
+    }
+
+    pub(super) fn merge_replay_options(&self, bundle: &BundleConfig) -> MergeReplayOptions {
+        MergeReplayOptions {
+            downsample_stride: bundle.merge_root_downsample(),
+            collector: CollectorOptions {
+                filters: chronon_formats::collectors::FrameFilters {
+                    importlib: self.capture.hide_importlib(),
+                    ..Default::default()
+                },
+                gecko_skip_idle: self.gecko_skip_idle,
+                full_filenames: self.full_filenames,
+                binary_compression: self.binary_compression_enabled(),
+            },
+        }
     }
 
     #[cfg(test)]
@@ -53,14 +67,6 @@ pub(in crate::cli) enum RunFormatOptionError {
     BinaryCompression { format: &'static str },
     #[error("`--gecko-skip-idle` requires `--format gecko`, not `--format {format}`")]
     GeckoSkipIdle { format: &'static str },
-}
-
-pub(super) fn spawn_startup(config: &RunConfig) -> SpawnStartup {
-    let requested = match config.startup_method {
-        StartupMethod::TraceExec => SpawnStartup::TraceExec,
-        StartupMethod::Poll => SpawnStartup::Poll,
-    };
-    requested.for_stack_mode(config.opts.capture.stack_mode())
 }
 
 /// Full configuration for a profiling run, combining output settings with runtime options.
@@ -91,8 +97,6 @@ pub(crate) struct RunConfig {
     /// Bundle participation: present for root `--merge` runs and child subprocess
     /// profilers, absent for plain runs.
     pub(in crate::cli) bundle: Option<BundleConfig>,
-    /// User-selected startup-probe technique; resolved into [`SpawnStartup`].
-    pub(in crate::cli) startup_method: StartupMethod,
 }
 
 impl RunConfig {
@@ -325,14 +329,9 @@ pub(super) fn format_rate(rate: u64) -> String {
 mod tests {
     use std::time::Duration;
 
-    use clap::Parser;
-
     use super::{
-        high_overhead_warning, parse_rate_arg, spawn_startup, RunOptions, SampleRate,
-        SampleRateParseError,
+        high_overhead_warning, parse_rate_arg, RunOptions, SampleRate, SampleRateParseError,
     };
-    use crate::cli::{Cli, Commands};
-    use crate::profiler::run::SpawnStartup;
 
     fn parsed_hz(value: &str) -> Option<u64> {
         parse_rate_arg(value)
@@ -345,46 +344,27 @@ mod tests {
         RunOptions::for_test()
     }
 
-    fn resolved_spawn_startup(run_args: &[&str]) -> SpawnStartup {
-        let argv = std::iter::once("chronon")
-            .chain(std::iter::once("run"))
-            .chain(run_args.iter().copied())
-            .chain(["--", "python"]);
-        let cli = Cli::try_parse_from(argv).expect("run arguments should parse");
-        let Commands::Run(args) = cli.command else {
-            panic!("expected run command");
-        };
-        spawn_startup(&args.resolve().config)
-    }
-
-    #[test]
-    fn spawn_startup_resolution_honors_method_and_native_only_precedence() {
-        assert_eq!(resolved_spawn_startup(&[]), SpawnStartup::TraceExec);
-        assert_eq!(
-            resolved_spawn_startup(&["--native"]),
-            SpawnStartup::TraceExec
-        );
-        assert_eq!(
-            resolved_spawn_startup(&["--startup-method", "poll"]),
-            SpawnStartup::Poll
-        );
-        assert_eq!(
-            resolved_spawn_startup(&["--native", "--startup-method", "poll"]),
-            SpawnStartup::Poll
-        );
-        assert_eq!(
-            resolved_spawn_startup(&["--native-only"]),
-            SpawnStartup::Direct
-        );
-        assert_eq!(
-            resolved_spawn_startup(&["--native-only", "--startup-method", "poll"]),
-            SpawnStartup::Direct
-        );
-    }
-
     #[test]
     fn run_options_enable_binary_compression_by_default() {
-        assert!(RunOptions::for_test().binary_compression_enabled());
+        let mut options = RunOptions::for_test();
+        assert!(options.binary_compression_enabled());
+        let bundle =
+            super::BundleConfig::merge_root("profile.json", std::num::NonZeroUsize::new(3));
+        let merged = options.merge_replay_options(&bundle);
+        assert!(merged.collector.binary_compression);
+        assert_eq!(merged.downsample_stride, std::num::NonZeroUsize::new(3));
+        assert_eq!(
+            merged.collector.filters.importlib,
+            options.capture.hide_importlib()
+        );
+        assert!(!merged.collector.filters.python_runtime);
+
+        options.binary_compression = Some(false);
+        options.gecko_skip_idle = true;
+        let merged = options.merge_replay_options(&bundle);
+        assert!(!merged.collector.binary_compression);
+        assert!(merged.collector.gecko_skip_idle);
+        assert!(!merged.collector.full_filenames);
     }
 
     #[test]

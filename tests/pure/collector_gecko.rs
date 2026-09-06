@@ -1,6 +1,6 @@
 //! Integration tests for `GeckoCollector`.
 
-use chronon_formats::collectors::{Collector, GeckoCollector, GeckoOptions};
+use chronon_formats::collectors::{Collector, FrameFilters, GeckoCollector, GeckoOptions};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon_process::FrameList;
 use chronon_process::ThreadStatus;
@@ -36,9 +36,7 @@ mod gecko_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -68,9 +66,7 @@ mod gecko_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -120,9 +116,7 @@ mod gecko_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -151,9 +145,7 @@ mod gecko_collector {
         collector
             .collect(222, 2, 1_001_000, &frame_list, ThreadStatus::ON_CPU)
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -188,9 +180,7 @@ mod gecko_collector {
         collector
             .collect(111, 222, 1_001_000, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -233,9 +223,7 @@ mod gecko_collector {
         collector
             .collect(111, 111, 1_001_000, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -271,9 +259,7 @@ mod gecko_collector {
         collector
             .collect(0, 1, 1_001_500, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -320,9 +306,7 @@ mod gecko_collector {
         collector
             .collect(0, 1, 1_002_500, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -346,9 +330,7 @@ mod gecko_collector {
 
         // WHEN
         collect_n_samples(&mut collector, 10, 1, &frame_list, ThreadStatus::empty());
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -383,9 +365,7 @@ mod gecko_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -406,7 +386,10 @@ mod gecko_collector {
     fn test_gecko_all_importlib_filtered_emits_no_samples() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_gecko_collector(&output_path).with_hide_importlib(true);
+        let mut collector = new_gecko_collector(&output_path).with_filters(FrameFilters {
+            importlib: true,
+            ..Default::default()
+        });
         let frames = importlib_only_frames();
 
         // WHEN
@@ -420,7 +403,7 @@ mod gecko_collector {
             )
             .unwrap();
         assert_eq!(collector.sample_count(), 0);
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         // THEN — gecko removes the output entirely when sample_count is 0.
         assert!(
@@ -433,7 +416,10 @@ mod gecko_collector {
     fn test_gecko_thread_survives_when_first_sample_is_fully_filtered() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_gecko_collector(&output_path).with_hide_importlib(true);
+        let mut collector = new_gecko_collector(&output_path).with_filters(FrameFilters {
+            importlib: true,
+            ..Default::default()
+        });
         let filtered = make_frame_list(&importlib_only_frames());
         let surviving = make_frame_list(&[make_frame("user_func", "app.py", 10)]);
 
@@ -447,7 +433,7 @@ mod gecko_collector {
         collector
             .collect(0, 8, 1_002_000, &surviving, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         // THEN
         let json = read_json_file(&output_path);
@@ -472,7 +458,10 @@ mod gecko_collector {
             GeckoOptions::default(),
         )
         .expect("collector")
-        .with_hide_importlib(true);
+        .with_filters(FrameFilters {
+            importlib: true,
+            ..Default::default()
+        });
         let filtered = make_frame_list(&importlib_only_frames());
         let surviving = make_frame_list(&[make_frame("user_func", "app.py", 10)]);
 
@@ -491,7 +480,7 @@ mod gecko_collector {
         collector
             .collect(0, 1, 10_000_000, &filtered, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         // THEN
         let json = read_json_file(&output_path);
@@ -503,7 +492,10 @@ mod gecko_collector {
     fn test_gecko_hide_importlib_drops_importlib_frames() {
         // GIVEN
         let (_temp, output_path) = temp_output_path();
-        let mut collector = new_gecko_collector(&output_path).with_hide_importlib(true);
+        let mut collector = new_gecko_collector(&output_path).with_filters(FrameFilters {
+            importlib: true,
+            ..Default::default()
+        });
         let frames = importlib_mixed_frames();
 
         // WHEN
@@ -516,7 +508,7 @@ mod gecko_collector {
                 ThreadStatus::empty(),
             )
             .unwrap();
-        Box::new(collector).finish(&output_path).unwrap();
+        Box::new(collector).finish().unwrap();
 
         // THEN
         let json = read_json_file(&output_path);
@@ -561,9 +553,7 @@ mod gecko_collector {
         collector
             .collect(0, 1, 3_000_000, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -588,9 +578,7 @@ mod gecko_collector {
         collector
             .collect(0, 1, 2_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -615,9 +603,7 @@ mod gecko_collector {
         collector
             .collect(0, 1, 2_000_000, &frame_list, ThreadStatus::HAS_EXCEPTION)
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let content = std::fs::read_to_string(&output_path).expect("Failed to read");
@@ -639,9 +625,7 @@ mod gecko_collector {
         collector
             .collect(2, 20, 2_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         let json = read_json_file(&output_path);
         let thread = json["threads"]
@@ -676,9 +660,7 @@ mod gecko_collector {
         collector
             .collect(7, high_tid, 1_001_000, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         let json = read_json_file(&output_path);
         let tids: Vec<u64> = json["threads"]
@@ -724,9 +706,7 @@ mod gecko_collector {
         collector
             .collect(0, 1, 2_000_000, &frame_list, ThreadStatus::HAS_GIL)
             .unwrap(); // Active
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         // THEN
         let json = read_json_file(&output_path);
@@ -740,7 +720,7 @@ mod gecko_collector {
         let collector = new_gecko_collector(&output_path);
 
         // WHEN
-        let result = Box::new(collector).finish(&output_path);
+        let result = Box::new(collector).finish();
 
         // THEN
         assert!(
@@ -770,9 +750,7 @@ mod gecko_collector {
         collector
             .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
             .unwrap();
-        Box::new(collector)
-            .finish(&output_path)
-            .expect("Failed to finish");
+        Box::new(collector).finish().expect("Failed to finish");
 
         let json = read_json_file(&output_path);
         let thread = &json["threads"][0];

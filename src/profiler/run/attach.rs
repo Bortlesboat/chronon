@@ -1,6 +1,6 @@
 //! Attach and initialization mechanics shared by profiling frontends.
 
-use crate::profiler::unwinder::{AnyUnwinder, InitUnwinder, InitializedAnyUnwinder};
+use crate::profiler::unwinder::{AnyUnwinder, InitializedAnyUnwinder};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum NativeAttachError {
