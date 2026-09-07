@@ -9,15 +9,31 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+## 0.14.2 - 2026-09-07
+
 ### Added
 
-- `chronon run --perf` can stream to Pyroscope while producing a local profile.
-  Both outputs reuse the same incrementally symbolized stacks.
+- On Linux, `chronon run --perf` can now send a live profile to Grafana
+  Pyroscope and save one local profile in the same run. Select one local output
+  format and add `--format pyroscope`.
+- `--show-stats` now reports when Chronon recovers native stack frames from
+  frame-pointer data. These recoveries are separate from failed samples.
 
 ### Changed
 
-- `chronon run --perf` now builds every output incrementally while capture is
-  running instead of replaying the completed recording afterward.
+- `chronon run --perf` now creates each output while it records. A long
+  recording no longer needs a second processing step after capture. Chronon
+  also releases temporary disk space after it processes the data.
+
+### Fixed
+
+- On macOS, a process started through `chronon run` no longer exits unexpectedly
+  when Chronon finishes its startup checks and detaches from the process.
+- Chrome Trace output now uses the correct names for blocked system calls.
+- Native profiles on x86-64 now find more caller functions when stack recovery
+  depends on processor registers that Chronon did not previously save.
+- On Linux, a thread that exits during collection no longer causes a false
+  permission error.
 
 ## 0.14.1 - 2026-08-28
 
@@ -26,11 +42,6 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 - Native and hybrid profiles now omit low-level operating-system and C-runtime
   startup functions from the bottom of stacks, making application code easier
   to read.
-- On Linux, GSYM files generated to translate native addresses into function
-  and source names are now stored in the current user's cache
-  (`$XDG_CACHE_HOME/chronon/gsym`, or `~/.cache/chronon/gsym` by default)
-  instead of a build-specific shared directory. Chronon still finds existing
-  GSYM files in configured debug directories.
 
 ### Performance
 
@@ -45,6 +56,10 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ### Fixed
 
+- On Linux, Chronon no longer stores generated GSYM files in a shared build
+  directory. It stores them in the current user's cache
+  (`$XDG_CACHE_HOME/chronon/gsym`, or `~/.cache/chronon/gsym` by default).
+  Chronon still finds existing GSYM files in configured debug directories.
 - Hybrid profiles no longer lose otherwise valid samples during the brief
   moments when CPython enters or returns from a Python function. Python and
   native frames are also combined correctly when the CPython binary has
