@@ -10,8 +10,9 @@ use chronon_process::{ProcessMemory, RemoteAddress};
 pub(in crate::objects) type CursorItem = GraphEdge;
 
 /// Iterator-like trait for walking the children of a container object in
-/// remote process memory.  Each call to [`next`](ChildCursor::next) reads
-/// the next child (or key-value pair) from the remote address space.
+/// remote process memory. Each call to [`next`](ChildCursor::next) advances to
+/// the next child or key-value pair. Implementations may buffer remote reads;
+/// an error leaves the cursor state implementation-defined and aborts planning.
 pub(in crate::objects) trait ChildCursor<P: ProcessMemory> {
     /// Read and return the next child edge.
     fn next(&mut self, handle: &P) -> Result<Option<CursorItem>>;

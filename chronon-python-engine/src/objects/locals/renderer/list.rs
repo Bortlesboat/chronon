@@ -12,7 +12,7 @@
 //! slots. The object holds metadata and a pointer to a resizable external
 //! buffer, so iteration is a second memory walk after the initial object read.
 
-use super::nonnegative_size;
+use super::{nonnegative_size, remote_array::RemoteArray};
 use crate::buffer::{get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::offsets::PyDebugOffsets;
@@ -20,6 +20,7 @@ use chronon_process::{ProcessMemory, RemoteAddress};
 
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 
+/// Read a nonnegative logical length for planner ordering and quota estimates.
 pub(super) fn read_list_len<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
@@ -31,13 +32,19 @@ pub(super) fn read_list_len<P: ProcessMemory>(
     nonnegative_size(get_member_isize(&buf, size_off)?, "list size")
 }
 
+/// Cursor over an out-of-line pointer array in logical list order.
+///
+/// Remote read failures propagate because a list's declared array must remain
+/// readable for its element order to be trustworthy.
 pub(super) struct ListCursor {
-    items_ptr: RemoteAddress,
-    len: usize,
+    /// Buffered pointers from the target list's out-of-line item array.
+    items: RemoteArray,
+    /// Next logical element index; advances only after a successful decode.
     idx: usize,
 }
 
 impl ListCursor {
+    /// Snapshot the list header and defer bounded element reads to iteration.
     pub(super) fn new<P: ProcessMemory>(
         handle: &P,
         offsets: &PyDebugOffsets,
@@ -54,24 +61,22 @@ impl ListCursor {
             offsets.list_object.ob_item.as_usize(),
         )?);
         Ok(Self {
-            items_ptr,
-            len,
+            items: RemoteArray::new(items_ptr, PTR_BYTES, len),
             idx: 0,
         })
     }
 
     pub(super) fn len(&self) -> usize {
-        self.len
+        self.items.len()
     }
 }
 
 impl<P: ProcessMemory> ChildCursor<P> for ListCursor {
     fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
-        if self.items_ptr.is_null() || self.idx >= self.len {
+        let Some(item) = self.items.get(handle, self.idx)? else {
             return Ok(None);
-        }
-        let item_addr = crate::types::checked_remote_add(self.items_ptr, self.idx * PTR_BYTES)?;
-        let addr = handle.read_ptr(item_addr)?;
+        };
+        let addr = RemoteAddress::new(get_member_usize(item, 0)?);
         self.idx += 1;
         Ok(Some(CursorItem::single(addr)))
     }

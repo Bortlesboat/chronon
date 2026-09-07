@@ -14,7 +14,7 @@
 //! leaves empty and deleted slots interleaved with live entries. That is why
 //! traversal scans the full table region and filters entry state per slot.
 
-use super::nonnegative_size;
+use super::{nonnegative_size, remote_array::RemoteArray};
 use crate::buffer::{get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::{set_entry_layout, set_object_layout, SetObjectLayout};
@@ -35,6 +35,7 @@ fn set_object_read_size(offsets: &PyDebugOffsets, layout: SetObjectLayout) -> us
         .max(layout.table + PTR_BYTES)
 }
 
+/// Read the active-entry count used only as an untrusted planner hint.
 pub(super) fn read_set_used_hint<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
@@ -46,16 +47,24 @@ pub(super) fn read_set_used_hint<P: ProcessMemory>(
     nonnegative_size(get_member_isize(&buf, layout.used)?, "set used count")
 }
 
+/// Cursor over live entries in physical hash-table order.
+///
+/// Empty slots and tombstones are skipped. Failure to read the table ends the
+/// best-effort cursor, preserving the existing policy of returning a partial
+/// preview when an entry cannot be read.
 pub(super) struct SetCursor {
-    table: RemoteAddress,
-    slots: usize,
+    /// Buffered physical slots, including unused entries and tombstones.
+    table: RemoteArray,
+    /// Next physical slot to examine, advanced before attempting its read.
     idx: usize,
-    entry_size: usize,
+    /// Byte offset of the key-object pointer within one table entry.
     key_off: usize,
+    /// Byte offset of the cached hash, whose dummy sentinel marks deletion.
     hash_off: usize,
 }
 
 impl SetCursor {
+    /// Snapshot the set header and defer bounded table reads to iteration.
     pub(super) fn new<P: ProcessMemory>(
         handle: &P,
         offsets: &PyDebugOffsets,
@@ -72,10 +81,8 @@ impl SetCursor {
             .ok_or_else(|| crate::Error::InvalidData("set slot count overflow".to_string()))?;
         let entry = set_entry_layout();
         Ok(Self {
-            table,
-            slots,
+            table: RemoteArray::ending_on_error(table, entry.size, slots),
             idx: 0,
-            entry_size: entry.size,
             key_off: entry.key,
             hash_off: entry.hash,
         })
@@ -84,22 +91,14 @@ impl SetCursor {
 
 impl<P: ProcessMemory> ChildCursor<P> for SetCursor {
     fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
-        if self.table.is_null() {
-            return Ok(None);
-        }
-
-        while self.idx < self.slots {
-            let i = self.idx;
+        while self.idx < self.table.len() {
+            let index = self.idx;
             self.idx += 1;
-            let entry_addr = crate::types::checked_remote_add(self.table, i * self.entry_size)?;
-            let entry_buf = match handle.read_memory(entry_addr, self.entry_size) {
-                Ok(buf) => buf,
-                // An unreadable entry ends this cursor without failing the
-                // complete locals read.
-                Err(_) => return Ok(None),
+            let Some(entry) = self.table.get(handle, index)? else {
+                return Ok(None);
             };
-            let key_addr = RemoteAddress::new(get_member_usize(&entry_buf, self.key_off)?);
-            let hash = get_member_isize(&entry_buf, self.hash_off)?;
+            let key_addr = RemoteAddress::new(get_member_usize(entry, self.key_off)?);
+            let hash = get_member_isize(entry, self.hash_off)?;
             if key_addr.is_null() || hash == SET_DUMMY_HASH {
                 continue;
             }

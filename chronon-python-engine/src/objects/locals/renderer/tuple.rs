@@ -11,14 +11,15 @@
 //! This inline layout makes tuple iteration a single contiguous region walk
 //! once `ob_size` and the `ob_item` start offset are known.
 
-use super::nonnegative_size;
-use crate::buffer::get_member_isize;
+use super::{nonnegative_size, remote_array::RemoteArray};
+use crate::buffer::{get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
 
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 
+/// Read a nonnegative logical length for planner ordering and quota estimates.
 pub(super) fn read_tuple_len<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
@@ -32,13 +33,19 @@ pub(super) fn read_tuple_len<P: ProcessMemory>(
     )
 }
 
+/// Cursor over inline element pointers in logical tuple order.
+///
+/// Remote read failures propagate because tuple entries form one declared,
+/// immutable sequence.
 pub(super) struct TupleCursor {
-    items_base: RemoteAddress,
-    len: usize,
+    /// Buffered pointers from the target tuple's inline item array.
+    items: RemoteArray,
+    /// Next logical element index; advances only after a successful decode.
     idx: usize,
 }
 
 impl TupleCursor {
+    /// Snapshot the tuple length and defer bounded inline reads to iteration.
     pub(super) fn new<P: ProcessMemory>(
         handle: &P,
         offsets: &PyDebugOffsets,
@@ -50,12 +57,10 @@ impl TupleCursor {
             get_member_isize(&buf, offsets.tuple_object.ob_size.as_usize())?,
             "tuple size",
         )?;
+        let items_base =
+            crate::types::checked_remote_add(addr, offsets.tuple_object.ob_item.as_usize())?;
         Ok(Self {
-            items_base: crate::types::checked_remote_add(
-                addr,
-                offsets.tuple_object.ob_item.as_usize(),
-            )?,
-            len,
+            items: RemoteArray::new(items_base, PTR_BYTES, len),
             idx: 0,
         })
     }
@@ -63,11 +68,10 @@ impl TupleCursor {
 
 impl<P: ProcessMemory> ChildCursor<P> for TupleCursor {
     fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
-        if self.idx >= self.len {
+        let Some(item) = self.items.get(handle, self.idx)? else {
             return Ok(None);
-        }
-        let item_addr = crate::types::checked_remote_add(self.items_base, self.idx * PTR_BYTES)?;
-        let addr = handle.read_ptr(item_addr)?;
+        };
+        let addr = RemoteAddress::new(get_member_usize(item, 0)?);
         self.idx += 1;
         Ok(Some(CursorItem::single(addr)))
     }

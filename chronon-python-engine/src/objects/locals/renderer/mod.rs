@@ -9,6 +9,7 @@ mod list;
 mod object;
 mod object_slots;
 mod printers;
+mod remote_array;
 mod set;
 mod tuple;
 mod type_object;

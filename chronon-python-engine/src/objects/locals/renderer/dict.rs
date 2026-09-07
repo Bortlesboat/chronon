@@ -21,12 +21,11 @@
 //! or in `ma_values` (split case). Null keys are unused slots, and null values
 //! in either mode are treated as deleted entries and skipped.
 //!
-
-use super::nonnegative_size;
+use super::{nonnegative_size, remote_array::RemoteArray};
 use crate::buffer::{get_member_i8, get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, CursorItem};
 use crate::objects::locals::layout::{
-    dict_entry_layout, dict_keys_layout, dict_values_values_offset, DictKeysLayout,
+    dict_entry_layout, dict_keys_layout, dict_values_values_offset, DictEntryLayout, DictKeysLayout,
 };
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
@@ -35,9 +34,13 @@ const U8_FIELD_WIDTH: usize = std::mem::size_of::<u8>();
 const ISIZE_FIELD_WIDTH: usize = std::mem::size_of::<isize>();
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
 
+/// Entry layout and scan bounds decoded from the target's keys header.
 struct DictKeysHeader {
+    /// CPython selector for general, Unicode, or split-key entries.
     dk_kind: u8,
+    /// Physical entry slots, including deleted entries.
     nentries: usize,
+    /// Byte length of the hash index area preceding the entry records.
     indices_bytes: usize,
 }
 
@@ -56,6 +59,10 @@ fn dict_keys_and_values_addrs<P: ProcessMemory>(
     Ok((keys_addr, values_addr))
 }
 
+/// Read the allocated entry-record count as an untrusted planner hint.
+///
+/// This can exceed the number of live pairs because deleted entries remain in
+/// the entry array.
 pub(super) fn read_dict_nentries_hint<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
@@ -76,17 +83,129 @@ pub(super) fn read_dict_keys_nentries_hint<P: ProcessMemory>(
     Ok(read_dict_keys_header(handle, offsets, keys_addr)?.nentries)
 }
 
+/// Cursor over live dictionary entries in physical entry-array order.
+///
+/// A configured scan limit marks the cursor incomplete. An unreadable combined
+/// entry array ends iteration, while errors reading a split values array are
+/// returned because keys cannot be paired safely without that array.
 pub(super) struct DictCursor {
+    /// Target keys-object address; null makes iteration empty.
     keys_addr: RemoteAddress,
-    values_addr: RemoteAddress,
-    entries_base: RemoteAddress,
-    values_offset: usize,
-    entry_size: usize,
-    entry_key_off: usize,
-    entry_value_off: usize,
+    /// Paired entry and optional split-value readers.
+    storage: DictStorage,
+    /// Physical slots allowed by the header and configured scan cap.
     nentries: usize,
+    /// Next physical slot to examine, including unused and deleted slots.
     idx: usize,
+    /// Whether a configured scan cap omitted physical slots.
     incomplete: bool,
+}
+
+/// Reads keys and values from combined or split dictionary storage.
+///
+/// The two arrays share a window length so a slot always pairs data from the
+/// same range, even when one of the wide reads falls back to a single item.
+struct DictStorage {
+    /// Entry records containing keys and, for combined dictionaries, values.
+    entries: RemoteArray,
+    /// Parallel value pointers for split storage; `None` selects in-entry values.
+    values: Option<RemoteArray>,
+    /// Byte offset of the key pointer within an entry record.
+    key_offset: usize,
+    /// Byte offset of a combined value pointer; unused for split storage.
+    value_offset: usize,
+}
+
+/// The decoded state of one dictionary entry.
+enum DictSlot {
+    /// An unused entry or an entry whose value has been deleted.
+    Empty,
+    /// A live key-value pair.
+    Live {
+        /// Non-null key-object address in the target process.
+        key: RemoteAddress,
+        /// Non-null value-object address, from the entry or parallel array.
+        value: RemoteAddress,
+    },
+}
+
+impl DictStorage {
+    /// Creates storage readers for the dictionary's entry representation.
+    ///
+    /// `values_addr` is null for a combined dictionary and points at the
+    /// parallel values array for a split dictionary.
+    fn new(
+        entries_base: RemoteAddress,
+        values_addr: RemoteAddress,
+        values_offset: usize,
+        entry_layout: DictEntryLayout,
+        len: usize,
+    ) -> Self {
+        let values = (!values_addr.is_null())
+            .then(|| RemoteArray::new_at_offset(values_addr, values_offset, PTR_BYTES, len));
+        Self {
+            entries: RemoteArray::ending_on_error(entries_base, entry_layout.size, len),
+            values,
+            key_offset: entry_layout.key,
+            value_offset: entry_layout.value,
+        }
+    }
+
+    /// Restricts both backing arrays to the same scan length.
+    fn limit_len(&mut self, len: usize) {
+        self.entries.limit_len(len);
+        if let Some(values) = &mut self.values {
+            values.limit_len(len);
+        }
+    }
+
+    /// Reads and decodes one slot, refilling both arrays as one window.
+    ///
+    /// Returns `None` when the entry storage cannot provide the requested slot.
+    fn read<P: ProcessMemory>(
+        &mut self,
+        handle: &P,
+        index: usize,
+    ) -> crate::Result<Option<DictSlot>> {
+        let values_need_reload = self
+            .values
+            .as_ref()
+            .is_some_and(|values| !values.contains(index));
+        if !self.entries.contains(index) || values_need_reload {
+            if !self.entries.ensure(handle, index)? {
+                return Ok(None);
+            }
+            if let Some(values) = &mut self.values {
+                let entry_count = self.entries.loaded_len();
+                if !values.reload(handle, index, entry_count)? {
+                    return Ok(None);
+                }
+                self.entries.truncate_loaded(values.loaded_len());
+            }
+        }
+
+        let entry = self
+            .entries
+            .item(index)
+            .ok_or_else(|| crate::Error::InvalidData("missing buffered dict entry".to_string()))?;
+        let key = RemoteAddress::new(get_member_usize(entry, self.key_offset)?);
+        if key.is_null() {
+            return Ok(Some(DictSlot::Empty));
+        }
+
+        let value = if let Some(values) = &self.values {
+            let item = values.item(index).ok_or_else(|| {
+                crate::Error::InvalidData("missing buffered split-dict value".to_string())
+            })?;
+            RemoteAddress::new(get_member_usize(item, 0)?)
+        } else {
+            RemoteAddress::new(get_member_usize(entry, self.value_offset)?)
+        };
+        if value.is_null() {
+            return Ok(Some(DictSlot::Empty));
+        }
+        Ok(Some(DictSlot::Live { key, value }))
+    }
 }
 
 impl DictCursor {
@@ -99,6 +218,10 @@ impl DictCursor {
         Self::from_keys_and_values(handle, offsets, keys_addr, values_addr)
     }
 
+    /// Open combined or split storage from an existing keys and values pair.
+    ///
+    /// A null `values_addr` selects combined storage. A null `keys_addr`
+    /// is rejected if its header cannot be read.
     pub(super) fn from_keys_and_values<P: ProcessMemory>(
         handle: &P,
         offsets: &PyDebugOffsets,
@@ -116,21 +239,24 @@ impl DictCursor {
 
         Ok(Self {
             keys_addr,
-            values_addr,
-            entries_base,
-            values_offset,
-            entry_size: entry_layout.size,
-            entry_key_off: entry_layout.key,
-            entry_value_off: entry_layout.value,
+            storage: DictStorage::new(
+                entries_base,
+                values_addr,
+                values_offset,
+                entry_layout,
+                header.nentries,
+            ),
             nentries: header.nentries,
             idx: 0,
             incomplete: false,
         })
     }
 
+    /// Cap physical entry slots scanned and remember when the cap omitted slots.
     pub(super) fn with_scan_limit(mut self, max_scanned_entries: usize) -> Self {
         self.incomplete = self.nentries > max_scanned_entries;
         self.nentries = self.nentries.min(max_scanned_entries);
+        self.storage.limit_len(self.nentries);
         self
     }
 
@@ -181,45 +307,15 @@ impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
         }
 
         while self.idx < self.nentries {
-            let i = self.idx;
+            let index = self.idx;
             self.idx += 1;
-            let entry_addr =
-                crate::types::checked_remote_add(self.entries_base, i * self.entry_size)?;
-            let entry_buf = match handle.read_memory(entry_addr, self.entry_size) {
-                Ok(buf) => buf,
-                // An unreadable entry ends this cursor without failing the
-                // complete locals read.
-                Err(_) => return Ok(None),
-            };
-
-            let key_addr = RemoteAddress::new(get_member_usize(&entry_buf, self.entry_key_off)?);
-            if key_addr.is_null() {
-                continue;
+            match self.storage.read(handle, index)? {
+                Some(DictSlot::Empty) => continue,
+                Some(DictSlot::Live { key, value }) => {
+                    return Ok(Some(CursorItem::pair(key, value)));
+                }
+                None => return Ok(None),
             }
-
-            let value_addr = if !self.values_addr.is_null() {
-                let slot = crate::types::checked_remote_add(
-                    crate::types::checked_remote_add(self.values_addr, self.values_offset)?,
-                    i * PTR_BYTES,
-                )?;
-                let value_addr = handle.read_ptr(slot)?;
-                // Split dicts store values out-of-line; null value means a deleted entry.
-                if value_addr.is_null() {
-                    continue;
-                }
-                value_addr
-            } else {
-                // Combined dicts (general keys) may keep a non-null dummy key with null value
-                // for deleted entries. Skip those tombstones.
-                let value_addr =
-                    RemoteAddress::new(get_member_usize(&entry_buf, self.entry_value_off)?);
-                if value_addr.is_null() {
-                    continue;
-                }
-                value_addr
-            };
-
-            return Ok(Some(CursorItem::pair(key_addr, value_addr)));
         }
         Ok(None)
     }
