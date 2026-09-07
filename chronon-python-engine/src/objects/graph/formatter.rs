@@ -3,18 +3,22 @@ use super::traits::GraphAdapter;
 use crate::preview::{Edge as PreviewEdge, Omitted, Preview, ScalarPreview, Sentinel};
 use crate::NodeKind;
 use chronon_process::{ProcessMemory, RemoteAddress};
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
+/// Shared inputs for recursively formatting one completed graph plan.
 struct BuildCtx<'a, P, A> {
     handle: &'a P,
     adapter: &'a A,
+    /// Fixed traversal result that determines children and omission markers.
     graph: &'a PlannedGraph,
 }
 
 /// Maps a planned object graph into a [`Preview`] tree, emitting every planned
 /// child and recording per-container *planner* omission (children not read).
 pub(in crate::objects) struct PreviewBuilder {
+    /// Largest edge depth rendered below the root at depth zero.
     max_depth: usize,
+    /// Addresses on the current recursion path, not every previously seen node.
     active: HashSet<RemoteAddress>,
 }
 
@@ -23,10 +27,15 @@ impl PreviewBuilder {
     pub(in crate::objects) fn new(max_depth: usize) -> Self {
         Self {
             max_depth,
-            active: HashSet::new(),
+            active: HashSet::default(),
         }
     }
 
+    /// Render `root` from a completed plan.
+    ///
+    /// Missing quota-dropped nodes, scalar read failures, and nodes beyond the
+    /// depth cap become `Unknown`. Reentry into an address on the active path
+    /// becomes `Recursion`; shared nodes reached by separate paths still render.
     pub(in crate::objects) fn build<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
@@ -141,7 +150,7 @@ mod tests {
     use crate::objects::graph::traits::{ChildCursor, GraphAdapter};
     use crate::preview::AtomKind;
     use chronon_process::{ProcessMemory, RemoteAddress};
-    use std::collections::HashMap;
+    use rustc_hash::FxHashMap as HashMap;
 
     /// Minimal adapter that builds each scalar as its node address in decimal.
     struct StubAdapter;
@@ -239,8 +248,9 @@ mod tests {
 
     #[test]
     fn maps_container_children_into_edges() {
+        // GIVEN
         let (root_id, root_node) = container_node(100, NodeKind::Tuple, &[1, 2, 3], false);
-        let mut nodes = HashMap::new();
+        let mut nodes = HashMap::default();
         nodes.insert(root_id, root_node);
         for id in [1, 2, 3] {
             let (nid, node) = scalar_node(id);
@@ -248,6 +258,7 @@ mod tests {
         }
         let graph = PlannedGraph { nodes };
 
+        // WHEN
         let Preview::Composite {
             kind,
             items,
@@ -257,9 +268,6 @@ mod tests {
         else {
             panic!("expected composite");
         };
-        assert_eq!(kind, NodeKind::Tuple);
-        assert_eq!(omitted, Omitted::None);
-        assert_eq!(items.len(), 3);
         let texts: Vec<&str> = items
             .iter()
             .map(|e| match e {
@@ -267,67 +275,88 @@ mod tests {
                 other => panic!("expected value edge, got {other:?}"),
             })
             .collect();
+
+        // THEN
+        assert_eq!(kind, NodeKind::Tuple);
+        assert_eq!(omitted, Omitted::None);
+        assert_eq!(items.len(), 3);
         assert_eq!(texts, ["1", "2", "3"]);
     }
 
     #[test]
     fn empty_container_has_no_items_and_no_omission() {
+        // GIVEN
         let (root_id, root_node) = container_node(100, NodeKind::Tuple, &[], false);
-        let mut nodes = HashMap::new();
+        let mut nodes = HashMap::default();
         nodes.insert(root_id, root_node);
         let graph = PlannedGraph { nodes };
 
+        // WHEN
         let Preview::Composite { items, omitted, .. } = build(&graph, root_id) else {
             panic!("expected composite");
         };
+
+        // THEN
         assert!(items.is_empty());
         assert_eq!(omitted, Omitted::None);
     }
 
     #[test]
     fn truncated_container_reports_counted_planner_omission() {
-        // child_count_hint says 5 total; only 1 child planned -> Count(4).
+        // GIVEN
+        // The child count says five exist, but the graph contains only one.
         let (root_id, mut root_node) = container_node(100, NodeKind::Tuple, &[1], true);
         root_node.summary.child_count_hint = Some(5);
         let (child_id, child_node) = scalar_node(1);
-        let mut nodes = HashMap::new();
+        let mut nodes = HashMap::default();
         nodes.insert(root_id, root_node);
         nodes.insert(child_id, child_node);
         let graph = PlannedGraph { nodes };
 
+        // WHEN
         let Preview::Composite { omitted, .. } = build(&graph, root_id) else {
             panic!("expected composite");
         };
+
+        // THEN
         assert_eq!(omitted, Omitted::Count(4));
     }
 
     #[test]
     fn truncated_without_usable_hint_is_unknown() {
+        // GIVEN
         let (root_id, mut root_node) = container_node(100, NodeKind::Tuple, &[1], true);
         root_node.summary.child_count_hint = None;
         let (child_id, child_node) = scalar_node(1);
-        let mut nodes = HashMap::new();
+        let mut nodes = HashMap::default();
         nodes.insert(root_id, root_node);
         nodes.insert(child_id, child_node);
         let graph = PlannedGraph { nodes };
 
+        // WHEN
         let Preview::Composite { omitted, .. } = build(&graph, root_id) else {
             panic!("expected composite");
         };
+
+        // THEN
         assert_eq!(omitted, Omitted::Unknown);
     }
 
     #[test]
     fn missing_child_node_becomes_unknown_sentinel() {
-        // Root references child id 1, but the graph has no such node (quota drop).
+        // GIVEN
+        // The root references a child omitted from the graph by the quota.
         let (root_id, root_node) = container_node(100, NodeKind::Tuple, &[1], false);
-        let mut nodes = HashMap::new();
+        let mut nodes = HashMap::default();
         nodes.insert(root_id, root_node);
         let graph = PlannedGraph { nodes };
 
+        // WHEN
         let Preview::Composite { items, .. } = build(&graph, root_id) else {
             panic!("expected composite");
         };
+
+        // THEN
         assert_eq!(items.len(), 1);
         match &items[0] {
             PreviewEdge::Value(Preview::Scalar(ScalarPreview::Sentinel(Sentinel::Unknown))) => {}

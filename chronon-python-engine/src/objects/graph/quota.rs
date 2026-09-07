@@ -1,14 +1,18 @@
-/// Hard limits that cap the breadth-first graph walk to prevent runaway
-/// memory reads from deeply nested or corrupted objects.  Every counter is
-/// checked before the planner issues a new remote read, so exceeding any
-/// single limit causes the walk to stop and mark the remaining subtree as
-/// truncated.
+/// Hard limits that cap the breadth-first graph walk to prevent runaway work
+/// on deeply nested or corrupted objects. Node and edge counters are checked
+/// before the planner records another item. Cursor adapters apply their own
+/// bounds to buffered remote reads.
 #[derive(Clone, Copy)]
 pub(in crate::objects) struct TraversalQuota {
+    /// Distinct remote addresses summarized for one value.
     pub(in crate::objects) max_nodes: usize,
-    max_edges: usize,
+    /// Child edges emitted across the entire graph.
+    pub(super) max_edges: usize,
+    /// Expanded edge depth from the root at depth zero.
     pub(in crate::objects) max_depth: usize,
+    /// Positional or key-value entries emitted from one built-in container.
     pub(super) max_children_per_container: usize,
+    /// Attributes emitted from one generic object.
     pub(super) max_children_per_object: usize,
 }
 
@@ -37,7 +41,9 @@ impl TraversalQuota {
 /// Running counters consumed during a graph walk, checked against
 /// [`TraversalQuota`] on each step.
 pub(super) struct TraversalQuotaState {
+    /// Distinct nodes accepted so far.
     pub(super) nodes: usize,
+    /// Edges accepted so far. A key-value pair is one edge but may add two nodes.
     edges: usize,
 }
 

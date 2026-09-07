@@ -3,10 +3,16 @@ use super::quota::{TraversalQuota, TraversalQuotaState};
 use super::traits::{CursorItem, GraphAdapter};
 use crate::Result;
 use chronon_process::{ProcessMemory, RemoteAddress};
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 
+/// Maximum edge slots reserved from an untrusted remote child-count hint.
+const MAX_EDGE_PREALLOCATION: usize = 256;
+
+/// Deduplicated breadth-first frontier grouped by edge depth from the root.
 struct Frontier {
+    /// Pending target addresses indexed by edge depth from the root.
     by_depth: Vec<Vec<RemoteAddress>>,
+    /// Every address ever enqueued, including those already processed.
     members: HashSet<RemoteAddress>,
 }
 
@@ -14,7 +20,7 @@ impl Frontier {
     fn new() -> Self {
         Self {
             by_depth: Vec::new(),
-            members: HashSet::new(),
+            members: HashSet::default(),
         }
     }
 
@@ -31,10 +37,17 @@ impl Frontier {
 /// Plans one bounded remote-object graph.
 ///
 /// Quota counters stay with the planner across calls to [`Self::plan`]. Create
-/// a new planner for each independent graph.
+/// a new planner for each independent graph. Failed adapter reads also consume
+/// counters, so a failed planner must not be retried as if it were empty.
 pub(in crate::objects) struct GraphPlanner {
+    /// Node, edge, depth, and per-container limits for this graph.
     quota: TraversalQuota,
+    /// Quota already charged, including work before a failed read.
     state: TraversalQuotaState,
+    /// Actual capacity currently allocated by every node's edge vector.
+    ///
+    /// This tracks allocator growth, which can exceed the requested reserve.
+    allocated_edge_slots: usize,
 }
 
 impl GraphPlanner {
@@ -43,6 +56,7 @@ impl GraphPlanner {
         Self {
             quota,
             state: TraversalQuotaState::new(),
+            allocated_edge_slots: 0,
         }
     }
 
@@ -134,6 +148,8 @@ impl GraphPlanner {
             return Ok(());
         };
 
+        self.reserve_parent_edges(graph, parent_id, max_children);
+
         let mut emitted_from_parent = 0usize;
         loop {
             if emitted_from_parent >= max_children {
@@ -194,9 +210,7 @@ impl GraphPlanner {
                 }
             };
 
-            if let Some(parent) = graph.nodes.get_mut(&parent_id) {
-                parent.edges.push(edge);
-            }
+            self.push_parent_edge(graph, parent_id, edge);
 
             self.enqueue_container_child(graph, frontier, first_id, depth + 1);
             if let Some(id) = second_id {
@@ -207,6 +221,52 @@ impl GraphPlanner {
 
         self.mark_expanded(graph, parent_id);
         Ok(())
+    }
+
+    /// Reserve from an untrusted child hint without requesting more than 256
+    /// slots for one node or more than the remaining global edge allowance.
+    fn reserve_parent_edges(
+        &mut self,
+        graph: &mut PlannedGraph,
+        parent_id: RemoteAddress,
+        max_children: usize,
+    ) {
+        let Some(parent) = graph.nodes.get_mut(&parent_id) else {
+            return;
+        };
+        let expected_children = parent
+            .summary
+            .child_count_hint
+            .unwrap_or_default()
+            .min(max_children)
+            .min(MAX_EDGE_PREALLOCATION);
+        debug_assert!(parent.edges.is_empty());
+        let available = self
+            .quota
+            .max_edges
+            .saturating_sub(self.allocated_edge_slots);
+        let previous_capacity = parent.edges.capacity();
+        parent.edges.reserve(expected_children.min(available));
+        self.allocated_edge_slots = self
+            .allocated_edge_slots
+            .saturating_add(parent.edges.capacity() - previous_capacity);
+    }
+
+    /// Adds an edge and records any capacity growth performed by the vector.
+    fn push_parent_edge(
+        &mut self,
+        graph: &mut PlannedGraph,
+        parent_id: RemoteAddress,
+        edge: PlannedEdge,
+    ) {
+        let Some(parent) = graph.nodes.get_mut(&parent_id) else {
+            return;
+        };
+        let previous_capacity = parent.edges.capacity();
+        parent.edges.push(edge);
+        self.allocated_edge_slots = self
+            .allocated_edge_slots
+            .saturating_add(parent.edges.capacity() - previous_capacity);
     }
 
     fn try_insert_child<P: ProcessMemory, A: GraphAdapter<P>>(

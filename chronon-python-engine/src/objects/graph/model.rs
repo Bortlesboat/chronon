@@ -1,6 +1,6 @@
 use crate::preview::Bounded;
 use chronon_process::RemoteAddress;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap as HashMap;
 
 /// Coarse type classification used to select the right renderer and cursor
 /// for a remote Python object.
@@ -26,15 +26,12 @@ pub enum NodeKind {
 pub(in crate::objects) struct NodeSummary {
     /// Coarse type tag that drives renderer dispatch.
     pub(in crate::objects) kind: NodeKind,
-    /// The Python `tp_name` of the object (may be empty when the type was
-    /// identified purely by flag bits).
+    /// Python `tp_name`, or empty when subclass flags provide enough type data.
     pub(in crate::objects) type_name: String,
-    /// Estimated child count (e.g. `ob_size` for tuples), used by the planner
-    /// to decide how many edges to budget.  `None` for scalars.
+    /// Untrusted child-count hint used for traversal order and bounded reserves.
+    /// Scalars and containers without a usable count report `None`.
     pub(in crate::objects) child_count_hint: Option<usize>,
-    /// True when this node is a container/object whose children the planner
-    /// should expand; false for scalars. The CLI derives the actual brackets
-    /// from `kind` + `type_name`.
+    /// Whether the planner should ask the adapter for a child cursor.
     pub(in crate::objects) is_expandable: bool,
 }
 
@@ -72,6 +69,7 @@ pub(super) type PlannedEdge = GraphEdge;
 
 /// A node in the planned graph with its pre-computed edges and truncation state.
 pub(in crate::objects) struct PlannedNode {
+    /// Classification captured before the node entered the frontier.
     pub(in crate::objects) summary: NodeSummary,
     /// Child edges discovered during planning (bounded by quota).
     pub(super) edges: Vec<PlannedEdge>,
@@ -87,5 +85,6 @@ pub(in crate::objects) struct PlannedNode {
 /// [`super::PreviewBuilder`].
 #[derive(Default)]
 pub(in crate::objects) struct PlannedGraph {
+    /// Nodes keyed by the remote address used as their graph identity.
     pub(in crate::objects) nodes: HashMap<RemoteAddress, PlannedNode>,
 }
