@@ -8,7 +8,8 @@ use rustc_hash::FxHashSet as HashSet;
 /// Shared inputs for recursively formatting one completed graph plan.
 struct BuildCtx<'a, P, A> {
     handle: &'a P,
-    adapter: &'a A,
+    /// Mutable reader whose caches persist across scalar formatting calls.
+    adapter: &'a mut A,
     /// Fixed traversal result that determines children and omission markers.
     graph: &'a PlannedGraph,
 }
@@ -39,21 +40,21 @@ impl PreviewBuilder {
     pub(in crate::objects) fn build<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
-        adapter: &A,
+        adapter: &mut A,
         graph: &PlannedGraph,
         root: RemoteAddress,
     ) -> Preview {
-        let ctx = BuildCtx {
+        let mut ctx = BuildCtx {
             handle,
             adapter,
             graph,
         };
-        self.build_node(&ctx, root, 0)
+        self.build_node(&mut ctx, root, 0)
     }
 
     fn build_node<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
-        ctx: &BuildCtx<'_, P, A>,
+        ctx: &mut BuildCtx<'_, P, A>,
         node_id: RemoteAddress,
         depth: usize,
     ) -> Preview {
@@ -85,7 +86,7 @@ impl PreviewBuilder {
 
     fn build_composite<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
-        ctx: &BuildCtx<'_, P, A>,
+        ctx: &mut BuildCtx<'_, P, A>,
         node: &PlannedNode,
         depth: usize,
     ) -> Preview {
@@ -104,7 +105,7 @@ impl PreviewBuilder {
 
     fn build_edge<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
-        ctx: &BuildCtx<'_, P, A>,
+        ctx: &mut BuildCtx<'_, P, A>,
         edge: &super::model::PlannedEdge,
         depth: usize,
     ) -> PreviewEdge {
@@ -156,7 +157,7 @@ mod tests {
     struct StubAdapter;
 
     impl<P: ProcessMemory> GraphAdapter<P> for StubAdapter {
-        fn summarize(&self, _handle: &P, _addr: RemoteAddress) -> crate::Result<NodeSummary> {
+        fn summarize(&mut self, _handle: &P, _addr: RemoteAddress) -> crate::Result<NodeSummary> {
             Ok(NodeSummary {
                 kind: NodeKind::Int,
                 type_name: String::new(),
@@ -166,7 +167,7 @@ mod tests {
         }
 
         fn open_children(
-            &self,
+            &mut self,
             _handle: &P,
             _addr: RemoteAddress,
             _summary: &NodeSummary,
@@ -175,7 +176,7 @@ mod tests {
         }
 
         fn build_scalar(
-            &self,
+            &mut self,
             _handle: &P,
             addr: RemoteAddress,
             _summary: &NodeSummary,
@@ -243,7 +244,8 @@ mod tests {
 
     fn build(graph: &PlannedGraph, root: RemoteAddress) -> Preview {
         let handle = mock();
-        PreviewBuilder::new(4).build(&handle, &StubAdapter, graph, root)
+        let mut adapter = StubAdapter;
+        PreviewBuilder::new(4).build(&handle, &mut adapter, graph, root)
     }
 
     #[test]

@@ -1,6 +1,9 @@
 use super::{
     dict::{read_dict_keys_nentries_hint, read_dict_nentries_hint, DictCursor},
-    object_slots::{read_slot_attrs_with_limit, SlotAttr, SlotAttrRead},
+    object_slots::{
+        read_slot_attrs as read_object_slots, DescriptorTypeCache, SlotAttr, SlotAttrRead,
+        SlotReadLimits,
+    },
     type_object::{read_type_name, TypeInfo},
     LocalRenderMode,
 };
@@ -15,8 +18,8 @@ use crate::offsets::{
 };
 use crate::preview::Bounded;
 use chronon_process::{ProcessMemory, RemoteAddress};
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::sync::Arc;
 
 const DUNDER_MARKER: &str = "__";
 const DICT_VALUES_U8_FIELD_WIDTH: usize = std::mem::size_of::<u8>();
@@ -27,31 +30,65 @@ const PY_MINOR_WITH_INLINE_VALUES_FLAG: u32 = 13;
 // `((char *)values) - 1`; `_PyDictOrValues_GetValues()` adds this tag back.
 const PY_DICT_OR_VALUES_VALUES_TAG: usize = 1;
 
+/// Decoded form of CPython's version-dependent managed dictionary word.
 enum ManagedDictSlot {
+    /// Null, unaligned, or otherwise unusable storage.
     Empty,
+    /// Combined dictionary object.
     Dict(RemoteAddress),
+    /// CPython 3.12 tagged parallel values array, with the tag removed.
     SplitValues(RemoteAddress),
 }
 
+/// Concrete instance-attribute storage chosen after type-layout validation.
 enum AttributeSource {
+    /// Combined dictionary storage.
     Dict(RemoteAddress),
+    /// Heap-type cached keys paired with an instance values array.
     Split {
+        /// Target keys object shared by instances of the heap type.
         keys_addr: RemoteAddress,
+        /// Target instance storage containing the parallel value pointers.
         values_addr: RemoteAddress,
     },
 }
 
+/// Per-frame object attributes backed by a stack-scoped descriptor cache.
+///
+/// Object addresses can be reused after mutation or deallocation, so
+/// `slot_reads` must not outlive the renderer for one frame. Descriptor type
+/// classifications depend only on type objects and are borrowed from the
+/// longer-lived [`super::RenderState`].
+pub(super) struct ObjectAttrCache<'a> {
+    /// Slot results keyed by instance address for this frame render.
+    slot_reads: HashMap<RemoteAddress, SlotAttrRead>,
+    /// Descriptor classifications borrowed for the current thread stack.
+    descriptor_types: &'a mut DescriptorTypeCache,
+}
+
+impl<'a> ObjectAttrCache<'a> {
+    pub(super) fn new(descriptor_types: &'a mut DescriptorTypeCache) -> Self {
+        Self {
+            slot_reads: HashMap::default(),
+            descriptor_types,
+        }
+    }
+}
+
+/// Resolve the display name for type objects and their subclasses.
+///
+/// Ordinary instances keep their already-classified type name. An empty
+/// type-object name falls back to that existing name; a remote read error is
+/// returned to the caller.
 pub(super) fn display_name<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
+    type_info: TypeInfo,
     current_type_name: &str,
     max_len: usize,
 ) -> crate::Result<String> {
-    if current_type_name != "type"
-        && TypeInfo::read(handle, offsets, addr)?
-            .is_none_or(|type_info| type_info.flags & PY_TPFLAGS_TYPE_SUBCLASS == 0)
-    {
+    if current_type_name != "type" && type_info.flags & PY_TPFLAGS_TYPE_SUBCLASS == 0 {
         return Ok(current_type_name.to_string());
     }
 
@@ -63,16 +100,22 @@ pub(super) fn display_name<P: ProcessMemory>(
     }
 }
 
+/// Estimate visible children without summing dictionary and descriptor counts.
+///
+/// Any nonempty instance dictionary is sufficient for planning order. Slot
+/// discovery runs only when instance storage appears empty, which avoids a
+/// second bounded descriptor scan for the common case.
 pub(super) fn read_attr_count_hint<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-    slot_attrs_cache: &RefCell<HashMap<RemoteAddress, SlotAttrRead>>,
+    type_info: TypeInfo,
+    cache: &mut ObjectAttrCache<'_>,
     limits: ObjectAttrLimits,
 ) -> crate::Result<Option<usize>> {
     // A non-empty dictionary is enough for quota planning. Slot counts are
     // added only when no dictionary entries are visible.
-    let source = locate_attribute_source(handle, offsets, addr)?;
+    let source = locate_attribute_source(handle, offsets, addr, type_info)?;
     let dict_count = match source {
         Some(AttributeSource::Dict(dict_addr)) => {
             read_dict_nentries_hint(handle, offsets, dict_addr)?
@@ -86,40 +129,65 @@ pub(super) fn read_attr_count_hint<P: ProcessMemory>(
     if dict_count > 0 {
         return Ok(Some(dict_count));
     }
-    let count = cached_slot_attrs(handle, offsets, addr, slot_attrs_cache, limits)?
+    let count = cached_slot_attrs(handle, offsets, addr, type_info, cache, limits)?
         .attrs
         .len();
     Ok((count > 0).then_some(count))
 }
 
+/// Descriptor-first attribute cursor with one shared scan and output budget.
+///
+/// Data-descriptor names suppress equal names from instance storage. Unreadable
+/// names, hidden dunder names, and scan limits set `incomplete`, which makes the
+/// formatter emit an omission marker.
 pub(super) struct ObjectAttrCursor {
+    /// Layout offsets for the target Python version.
     offsets: PyDebugOffsets,
+    /// Instance storage visited after slots; cleared when exhausted.
     dict: Option<DictCursor>,
-    slots: Vec<SlotAttr>,
+    /// Shared immutable slot results in descriptor lookup order.
+    slots: Arc<[SlotAttr]>,
+    /// Next slot candidate, including candidates later hidden or deduplicated.
     slot_idx: usize,
+    /// Raw emitted names used to suppress shadowed instance attributes.
     seen_labels: HashSet<String>,
+    /// Filtering and output limits applied across both attribute sources.
     policy: ObjectAttrPolicy,
+    /// Maximum Unicode codepoints read from one dictionary attribute name.
     name_chars: usize,
+    /// Candidates charged to the shared scan budget, including skipped names.
     scanned_attrs: usize,
+    /// Visible, unique attributes returned to the planner.
     emitted_attrs: usize,
+    /// A read, filter, or quota prevented a complete attribute listing.
     incomplete: bool,
 }
 
+/// Filtering and budgets shared by slot and instance-dictionary traversal.
 struct ObjectAttrPolicy {
+    /// Omit dunder names and mark the listing incomplete when encountered.
     hide_dunder_attrs: bool,
+    /// Maximum unique attributes emitted from both sources combined.
     max_visible_attrs: usize,
+    /// Maximum candidates examined, including hidden and duplicate names.
     max_scanned_attrs: usize,
 }
 
 #[derive(Clone, Copy)]
+/// Separate output, candidate-scan, slot, and name bounds for one object.
 pub(super) struct ObjectAttrLimits {
+    /// Maximum unique attributes returned to the planner.
     visible: usize,
+    /// Combined scan budget, at least `visible` after construction.
     candidates: usize,
+    /// Slot discovery bound, at least `visible` after construction.
     slots: usize,
+    /// Unicode codepoint limit for a remote attribute name.
     name_chars: usize,
 }
 
 impl ObjectAttrLimits {
+    /// Normalize scan and slot bounds so neither is below the visible cap.
     pub(super) fn new(
         max_visible_attrs: usize,
         max_scanned_attrs: usize,
@@ -133,11 +201,24 @@ impl ObjectAttrLimits {
             name_chars: max_name_chars,
         }
     }
+
+    /// Convert display limits into the bounds used by slot discovery.
+    fn slot_read_limits(self) -> SlotReadLimits {
+        SlotReadLimits {
+            attrs: self.slots,
+            candidates: self.candidates,
+            name_chars: self.name_chars,
+        }
+    }
 }
 
+/// Decision after filtering one candidate and charging its output budget.
 enum AttrItem {
+    /// Return a visible attribute edge to the planner.
     Emit(CursorItem),
+    /// Continue scanning after a hidden or duplicate name.
     Skip,
+    /// End the cursor because the output budget is exhausted.
     Stop,
 }
 
@@ -167,12 +248,13 @@ impl ObjectAttrCursor {
         handle: &P,
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
-        slot_attrs_cache: &RefCell<HashMap<RemoteAddress, SlotAttrRead>>,
+        type_info: TypeInfo,
+        cache: &mut ObjectAttrCache<'_>,
         render_mode: LocalRenderMode,
         limits: ObjectAttrLimits,
     ) -> crate::Result<Option<Self>> {
-        let source = locate_attribute_source(handle, offsets, addr)?;
-        let slot_read = cached_slot_attrs(handle, offsets, addr, slot_attrs_cache, limits)?;
+        let source = locate_attribute_source(handle, offsets, addr, type_info)?;
+        let slot_read = cached_slot_attrs(handle, offsets, addr, type_info, cache, limits)?.clone();
 
         if source.is_none() && slot_read.attrs.is_empty() && !slot_read.incomplete {
             return Ok(None);
@@ -199,7 +281,7 @@ impl ObjectAttrCursor {
             dict,
             slots: slot_read.attrs,
             slot_idx: 0,
-            seen_labels: HashSet::new(),
+            seen_labels: HashSet::default(),
             policy: ObjectAttrPolicy::for_render_mode(render_mode, limits),
             name_chars: limits.name_chars,
             scanned_attrs: 0,
@@ -209,27 +291,34 @@ impl ObjectAttrCursor {
     }
 }
 
-fn cached_slot_attrs<P: ProcessMemory>(
+fn cached_slot_attrs<'a, P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-    slot_attrs_cache: &RefCell<HashMap<RemoteAddress, SlotAttrRead>>,
+    type_info: TypeInfo,
+    cache: &'a mut ObjectAttrCache<'_>,
     limits: ObjectAttrLimits,
-) -> crate::Result<SlotAttrRead> {
-    if let Some(attrs) = slot_attrs_cache.borrow().get(&addr).cloned() {
-        return Ok(attrs);
-    }
+) -> crate::Result<&'a SlotAttrRead> {
+    use std::collections::hash_map::Entry;
 
-    let attrs = read_slot_attrs_with_limit(
-        handle,
-        offsets,
-        addr,
-        limits.candidates,
-        limits.slots,
-        limits.name_chars,
-    )?;
-    slot_attrs_cache.borrow_mut().insert(addr, attrs.clone());
-    Ok(attrs)
+    let ObjectAttrCache {
+        slot_reads,
+        descriptor_types,
+    } = cache;
+    match slot_reads.entry(addr) {
+        Entry::Occupied(entry) => Ok(entry.into_mut()),
+        Entry::Vacant(entry) => {
+            let attrs = read_object_slots(
+                handle,
+                offsets,
+                addr,
+                type_info,
+                descriptor_types,
+                limits.slot_read_limits(),
+            )?;
+            Ok(entry.insert(attrs))
+        }
+    }
 }
 
 impl<P: ProcessMemory> ChildCursor<P> for ObjectAttrCursor {
@@ -323,17 +412,19 @@ impl ObjectAttrCursor {
     }
 }
 
+/// Locate instance storage in CPython-version order.
+///
+/// Managed storage takes precedence over legacy `tp_dictoffset`. Unsupported
+/// negative legacy offsets return no source because computing them requires a
+/// validated variable-sized instance tail.
 fn locate_attribute_source<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
+    type_info: TypeInfo,
 ) -> crate::Result<Option<AttributeSource>> {
     // Prefer managed storage, including 3.12 tagged split values and 3.13+
     // inline values. Fall back only to a positive legacy `tp_dictoffset`.
-    let Some(type_info) = TypeInfo::read(handle, offsets, obj_addr)? else {
-        return Ok(None);
-    };
-
     if type_info.flags & PY_TPFLAGS_MANAGED_DICT != 0 {
         match read_managed_dict_slot(handle, offsets, obj_addr)? {
             ManagedDictSlot::Dict(dict_addr) => return Ok(Some(AttributeSource::Dict(dict_addr))),
@@ -485,9 +576,9 @@ mod tests {
         ObjectAttrCursor {
             offsets: crate::offsets::test_offsets(),
             dict: None,
-            slots: Vec::new(),
+            slots: Arc::default(),
             slot_idx: 0,
-            seen_labels: HashSet::new(),
+            seen_labels: HashSet::default(),
             policy: ObjectAttrPolicy::for_render_mode(
                 render_mode,
                 ObjectAttrLimits::new(
@@ -530,10 +621,11 @@ mod tests {
             ("x__", false),
         ];
 
-        // WHEN / THEN
-        for (name, expected) in names {
-            assert_eq!(is_dunder_name(&attr(name)), expected, "{name}");
-        }
+        // WHEN
+        let actual = names.map(|(name, _)| is_dunder_name(&attr(name)));
+
+        // THEN
+        assert_eq!(actual, names.map(|(_, expected)| expected));
     }
 
     #[test]

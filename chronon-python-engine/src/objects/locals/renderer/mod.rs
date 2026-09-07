@@ -25,9 +25,8 @@ use crate::offsets::{
     PY_TPFLAGS_LONG_SUBCLASS, PY_TPFLAGS_TUPLE_SUBCLASS, PY_TPFLAGS_UNICODE_SUBCLASS,
 };
 use crate::preview::{AtomKind, Bounded, Preview, ScalarPreview, Sentinel};
-use chronon_process::{ProcessMemory, RemoteAddress};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use chronon_process::{ProcessMemory, RemoteAddress, RemoteRead};
+use rustc_hash::FxHashMap as HashMap;
 
 use dict::{read_dict_nentries_hint, DictCursor};
 use list::{read_list_len, ListCursor};
@@ -35,6 +34,65 @@ use set::{read_set_used_hint, SetCursor};
 use tuple::{read_tuple_len, TupleCursor};
 use type_object::{read_object_type_addr, read_type_name, TypeInfo};
 
+#[derive(Clone)]
+/// Classification data shared by every object with the same Python type.
+struct CachedTypeMetadata {
+    /// Renderer classification shared by instances of this type.
+    kind: NodeKind,
+    /// Bounded Python type name, or empty when subclass flags suffice.
+    type_name: String,
+    /// Target type address, flags, and layout facts used by object readers.
+    type_info: TypeInfo,
+}
+
+#[derive(Default)]
+/// Metadata retained while the frames of one thread stack are rendered.
+///
+/// Per-object caches still belong to each renderer. Only facts stable for a
+/// Python type or descriptor type persist across frames.
+pub(super) struct RenderState {
+    /// Metadata keyed by target type-object address for this thread stack.
+    type_metadata: HashMap<RemoteAddress, CachedTypeMetadata>,
+    /// Descriptor type pointers and classifications shared across frame renders.
+    descriptor_types: object_slots::DescriptorTypeCache,
+}
+
+impl RenderState {
+    /// Creates a frame-scoped renderer backed by the stack-scoped caches.
+    ///
+    /// Root type pointers are fetched together before graph traversal begins.
+    pub(super) fn renderer<'a, P: ProcessMemory>(
+        &'a mut self,
+        handle: &'a P,
+        offsets: &'a PyDebugOffsets,
+        policy: RenderPolicy,
+        roots: &[RemoteAddress],
+    ) -> Renderer<'a, P> {
+        let quota = TraversalQuota::new(
+            policy.max_nodes,
+            policy.max_edges,
+            policy.max_depth,
+            policy.max_container_items,
+            policy.max_scanned_attrs,
+        );
+        let mut adapter = PythonGraphAdapter {
+            offsets,
+            policy,
+            object_type_cache: HashMap::default(),
+            type_metadata: &mut self.type_metadata,
+            path_flavor_cache: HashMap::default(),
+            path_repr_cache: HashMap::default(),
+            object_attrs: object::ObjectAttrCache::new(&mut self.descriptor_types),
+        };
+        adapter.prefetch_object_types(handle, roots);
+        Renderer {
+            handle,
+            adapter,
+            quota,
+            frame_nodes: 0,
+        }
+    }
+}
 fn nonnegative_size(value: isize, field: &'static str) -> crate::Result<usize> {
     usize::try_from(value).map_err(|_| crate::Error::InvalidData(format!("negative {field}")))
 }
@@ -42,9 +100,13 @@ fn nonnegative_size(value: isize, field: &'static str) -> crate::Result<usize> {
 #[derive(Debug, Clone, PartialEq)]
 /// One rendered local or namespace binding.
 pub struct LocalBinding {
+    /// Binding name with remote-read truncation retained for display.
     pub name: Bounded<String>,
+    /// Bounded value tree or an unknown sentinel after a read failure.
     pub value: Preview,
+    /// Classification used to choose the value's display form.
     pub kind: NodeKind,
+    /// Whether this fast-local slot precedes the code object's argument boundary.
     pub is_argument: bool,
 }
 
@@ -52,7 +114,9 @@ pub struct LocalBinding {
 #[non_exhaustive]
 /// Select compact or expanded, but still bounded, local previews.
 pub enum LocalRenderMode {
+    /// Compact values with dunder attributes and globals filtered.
     Normal,
+    /// Larger bounded values with dunder attributes and globals included.
     Verbose,
 }
 
@@ -66,8 +130,6 @@ pub(super) struct RenderPolicy {
     max_value_chars: usize,
     /// Codepoints read for a binding, attribute, or dict-key name.
     pub(super) max_name_chars: usize,
-    /// Codepoints read for a type's `tp_name` (a fixed-buffer C-string read).
-    max_type_name: usize,
     /// Children rendered per container (list/tuple/dict/set).
     max_container_items: usize,
     /// Attributes emitted per object before it is elided with `...`.
@@ -101,7 +163,6 @@ impl RenderPolicy {
     const NORMAL: Self = Self {
         max_value_chars: 256,
         max_name_chars: 96,
-        max_type_name: 96,
         max_container_items: 16,
         max_object_attrs: 10,
         max_scanned_attrs: 40,
@@ -122,7 +183,6 @@ impl RenderPolicy {
     const VERBOSE: Self = Self {
         max_value_chars: 1 << 20, // 1 MiB of codepoints/octets
         max_name_chars: 64 * 1024,
-        max_type_name: 96,
         max_container_items: 16_384,
         max_object_attrs: 16_384,
         max_scanned_attrs: 65_536,
@@ -187,42 +247,25 @@ const SUBCLASS_MASK: u64 = PY_TPFLAGS_LONG_SUBCLASS
     | PY_TPFLAGS_BYTES_SUBCLASS
     | PY_TPFLAGS_UNICODE_SUBCLASS
     | PY_TPFLAGS_DICT_SUBCLASS;
+/// Maximum codepoints read for a cached Python type name.
+const MAX_TYPE_NAME_CHARS: usize = 96;
 
 /// Renders all bindings for one frame under a shared node budget.
 ///
 /// Each call to [`Self::render`] adds to the frame total. Create a new renderer
 /// for the next frame.
 pub(super) struct Renderer<'a, P: ProcessMemory> {
+    /// Target memory reader borrowed for this frame render.
     handle: &'a P,
+    /// Object readers and caches reused during planning and formatting.
     adapter: PythonGraphAdapter<'a>,
+    /// Per-value limits, reduced by the remaining frame budget before planning.
     quota: TraversalQuota,
+    /// Nodes charged across all values attempted in this frame.
     frame_nodes: usize,
 }
 
 impl<'a, P: ProcessMemory> Renderer<'a, P> {
-    pub(super) fn new(handle: &'a P, offsets: &'a PyDebugOffsets, policy: RenderPolicy) -> Self {
-        let quota = TraversalQuota::new(
-            policy.max_nodes,
-            policy.max_edges,
-            policy.max_depth,
-            policy.max_container_items,
-            policy.max_scanned_attrs,
-        );
-        Self {
-            handle,
-            adapter: PythonGraphAdapter {
-                offsets,
-                policy,
-                object_type_cache: RefCell::new(HashMap::new()),
-                path_flavor_cache: RefCell::new(HashMap::new()),
-                path_repr_cache: RefCell::new(HashMap::new()),
-                slot_attrs_cache: RefCell::new(HashMap::new()),
-            },
-            quota,
-            frame_nodes: 0,
-        }
-    }
-
     /// Whether the per-frame node budget has been spent. Callers stop rendering
     /// further bindings once this is true and flag the frame truncated so the CLI
     /// shows a "more locals omitted" marker.
@@ -231,6 +274,11 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
         self.frame_nodes >= self.adapter.policy.max_frame_nodes
     }
 
+    /// Render one root while charging its visited nodes to the shared frame cap.
+    ///
+    /// Any planning error becomes a generic unknown preview after retaining the
+    /// nodes already charged by the failed attempt. Formatting scalar failures
+    /// also become unknown previews through [`PreviewBuilder`].
     pub(super) fn render(&mut self, addr: RemoteAddress) -> (NodeKind, Preview) {
         if addr.is_null() {
             return (
@@ -252,7 +300,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
                 .saturating_sub(self.frame_nodes),
         );
         let mut planner = GraphPlanner::new(quota);
-        let graph = match planner.plan(self.handle, &self.adapter, addr) {
+        let graph = match planner.plan(self.handle, &mut self.adapter, addr) {
             Ok(g) => g,
             Err(_) => {
                 self.frame_nodes = self.frame_nodes.saturating_add(planner.visited_nodes());
@@ -272,7 +320,7 @@ impl<'a, P: ProcessMemory> Renderer<'a, P> {
             .unwrap_or(NodeKind::Generic);
 
         let mut builder = PreviewBuilder::new(self.quota.max_depth);
-        let preview = builder.build(self.handle, &self.adapter, &graph, root);
+        let preview = builder.build(self.handle, &mut self.adapter, &graph, root);
         (kind, preview)
     }
 }
@@ -285,6 +333,7 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     mapping_addr: RemoteAddress,
     render_policy: &RenderPolicy,
+    state: &mut RenderState,
 ) -> crate::Result<(Vec<LocalBinding>, bool)> {
     // We only know how to walk CPython dict storage here. Other mapping types
     // could execute Python code for iteration, so they intentionally degrade to
@@ -294,14 +343,14 @@ pub(super) fn render_mapping_bindings<P: ProcessMemory>(
     }
 
     // Each mapping entry is rendered with the compact per-entry policy so one
-    // wide module cannot dominate the dump; the per-entry policy also carries the
+    // wide module cannot dominate the dump; the per-entry policy also includes the
     // name-length cap, per-frame node budget, and binding count.
     let policy = render_policy.for_mapping_entries();
     let max_bindings = policy.max_frame_bindings;
 
     let mut cursor = DictCursor::new(handle, offsets, mapping_addr)?
         .with_scan_limit(policy.max_scanned_frame_bindings);
-    let mut renderer = Renderer::new(handle, offsets, policy);
+    let mut renderer = state.renderer(handle, offsets, policy, &[]);
     let mut bindings = Vec::new();
     let mut omitted = false;
 
@@ -357,38 +406,87 @@ fn is_dict_like<P: ProcessMemory>(
     let Ok(Some(type_addr)) = read_object_type_addr(handle, offsets, addr) else {
         return false;
     };
-    let max_type_name = RenderPolicy::NORMAL.max_type_name;
-    classify_type(handle, offsets, max_type_name, type_addr)
+    classify_type(handle, offsets, type_addr)
         .map(|(kind, _)| kind == NodeKind::Dict)
         .unwrap_or(false)
 }
 
+/// Adapts remote Python objects to the generic graph traversal interface.
+///
+/// Object-address caches last for one frame. Type and descriptor metadata are
+/// borrowed from [`RenderState`] and therefore remain available across frames.
 struct PythonGraphAdapter<'a> {
+    /// Layout offsets for the target Python runtime.
     offsets: &'a PyDebugOffsets,
+    /// Read and display limits shared by this frame's values.
     policy: RenderPolicy,
-    object_type_cache: RefCell<HashMap<RemoteAddress, Option<RemoteAddress>>>,
-    path_flavor_cache: RefCell<HashMap<RemoteAddress, Option<printers::PathFlavor>>>,
-    path_repr_cache: RefCell<HashMap<RemoteAddress, Option<ScalarPreview>>>,
-    slot_attrs_cache: RefCell<HashMap<RemoteAddress, object_slots::SlotAttrRead>>,
+    /// Instance address to type address; `None` records an absent type pointer.
+    object_type_cache: HashMap<RemoteAddress, Option<RemoteAddress>>,
+    /// Stack-scoped metadata borrowed by target type-object address.
+    type_metadata: &'a mut HashMap<RemoteAddress, CachedTypeMetadata>,
+    /// Type-object address to detected pathlib flavor, including negative results.
+    path_flavor_cache: HashMap<RemoteAddress, Option<printers::PathFlavor>>,
+    /// Instance address to bounded path preview reused within this frame.
+    path_repr_cache: HashMap<RemoteAddress, Option<ScalarPreview>>,
+    /// Frame-scoped slot values backed by stack-scoped descriptor facts.
+    object_attrs: object::ObjectAttrCache<'a>,
 }
 
 impl PythonGraphAdapter<'_> {
+    /// Fetches type pointers for distinct, non-null roots in one vectored read.
+    ///
+    /// Failure leaves the cache empty so later reads use the normal path.
+    fn prefetch_object_types<P: ProcessMemory>(&mut self, handle: &P, addrs: &[RemoteAddress]) {
+        let mut pending = addrs
+            .iter()
+            .copied()
+            .filter(|addr| !addr.is_null())
+            .collect::<Vec<_>>();
+        pending.sort_unstable_by_key(|addr| addr.as_usize());
+        pending.dedup();
+        if pending.is_empty() {
+            return;
+        }
+
+        let type_offset = self.offsets.pyobject.ob_type.as_usize();
+        let mut type_bytes = vec![[0u8; std::mem::size_of::<usize>()]; pending.len()];
+        let mut reads = Vec::with_capacity(pending.len());
+        for (addr, buf) in pending.iter().zip(&mut type_bytes) {
+            let Some(type_field) = addr.checked_add(type_offset) else {
+                return;
+            };
+            reads.push(RemoteRead::new(type_field, buf));
+        }
+        if handle.read_vectored(&mut reads).is_err() {
+            return;
+        }
+
+        self.object_type_cache.reserve(pending.len());
+        for (addr, bytes) in pending.into_iter().zip(type_bytes) {
+            let type_addr = RemoteAddress::new(usize::from_ne_bytes(bytes));
+            self.object_type_cache
+                .insert(addr, (!type_addr.is_null()).then_some(type_addr));
+        }
+    }
+
+    /// Returns an object's type pointer, reading it once per frame.
     fn object_type_addr<P: ProcessMemory>(
-        &self,
+        &mut self,
         handle: &P,
         addr: RemoteAddress,
     ) -> crate::Result<Option<RemoteAddress>> {
-        if let Some(type_addr) = self.object_type_cache.borrow().get(&addr).copied() {
+        if let Some(type_addr) = self.object_type_cache.get(&addr).copied() {
             return Ok(type_addr);
         }
 
         let type_addr = read_object_type_addr(handle, self.offsets, addr)?;
-        self.object_type_cache.borrow_mut().insert(addr, type_addr);
+        self.object_type_cache.insert(addr, type_addr);
         Ok(type_addr)
     }
 
+    /// Returns the cached path implementation associated with a Python type.
     fn path_flavor_for<P: ProcessMemory>(
-        &self,
+        &mut self,
         handle: &P,
         addr: RemoteAddress,
         type_name: &str,
@@ -396,25 +494,56 @@ impl PythonGraphAdapter<'_> {
         let Some(type_addr) = self.object_type_addr(handle, addr)? else {
             return Ok(None);
         };
-        if let Some(flavor) = self.path_flavor_cache.borrow().get(&type_addr).copied() {
+        if let Some(flavor) = self.path_flavor_cache.get(&type_addr).copied() {
             return Ok(flavor);
         }
 
         let flavor = printers::path_flavor_for_type(handle, self.offsets, type_addr, type_name)?;
-        self.path_flavor_cache
-            .borrow_mut()
-            .insert(type_addr, flavor);
+        self.path_flavor_cache.insert(type_addr, flavor);
         Ok(flavor)
     }
 
+    /// Returns classification and layout data, reading it once per type.
+    fn type_metadata<P: ProcessMemory>(
+        &mut self,
+        handle: &P,
+        type_addr: RemoteAddress,
+    ) -> crate::Result<CachedTypeMetadata> {
+        if let Some(metadata) = self.type_metadata.get(&type_addr).cloned() {
+            return Ok(metadata);
+        }
+
+        let type_info = TypeInfo::read_type(handle, self.offsets, type_addr)?;
+        let (kind, type_name) = classify_type_from_info(handle, self.offsets, type_info)?;
+        let metadata = CachedTypeMetadata {
+            kind,
+            type_name,
+            type_info,
+        };
+        self.type_metadata.insert(type_addr, metadata.clone());
+        Ok(metadata)
+    }
+
+    /// Resolves an object pointer to its cached type metadata.
+    fn object_type_metadata<P: ProcessMemory>(
+        &mut self,
+        handle: &P,
+        addr: RemoteAddress,
+    ) -> crate::Result<Option<CachedTypeMetadata>> {
+        self.object_type_addr(handle, addr)?
+            .map(|type_addr| self.type_metadata(handle, type_addr))
+            .transpose()
+    }
+
+    /// Returns a path preview, rendering it once per object in the frame.
     fn path_repr_for<P: ProcessMemory>(
-        &self,
+        &mut self,
         handle: &P,
         addr: RemoteAddress,
         type_name: &str,
         max_chars: usize,
     ) -> crate::Result<Option<ScalarPreview>> {
-        if let Some(cached) = self.path_repr_cache.borrow().get(&addr).cloned() {
+        if let Some(cached) = self.path_repr_cache.get(&addr).cloned() {
             return Ok(cached);
         }
 
@@ -424,13 +553,48 @@ impl PythonGraphAdapter<'_> {
             }
             None => None,
         };
-        self.path_repr_cache.borrow_mut().insert(addr, repr.clone());
+        self.path_repr_cache.insert(addr, repr.clone());
         Ok(repr)
+    }
+
+    /// Estimates an object's child count using its attribute sources.
+    fn object_attr_count_hint<P: ProcessMemory>(
+        &mut self,
+        handle: &P,
+        addr: RemoteAddress,
+        type_info: TypeInfo,
+    ) -> crate::Result<Option<usize>> {
+        object::read_attr_count_hint(
+            handle,
+            self.offsets,
+            addr,
+            type_info,
+            &mut self.object_attrs,
+            self.policy.object_attr_limits(),
+        )
+    }
+
+    /// Opens a cursor that combines slot and dictionary attributes.
+    fn object_attr_cursor<P: ProcessMemory>(
+        &mut self,
+        handle: &P,
+        addr: RemoteAddress,
+        type_info: TypeInfo,
+    ) -> crate::Result<Option<object::ObjectAttrCursor>> {
+        object::ObjectAttrCursor::new(
+            handle,
+            self.offsets,
+            addr,
+            type_info,
+            &mut self.object_attrs,
+            self.policy.render_mode,
+            self.policy.object_attr_limits(),
+        )
     }
 }
 
 impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
-    fn summarize(&self, handle: &P, addr: RemoteAddress) -> crate::Result<NodeSummary> {
+    fn summarize(&mut self, handle: &P, addr: RemoteAddress) -> crate::Result<NodeSummary> {
         if addr.is_null() {
             return Ok(NodeSummary {
                 kind: NodeKind::None,
@@ -440,7 +604,12 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             });
         }
 
-        let Some(type_addr) = self.object_type_addr(handle, addr)? else {
+        let Some(CachedTypeMetadata {
+            kind,
+            mut type_name,
+            type_info,
+        }) = self.object_type_metadata(handle, addr)?
+        else {
             return Ok(NodeSummary {
                 kind: NodeKind::None,
                 type_name: String::new(),
@@ -448,8 +617,6 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                 is_expandable: false,
             });
         };
-        let (kind, mut type_name) =
-            classify_type(handle, self.offsets, self.policy.max_type_name, type_addr)?;
         let (child_count_hint, is_expandable) = match kind {
             NodeKind::List => (read_list_len(handle, self.offsets, addr).ok(), true),
             NodeKind::Tuple => (read_tuple_len(handle, self.offsets, addr).ok(), true),
@@ -466,16 +633,11 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                     .is_some()
                 {
                     (None, false)
-                } else if let Some(attr_count) = object::read_attr_count_hint(
-                    handle,
-                    self.offsets,
-                    addr,
-                    &self.slot_attrs_cache,
-                    self.policy.object_attr_limits(),
-                )
-                .ok()
-                .flatten()
-                .filter(|count| *count > 0)
+                } else if let Some(attr_count) = self
+                    .object_attr_count_hint(handle, addr, type_info)
+                    .ok()
+                    .flatten()
+                    .filter(|count| *count > 0)
                 {
                     // Resolve the display name (metaclass/type-subclass aware) into
                     // `type_name` so the CLI can label the object without another read.
@@ -483,8 +645,9 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
                         handle,
                         self.offsets,
                         addr,
+                        type_info,
                         &type_name,
-                        self.policy.max_type_name,
+                        MAX_TYPE_NAME_CHARS,
                     )
                     .unwrap_or_else(|_| type_name.clone());
                     (Some(attr_count), true)
@@ -504,7 +667,7 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
     }
 
     fn open_children(
-        &self,
+        &mut self,
         handle: &P,
         addr: RemoteAddress,
         summary: &NodeSummary,
@@ -514,22 +677,20 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
             NodeKind::Tuple => Some(Box::new(TupleCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Dict => Some(Box::new(DictCursor::new(handle, self.offsets, addr)?)),
             NodeKind::Set => Some(Box::new(SetCursor::new(handle, self.offsets, addr)?)),
-            NodeKind::Generic => object::ObjectAttrCursor::new(
-                handle,
-                self.offsets,
-                addr,
-                &self.slot_attrs_cache,
-                self.policy.render_mode,
-                self.policy.object_attr_limits(),
-            )?
-            .map(|cursor| Box::new(cursor) as Box<dyn ChildCursor<P>>),
+            NodeKind::Generic => {
+                let Some(metadata) = self.object_type_metadata(handle, addr)? else {
+                    return Ok(None);
+                };
+                self.object_attr_cursor(handle, addr, metadata.type_info)?
+                    .map(|cursor| Box::new(cursor) as Box<dyn ChildCursor<P>>)
+            }
             _ => None,
         };
         Ok(cursor)
     }
 
     fn build_scalar(
-        &self,
+        &mut self,
         handle: &P,
         addr: RemoteAddress,
         summary: &NodeSummary,
@@ -593,10 +754,18 @@ impl<'a, P: ProcessMemory> GraphAdapter<P> for PythonGraphAdapter<'a> {
 fn classify_type<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
-    max_type_name: usize,
     type_ptr: RemoteAddress,
 ) -> crate::Result<(NodeKind, String)> {
     let type_info = TypeInfo::read_type(handle, offsets, type_ptr)?;
+    classify_type_from_info(handle, offsets, type_info)
+}
+
+fn classify_type_from_info<P: ProcessMemory>(
+    handle: &P,
+    offsets: &PyDebugOffsets,
+    type_info: TypeInfo,
+) -> crate::Result<(NodeKind, String)> {
+    let type_ptr = type_info.addr;
     let flags = type_info.flags;
 
     let subclass_bits = flags & SUBCLASS_MASK;
@@ -616,7 +785,7 @@ fn classify_type<P: ProcessMemory>(
     // - LONG_SUBCLASS needs name to distinguish bool from int
     // - float, NoneType, set, frozenset have no subclass flag
     // - Generic/unknown types need the name for display
-    let name = read_type_name(handle, offsets, type_ptr, max_type_name)?;
+    let name = read_type_name(handle, offsets, type_ptr, MAX_TYPE_NAME_CHARS)?;
 
     if subclass_bits == PY_TPFLAGS_LONG_SUBCLASS {
         let kind = if name == "bool" {

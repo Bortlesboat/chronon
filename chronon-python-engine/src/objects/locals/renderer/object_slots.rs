@@ -13,65 +13,102 @@ use crate::objects::locals::layout::{
 use crate::objects::unicode::read_py_unicode_raw;
 use crate::offsets::{PyDebugOffsets, PY_TPFLAGS_HEAPTYPE};
 use chronon_process::{ProcessMemory, RemoteAddress};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
-// Safety bounds for the *functional* descriptor scan (e.g. resolving pathlib
-// slots and comparing a descriptor's type name). These are intentionally
-// mode-independent: they bound classification work, not user-facing display, so
-// verbose must not lift them. The display path takes its name/scan caps from the
-// RenderPolicy instead.
+// Bounds for functional descriptor scans such as resolving pathlib slots.
+// They limit classification work rather than display, so verbose mode must not
+// raise them. Display scans receive separate limits from `RenderPolicy`.
 
 const MAX_ATTR_NAME_CHARS: usize = 128;
 const MAX_CLASS_DICT_SCAN: usize = 512;
 
-#[derive(Clone)]
+/// One supported `T_OBJECT_EX` member descriptor resolved against an instance.
 pub(super) struct SlotAttr {
+    /// Decoded descriptor name, bounded by the scan's name limit.
     pub(super) name: String,
+    /// Non-null, aligned target address read from the instance's member slot.
     pub(super) value_addr: RemoteAddress,
 }
 
 #[derive(Clone)]
+/// Immutable slot results cached for one object during one frame render.
 pub(super) struct SlotAttrRead {
-    pub(super) attrs: Vec<SlotAttr>,
+    /// Shared slot results in MRO order after descriptor-name deduplication.
+    pub(super) attrs: Arc<[SlotAttr]>,
     /// A read or configured scan bound prevented a complete descriptor walk.
     pub(super) incomplete: bool,
 }
 
+#[derive(Clone, Copy)]
+/// Bounds one display-oriented scan for slot-backed attributes.
+pub(super) struct SlotReadLimits {
+    /// Maximum supported slot attributes retained for display.
+    pub(super) attrs: usize,
+    /// Maximum class-dictionary candidates examined across the MRO.
+    pub(super) candidates: usize,
+    /// Maximum Unicode codepoints read from each descriptor name.
+    pub(super) name_chars: usize,
+}
+
 #[derive(Default)]
-struct DescriptorTypeCache {
+/// Caches descriptor type pointers and classifications across stack frames.
+///
+/// Cache keys are remote descriptor and type addresses. The owner must discard
+/// this cache when the sampled Python stack is no longer stable because CPython
+/// may reuse addresses after objects are deallocated.
+pub(super) struct DescriptorTypeCache {
+    /// Descriptor address to type address; `None` caches a missing type pointer.
     type_addr: HashMap<RemoteAddress, Option<RemoteAddress>>,
+    /// Classification facts keyed by target type-object address.
     info: HashMap<RemoteAddress, DescriptorTypeInfo>,
 }
 
 #[derive(Default)]
+/// Lazily computed facts for one descriptor type address.
 struct DescriptorTypeInfo {
+    /// Whether `tp_descr_set` is present; `None` means not yet checked.
     is_data_descriptor: Option<bool>,
+    /// Whether the type name identifies a member descriptor; `None` is unchecked.
     is_member_descriptor: Option<bool>,
 }
 
-pub(super) fn read_slot_attrs_with_limit<P: ProcessMemory>(
+/// Reads visible slot-backed attributes within the supplied scan limits.
+///
+/// Descriptor classifications come from a stack-scoped cache. Returned slot
+/// data is immutable so planning and formatting can share it without copying
+/// names. Only absolute `T_OBJECT_EX` members with aligned non-null values are
+/// returned. Non-heap types have no scanned slots.
+pub(super) fn read_slot_attrs<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
-    max_descriptor_candidates: usize,
-    max_slot_attrs: usize,
-    name_chars: usize,
+    type_info: TypeInfo,
+    descriptor_cache: &mut DescriptorTypeCache,
+    limits: SlotReadLimits,
 ) -> crate::Result<SlotAttrRead> {
+    if type_info.flags & PY_TPFLAGS_HEAPTYPE == 0 {
+        return Ok(SlotAttrRead {
+            attrs: Arc::default(),
+            incomplete: false,
+        });
+    }
     let mut attrs = Vec::new();
-    let max_slot_attrs = max_slot_attrs.min(max_descriptor_candidates);
+    let max_slot_attrs = limits.attrs.min(limits.candidates);
     let incomplete = scan_slot_descriptors(
         handle,
         offsets,
-        obj_addr,
+        type_info,
+        descriptor_cache,
         None,
         // The display path bounds the total candidate scan by the policy budget,
         // scans each class dict up to that same budget, and reads names at the
         // policy's name length.
         ScanBounds {
-            max_descriptor_candidates: Some(max_descriptor_candidates),
-            max_per_class: max_descriptor_candidates,
-            name_chars,
+            max_descriptor_candidates: Some(limits.candidates),
+            max_per_class: limits.candidates,
+            name_chars: limits.name_chars,
         },
         |name, descr_addr, cache| {
             if let Some(attr) =
@@ -88,11 +125,16 @@ pub(super) fn read_slot_attrs_with_limit<P: ProcessMemory>(
     )?;
     let reached_attr_limit = attrs.len() >= max_slot_attrs;
     Ok(SlotAttrRead {
-        attrs,
+        attrs: attrs.into(),
         incomplete: incomplete || reached_attr_limit,
     })
 }
 
+/// Resolve selected slot names in caller order for internal scalar printers.
+///
+/// Missing names, unsupported descriptors, null values, and non-heap objects
+/// remain `None`. The fixed functional bounds apply independently of render
+/// mode, and this call does not retain its descriptor cache.
 pub(super) fn read_slot_values_by_names<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
@@ -101,10 +143,15 @@ pub(super) fn read_slot_values_by_names<P: ProcessMemory>(
 ) -> crate::Result<Vec<Option<RemoteAddress>>> {
     let mut values = vec![None; target_names.len()];
     let mut found = 0usize;
+    let mut descriptor_cache = DescriptorTypeCache::default();
+    let Some(type_info) = read_heap_type_info(handle, offsets, obj_addr)? else {
+        return Ok(values);
+    };
     scan_slot_descriptors(
         handle,
         offsets,
-        obj_addr,
+        type_info,
+        &mut descriptor_cache,
         Some(target_names),
         ScanBounds {
             max_descriptor_candidates: None,
@@ -202,16 +249,26 @@ fn read_slot_attr_from_descriptor<P: ProcessMemory>(
 /// How far a descriptor scan may read. `max_descriptor_candidates` bounds the
 /// total across the whole MRO (the display path caps this; the functional path
 /// leaves it open); `max_per_class` and `name_chars` are per-class-dict bounds.
+/// Limits for one MRO scan, independent of the number of values it returns.
 struct ScanBounds {
+    /// Total candidate budget; `None` applies only the per-class bound.
     max_descriptor_candidates: Option<usize>,
+    /// Maximum cursor advances in any one class dictionary.
     max_per_class: usize,
+    /// Unicode codepoint limit for each descriptor name read.
     name_chars: usize,
 }
 
+/// Visit distinct data-descriptor names in MRO order without invoking Python.
+///
+/// Returns `true` when a scan bound stops traversal. A visitor-requested stop
+/// returns `false`. Unopenable class dictionaries and unreadable names are
+/// skipped; other read errors and visitor errors propagate.
 fn scan_slot_descriptors<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
-    obj_addr: RemoteAddress,
+    type_info: TypeInfo,
+    descriptor_cache: &mut DescriptorTypeCache,
     name_filter: Option<&[&str]>,
     bounds: ScanBounds,
     mut visit: impl FnMut(
@@ -222,12 +279,7 @@ fn scan_slot_descriptors<P: ProcessMemory>(
 ) -> crate::Result<bool> {
     // MRO order and raw-name deduplication preserve Python's descriptor
     // shadowing rules. This scan never invokes a descriptor or other Python code.
-    let Some(type_info) = read_heap_type_info(handle, offsets, obj_addr)? else {
-        return Ok(false);
-    };
-
-    let mut descriptor_cache = DescriptorTypeCache::default();
-    let mut seen_data_descriptor_names = HashSet::new();
+    let mut seen_data_descriptor_names = HashSet::default();
     let mut scanned_candidates = 0usize;
     for class_addr in read_type_mro(handle, offsets, type_info.addr)? {
         let dict_addr = read_type_dict(handle, offsets, class_addr)?;
@@ -258,7 +310,7 @@ fn scan_slot_descriptors<P: ProcessMemory>(
             else {
                 continue;
             };
-            if !is_data_descriptor(handle, offsets, descr_addr, &mut descriptor_cache)? {
+            if !is_data_descriptor(handle, offsets, descr_addr, descriptor_cache)? {
                 continue;
             }
             let Ok(name) = read_py_unicode_raw(handle, offsets, name_addr, bounds.name_chars)
@@ -271,7 +323,7 @@ fn scan_slot_descriptors<P: ProcessMemory>(
             if !seen_data_descriptor_names.insert(name.clone()) {
                 continue;
             }
-            if visit(name, descr_addr, &mut descriptor_cache)?.is_break() {
+            if visit(name, descr_addr, descriptor_cache)?.is_break() {
                 return Ok(false);
             }
         }
@@ -300,8 +352,10 @@ fn is_member_descriptor<P: ProcessMemory>(
         return Ok(is_member);
     }
 
-    let is_member = read_type_name(handle, offsets, type_addr, MAX_ATTR_NAME_CHARS)
-        .is_ok_and(|name| name == "member_descriptor");
+    let Ok(type_name) = read_type_name(handle, offsets, type_addr, MAX_ATTR_NAME_CHARS) else {
+        return Ok(false);
+    };
+    let is_member = type_name == "member_descriptor";
     descriptor_cache
         .info
         .entry(type_addr)

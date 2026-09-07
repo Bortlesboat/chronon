@@ -73,7 +73,7 @@ impl GraphPlanner {
     pub(in crate::objects) fn plan<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
-        adapter: &A,
+        adapter: &mut A,
         root: RemoteAddress,
     ) -> Result<PlannedGraph> {
         let mut graph = PlannedGraph::default();
@@ -120,7 +120,7 @@ impl GraphPlanner {
     fn expand_frontier_item<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
-        adapter: &A,
+        adapter: &mut A,
         graph: &mut PlannedGraph,
         frontier: &mut Frontier,
         parent_id: RemoteAddress,
@@ -272,7 +272,7 @@ impl GraphPlanner {
     fn try_insert_child<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
-        adapter: &A,
+        adapter: &mut A,
         graph: &mut PlannedGraph,
         parent_id: RemoteAddress,
         addr: RemoteAddress,
@@ -338,7 +338,7 @@ impl GraphPlanner {
     fn insert_or_truncate<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
-        adapter: &A,
+        adapter: &mut A,
         graph: &mut PlannedGraph,
         addr: RemoteAddress,
     ) -> Result<Option<RemoteAddress>> {
@@ -446,7 +446,7 @@ mod tests {
     struct StubAdapter(bool);
 
     impl<P: ProcessMemory> GraphAdapter<P> for StubAdapter {
-        fn summarize(&self, _handle: &P, addr: RemoteAddress) -> crate::Result<NodeSummary> {
+        fn summarize(&mut self, _handle: &P, addr: RemoteAddress) -> crate::Result<NodeSummary> {
             Ok(if addr.as_usize() == ROOT_ADDR {
                 NodeSummary {
                     kind: NodeKind::Generic,
@@ -465,7 +465,7 @@ mod tests {
         }
 
         fn open_children(
-            &self,
+            &mut self,
             _handle: &P,
             addr: RemoteAddress,
             _summary: &NodeSummary,
@@ -475,7 +475,7 @@ mod tests {
         }
 
         fn build_scalar(
-            &self,
+            &mut self,
             _handle: &P,
             _addr: RemoteAddress,
             _summary: &NodeSummary,
@@ -489,11 +489,11 @@ mod tests {
 
     fn plan_with_incomplete_cursor(incomplete: bool) -> PlannedGraph {
         let handle = MockProcess::new(0);
-        let adapter = StubAdapter(incomplete);
+        let mut adapter = StubAdapter(incomplete);
         let quota = TraversalQuota::new(16_384, 32_768, 3, 16, 16);
         let mut planner = GraphPlanner::new(quota);
         planner
-            .plan(&handle, &adapter, RemoteAddress::new(ROOT_ADDR))
+            .plan(&handle, &mut adapter, RemoteAddress::new(ROOT_ADDR))
             .expect("planner should succeed")
     }
 

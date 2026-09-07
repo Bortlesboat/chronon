@@ -8,10 +8,10 @@ use crate::offsets::{PyDebugOffsets, PY_TAG_BITS};
 use crate::preview::Bounded;
 use crate::{CodeObjectAddr, FrameAddr, Result};
 use chronon_process::{ProcessMemory, RemoteAddress};
+use rustc_hash::FxHashMap as HashMap;
 
-use renderer::{render_mapping_bindings, RenderPolicy, Renderer};
+use renderer::{render_mapping_bindings, RenderPolicy, RenderState};
 pub use renderer::{LocalBinding, LocalRenderMode};
-use std::collections::HashMap;
 
 const MAX_LOCALS: usize = 1024;
 const CO_FAST_LOCAL: u8 = 0x20;
@@ -23,7 +23,9 @@ const CO_FAST_LOCAL: u8 = 0x20;
 /// Bindings can come from fast locals or a namespace mapping. `truncated`
 /// reports a configured cap. An unreadable value does not set it.
 pub struct FrameBindings {
+    /// Whether these bindings came from a frame mapping identified as globals.
     is_globals_namespace: bool,
+    /// Whether configured frame bounds omitted at least one binding.
     truncated: bool,
     /// Bindings in locals-plus or mapping iteration order.
     pub bindings: Vec<LocalBinding>,
@@ -63,22 +65,39 @@ impl FrameBindings {
 }
 
 #[derive(Default)]
-/// Reusable locals reader for one unwind batch.
+/// Reuse frame layouts, type metadata, and descriptor facts for one thread stack.
 ///
-/// The code cache is keyed by remote address and mode. Do not keep it across a
-/// code-generation change because CPython can reuse code-object addresses.
+/// Code layouts are keyed by remote address and render mode. Do not retain this
+/// reader across a code-generation change because CPython can reuse addresses.
 pub struct LocalsReader {
-    code_cache: HashMap<(CodeObjectAddr, LocalRenderMode), LocalsLayout>,
+    /// Immutable names and argument boundaries keyed by code address and mode.
+    layouts: LocalsLayoutCache,
+    /// Type and descriptor facts shared while rendering one thread stack.
+    render_state: RenderState,
 }
 
+#[derive(Default)]
+/// Stores immutable local layouts by code object and rendering mode.
+struct LocalsLayoutCache(HashMap<(CodeObjectAddr, LocalRenderMode), LocalsLayout>);
+
+/// The local names and argument boundary derived from one code object.
 struct LocalsLayout {
+    /// Positional-argument boundary reported by CPython's `co_argcount`.
+    /// A malformed count larger than `names` simply marks every known name as
+    /// an argument; negative counts are rejected while reading the layout.
     argcount: usize,
+    /// Names in the same index order as the interpreter frame's locals-plus slots.
     names: Vec<Bounded<String>>,
+    /// Whether kind bytes identify at least one real fast-local slot.
     has_fast_locals: bool,
 }
 
 impl LocalsReader {
     /// Read local variables and their source namespace from an already-read frame.
+    ///
+    /// Layout and type facts remain cached in this reader across frames. Value
+    /// rendering failures become unknown previews, while failures reading the
+    /// frame layout or locals array abort the call.
     pub fn read_frame<P: ProcessMemory>(
         &mut self,
         handle: &P,
@@ -89,16 +108,26 @@ impl LocalsReader {
         render_mode: LocalRenderMode,
     ) -> Result<FrameBindings> {
         let policy = RenderPolicy::for_mode(render_mode);
-        let layout = self.locals_layout(handle, debug_offsets, code_addr, &policy)?;
+        let layout = self
+            .layouts
+            .get_or_read(handle, debug_offsets, code_addr, &policy)?;
 
         if !layout.has_fast_locals {
-            return read_frame_mapping_bindings(handle, debug_offsets, frame, &policy);
+            return read_frame_mapping_bindings(
+                handle,
+                debug_offsets,
+                frame,
+                &policy,
+                &mut self.render_state,
+            );
         }
 
         let slots = read_localsplus_slots(handle, debug_offsets, frame_addr, layout.names.len())?;
         let mut out = Vec::with_capacity(layout.names.len());
 
-        let mut renderer = Renderer::new(handle, debug_offsets, policy);
+        let mut renderer = self
+            .render_state
+            .renderer(handle, debug_offsets, policy, &slots);
         let mut truncated = false;
         for (idx, (name, addr)) in layout.names.iter().zip(&slots).enumerate() {
             if addr.is_null() {
@@ -121,8 +150,11 @@ impl LocalsReader {
 
         Ok(FrameBindings::locals_with_truncation(out, truncated))
     }
+}
 
-    fn locals_layout<P: ProcessMemory>(
+impl LocalsLayoutCache {
+    /// Returns a cached layout or reads and stores it on the first request.
+    fn get_or_read<P: ProcessMemory>(
         &mut self,
         handle: &P,
         debug_offsets: &PyDebugOffsets,
@@ -130,10 +162,7 @@ impl LocalsReader {
         render_policy: &RenderPolicy,
     ) -> Result<&LocalsLayout> {
         use std::collections::hash_map::Entry;
-        match self
-            .code_cache
-            .entry((code_addr, render_policy.render_mode))
-        {
+        match self.0.entry((code_addr, render_policy.render_mode)) {
             Entry::Occupied(entry) => Ok(entry.into_mut()),
             Entry::Vacant(entry) => Ok(entry.insert(read_locals_layout(
                 handle,
@@ -192,13 +221,19 @@ fn read_frame_mapping_bindings<P: ProcessMemory>(
     debug_offsets: &PyDebugOffsets,
     frame: &RemoteInterpreterFrame,
     render_policy: &RenderPolicy,
+    render_state: &mut RenderState,
 ) -> Result<FrameBindings> {
     let Some(mapping) = frame.locals_mapping(debug_offsets)? else {
         return Ok(FrameBindings::locals_with_truncation(Vec::new(), false));
     };
 
-    let (bindings, truncated) =
-        render_mapping_bindings(handle, debug_offsets, mapping.addr, render_policy)?;
+    let (bindings, truncated) = render_mapping_bindings(
+        handle,
+        debug_offsets,
+        mapping.addr,
+        render_policy,
+        render_state,
+    )?;
     Ok(FrameBindings::from_namespace(
         mapping.is_globals,
         truncated,

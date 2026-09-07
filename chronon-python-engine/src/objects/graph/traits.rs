@@ -27,15 +27,16 @@ pub(in crate::objects) trait ChildCursor<P: ProcessMemory> {
 
 /// Strategy interface that teaches the graph planner and formatter how to
 /// inspect remote Python objects: classify them, open child iterators, and
-/// render scalar values.
+/// render scalar values. Methods take `&mut self` so one frame-scoped adapter
+/// can share remote-memory and type caches between planning and formatting.
 pub(in crate::objects) trait GraphAdapter<P: ProcessMemory> {
     /// Classify the object at `addr` and return a lightweight summary.
-    fn summarize(&self, handle: &P, addr: RemoteAddress) -> Result<NodeSummary>;
+    fn summarize(&mut self, handle: &P, addr: RemoteAddress) -> Result<NodeSummary>;
 
     /// Return a cursor over the children of the container at `addr`, or
     /// `None` if the object is a scalar.
     fn open_children(
-        &self,
+        &mut self,
         handle: &P,
         addr: RemoteAddress,
         summary: &NodeSummary,
@@ -46,7 +47,7 @@ pub(in crate::objects) trait GraphAdapter<P: ProcessMemory> {
     /// is the adapter's own concern via its limits. The display width is the
     /// CLI's, not the engine's.
     fn build_scalar(
-        &self,
+        &mut self,
         handle: &P,
         addr: RemoteAddress,
         summary: &NodeSummary,
