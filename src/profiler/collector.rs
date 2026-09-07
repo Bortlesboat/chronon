@@ -71,7 +71,7 @@ impl OwnedRunCollectorRequest {
         let context = CollectorContext {
             pid: self.pid,
             output: &self.output,
-            python_version: self.python_version,
+            python_version: Some(self.python_version),
             start_timestamp_us: self.start_timestamp_us,
             sample_interval_us: self.sample_interval_us,
         };
@@ -124,6 +124,9 @@ fn resolve_pyroscope_environment_labels(
     pid: i32,
 ) -> Result<crate::pyroscope::PyroscopeOptions, PyroscopeLabelError> {
     let selectors = std::mem::take(&mut options.labels_from_env);
+    if selectors.is_empty() {
+        return Ok(options);
+    }
     let variables = selectors
         .iter()
         .map(|(_, variable)| variable.as_str())
@@ -149,10 +152,46 @@ fn resolve_pyroscope_environment_labels(
     Ok(options)
 }
 
+pub(crate) fn resolve_pyroscope_target_options(
+    options: crate::pyroscope::PyroscopeOptions,
+    pid: i32,
+) -> io::Result<crate::pyroscope::PyroscopeOptions> {
+    resolve_pyroscope_environment_labels(options, pid)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+pub(crate) fn build_pyroscope_collector(
+    ctx: &CollectorContext<'_>,
+    opts: &RunCollectorOptions,
+    options: crate::pyroscope::PyroscopeOptions,
+    opcode_labels: Option<OpcodeLabels>,
+) -> io::Result<PyroscopeCollector> {
+    let sample_interval_us = ctx.sample_interval_us.ok_or_else(|| {
+        io::Error::other(crate::pyroscope::PyroscopeConfigError::SampleRateOutOfRange)
+    })?;
+    let config = PyroscopeConfig::new(
+        options,
+        pyroscope_fallback_service_name(ctx.pid),
+        pyroscope_profile_kind(opts.profiling_mode),
+        ctx.python_version
+            .filter(|_| !opts.native_only)
+            .map(|version| PyroscopeRuntime::python(version.to_string())),
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    PyroscopeCollector::new(
+        config,
+        sample_interval_us,
+        opts.collector.filters,
+        opts.collector.full_filenames,
+        opcode_labels,
+    )
+    .map_err(io::Error::other)
+}
+
 pub(crate) struct CollectorContext<'a> {
     pub(crate) pid: i32,
     pub(crate) output: &'a str,
-    pub(crate) python_version: PythonVersion,
+    pub(crate) python_version: Option<PythonVersion>,
     pub(crate) start_timestamp_us: u64,
     pub(crate) sample_interval_us: Option<NonZeroU64>,
 }
@@ -244,7 +283,7 @@ pub(super) fn build_file_collector(
         OutputFormat::Binary => Ok(FileCollector::Binary(
             BinaryCollector::new(
                 ctx.output,
-                ctx.python_version.as_tuple(),
+                ctx.python_version.unwrap_or_default().as_tuple(),
                 ctx.start_timestamp_us,
                 ctx.sample_interval_us,
                 options.binary_compression,
@@ -298,34 +337,18 @@ pub(crate) fn build_run_collector<I>(
 where
     I: ExactSizeIterator<Item = OutputFormat>,
 {
-    let filters = opts.collector.filters;
     let mut collectors = Vec::with_capacity(formats.len());
 
     for format in formats {
         let collector: Box<dyn Collector> = match format {
             OutputFormat::Pyroscope => {
-                let sample_interval_us = ctx.sample_interval_us.ok_or_else(|| {
-                    io::Error::other(crate::pyroscope::PyroscopeConfigError::SampleRateOutOfRange)
-                })?;
-                let options = resolve_pyroscope_environment_labels(opts.pyroscope.clone(), ctx.pid)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-                let config = PyroscopeConfig::new(
+                let options = resolve_pyroscope_target_options(opts.pyroscope.clone(), ctx.pid)?;
+                Box::new(build_pyroscope_collector(
+                    ctx,
+                    opts,
                     options,
-                    pyroscope_fallback_service_name(ctx.pid),
-                    pyroscope_profile_kind(opts.profiling_mode),
-                    (!opts.native_only)
-                        .then(|| PyroscopeRuntime::python(ctx.python_version.to_string())),
-                )
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-                let c = PyroscopeCollector::new(
-                    config,
-                    sample_interval_us,
-                    filters,
-                    opts.collector.full_filenames,
                     opcode_labels.clone(),
-                )
-                .map_err(io::Error::other)?;
-                Box::new(c)
+                )?)
             }
             format => build_file_collector(format, ctx, &opts.collector, opcode_labels.clone())
                 .map_err(|error| collector_io_error(format, error))?
@@ -362,7 +385,7 @@ pub(crate) fn build_replay_collector_with_options(
         &CollectorContext {
             pid: REPLAY_PID,
             output,
-            python_version,
+            python_version: Some(python_version),
             start_timestamp_us,
             sample_interval_us,
         },
@@ -484,7 +507,7 @@ mod tests {
                 &CollectorContext {
                     pid: 1,
                     output: output.to_str().unwrap(),
-                    python_version: PythonVersion::default(),
+                    python_version: Some(PythonVersion::default()),
                     start_timestamp_us: 0,
                     sample_interval_us: NonZeroU64::new(10),
                 },

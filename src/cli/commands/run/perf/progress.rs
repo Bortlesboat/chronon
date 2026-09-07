@@ -1,15 +1,11 @@
-//! Perf recording and replay progress rendering.
+//! Perf recording progress rendering.
 
 use std::io::{IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chronon_perf::{
-    PerfProgressCallback, PerfProgressSnapshot, PerfReplayProgressCallback,
-    PerfReplayProgressSnapshot,
-};
+use chronon_perf::{PerfProgressCallback, PerfProgressPhase, PerfProgressSnapshot};
 use colored::Colorize;
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 use crate::cli::output::{
     clear_progress_line_if_needed, mark_progress_line_active, progress_ui_enabled, symbols,
@@ -23,10 +19,6 @@ const PERF_PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(100);
 struct PerfProgressState {
     last_update: Instant,
     tick: usize,
-}
-
-struct PerfReplayProgressState {
-    pb: Option<ProgressBar>,
 }
 
 pub(super) fn perf_progress_callback(config: &RunConfig) -> Option<PerfProgressCallback> {
@@ -44,6 +36,14 @@ pub(super) fn perf_progress_callback(config: &RunConfig) -> Option<PerfProgressC
         let mut state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if snapshot.phase == PerfProgressPhase::Finalizing {
+            clear_progress_line_if_needed();
+            write_status_line(format_args!(
+                "{} Finalizing perf output...",
+                symbols::BULLET.cyan()
+            ));
+            return;
+        }
         if state.last_update.elapsed() < PERF_PROGRESS_UPDATE_INTERVAL {
             return;
         }
@@ -53,77 +53,8 @@ pub(super) fn perf_progress_callback(config: &RunConfig) -> Option<PerfProgressC
     }))
 }
 
-pub(super) fn perf_replay_progress_callback(
-    config: &RunConfig,
-) -> Option<PerfReplayProgressCallback> {
-    if !perf_progress_ui_enabled(config) {
-        return None;
-    }
-
-    let output = config.output.clone();
-    let format_label = config.primary_format().label().to_string();
-    let state = Mutex::new(PerfReplayProgressState { pb: None });
-
-    Some(Arc::new(move |snapshot| {
-        let mut state = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        print_perf_replay_progress(&snapshot, &mut state, &output, &format_label);
-    }))
-}
-
 fn perf_progress_ui_enabled(config: &RunConfig) -> bool {
     !config.quiet && progress_ui_enabled() && std::io::stderr().is_terminal()
-}
-
-fn print_perf_replay_progress(
-    snapshot: &PerfReplayProgressSnapshot,
-    state: &mut PerfReplayProgressState,
-    output: &str,
-    format_label: &str,
-) {
-    if state.pb.is_none() {
-        clear_progress_line_if_needed();
-        write_status_line(format_args!(
-            "{} Processing perf samples -> {} ({})",
-            symbols::BULLET.blue(),
-            output.cyan().bold(),
-            format_label.bright_black()
-        ));
-        state.pb = Some(new_perf_replay_progress_bar(snapshot.total_samples));
-    }
-
-    if let Some(pb) = state.pb.as_ref() {
-        let position = snapshot.processed_samples.min(snapshot.total_samples);
-        let previous_position = pb.position();
-        if position >= previous_position {
-            pb.inc(position - previous_position);
-        } else {
-            pb.set_position(position);
-        }
-        pb.set_message(format!(
-            "{} output, {} filtered",
-            snapshot.output_samples, snapshot.filtered_stack_samples
-        ));
-        if snapshot.finished {
-            pb.finish_and_clear();
-        }
-    }
-
-    if snapshot.finished {
-        state.pb = None;
-    }
-}
-
-fn new_perf_replay_progress_bar(total: u64) -> ProgressBar {
-    let pb = ProgressBar::with_draw_target(Some(total), ProgressDrawTarget::stderr());
-    if let Ok(style) = ProgressStyle::with_template(
-        "  {spinner:.cyan} {bar:34.cyan/bright.black} {percent:>3}% | {human_pos}/{human_len} samples | {msg}",
-    ) {
-        pb.set_style(style.progress_chars("\u{2588}\u{2592}\u{2591}"));
-    }
-    pb.enable_steady_tick(Duration::from_millis(80));
-    pb
 }
 
 fn print_perf_progress(snapshot: &PerfProgressSnapshot, tick: usize, detailed: bool) {

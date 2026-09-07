@@ -714,7 +714,7 @@ fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result
             .ok_or(Error::MachOLoadCommandSize { size: cmdsize })?;
         offset = command_end;
 
-        if u32::from_le(command.cmd) != LC_SEGMENT_64 {
+        if u32::from_le(command.cmd) != LC_SEGMENT_64.0 {
             continue;
         }
 
@@ -837,14 +837,14 @@ pub(crate) fn native_macho_slice(data: &[u8]) -> Result<Option<&[u8]>> {
     use object::read::macho::FatArch;
 
     #[cfg(target_arch = "aarch64")]
-    const TARGET_CPU: u32 = macho::CPU_TYPE_ARM64;
+    const TARGET_CPU: macho::CpuType = macho::CPU_TYPE_ARM64;
     #[cfg(target_arch = "x86_64")]
-    const TARGET_CPU: u32 = macho::CPU_TYPE_X86_64;
+    const TARGET_CPU: macho::CpuType = macho::CPU_TYPE_X86_64;
 
     fn find_arch<'d, A: FatArch>(
         arches: &[A],
         data: &'d [u8],
-        target: u32,
+        target: macho::CpuType,
     ) -> Result<Option<&'d [u8]>> {
         for arch in arches {
             if arch.cputype() == target {

@@ -121,6 +121,18 @@ fn with_elf_object<T>(path: &Path, read: impl FnOnce(&object::File<'_>) -> Optio
     read(&object)
 }
 
+pub(super) fn paths_refer_to_same_file(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(left) = std::fs::metadata(left) else {
+        return false;
+    };
+    let Ok(right) = std::fs::metadata(right) else {
+        return false;
+    };
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
 pub(super) fn find_linux_debug_file(path: &Path, debug_dirs: &[PathBuf]) -> Option<PathBuf> {
     let build_id = read_linux_build_id(path)?;
     find_linux_debug_file_for_build_id(&build_id, debug_dirs)
@@ -137,10 +149,10 @@ pub(super) struct GnuDebugLinkFile {
     pub(super) has_build_id: bool,
 }
 
-pub(super) fn gnu_debuglink_file(path: &Path) -> Option<GnuDebugLinkFile> {
+pub(super) fn gnu_debuglink_file(path: &Path, image_path: &Path) -> Option<GnuDebugLinkFile> {
     use std::os::unix::ffi::OsStrExt;
 
-    let (name, expected_crc) = with_elf_object(path, |object| {
+    let (name, expected_crc) = with_elf_object(image_path, |object| {
         object
             .gnu_debuglink()
             .ok()
@@ -212,7 +224,7 @@ impl SymbolizationBackend for PlatformBackend {
             }
         }
 
-        symbolizer.ensure_memory_symbol_map(&image.path, image.image_base, image.backing);
+        symbolizer.ensure_memory_symbol_map(image);
         let mut symbols = symbolizer
             .symbolize_with_wholesym(image, LookupAddress::Svma(image.svma))
             .unwrap_or_default();

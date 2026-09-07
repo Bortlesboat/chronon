@@ -21,7 +21,10 @@ mod model;
 #[cfg(target_os = "linux")]
 use crate::linux::MappingBacking;
 #[cfg(target_os = "linux")]
-use linux_backend::{build_symbol_manager_config, find_linux_debug_file, gnu_debuglink_file};
+use linux_backend::{
+    build_symbol_manager_config, find_linux_debug_file, gnu_debuglink_file,
+    paths_refer_to_same_file,
+};
 #[cfg(target_os = "linux")]
 pub use linux_backend::{debug_directories_from_environment, debuginfod_cache_directory};
 #[cfg(all(test, target_os = "linux"))]
@@ -75,6 +78,8 @@ use wholesym::{
 use rustc_hash::FxHashMap as HashMap;
 #[cfg(target_os = "linux")]
 use rustc_hash::FxHashSet as HashSet;
+#[cfg(target_os = "linux")]
+use std::cell::OnceCell;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::cell::RefCell;
 #[cfg(target_os = "linux")]
@@ -85,6 +90,51 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
+
+/// Exact module metadata prepared for repeated direct symbol lookup.
+pub struct ExactSymModule {
+    module: SymModule,
+    name: Rc<NativeSymbolPath>,
+    identity: ExactSymModuleIdentity,
+}
+
+/// Image source for direct module symbolization.
+#[derive(Clone, Copy, Debug)]
+pub enum DirectImageSource<'a> {
+    /// An exact retained image selected and validated by the caller.
+    ExactPath(&'a Path),
+    /// Read the image identity and symbol table from the profiled process.
+    #[cfg(target_os = "linux")]
+    ProcessMemory,
+}
+
+/// Caller-defined identity for one immutable symbolization image.
+///
+/// An identity must not be reused for different image contents while any
+/// [`ExactSymModule`] carrying it can be passed to a symbolizer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExactSymModuleIdentity(u64);
+
+impl ExactSymModuleIdentity {
+    /// Wrap a caller-owned identity that follows the type's uniqueness contract.
+    #[must_use]
+    pub const fn new(identity: u64) -> Self {
+        Self(identity)
+    }
+}
+
+impl ExactSymModule {
+    /// Prepare one module for direct address lookup.
+    #[must_use]
+    pub fn new(module: SymModule, identity: ExactSymModuleIdentity) -> Self {
+        let name = NativeSymbolPath::shared(crate::path_to_name(&module.path));
+        Self {
+            module,
+            name,
+            identity,
+        }
+    }
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn with_path_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -259,9 +309,14 @@ struct ImageKey {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ImageKey {
+    #[cfg(target_os = "linux")]
     fn for_path(path: &Path) -> Option<Self> {
+        Self::for_paths(path, path)
+    }
+
+    fn for_paths(path: &Path, metadata_path: &Path) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).ok()?;
+        let meta = std::fs::metadata(metadata_path).ok()?;
         Some(Self {
             path: path.to_path_buf(),
             dev: meta.dev(),
@@ -271,13 +326,12 @@ impl ImageKey {
         })
     }
 
-    fn matches_path_metadata(&self, path: &Path) -> bool {
+    fn matches_metadata(&self, path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         let Ok(meta) = std::fs::metadata(path) else {
             return false;
         };
-        self.path == path
-            && self.dev == meta.dev()
+        self.dev == meta.dev()
             && self.inode == meta.ino()
             && self.size == meta.size()
             && self.mtime == (meta.mtime(), meta.mtime_nsec())
@@ -298,6 +352,7 @@ impl ImageKey {
 #[derive(Default)]
 struct SharedSymbolMapCache {
     maps: HashMap<ImageKey, Weak<WholeSymbolMap>>,
+    runtime: Option<Rc<TokioRuntime>>,
     #[cfg(target_os = "linux")]
     gsym_maps: HashMap<ImageKey, Weak<GsymMap>>,
     #[cfg(target_os = "linux")]
@@ -403,6 +458,19 @@ impl SharedSymbolMaps {
         self.0.borrow_mut().store(key, map);
     }
 
+    fn runtime(&self) -> crate::Result<Rc<TokioRuntime>> {
+        if let Some(runtime) = self.0.borrow().runtime.as_ref() {
+            return Ok(Rc::clone(runtime));
+        }
+        let runtime = Rc::new(
+            TokioRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()?,
+        );
+        self.0.borrow_mut().runtime = Some(Rc::clone(&runtime));
+        Ok(runtime)
+    }
+
     #[cfg(target_os = "linux")]
     fn take_cached_gsym(&self, key: &ImageKey) -> Option<Rc<GsymMap>> {
         take_usable_gsym_map(&mut self.0.borrow_mut().gsym_maps, key)
@@ -456,6 +524,8 @@ pub struct SymbolizerWrapper {
 
     #[cfg(target_os = "linux")]
     gsym_client: GsymClient,
+    #[cfg(target_os = "linux")]
+    symbol_generation: u64,
 
     /// Loaded dyld shared cache mmaps reused across system-library lookups.
     #[cfg(target_os = "macos")]
@@ -463,11 +533,11 @@ pub struct SymbolizerWrapper {
 
     /// Shared symbol manager used for symbolization.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    symbol_manager: SymbolManager,
+    symbol_manager: Option<SymbolManager>,
 
     /// Tokio runtime for wholesym async APIs.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    runtime: TokioRuntime,
+    runtime: Rc<TokioRuntime>,
 
     /// Profiled process, for memory recovery of deleted modules.
     #[cfg(target_os = "linux")]
@@ -556,8 +626,16 @@ impl SourcePathCache {
     }
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum ImageStateOwner {
+    #[default]
+    Ordinary,
+    Direct(ExactSymModuleIdentity),
+}
+
 #[derive(Default)]
 struct ImageState {
+    owner: ImageStateOwner,
     cached_addresses: Vec<u64>,
     #[cfg(target_os = "linux")]
     gsym_map: LoadState<Rc<GsymMap>>,
@@ -730,8 +808,11 @@ fn build_native_symbols_from_wholesym(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-struct ResolvedImage {
-    path: Rc<Path>,
+struct ResolvedImage<'a> {
+    path: &'a Path,
+    source: ResolvedImageSource<'a>,
+    #[cfg(target_os = "linux")]
+    logical_path_allowed: OnceCell<bool>,
     #[cfg(target_os = "linux")]
     image_base: ModuleImageBase,
     #[cfg(target_os = "linux")]
@@ -741,6 +822,45 @@ struct ResolvedImage {
     module_offset: u64,
     module_name: Rc<NativeSymbolPath>,
     is_python_runtime: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ResolvedImageSource<'a> {
+    LogicalPath,
+    ExactPath(&'a Path),
+    #[cfg(target_os = "linux")]
+    ProcessMemory,
+}
+
+impl ResolvedImage<'_> {
+    fn image_path(&self) -> Option<&Path> {
+        match self.source {
+            ResolvedImageSource::LogicalPath => Some(self.path),
+            ResolvedImageSource::ExactPath(path) => Some(path),
+            #[cfg(target_os = "linux")]
+            ResolvedImageSource::ProcessMemory => None,
+        }
+    }
+
+    fn logical_path_allowed(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            *self.logical_path_allowed.get_or_init(|| match self.source {
+                ResolvedImageSource::LogicalPath => true,
+                ResolvedImageSource::ExactPath(path) => paths_refer_to_same_file(self.path, path),
+                ResolvedImageSource::ProcessMemory => false,
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            matches!(self.source, ResolvedImageSource::LogicalPath)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn process_memory_allowed(&self) -> bool {
+        !matches!(self.source, ResolvedImageSource::ExactPath(_))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -839,19 +959,37 @@ impl SymbolizerWrapper {
         process: chronon_process::LinuxProcess,
         symbolization_mode: NativeSymbolizationMode,
     ) -> crate::Result<Self> {
-        let runtime = TokioRuntimeBuilder::new_current_thread()
-            .enable_all()
-            .build()?;
         let local_debug_dirs = debug_directories_from_environment();
         let symbol_manager =
             SymbolManager::with_config(build_symbol_manager_config(&local_debug_dirs));
-        let local_debug_dirs = local_debug_dirs.into_boxed_slice();
+        let runtime = Rc::new(
+            TokioRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()?,
+        );
+        Ok(Self::with_process_resources(
+            process,
+            symbolization_mode,
+            local_debug_dirs.into_boxed_slice(),
+            Some(symbol_manager),
+            runtime,
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_process_resources(
+        process: chronon_process::LinuxProcess,
+        symbolization_mode: NativeSymbolizationMode,
+        local_debug_dirs: Box<[PathBuf]>,
+        symbol_manager: Option<SymbolManager>,
+        runtime: Rc<TokioRuntime>,
+    ) -> Self {
         let gsym_cache = (symbolization_mode == NativeSymbolizationMode::Full)
             .then(GsymCacheSession::installed)
             .flatten();
         let gsym_client = GsymClient::new(gsym_cache);
 
-        Ok(Self {
+        Self {
             modules: Vec::new(),
             module_address_index: Box::default(),
             module_metadata: Box::default(),
@@ -863,11 +1001,12 @@ impl SymbolizerWrapper {
             local_debug_dirs,
             gsym_scratch: gsym::LookupScratch::default(),
             gsym_client,
+            symbol_generation: 0,
             symbol_manager,
             runtime,
             process,
             shared_symbol_maps: None,
-        })
+        }
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -893,12 +1032,22 @@ impl SymbolizerWrapper {
         _pid: u32,
         symbolization_mode: NativeSymbolizationMode,
     ) -> crate::Result<Self> {
-        let runtime = TokioRuntimeBuilder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let symbol_manager = SymbolManager::with_config(build_symbol_manager_config(&[]));
+        let runtime = Rc::new(
+            TokioRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()?,
+        );
+        let mut symbolizer = Self::with_runtime(symbolization_mode, runtime);
+        symbolizer.ensure_symbol_manager();
+        Ok(symbolizer)
+    }
 
-        Ok(Self {
+    #[cfg(target_os = "macos")]
+    fn with_runtime(
+        symbolization_mode: NativeSymbolizationMode,
+        runtime: Rc<TokioRuntime>,
+    ) -> Self {
+        Self {
             modules: Vec::new(),
             module_address_index: Box::default(),
             module_metadata: Box::default(),
@@ -907,10 +1056,10 @@ impl SymbolizerWrapper {
             include_inlines: true,
             symbolization_mode,
             dyld_shared_caches: None,
-            symbol_manager,
+            symbol_manager: None,
             runtime,
             shared_symbol_maps: None,
-        })
+        }
     }
 
     /// Create a symbolizer that reuses `shared` for loaded symbol maps.
@@ -924,10 +1073,26 @@ impl SymbolizerWrapper {
     /// cannot be initialized.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn with_shared_symbol_maps(
-        pid: u32,
+        _pid: u32,
         shared_symbol_maps: SharedSymbolMaps,
     ) -> crate::Result<Self> {
-        let mut symbolizer = Self::new(pid)?;
+        #[cfg(target_os = "linux")]
+        let mut symbolizer = {
+            let config = crate::NativeConfig::default();
+            let runtime = shared_symbol_maps.runtime()?;
+            Self::with_process_resources(
+                chronon_process::LinuxProcess::without_liveness_check(_pid as i32),
+                config.symbolization_mode,
+                debug_directories_from_environment().into_boxed_slice(),
+                None,
+                runtime,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let mut symbolizer = Self::with_runtime(
+            crate::NativeConfig::default().symbolization_mode,
+            shared_symbol_maps.runtime()?,
+        );
         symbolizer.shared_symbol_maps = Some(shared_symbol_maps);
         Ok(symbolizer)
     }
@@ -966,6 +1131,20 @@ impl SymbolizerWrapper {
         self.image_states.entry(path.to_path_buf()).or_default()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn ensure_symbol_manager(&mut self) {
+        if self.symbol_manager.is_some() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let debug_dirs = self.local_debug_dirs.as_ref();
+        #[cfg(target_os = "macos")]
+        let debug_dirs = &[];
+        self.symbol_manager = Some(SymbolManager::with_config(build_symbol_manager_config(
+            debug_dirs,
+        )));
+    }
+
     fn cache_insert(&mut self, addr: u64, path: &Path, value: SymbolsRc) {
         self.image_state_mut(path).cached_addresses.push(addr);
         self.resolved_symbols.insert(addr, value);
@@ -988,6 +1167,27 @@ impl SymbolizerWrapper {
         }
     }
 
+    /// Release cached state for a retired direct-symbolization module.
+    pub fn retire_exact_module(&mut self, module: &ExactSymModule) {
+        let path = module.module.path.as_path();
+        if self
+            .image_states
+            .get(path)
+            .is_some_and(|state| state.owner == ImageStateOwner::Direct(module.identity))
+        {
+            self.evict_path_state(path);
+        }
+    }
+
+    fn select_image_state(&mut self, path: &Path, owner: ImageStateOwner) {
+        match self.image_states.get(path) {
+            Some(state) if state.owner == owner => return,
+            Some(_) => self.evict_path_state(path),
+            None => {}
+        }
+        self.image_state_mut(path).owner = owner;
+    }
+
     fn evict_path_states<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
         for path in paths {
             self.evict_path_state(path);
@@ -1004,6 +1204,13 @@ impl SymbolizerWrapper {
         }
         state.gsym_map = LoadState::Unloaded;
         state.gsym_build_id = None;
+    }
+
+    /// Adopt newly available symbols and return a persistent cache generation.
+    #[cfg(target_os = "linux")]
+    pub fn refresh_symbols(&mut self) -> u64 {
+        self.refresh_published_gsym();
+        self.symbol_generation
     }
 
     #[cfg(target_os = "linux")]
@@ -1033,6 +1240,12 @@ impl SymbolizerWrapper {
                 ready_build_ids.contains(build_id).then(|| path.clone())
             })
             .collect::<Vec<_>>();
+        if !ready.is_empty() {
+            self.symbol_generation = self
+                .symbol_generation
+                .checked_add(1)
+                .expect("symbol generation space exhausted");
+        }
         for path in &ready {
             self.retry_gsym_for_path(path);
         }
@@ -1128,6 +1341,78 @@ impl SymbolizerWrapper {
         self.symbolize_batch_with::<PlatformBackend>(addrs, results);
     }
 
+    /// Resolve addresses in exact modules selected by the caller.
+    ///
+    /// This path reuses loaded GSYM, ELF, and debug-file state. It bypasses
+    /// this wrapper's module interval index and address-result cache because
+    /// the caller already selected each mapping and owns result caching.
+    /// `results` is cleared and receives one entry per request in input order.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn symbolize_modules_direct_into<'a>(
+        &mut self,
+        requests: impl IntoIterator<Item = (&'a ExactSymModule, DirectImageSource<'a>, u64)>,
+        results: &mut Vec<SymbolsRc>,
+    ) {
+        results.clear();
+        let requests = requests.into_iter();
+        results.reserve(requests.size_hint().0);
+
+        #[cfg(target_os = "linux")]
+        self.refresh_published_gsym();
+        for (module, image, addr) in requests {
+            results.push(self.symbolize_module_direct(module, image, addr));
+        }
+        #[cfg(target_os = "linux")]
+        self.gsym_client.request_pending_builds();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn symbolize_module_direct(
+        &mut self,
+        exact: &ExactSymModule,
+        source: DirectImageSource<'_>,
+        addr: u64,
+    ) -> SymbolsRc {
+        let module = &exact.module;
+        if !module.is_executable || !module.avma_range.contains(&addr) {
+            return SymbolsRc::default();
+        }
+        let Some(image_base) = module.image_base else {
+            return SymbolsRc::default();
+        };
+        let Some(module_offset) = image_base.relative_address(addr) else {
+            return SymbolsRc::default();
+        };
+        #[cfg(target_os = "linux")]
+        let Some(svma) = image_base.svma_for_avma(addr) else {
+            return SymbolsRc::default();
+        };
+
+        self.select_image_state(&module.path, ImageStateOwner::Direct(exact.identity));
+
+        let source = match source {
+            DirectImageSource::ExactPath(path) => ResolvedImageSource::ExactPath(path),
+            #[cfg(target_os = "linux")]
+            DirectImageSource::ProcessMemory => ResolvedImageSource::ProcessMemory,
+        };
+        let image = ResolvedImage {
+            path: module.path.as_path(),
+            source,
+            #[cfg(target_os = "linux")]
+            logical_path_allowed: OnceCell::new(),
+            #[cfg(target_os = "linux")]
+            image_base,
+            #[cfg(target_os = "linux")]
+            svma,
+            #[cfg(target_os = "linux")]
+            backing: module.backing,
+            module_offset,
+            module_name: Rc::clone(&exact.name),
+            is_python_runtime: module.is_python_runtime,
+        };
+        PlatformBackend::resolve(self, &image)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn symbolize_batch_with<B: SymbolizationBackend>(
         &mut self,
@@ -1166,6 +1451,9 @@ impl SymbolizerWrapper {
             return SymbolsRc::default();
         }
         let is_python_runtime = module.is_python_runtime;
+        #[cfg(target_os = "linux")]
+        let backing = module.backing;
+        let module_name = Rc::clone(metadata.module.symbol_path());
         let Some(image_base) = module.image_base else {
             let symbols = SymbolsRc::default();
             if B::CACHE_MISSING_IMAGE_BASE {
@@ -1181,21 +1469,25 @@ impl SymbolizerWrapper {
         let Some(svma) = image_base.svma_for_avma(addr) else {
             return SymbolsRc::default();
         };
+        self.select_image_state(&path, ImageStateOwner::Ordinary);
 
         let image = ResolvedImage {
-            path,
+            path: path.as_ref(),
+            source: ResolvedImageSource::LogicalPath,
+            #[cfg(target_os = "linux")]
+            logical_path_allowed: OnceCell::new(),
             #[cfg(target_os = "linux")]
             image_base,
             #[cfg(target_os = "linux")]
             svma,
             #[cfg(target_os = "linux")]
-            backing: module.backing,
+            backing,
             module_offset,
-            module_name: Rc::clone(metadata.module.symbol_path()),
+            module_name,
             is_python_runtime,
         };
         let symbols_rc = B::resolve(self, &image);
-        self.cache_insert(addr, &image.path, symbols_rc.clone());
+        self.cache_insert(addr, image.path, symbols_rc.clone());
         symbols_rc
     }
 }

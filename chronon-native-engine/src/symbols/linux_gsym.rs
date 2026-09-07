@@ -5,7 +5,7 @@ use super::{
 };
 use crate::linux::MappingBacking;
 use crate::types::NativeSymbolPath;
-use crate::{ModuleImageBase, SourceLocation};
+use crate::SourceLocation;
 use gsym::{FrameLookupOptions, LookupFrame, MappedGsym};
 use gsym_cache::BuildId;
 use rustc_hash::FxHashMap as HashMap;
@@ -96,36 +96,37 @@ impl GsymFrameCache {
 }
 
 fn visit_gsym_candidate_paths(
-    image: &Path,
+    image: Option<&Path>,
     build_id: Option<&[u8]>,
     debug_dirs: &[PathBuf],
     mut visit: impl FnMut(&Path) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-    let adjacent = with_path_suffix(image, ".gsym");
-    visit(&adjacent)?;
-
-    let sibling = if let Some((parent, filename)) = image.parent().zip(image.file_name()) {
-        let sibling = parent
-            .join(".debug")
-            .join(with_path_suffix(Path::new(filename), ".gsym"));
-        if sibling == adjacent {
-            None
-        } else {
-            visit(&sibling)?;
-            Some(sibling)
-        }
+    let adjacent = if let Some(image) = image {
+        let adjacent = with_path_suffix(image, ".gsym");
+        visit(&adjacent)?;
+        Some(adjacent)
     } else {
         None
     };
+    let sibling = image
+        .and_then(|image| image.parent().zip(image.file_name()))
+        .map(|(parent, filename)| {
+            parent
+                .join(".debug")
+                .join(with_path_suffix(Path::new(filename), ".gsym"))
+        })
+        .filter(|sibling| adjacent.as_ref() != Some(sibling));
+    if let Some(sibling) = &sibling {
+        visit(sibling)?;
+    }
     let mut visit_root_candidate = |candidate: PathBuf| {
-        if candidate == adjacent || sibling.as_deref() == Some(candidate.as_path()) {
+        if adjacent.as_ref() == Some(&candidate) || sibling.as_ref() == Some(&candidate) {
             ControlFlow::Continue(())
         } else {
             visit(&candidate)
         }
     };
 
-    let relative_image = image.strip_prefix("/").unwrap_or(image);
     let build_id_path = build_id.and_then(|build_id| {
         let encoded = wholesym::ElfBuildId::from_bytes(build_id).to_string();
         build_id_relative_path(&encoded, "gsym")
@@ -134,7 +135,10 @@ fn visit_gsym_candidate_paths(
         if let Some(path) = &build_id_path {
             visit_root_candidate(root.join(path))?;
         }
-        visit_root_candidate(with_path_suffix(&root.join(relative_image), ".gsym"))?;
+        if let Some(image) = image {
+            let relative_image = image.strip_prefix("/").unwrap_or(image);
+            visit_root_candidate(with_path_suffix(&root.join(relative_image), ".gsym"))?;
+        }
     }
     ControlFlow::Continue(())
 }
@@ -146,7 +150,7 @@ pub(super) fn gsym_candidate_paths(
     debug_dirs: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    let _ = visit_gsym_candidate_paths(image, build_id, debug_dirs, |path| {
+    let _ = visit_gsym_candidate_paths(Some(image), build_id, debug_dirs, |path| {
         paths.push(path.to_path_buf());
         ControlFlow::Continue(())
     });
@@ -182,12 +186,8 @@ fn map_cached_gsym(
 }
 
 impl SymbolizerWrapper {
-    pub(super) fn ensure_gsym_map_loaded(
-        &mut self,
-        path: &Path,
-        image_base: Option<ModuleImageBase>,
-        backing: MappingBacking,
-    ) -> bool {
+    pub(super) fn ensure_gsym_map_loaded(&mut self, image: &ResolvedImage<'_>) -> bool {
+        let path = image.path;
         if let Some(state) = self.image_states.get(path) {
             if let Some(map) = state.gsym_map.get() {
                 if map.is_usable() {
@@ -201,7 +201,9 @@ impl SymbolizerWrapper {
             }
         }
 
-        let expected_build_id = self.expected_build_id(path, image_base, backing);
+        let expected_build_id = self.expected_build_id(image);
+        let allow_logical_path = image.logical_path_allowed();
+        let backing = image.backing;
         let cache_session = self.gsym_client.session().cloned();
         let cache_build_id = cache_session.as_ref().and_then(|_| {
             expected_build_id
@@ -215,8 +217,9 @@ impl SymbolizerWrapper {
         let shared_symbol_maps = self.shared_symbol_maps.as_ref();
         let mut loaded_map = None;
 
+        let matching_path = allow_logical_path.then_some(path);
         let _ = visit_gsym_candidate_paths(
-            path,
+            matching_path,
             expected_build_id.as_deref(),
             &self.local_debug_dirs,
             |candidate| {
@@ -234,7 +237,7 @@ impl SymbolizerWrapper {
                     return ControlFlow::Continue(());
                 };
                 if let (Some(shared), Some(key)) = (shared_symbol_maps, shared_key) {
-                    if key.matches_path_metadata(candidate) {
+                    if key.matches_metadata(candidate) {
                         shared.store_gsym(key, &map);
                     }
                 }
@@ -278,13 +281,21 @@ impl SymbolizerWrapper {
         let state = self.image_state_mut(path);
         state.gsym_map.store_option(loaded_map);
         if !loaded {
-            self.schedule_gsym_build(path, backing);
+            self.schedule_gsym_build(path, allow_logical_path, backing);
         }
         loaded
     }
 
-    fn schedule_gsym_build(&mut self, path: &Path, backing: MappingBacking) {
-        if backing != MappingBacking::Linked || !self.gsym_client.builds_enabled() {
+    fn schedule_gsym_build(
+        &mut self,
+        path: &Path,
+        allow_logical_path: bool,
+        backing: MappingBacking,
+    ) {
+        if backing != MappingBacking::Linked
+            || !allow_logical_path
+            || !self.gsym_client.builds_enabled()
+        {
             return;
         }
         let Some(build_id) = self
@@ -299,10 +310,10 @@ impl SymbolizerWrapper {
     }
 
     pub(super) fn symbolize_with_gsym(&mut self, image: &ResolvedImage) -> Option<SymbolsRc> {
-        if !self.ensure_gsym_map_loaded(&image.path, Some(image.image_base), image.backing) {
+        if !self.ensure_gsym_map_loaded(image) {
             return None;
         }
-        let map = Rc::clone(self.image_states.get(image.path.as_ref())?.gsym_map.get()?);
+        let map = Rc::clone(self.image_states.get(image.path)?.gsym_map.get()?);
         let options = FrameLookupOptions {
             line_information: true,
             inline_frames: self.include_inlines,
@@ -332,9 +343,7 @@ impl SymbolizerWrapper {
             Ok(_) => Some(symbols.finish()),
             Err(error) => {
                 map.invalidate();
-                self.image_state_mut(image.path.as_ref())
-                    .gsym_map
-                    .store_failure();
+                self.image_state_mut(image.path).gsym_map.store_failure();
                 tracing::debug!(
                     target: "chronon::native::symbols",
                     module = %image.path.display(),

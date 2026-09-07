@@ -5,8 +5,9 @@ use crate::cli::OutputFormat;
 
 use super::{
     exit_code_from_perf_status, high_perf_loss_diagnostic, options_from_config,
-    perf_error_diagnostic, perf_progress_callback, perf_replay_progress_callback,
-    perf_stats_json_value, validate_spawn_command, zero_perf_samples_diagnostic, RunConfig,
+    perf_error_diagnostic, perf_progress_callback, perf_stats_json_value,
+    unwind_fallback_description, unwind_fallback_key, validate_spawn_command,
+    zero_perf_samples_diagnostic, RunConfig,
 };
 
 fn quiet_config() -> RunConfig {
@@ -31,14 +32,13 @@ fn quiet_disables_perf_progress_callbacks() {
     let config = quiet_config();
 
     assert!(perf_progress_callback(&config).is_none());
-    assert!(perf_replay_progress_callback(&config).is_none());
 }
 
 #[test]
 fn perf_options_do_not_inherit_children_by_default() {
     let config = quiet_config();
 
-    assert!(options_from_config(&config).is_ok_and(|options| !options.inherit_child_processes));
+    assert!(!options_from_config(&config).inherit_child_processes);
 }
 
 #[test]
@@ -46,7 +46,7 @@ fn perf_options_inherit_children_when_subprocesses_requested() {
     let mut config = quiet_config();
     config.subprocesses = true;
 
-    assert!(options_from_config(&config).is_ok_and(|options| options.inherit_child_processes));
+    assert!(options_from_config(&config).inherit_child_processes);
 }
 
 #[test]
@@ -193,16 +193,16 @@ fn perf_outcome(
     output_samples: u64,
     filtered_stack_samples: u64,
 ) -> chronon_perf::PerfRunOutcome {
+    let mut summary = chronon_perf::PerfSummary::default();
+    summary.sample_events = sample_events;
+    summary.samples = decoded_samples;
     chronon_perf::PerfRunOutcome {
-        summary: chronon_perf::PerfSummary {
-            sample_events,
-            samples: decoded_samples,
-            ..Default::default()
-        },
+        summary,
         elapsed_secs: 0.1,
         exit_status: None,
         replay: chronon_perf::PerfReplaySummary {
             output_samples,
+            local_output_samples: output_samples,
             filtered_stack_samples,
         },
         effective_rate: 100,
@@ -223,6 +223,36 @@ fn perf_stats_json_reports_recording_and_replay_counts() {
         .as_f64()
         .expect("success rate should be numeric");
     assert!((success_rate - 1000.0 / 12.0).abs() < 1e-12);
+}
+
+#[test]
+fn perf_unwind_fallbacks_have_stable_keys_and_labels() {
+    let keys: Vec<_> = chronon_perf::UnwindFallbackKind::ALL
+        .iter()
+        .copied()
+        .map(unwind_fallback_key)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "no_module",
+            "no_module_unwind_data",
+            "eh_frame_hdr_lookup",
+            "dwarf_cfi_index_lookup",
+            "dwarf_fde_read",
+            "dwarf_unwind_info",
+            "dwarf_stack_pointer_moved_backwards",
+            "dwarf_did_not_advance",
+            "dwarf_could_not_recover_cfa",
+            "dwarf_could_not_recover_return_address",
+            "dwarf_could_not_recover_frame_pointer",
+            "other_unwind_format",
+        ]
+    );
+    assert!(chronon_perf::UnwindFallbackKind::ALL
+        .iter()
+        .copied()
+        .all(|kind| unwind_fallback_description(kind).ends_with(':')));
 }
 
 #[test]

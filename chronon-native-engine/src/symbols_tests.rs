@@ -4,6 +4,21 @@ fn module_name_rc(path: &Path) -> Rc<NativeSymbolPath> {
     NativeSymbolPath::shared(crate::path_to_name(path))
 }
 
+#[cfg(target_os = "linux")]
+fn linked_resolved_image(path: &Path, image_base: ModuleImageBase) -> ResolvedImage<'_> {
+    ResolvedImage {
+        path,
+        source: ResolvedImageSource::LogicalPath,
+        logical_path_allowed: OnceCell::new(),
+        image_base,
+        svma: 0,
+        backing: MappingBacking::Linked,
+        module_offset: 0,
+        module_name: module_name_rc(path),
+        is_python_runtime: false,
+    }
+}
+
 #[test]
 fn symbol_cache_values_stay_compact() {
     assert_eq!(std::mem::size_of::<SymbolsRc>(), 24);
@@ -178,12 +193,9 @@ fn completed_memory_symbol_recovery_is_not_retried() -> crate::Result<()> {
     let path = PathBuf::from("/chronon-test/missing-native-image.so");
     let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full)?;
     symbolizer.image_state_mut(&path).memory_symbol_map = AttemptState::Complete;
+    let image = linked_resolved_image(&path, ModuleImageBase::new(0x1000, 0));
 
-    symbolizer.ensure_memory_symbol_map(
-        &path,
-        ModuleImageBase::new(0x1000, 0),
-        MappingBacking::Linked,
-    );
+    symbolizer.ensure_memory_symbol_map(&image);
 
     assert!(!symbolizer.image_states[&path].symbol_map.is_attempted());
     Ok(())
@@ -304,7 +316,7 @@ fn lazy_lookup_loads_only_addressed_image_and_reuses_map() -> crate::Result<()> 
     let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full)?;
     // Keep this regression test independent of DEBUGINFOD_URLS and macOS
     // Spotlight state. The test executable contains its own symbol data.
-    symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+    symbolizer.symbol_manager = Some(SymbolManager::with_config(SymbolManagerConfig::new()));
     symbolizer.set_modules(vec![
         test_sym_module_with_range(
             used.to_str().expect("UTF-8 test binary path"),
@@ -346,11 +358,11 @@ fn shared_symbol_maps_reuse_one_load_across_processes() -> crate::Result<()> {
     let shared = SharedSymbolMaps::new();
 
     let mut first = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
-    first.ensure_symbol_map_loaded(&path);
+    first.ensure_symbol_map_loaded(&path, &path, true);
     let loaded_by_first = first.image_states[&path].symbol_map.get().cloned();
 
     let mut second = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
-    second.ensure_symbol_map_loaded(&path);
+    second.ensure_symbol_map_loaded(&path, &path, true);
     let loaded_by_second = second.image_states[&path].symbol_map.get().cloned();
 
     match (loaded_by_first, loaded_by_second) {
@@ -374,7 +386,7 @@ fn shared_symbol_maps_release_maps_once_every_holder_drops() -> crate::Result<()
     let shared = SharedSymbolMaps::new();
 
     let mut symbolizer = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
-    symbolizer.ensure_symbol_map_loaded(&path);
+    symbolizer.ensure_symbol_map_loaded(&path, &path, true);
     drop(symbolizer);
 
     // Entries are weak, so nothing is retained on the cache's behalf.
@@ -391,7 +403,7 @@ fn shared_symbol_maps_do_not_cache_load_failures() -> crate::Result<()> {
     let shared = SharedSymbolMaps::new();
 
     let mut symbolizer = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
-    symbolizer.ensure_symbol_map_loaded(&path);
+    symbolizer.ensure_symbol_map_loaded(&path, &path, true);
 
     assert!(symbolizer.image_states[&path].symbol_map.get().is_none());
     assert!(shared.0.borrow().maps.is_empty());
@@ -420,18 +432,18 @@ fn shared_symbol_maps_key_detached_debug_files_by_load_path() -> crate::Result<(
     let make_symbolizer = || -> crate::Result<SymbolizerWrapper> {
         let mut symbolizer = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
         symbolizer.local_debug_dirs = vec![debug_root.clone()].into_boxed_slice();
-        symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+        symbolizer.symbol_manager = Some(SymbolManager::with_config(SymbolManagerConfig::new()));
         Ok(symbolizer)
     };
     let mut first = make_symbolizer()?;
-    first.ensure_symbol_map_loaded(&module);
+    first.ensure_symbol_map_loaded(&module, &module, true);
     let first_map = first.image_states[&module]
         .symbol_map
         .get()
         .expect("first detached map")
         .clone();
     let mut second = make_symbolizer()?;
-    second.ensure_symbol_map_loaded(&second_module);
+    second.ensure_symbol_map_loaded(&second_module, &second_module, true);
     let second_map = second.image_states[&second_module]
         .symbol_map
         .get()
@@ -448,10 +460,10 @@ fn shared_symbol_maps_do_not_alias_distinct_files_at_one_path() {
     let path = dir.path().join("image");
 
     std::fs::write(&path, b"first").expect("write");
-    let first = ImageKey::for_path(&path).expect("key for first file");
+    let first = ImageKey::for_paths(&path, &path).expect("key for first file");
     std::fs::remove_file(&path).expect("remove");
     std::fs::write(&path, b"second-with-different-length").expect("rewrite");
-    let second = ImageKey::for_path(&path).expect("key for second file");
+    let second = ImageKey::for_paths(&path, &path).expect("key for second file");
     assert_ne!(
         first, second,
         "replacing the file at a path must not reuse the cached map"
@@ -743,7 +755,7 @@ fn symbolize_fixture(
 
     let mut symbolizer = SymbolizerWrapper::new_with_config(0, mode).unwrap();
     symbolizer.local_debug_dirs = debug_dirs.to_vec().into_boxed_slice();
-    symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+    symbolizer.symbol_manager = Some(SymbolManager::with_config(SymbolManagerConfig::new()));
     symbolizer.set_modules(vec![SymModule::new(
         path.to_path_buf(),
         0..u64::MAX,
@@ -779,7 +791,7 @@ fn symbolize_deleted_fixture(
             .use_debuginfod(true)
             .extra_debuginfod_server("http://127.0.0.1:9", cache);
     }
-    symbolizer.symbol_manager = SymbolManager::with_config(config);
+    symbolizer.symbol_manager = Some(SymbolManager::with_config(config));
     symbolizer.set_modules(vec![SymModule {
         path: path.to_path_buf(),
         avma_range,
@@ -1211,7 +1223,7 @@ fn full_symbolization_prefers_adjacent_gsym() {
     let mut symbolizer =
         SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full).expect("symbolizer");
     symbolizer.local_debug_dirs = Box::default();
-    symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+    symbolizer.symbol_manager = Some(SymbolManager::with_config(SymbolManagerConfig::new()));
     symbolizer.set_modules(vec![SymModule::new(
         module.clone(),
         0..u64::MAX,
@@ -1263,7 +1275,7 @@ fn live_symbolizer_adopts_a_published_cache_entry() {
     let mut symbolizer =
         SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full).unwrap();
     symbolizer.local_debug_dirs = Box::default();
-    symbolizer.symbol_manager = SymbolManager::with_config(SymbolManagerConfig::new());
+    symbolizer.symbol_manager = Some(SymbolManager::with_config(SymbolManagerConfig::new()));
     symbolizer.set_gsym_cache_session(session);
     symbolizer.set_modules(vec![SymModule::new(
         module.clone(),
@@ -1301,7 +1313,11 @@ fn live_symbolizer_adopts_a_published_cache_entry() {
     drop(writer.publish().unwrap().into_entry());
     queue.finish(request, GsymBuildOutcome::Published);
 
+    let generation = symbolizer.refresh_symbols();
+    assert!(generation > 0);
+    assert_eq!(symbolizer.refresh_symbols(), generation);
     let [after, _] = symbolize_two(&mut symbolizer, [internal, u64::MAX]);
+    assert_eq!(symbolizer.refresh_symbols(), generation);
     let after = after.expect("published GSYM symbol");
     assert_eq!(after.name.as_ref(), "cached_preferred");
     assert_eq!(after.file(), Some("/gsym/source/preferred.c"));
@@ -1424,13 +1440,10 @@ fn shared_symbol_maps_reuse_one_gsym_mapping() -> crate::Result<()> {
         "shared_gsym",
     );
     let shared = SharedSymbolMaps::new();
+    let image = linked_resolved_image(&module, ModuleImageBase::new(0, 0));
 
     let mut first = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
-    assert!(first.ensure_gsym_map_loaded(
-        &module,
-        Some(ModuleImageBase::new(0, 0)),
-        MappingBacking::Linked,
-    ));
+    assert!(first.ensure_gsym_map_loaded(&image));
     let first_map = first.image_states[&module]
         .gsym_map
         .get()
@@ -1438,11 +1451,7 @@ fn shared_symbol_maps_reuse_one_gsym_mapping() -> crate::Result<()> {
         .clone();
 
     let mut second = SymbolizerWrapper::with_shared_symbol_maps(0, shared.clone())?;
-    assert!(second.ensure_gsym_map_loaded(
-        &module,
-        Some(ModuleImageBase::new(0, 0)),
-        MappingBacking::Linked,
-    ));
+    assert!(second.ensure_gsym_map_loaded(&image));
     let second_map = second.image_states[&module]
         .gsym_map
         .get()
@@ -1465,11 +1474,7 @@ fn shared_symbol_maps_reuse_one_gsym_mapping() -> crate::Result<()> {
     ));
 
     first_map.invalidate();
-    assert!(!second.ensure_gsym_map_loaded(
-        &module,
-        Some(ModuleImageBase::new(0, 0)),
-        MappingBacking::Linked,
-    ));
+    assert!(!second.ensure_gsym_map_loaded(&image));
     assert!(second.image_states[&module].gsym_map.get().is_none());
     Ok(())
 }

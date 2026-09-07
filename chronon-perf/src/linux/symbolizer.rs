@@ -1,127 +1,162 @@
 //! Native symbolizer adapter used by perf replay.
 
 use super::*;
+use std::collections::hash_map::Entry;
 
 pub(super) struct ChrononNativeSymbolizer {
     inner: Option<SymbolizerWrapper>,
-    symbols_buf: Vec<chronon_native_engine::SymbolsRc>,
+    modules: FxHashMap<u32, CachedModule>,
+    image_identities: FxHashMap<NativeImageId, ExactSymModuleIdentity>,
+    next_image_identity: u64,
+    results: Vec<chronon_native_engine::SymbolsRc>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(super) enum ChrononNativeSymbolizerInitError {
-    #[error("invalid process id {pid}")]
-    InvalidProcessId { pid: i32 },
-    #[error(transparent)]
-    NativeEngine(#[from] chronon_native_engine::Error),
+struct CachedModule {
+    module: ChrononSymModule,
+    image_id: NativeImageId,
 }
 
 impl ChrononNativeSymbolizer {
-    fn new(pid: i32, shared_symbol_maps: SharedSymbolMaps) -> Self {
-        match Self::try_new(pid, shared_symbol_maps) {
-            Ok(symbolizer) => symbolizer,
+    fn new(pid: Pid, shared_symbol_maps: SharedSymbolMaps) -> Self {
+        let inner = match SymbolizerWrapper::with_shared_symbol_maps(
+            pid.get() as u32,
+            shared_symbol_maps,
+        ) {
+            Ok(symbolizer) => Some(symbolizer),
             Err(error) => {
-                tracing::warn!(target: "chronon_perf::linux", pid, error = %error, "native symbolizer initialization failed");
-                Self {
-                    inner: None,
-                    symbols_buf: Vec::new(),
-                }
+                tracing::warn!(target: "chronon_perf::linux", pid = pid.get(), error = %error, "native symbolizer initialization failed");
+                None
             }
+        };
+        Self {
+            inner,
+            modules: FxHashMap::default(),
+            image_identities: FxHashMap::default(),
+            next_image_identity: 0,
+            results: Vec::new(),
         }
-    }
-
-    pub(super) fn try_new(
-        pid: i32,
-        shared_symbol_maps: SharedSymbolMaps,
-    ) -> std::result::Result<Self, ChrononNativeSymbolizerInitError> {
-        let pid = u32::try_from(pid)
-            .map_err(|_| ChrononNativeSymbolizerInitError::InvalidProcessId { pid })?;
-        Ok(Self {
-            inner: Some(SymbolizerWrapper::with_shared_symbol_maps(
-                pid,
-                shared_symbol_maps,
-            )?),
-            symbols_buf: Vec::with_capacity(1),
-        })
     }
 }
 
 impl NativeSymbolizer for ChrononNativeSymbolizer {
-    fn set_modules(&mut self, modules: Vec<StackpulseSymModule>) {
-        if let Some(inner) = self.inner.as_mut() {
-            inner.set_modules(modules.into_iter().map(convert_sym_module).collect());
+    type Error = std::convert::Infallible;
+
+    fn symbolize(&mut self, mut batch: NativeBatch<'_>) -> std::result::Result<(), Self::Error> {
+        let Some(inner) = self.inner.as_mut() else {
+            return Ok(());
+        };
+        for request in batch.lookups() {
+            if let Entry::Vacant(entry) = self.modules.entry(request.mapping_id()) {
+                let identity = *self
+                    .image_identities
+                    .entry(request.image_id())
+                    .or_insert_with(|| {
+                        let identity = ExactSymModuleIdentity::new(self.next_image_identity);
+                        self.next_image_identity = self
+                            .next_image_identity
+                            .checked_add(1)
+                            .expect("native image identity space exhausted");
+                        identity
+                    });
+                entry.insert(CachedModule {
+                    module: convert_sym_module(request.mapping(), identity),
+                    image_id: request.image_id(),
+                });
+            }
+        }
+        inner.symbolize_modules_direct_into(
+            batch.lookups().iter().map(|request| {
+                (
+                    &self.modules[&request.mapping_id()].module,
+                    direct_image(request),
+                    request.absolute_address(),
+                )
+            }),
+            &mut self.results,
+        );
+        let mut resolved = self.results.drain(..);
+        for (_, output) in batch.entries() {
+            *output = convert_symbols(resolved.next().expect("direct request has a result"));
+        }
+        debug_assert!(resolved.next().is_none());
+        Ok(())
+    }
+
+    fn refresh(&mut self) -> std::result::Result<u64, Self::Error> {
+        Ok(self
+            .inner
+            .as_mut()
+            .map_or(0, SymbolizerWrapper::refresh_symbols))
+    }
+
+    fn retire_mapping(&mut self, module: &NativeMapping) {
+        let Some(cached) = self.modules.remove(&module.mapping_id()) else {
+            return;
+        };
+        if !self
+            .modules
+            .values()
+            .any(|module| module.image_id == cached.image_id)
+        {
+            if let Some(inner) = self.inner.as_mut() {
+                inner.retire_exact_module(&cached.module);
+            }
+            self.image_identities.remove(&cached.image_id);
         }
     }
+}
 
-    fn symbolize_one(&mut self, addr: u64) -> StackpulseSymbolsRc {
-        let Some(inner) = self.inner.as_mut() else {
-            return Rc::from([]);
-        };
-        inner.symbolize_batch_into(&[addr], &mut self.symbols_buf);
-        self.symbols_buf
-            .first()
-            .cloned()
-            .map(convert_symbols)
-            .unwrap_or_else(|| Rc::from([]))
+fn direct_image(request: &NativeLookup) -> DirectImageSource<'_> {
+    match request.image() {
+        NativeImageSource::File(image) => DirectImageSource::ExactPath(image.proc_path()),
+        NativeImageSource::Vdso => DirectImageSource::ProcessMemory,
     }
 }
 
-/// Build the per-process symbolizer factory used for one replay.
-///
-/// Stackpulse asks for a symbolizer per process id and never shares one across
-/// processes, so every process in the tree gets its own. They all read the same
-/// binaries, though, so the factory hands each one the same symbol-map cache:
-/// a 40-worker tree then loads libpython's debug info once instead of 40 times.
-pub(super) fn native_symbolizer_factory() -> impl FnMut(i32) -> Box<dyn NativeSymbolizer> {
+pub(super) fn native_symbolizer_factory() -> impl FnMut(Pid) -> ChrononNativeSymbolizer {
     let shared_symbol_maps = SharedSymbolMaps::new();
-    move |pid| {
-        Box::new(ChrononNativeSymbolizer::new(
-            pid,
-            shared_symbol_maps.clone(),
-        ))
-    }
+    move |pid| ChrononNativeSymbolizer::new(pid, shared_symbol_maps.clone())
 }
 
-pub(super) fn convert_sym_module(module: StackpulseSymModule) -> ChrononSymModule {
-    let is_python_runtime = is_python_runtime_module(module.is_python_runtime, &module.path);
+fn convert_sym_module(
+    module: &NativeMapping,
+    identity: ExactSymModuleIdentity,
+) -> ChrononSymModule {
+    let image_base = module.image_base();
     ChrononSymModule::new(
-        module.path,
-        module.avma_range,
-        module.image_base.map(|base| (base.avma, base.svma)),
-        module.is_executable,
-        is_python_runtime,
+        SymModule::new(
+            module.normalized_path().to_path_buf(),
+            module.address_range(),
+            Some((image_base.avma, image_base.svma)),
+            true,
+            module.is_python_runtime(),
+        ),
+        identity,
     )
 }
 
-pub(super) fn is_python_runtime_module(reported: bool, path: &Path) -> bool {
-    reported
-        || path
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(stackpulse::is_python_module)
+fn convert_symbols(symbols: chronon_native_engine::SymbolsRc) -> NativeSymbols {
+    symbols
+        .as_ref()
+        .iter()
+        .map(|symbol| convert_chronon_symbol(symbol.as_ref()))
+        .collect()
 }
 
-fn convert_symbols(symbols: chronon_native_engine::SymbolsRc) -> StackpulseSymbolsRc {
-    Rc::from(
-        symbols
-            .iter()
-            .map(|symbol| convert_chronon_symbol(symbol.as_ref()))
-            .collect::<Box<[_]>>(),
-    )
-}
-
-fn convert_chronon_symbol(symbol: &ChrononNativeSymbol) -> stackpulse::NativeSymbol {
-    stackpulse::NativeSymbol::new(
-        Rc::clone(&symbol.name),
-        StackpulseSourceLocation {
-            file: symbol.file_rc().map(Rc::clone),
-            line: symbol.line(),
-            column: symbol.column(),
-            function_start_line: symbol.function_start_line(),
-            function_start_column: symbol.function_start_column(),
-        },
-        Rc::clone(symbol.module_rc()),
-        symbol.offset,
-        false,
-        symbol.is_python_runtime,
-    )
+fn convert_chronon_symbol(symbol: &ChrononNativeSymbol) -> StackpulseNativeSymbol {
+    let converted =
+        StackpulseNativeSymbol::new(Rc::clone(&symbol.name), Rc::clone(symbol.module_rc()))
+            .with_source(StackpulseSourceLocation {
+                file: symbol.file_rc().map(Rc::clone),
+                line: symbol.line(),
+                column: symbol.column(),
+                function_start_line: symbol.function_start_line(),
+                function_start_column: symbol.function_start_column(),
+            })
+            .with_offset(symbol.offset);
+    if symbol.hidden_by_default {
+        converted.hidden_by_default()
+    } else {
+        converted
+    }
 }

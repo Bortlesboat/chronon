@@ -141,6 +141,8 @@ pub use symbols::SharedSymbolMaps;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use symbols::{debug_directories_from_environment, debuginfod_cache_directory};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use symbols::{DirectImageSource, ExactSymModule, ExactSymModuleIdentity};
 #[cfg(target_os = "linux")]
 pub use symbols::{
     GsymBuildOutcome, GsymBuildQueue, GsymBuildRequest, GsymCacheRequest, GsymCacheSession,

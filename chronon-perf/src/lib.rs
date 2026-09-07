@@ -3,12 +3,13 @@
 //! Stackpulse-backed perf recording for `chronon run --perf`.
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use stackpulse::{
-    max_sample_rate, PerfSummary, SampleErrorKind, SampleErrorStats, MAX_SAMPLE_USER_STACK,
+pub use stackpulse::record::{
+    max_sample_rate, RecordingSummary as PerfSummary, SampleErrorKind, SampleErrorStats,
+    UnwindFallbackKind, UnwindFallbackStats, MAX_SAMPLE_USER_STACK,
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -70,16 +71,18 @@ pub fn python_perf_map_path(pid: i32) -> PathBuf {
 }
 
 pub type PerfProgressCallback = Arc<dyn Fn(PerfProgressSnapshot) + Send + Sync + 'static>;
-pub type PerfReplayProgressCallback =
-    Arc<dyn Fn(PerfReplayProgressSnapshot) + Send + Sync + 'static>;
 /// Invoked once, right after attach, when kernel stacks were requested but
 /// the recorder's permission fallback had to disable them.
 pub type KernelUnavailableCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
+/// Recording metadata available when the output collector is constructed.
 #[derive(Clone, Copy, Debug)]
 pub struct PerfCollectorContext {
+    /// Root process of the recorded process tree.
     pub root_pid: i32,
+    /// Recording start time on the Unix timeline, in microseconds.
     pub start_timestamp_us: u64,
+    /// Requested interval between samples, in microseconds.
     pub sample_interval_us: u64,
 }
 
@@ -96,28 +99,33 @@ pub struct PerfRunOptions {
     pub native_stack_size: Option<u32>,
     pub kernel_unavailable: Option<KernelUnavailableCallback>,
     pub progress: Option<PerfProgressCallback>,
-    pub replay_progress: Option<PerfReplayProgressCallback>,
 }
 
 #[derive(Clone, Debug)]
 pub struct PerfProgressSnapshot {
+    pub phase: PerfProgressPhase,
     pub summary: PerfSummary,
     pub elapsed_secs: f64,
     pub active_processes: usize,
 }
 
-#[derive(Clone, Debug)]
-pub struct PerfReplayProgressSnapshot {
-    pub processed_samples: u64,
-    pub total_samples: u64,
-    pub output_samples: u64,
-    pub filtered_stack_samples: u64,
-    pub finished: bool,
+/// Work currently performed by `chronon run --perf`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PerfProgressPhase {
+    /// Capturing samples from the target.
+    Recording,
+    /// Draining captured samples and finishing the output collectors.
+    Finalizing,
 }
 
+/// Counts produced while replaying a perf recording.
 #[derive(Clone, Debug, Default)]
 pub struct PerfReplaySummary {
+    /// Highest sample count reported by the configured output collectors.
     pub output_samples: u64,
+    /// Samples written locally, or zero when no local collector is configured.
+    pub local_output_samples: u64,
+    /// Samples discarded because their stack contained no usable frames.
     pub filtered_stack_samples: u64,
 }
 
@@ -155,67 +163,13 @@ pub struct PerfRunOutcome {
 mod linux;
 
 pub use linux::{
-    perf_event_paranoid, preflight_spawn_command, run_attach, run_spawn, run_spawn_with_target,
+    perf_event_paranoid, preflight_spawn_command, run_attach, run_spawn_with_target,
     thread_group_id,
 };
 
-/// Sidecar path for the raw perf spool.
-///
-/// The recorder's pid is part of the name so two concurrent runs writing to the
-/// same `--output` do not truncate each other's spool. Without it both runs
-/// fail while decoding a spool the other one clobbered.
-#[must_use]
-fn stackpulse_spool_path(output: &str) -> PathBuf {
-    chronon_formats::collectors::sidecar_path(
-        Path::new(output),
-        &spool_name_tail(std::process::id()),
-    )
-}
-
-/// The `<pid>.stackpulse` tail [`stackpulse_spool_path`] appends.
-#[must_use]
-fn spool_name_tail(pid: u32) -> String {
-    format!("{pid}.stackpulse")
-}
-
-/// Inverse of [`spool_name_tail`]: the owning pid of a spool name tail.
-#[must_use]
-fn spool_owner_pid(tail: &str) -> Option<u32> {
-    tail.strip_suffix(".stackpulse")?.parse().ok()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{stackpulse_spool_path, PerfExitStatus};
-
-    #[test]
-    fn stackpulse_spool_path_uses_sidecar_suffix() {
-        let pid = std::process::id();
-        assert_eq!(
-            stackpulse_spool_path("profile.gecko.json").to_string_lossy(),
-            format!("profile.gecko.json.{pid}.stackpulse")
-        );
-        assert_eq!(
-            stackpulse_spool_path("profile").to_string_lossy(),
-            format!("profile.{pid}.stackpulse")
-        );
-    }
-
-    #[test]
-    fn spool_name_tail_round_trips_through_owner_pid() {
-        // The reaper parses what `stackpulse_spool_path` writes; keep them paired.
-        assert_eq!(
-            super::spool_owner_pid(&super::spool_name_tail(4321)),
-            Some(4321)
-        );
-    }
-
-    #[test]
-    fn spool_owner_pid_rejects_foreign_names() {
-        assert_eq!(super::spool_owner_pid("4321.stackpulse.bak"), None);
-        assert_eq!(super::spool_owner_pid("svg.4321.stackpulse"), None);
-        assert_eq!(super::spool_owner_pid("notapid.stackpulse"), None);
-    }
+    use super::PerfExitStatus;
 
     #[test]
     fn perf_exit_status_prefers_exit_code_over_signal() {

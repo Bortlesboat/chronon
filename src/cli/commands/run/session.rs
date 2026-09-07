@@ -507,7 +507,7 @@ fn announce_output_finalization(
     }
 }
 
-fn collector_finish_error_diagnostic(
+pub(super) fn collector_finish_error_diagnostic(
     writes_local: bool,
     streams_pyroscope: bool,
     output: &str,

@@ -9,6 +9,16 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+### Added
+
+- `chronon run --perf` can stream to Pyroscope while producing a local profile.
+  Both outputs reuse the same incrementally symbolized stacks.
+
+### Changed
+
+- `chronon run --perf` now builds every output incrementally while capture is
+  running instead of replaying the completed recording afterward.
+
 ## 0.14.1 - 2026-08-28
 
 ### Changed

@@ -340,6 +340,7 @@ pub struct NativeSymbol {
     pub offset: u64,
     source: PackedSourceLocation,
     pub is_python_runtime: bool,
+    pub hidden_by_default: bool,
     /// Whether this symbol is platform process/thread bootstrap code.
     #[doc(hidden)]
     pub is_native_bootstrap: bool,
@@ -359,6 +360,7 @@ impl std::fmt::Debug for NativeSymbol {
             .field("file_basename_start", &self.file_basename_start())
             .field("offset", &self.offset)
             .field("is_python_runtime", &self.is_python_runtime)
+            .field("hidden_by_default", &self.hidden_by_default)
             .field("is_native_bootstrap", &self.is_native_bootstrap)
             .finish()
     }
@@ -429,6 +431,7 @@ impl NativeSymbol {
             offset,
             source: packed_source,
             is_python_runtime,
+            hidden_by_default: is_python_runtime,
             is_native_bootstrap,
         }
     }

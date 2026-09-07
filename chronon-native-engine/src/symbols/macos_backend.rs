@@ -218,7 +218,7 @@ impl SymbolizerWrapper {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn ensure_symbol_table_loaded(&mut self, path: &Path) {
+    pub(super) fn ensure_symbol_table_loaded(&mut self, path: &Path, image_path: &Path) {
         let loaded = self
             .image_states
             .get(path)
@@ -226,7 +226,7 @@ impl SymbolizerWrapper {
         if loaded {
             return;
         }
-        let symbol_table = self.load_symbol_table_for_module(path);
+        let symbol_table = self.load_symbol_table_for_module(image_path);
         self.image_state_mut(path).symbol_table = Some(symbol_table);
     }
 
@@ -335,14 +335,16 @@ fn build_symbol_table(
     image_base: u64,
     macho_data: MachOData<'_>,
 ) -> SymbolTable {
-    use object::{ObjectSection, ObjectSymbol, SectionFlags, SectionKind, SymbolKind};
+    use object::{
+        ExportTarget, ObjectSection, ObjectSymbol, SectionFlags, SectionKind, SymbolKind,
+    };
 
     let executable_sections: HashSet<_> = obj
         .sections()
         .filter_map(|section| match (section.kind(), section.flags()) {
             (SectionKind::Text, _) => Some(section.index()),
-            (SectionKind::UninitializedData, SectionFlags::Elf { sh_flags })
-                if sh_flags & u64::from(object::elf::SHF_EXECINSTR) != 0 =>
+            (SectionKind::UninitializedData, SectionFlags::Elf { sh_flags, .. })
+                if sh_flags.intersects(object::elf::SHF_EXECINSTR) =>
             {
                 Some(section.index())
             }
@@ -382,12 +384,19 @@ fn build_symbol_table(
     }
 
     if let Ok(exports) = obj.exports() {
-        for export in exports {
-            let Some(start) = export.address().checked_sub(image_base) else {
+        for export in exports.flatten() {
+            let ExportTarget::Address { address } = export.target() else {
+                continue;
+            };
+            let Some(start) = address.checked_sub(image_base) else {
                 continue;
             };
             boundaries.insert(start);
-            let name = String::from_utf8_lossy(export.name());
+            let export_name = export.name();
+            let Some(name) = export_name.name() else {
+                continue;
+            };
+            let name = String::from_utf8_lossy(name);
             insert_symbol_name(&mut symbols_by_start, start, &name);
         }
     }
@@ -523,7 +532,7 @@ impl SymbolizationBackend for PlatformBackend {
 
     fn resolve(symbolizer: &mut SymbolizerWrapper, image: &ResolvedImage) -> SymbolsRc {
         if symbolizer.symbolization_mode == NativeSymbolizationMode::Full
-            && !is_macos_system_library(&image.path)
+            && !is_macos_system_library(image.path)
         {
             if let Ok(relative_lookup) = u32::try_from(image.module_offset) {
                 if let Some(symbols) = symbolizer
@@ -534,11 +543,14 @@ impl SymbolizationBackend for PlatformBackend {
             }
         }
 
-        symbolizer.ensure_symbol_table_loaded(&image.path);
+        let Some(image_path) = image.image_path() else {
+            return SymbolsRc::default();
+        };
+        symbolizer.ensure_symbol_table_loaded(image.path, image_path);
 
         symbolizer
             .image_states
-            .get(image.path.as_ref())
+            .get(image.path)
             .and_then(|state| state.symbol_table.as_ref())
             .and_then(|table| table.lookup(image.module_offset))
             .map(|name| {

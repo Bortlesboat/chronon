@@ -4,10 +4,9 @@ use std::process::ExitCode;
 
 use colored::Colorize;
 
-use crate::cli::output::{
-    output_write_error_diagnostic, symbols, warn_with, write_status_line, CliDiagnostic,
-};
+use crate::cli::output::{symbols, warn_with, write_status_line, CliDiagnostic};
 
+use super::super::session::collector_finish_error_diagnostic;
 use super::stats::percentage;
 use super::RunConfig;
 
@@ -39,7 +38,7 @@ pub(super) fn warn_kernel_unavailable() {
 }
 
 pub(super) fn warn_if_rate_clamped(config: &RunConfig) {
-    let Some(kernel_max) = chronon_perf::max_sample_rate() else {
+    let Ok(kernel_max) = chronon_perf::max_sample_rate() else {
         return;
     };
     if config
@@ -115,6 +114,30 @@ pub(super) fn perf_error_diagnostic(
     err: Box<dyn std::error::Error + Send + Sync>,
     requested_kernel: bool,
 ) -> CliDiagnostic {
+    perf_error_diagnostic_for_outputs(err, requested_kernel, true, false)
+}
+
+pub(super) fn perf_run_error_diagnostic(
+    err: Box<dyn std::error::Error + Send + Sync>,
+    config: &RunConfig,
+) -> CliDiagnostic {
+    perf_error_diagnostic_for_outputs(
+        err,
+        config.opts.capture.kernel(),
+        config
+            .formats
+            .iter()
+            .any(|format| format.writes_local_file()),
+        config.has_format(crate::cli::OutputFormat::Pyroscope),
+    )
+}
+
+pub(super) fn perf_error_diagnostic_for_outputs(
+    err: Box<dyn std::error::Error + Send + Sync>,
+    requested_kernel: bool,
+    writes_local: bool,
+    streams_pyroscope: bool,
+) -> CliDiagnostic {
     let err = match err.downcast::<CliDiagnostic>() {
         Ok(diagnostic) => return *diagnostic,
         Err(err) => err,
@@ -131,7 +154,12 @@ pub(super) fn perf_error_diagnostic(
     }
     if let Some(output_err) = find_source::<chronon_perf::PerfOutputError>(err.as_ref()) {
         if let Some(io_err) = find_source::<std::io::Error>(output_err) {
-            return output_write_error_diagnostic(output_err.output(), io_err);
+            return collector_finish_error_diagnostic(
+                writes_local,
+                streams_pyroscope,
+                output_err.output(),
+                io_err,
+            );
         }
         return CliDiagnostic::error(format!(
             "Chronon collected samples, but couldn't write `{}`.",

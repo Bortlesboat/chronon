@@ -10,8 +10,11 @@ use rustc_hash::FxHashMap;
 use chronon_process::FrameList;
 use chronon_process::ThreadStatus;
 
+use crate::collectors::prepared_replay::ReplayStrategy;
 use crate::collectors::thread_key::ThreadKey;
-use crate::collectors::{Collector, FrameFilters, OpcodeLabels, ReplaySampleInfo, SampleRun};
+use crate::collectors::{
+    Collector, FrameFilters, OpcodeLabels, PreparedStackId, ReplaySampleInfo, SampleRun,
+};
 
 use super::config::PyroscopeConfig;
 use super::encode::{compact_window, FrameInterner};
@@ -41,6 +44,9 @@ pub struct PyroscopeCollector {
     sample_count: u64,
     opcode_labels: Option<OpcodeLabels>,
 }
+
+/// Interned frame ids reused when collecting samples for one prepared stack.
+pub(in crate::collectors) struct PreparedPyroscopeStack(Box<[FrameId]>);
 
 impl PyroscopeCollector {
     pub fn new(
@@ -263,6 +269,45 @@ impl PyroscopeCollector {
         self.flush_all_windows();
         self.flush_late_correction();
         self.uploads.finish()
+    }
+}
+
+impl ReplayStrategy for PyroscopeCollector {
+    type State = ();
+    type Stack = PreparedPyroscopeStack;
+    type Error = io::Error;
+
+    fn local_sample_count(&self) -> Option<u64> {
+        None
+    }
+
+    fn prepare_stack(
+        &mut self,
+        _state: &mut Self::State,
+        frame_list: &FrameList,
+    ) -> io::Result<Option<Self::Stack>> {
+        Ok((!frame_list.is_empty() && self.intern_stack(frame_list))
+            .then(|| PreparedPyroscopeStack(self.stack_buf.clone().into_boxed_slice())))
+    }
+
+    fn collect_stack(
+        &mut self,
+        _state: &mut Self::State,
+        process_id: i32,
+        thread_id: u64,
+        _stack_id: PreparedStackId,
+        stack: &Self::Stack,
+        samples: &[ReplaySampleInfo],
+    ) -> io::Result<()> {
+        for sample in samples {
+            self.record_interned_stack(
+                process_id,
+                thread_id,
+                Micros(sample.timestamp_us),
+                &stack.0,
+            );
+        }
+        Ok(())
     }
 }
 

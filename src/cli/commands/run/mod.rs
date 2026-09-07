@@ -86,6 +86,18 @@ fn resolve_env_labels(
     Ok(labels)
 }
 
+#[cfg(target_os = "linux")]
+fn reserve_perf_file_descriptors() {
+    // Stackpulse retains module files while recording. Growing a shared Linux
+    // fd table waits for an RCU grace period, which can overflow the perf rings.
+    // Reserve 1024 slots before the target starts; the duplicate closes here.
+    let result = std::fs::File::open("/dev/null")
+        .and_then(|file| rustix::io::fcntl_dupfd_cloexec(file, 1023).map_err(std::io::Error::from));
+    if let Err(error) = result {
+        tracing::debug!(%error, "could not reserve perf file descriptor capacity");
+    }
+}
+
 /// Entry point for the `run` subcommand.
 ///
 /// Validates options, installs an interrupt handler, and dispatches to either
@@ -99,8 +111,7 @@ pub(crate) fn run(target: Result<RunTarget, CliDiagnostic>, config: &RunConfig) 
         UiVerbosity::Normal
     });
 
-    if let Some(diagnostic) = output_formats_diagnostic(&config.formats, config.opts.capture.perf())
-    {
+    if let Some(diagnostic) = output_formats_diagnostic(&config.formats) {
         fatal_with(diagnostic);
     }
     if let Err(error) = config.validate_format_options() {
@@ -198,6 +209,11 @@ pub(crate) fn run(target: Result<RunTarget, CliDiagnostic>, config: &RunConfig) 
         }
     }
 
+    #[cfg(target_os = "linux")]
+    if config.opts.capture.perf() {
+        reserve_perf_file_descriptors();
+    }
+
     let running = Arc::new(AtomicBool::new(true));
     if let Err(err) = ctrlc::set_handler({
         let running = running.clone();
@@ -269,12 +285,6 @@ fn format_command_parts(program: &str, args: &[String]) -> String {
 
 #[cfg(target_os = "linux")]
 fn validate_perf_config(config: &RunConfig) {
-    if config.formats.len() != 1 || config.has_format(OutputFormat::Pyroscope) {
-        fatal_with(
-            CliDiagnostic::error("`--perf` requires exactly one local output format.")
-                .fix("Choose one of flamegraph, binary, gecko, speedscope, chrometrace, or stackcollapse."),
-        );
-    }
     if let Some(stack_size) = config.opts.capture.native_stack_size() {
         let stack_size = stack_size.get().get();
         let max = chronon_perf::MAX_SAMPLE_USER_STACK as usize;
@@ -292,10 +302,7 @@ fn validate_perf_config(config: &RunConfig) {
     }
 }
 
-fn output_formats_diagnostic(
-    formats: &[OutputFormat],
-    perf_enabled: bool,
-) -> Option<CliDiagnostic> {
+fn output_formats_diagnostic(formats: &[OutputFormat]) -> Option<CliDiagnostic> {
     for (index, format) in formats.iter().enumerate() {
         if formats[..index].contains(format) {
             return Some(
@@ -313,21 +320,10 @@ fn output_formats_diagnostic(
         .filter(|format| format.writes_local_file())
         .count();
     if local_format_count > 1 {
-        let (detail, fix) = if perf_enabled {
-            (
-                "`--perf` writes exactly one local profile and does not support Pyroscope streaming.",
-                "Keep exactly one local `--format` value.",
-            )
-        } else {
-            (
-                "Repeated `--format` is supported for one local format plus `pyroscope`.",
-                "Keep one local `--format` value and add `--format pyroscope`.",
-            )
-        };
         return Some(
             CliDiagnostic::error("A run can write only one local output format at a time.")
-                .detail(detail)
-                .fix(fix),
+                .detail("Repeated `--format` is supported for one local format plus `pyroscope`.")
+                .fix("Keep one local `--format` value and add `--format pyroscope`."),
         );
     }
 
@@ -396,31 +392,16 @@ mod tests {
 
     #[test]
     fn accepts_local_output_with_pyroscope() {
-        assert!(output_formats_diagnostic(
-            &[OutputFormat::Flamegraph, OutputFormat::Pyroscope],
-            false,
-        )
-        .is_none());
+        assert!(
+            output_formats_diagnostic(&[OutputFormat::Flamegraph, OutputFormat::Pyroscope])
+                .is_none()
+        );
     }
 
     #[test]
     fn rejects_two_local_outputs() {
-        assert!(output_formats_diagnostic(
-            &[OutputFormat::Flamegraph, OutputFormat::Binary],
-            false,
-        )
-        .is_some());
-    }
-
-    #[test]
-    fn perf_multiple_output_diagnostic_does_not_suggest_pyroscope() {
-        let rendered =
-            output_formats_diagnostic(&[OutputFormat::Flamegraph, OutputFormat::Binary], true)
-                .unwrap()
-                .render();
-
-        assert!(rendered.contains("Keep exactly one local"));
-        assert!(rendered.contains("does not support Pyroscope"));
-        assert!(!rendered.contains("add `--format pyroscope`"));
+        assert!(
+            output_formats_diagnostic(&[OutputFormat::Flamegraph, OutputFormat::Binary]).is_some()
+        );
     }
 }

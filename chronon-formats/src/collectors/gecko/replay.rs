@@ -92,4 +92,10 @@ impl ReplayStrategy for GeckoCollector {
         }
         Ok(())
     }
+
+    fn reset_state(&mut self, state: &mut Self::State) {
+        state.frames.clear();
+        state.frame_index.clear();
+        state.thread_stacks.clear();
+    }
 }

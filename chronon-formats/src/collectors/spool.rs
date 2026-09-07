@@ -9,10 +9,13 @@
 //! deliberately rereads the spool: the extra I/O avoids memory cliffs on long
 //! profiles.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use super::output_fs::create_unique_sidecar;
@@ -20,6 +23,7 @@ use super::output_fs::create_unique_sidecar;
 use super::output_fs::sidecar_path;
 
 pub(super) const IO_BUF_CAPACITY: usize = 256 * 1024;
+const OPEN_WRITER_LIMIT: usize = 64;
 
 #[inline]
 pub(super) fn read_u64_opt(
@@ -82,29 +86,110 @@ fn read_and_validate_magic(
     }
 }
 
-pub(super) struct SpoolDir(PathBuf);
+/// Owns the sidecar directory used for per-thread collector spools.
+pub(super) struct SpoolDir {
+    path: PathBuf,
+    writers: Rc<RefCell<WriterPool>>,
+}
 
 impl SpoolDir {
     pub(super) fn create(output_path: &Path) -> io::Result<Self> {
         let (path, ()) =
             create_unique_sidecar(output_path, "spool.d", |path| std::fs::create_dir(path))?;
-        Ok(Self(path))
+        Ok(Self {
+            path,
+            writers: Rc::new(RefCell::new(WriterPool::default())),
+        })
     }
 
     pub(super) fn create_spool<R: SpoolRecord>(
         &self,
         file_name: impl AsRef<Path>,
     ) -> io::Result<ThreadSpool<R>> {
-        ThreadSpool::create(self.0.join(file_name))
+        ThreadSpool::create(self.path.join(file_name), Rc::clone(&self.writers))
     }
 }
 
 impl Drop for SpoolDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.writers.borrow_mut().close();
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
+#[derive(Default)]
+struct WriterPool {
+    writers: HashMap<PathBuf, BufWriter<File>>,
+    failure: Option<Arc<io::Error>>,
+}
+
+impl WriterPool {
+    fn create(&mut self, path: &Path, magic: &[u8]) -> io::Result<()> {
+        self.check_failure()?;
+        let mut file = File::create(path).map_err(|error| self.remember_failure(error))?;
+        if self.writers.len() < OPEN_WRITER_LIMIT {
+            let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
+            writer
+                .write_all(magic)
+                .map_err(|error| self.remember_failure(error))?;
+            self.writers.insert(path.to_path_buf(), writer);
+        } else {
+            file.write_all(magic)
+                .map_err(|error| self.remember_failure(error))?;
+        }
+        Ok(())
+    }
+
+    fn write<R: SpoolRecord>(&mut self, path: &Path, record: &R) -> io::Result<()> {
+        self.check_failure()?;
+        if let Some(writer) = self.writers.get_mut(path) {
+            return record
+                .write_to(writer)
+                .map_err(|error| self.remember_failure(error));
+        }
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .map_err(|error| self.remember_failure(error))?;
+        // Keep the cached set stable. Replacing one writer here makes a
+        // round-robin workload above the limit reopen every spool.
+        record
+            .write_to(&mut file)
+            .map_err(|error| self.remember_failure(error))
+    }
+
+    fn flush(&mut self, path: &Path) -> io::Result<()> {
+        self.check_failure()?;
+        let result = match self.writers.get_mut(path) {
+            Some(writer) => writer.flush(),
+            None => Ok(()),
+        };
+        result.map_err(|error| self.remember_failure(error))
+    }
+
+    fn check_failure(&self) -> io::Result<()> {
+        match &self.failure {
+            Some(error) => Err(io::Error::new(
+                error.kind(),
+                StickyIoError(Arc::clone(error)),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn remember_failure(&mut self, error: io::Error) -> io::Error {
+        let error = Arc::new(error);
+        let returned = io::Error::new(error.kind(), StickyIoError(Arc::clone(&error)));
+        self.failure = Some(error);
+        returned
+    }
+
+    fn close(&mut self) {
+        self.writers.clear();
+    }
+}
+
+/// A record that can be appended to and read from a thread spool.
 pub(super) trait SpoolRecord: Default {
     const MAGIC: &'static [u8];
     const INVALID_MAGIC: &'static str;
@@ -128,23 +213,20 @@ impl std::error::Error for StickyIoError {
     }
 }
 
+/// Disk-backed records for one thread, with one pending record for coalescing.
 pub(super) struct ThreadSpool<R: SpoolRecord> {
     path: PathBuf,
-    writer: BufWriter<File>,
+    writers: Rc<RefCell<WriterPool>>,
     pending: Option<R>,
-    failure: Option<Arc<io::Error>>,
 }
 
 impl<R: SpoolRecord> ThreadSpool<R> {
-    fn create(path: PathBuf) -> io::Result<Self> {
-        let file = File::create(&path)?;
-        let mut writer = BufWriter::with_capacity(IO_BUF_CAPACITY, file);
-        writer.write_all(R::MAGIC)?;
+    fn create(path: PathBuf, writers: Rc<RefCell<WriterPool>>) -> io::Result<Self> {
+        writers.borrow_mut().create(&path, R::MAGIC)?;
         Ok(Self {
             path,
-            writer,
+            writers,
             pending: None,
-            failure: None,
         })
     }
 
@@ -171,10 +253,7 @@ impl<R: SpoolRecord> ThreadSpool<R> {
 
     pub(super) fn flush(&mut self) -> io::Result<()> {
         self.flush_pending()?;
-        if let Err(error) = self.writer.flush() {
-            return Err(self.remember_failure(error));
-        }
-        Ok(())
+        self.writers.borrow_mut().flush(&self.path)
     }
 
     /// Visit records after [`Self::flush`] has committed the pending slot and
@@ -183,7 +262,7 @@ impl<R: SpoolRecord> ThreadSpool<R> {
         &self,
         mut visit: impl FnMut(&R) -> io::Result<()>,
     ) -> io::Result<usize> {
-        self.check_failure()?;
+        self.writers.borrow_mut().flush(&self.path)?;
         let file = File::open(&self.path)?;
         let mut reader = BufReader::with_capacity(IO_BUF_CAPACITY, file);
         read_and_validate_magic(&mut reader, R::MAGIC, R::INVALID_MAGIC)?;
@@ -201,28 +280,13 @@ impl<R: SpoolRecord> ThreadSpool<R> {
         self.check_failure()?;
         let pending = self.pending.take();
         if let Some(pending) = &pending {
-            if let Err(error) = pending.write_to(&mut self.writer) {
-                return Err(self.remember_failure(error));
-            }
+            self.writers.borrow_mut().write(&self.path, pending)?;
         }
         Ok(pending)
     }
 
     fn check_failure(&self) -> io::Result<()> {
-        match &self.failure {
-            Some(error) => Err(io::Error::new(
-                error.kind(),
-                StickyIoError(Arc::clone(error)),
-            )),
-            None => Ok(()),
-        }
-    }
-
-    fn remember_failure(&mut self, error: io::Error) -> io::Error {
-        let error = Arc::new(error);
-        let returned = io::Error::new(error.kind(), StickyIoError(Arc::clone(&error)));
-        self.failure = Some(error);
-        returned
+        self.writers.borrow().check_failure()
     }
 }
 
@@ -261,6 +325,26 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct NumberRecord(u64);
+
+    impl SpoolRecord for NumberRecord {
+        const MAGIC: &'static [u8] = b"CHNUM1";
+        const INVALID_MAGIC: &'static str = "invalid number spool header";
+
+        fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+            writer.write_all(&self.0.to_le_bytes())
+        }
+
+        fn read_from<R: Read>(reader: &mut R, record: &mut Self) -> io::Result<bool> {
+            let Some(value) = read_u64_opt(reader, "truncated number spool record")? else {
+                return Ok(false);
+            };
+            record.0 = value;
+            Ok(true)
+        }
+    }
+
     #[test]
     fn spool_directory_preserves_pre_existing_sidecar() {
         let parent = tempfile::tempdir().unwrap();
@@ -271,7 +355,7 @@ mod tests {
         std::fs::write(&marker, b"user data").unwrap();
 
         let spool_dir = SpoolDir::create(&output).unwrap();
-        let owned = spool_dir.0.clone();
+        let owned = spool_dir.path.clone();
         assert_ne!(owned, existing);
         assert_eq!(std::fs::read(&marker).unwrap(), b"user data");
 
@@ -281,13 +365,55 @@ mod tests {
     }
 
     #[test]
+    fn writer_limit_preserves_every_spool() {
+        let temp = tempfile::tempdir().unwrap();
+        let writers = Rc::new(RefCell::new(WriterPool::default()));
+        let mut spools = (0..=OPEN_WRITER_LIMIT)
+            .map(|index| {
+                ThreadSpool::<NumberRecord>::create(
+                    temp.path().join(index.to_string()),
+                    Rc::clone(&writers),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        for value in 0..2 {
+            for (index, spool) in spools.iter_mut().enumerate() {
+                spool
+                    .replace_pending_with(|_| NumberRecord(index as u64 * 10 + value))
+                    .unwrap();
+            }
+        }
+        for spool in &mut spools {
+            spool.flush().unwrap();
+        }
+
+        assert_eq!(writers.borrow().writers.len(), OPEN_WRITER_LIMIT);
+        for (index, spool) in spools.iter().enumerate() {
+            let mut values = Vec::new();
+            assert_eq!(
+                spool
+                    .for_each_record(|record| {
+                        values.push(record.0);
+                        Ok(())
+                    })
+                    .unwrap(),
+                2
+            );
+            assert_eq!(values, [index as u64 * 10, index as u64 * 10 + 1]);
+        }
+    }
+
+    #[test]
     fn write_failure_poison_is_sticky() {
         let path = std::env::temp_dir().join(format!(
             "chronon-spool-failure-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
-        let mut spool = ThreadSpool::<FailingRecord>::create(path.clone()).unwrap();
+        let writers = Rc::new(RefCell::new(WriterPool::default()));
+        let mut spool = ThreadSpool::<FailingRecord>::create(path.clone(), writers).unwrap();
         spool.replace_pending_with(|_| FailingRecord).unwrap();
 
         let first = spool.flush().unwrap_err();

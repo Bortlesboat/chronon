@@ -23,16 +23,16 @@ use crate::profiler::collector::CollectorOptions;
 use crate::profiler::perf::{collector_factory, PerfCollectorRequest};
 
 use diagnostics::{
-    is_replay_cancelled, perf_error_diagnostic, replay_cancelled, warn_if_python_perf_map_missing,
-    warn_if_rate_clamped, warn_kernel_unavailable,
+    is_replay_cancelled, perf_error_diagnostic, perf_run_error_diagnostic, replay_cancelled,
+    warn_if_python_perf_map_missing, warn_if_rate_clamped, warn_kernel_unavailable,
 };
-use progress::{perf_progress_callback, perf_replay_progress_callback};
+use progress::perf_progress_callback;
 use stats::finish_perf_run;
 
 #[cfg(test)]
 use diagnostics::{high_perf_loss_diagnostic, zero_perf_samples_diagnostic};
 #[cfg(test)]
-use stats::perf_stats_json_value;
+use stats::{perf_stats_json_value, unwind_fallback_description, unwind_fallback_key};
 
 use super::{format_command, RunConfig};
 
@@ -46,20 +46,19 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
     print_perf_mode_banner(config);
     warn_if_rate_clamped(config);
 
-    let options = match options_from_config(config) {
-        Ok(options) => options,
-        Err(diagnostic) => fatal_with(diagnostic),
-    };
-    let python_version = detect_live_python_version(pid)
-        .and_then(python_version_tuple)
-        .unwrap_or_default();
+    let options = options_from_config(config);
+    let python_version = detect_live_python_version(pid).and_then(supported_python_version);
     let capture_metadata = match super::build_capture_metadata(pid, config) {
         Ok(metadata) => metadata,
         Err(diagnostic) => fatal_with(diagnostic),
     };
-    let collector_factory =
-        collector_factory(collector_request(config, python_version, capture_metadata));
-    let result = chronon_perf::run_attach(pid, running, options, collector_factory);
+    let result = collector_factory(
+        collector_request(config, python_version, capture_metadata),
+        pid,
+    )
+    .and_then(|collector_factory| {
+        chronon_perf::run_attach(pid, running, options, collector_factory)
+    });
 
     match result {
         Ok(outcome) => {
@@ -67,7 +66,7 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
             ExitCode::SUCCESS
         }
         Err(err) if is_replay_cancelled(err.as_ref()) => replay_cancelled(),
-        Err(err) => fatal_with(perf_error_diagnostic(err, config.opts.capture.kernel())),
+        Err(err) => fatal_with(perf_run_error_diagnostic(err, config)),
     }
 }
 
@@ -85,20 +84,18 @@ pub(super) fn run_spawn(
     print_perf_mode_banner(config);
     warn_if_rate_clamped(config);
 
-    let options = match options_from_config(config) {
-        Ok(options) => options,
-        Err(diagnostic) => fatal_with(diagnostic),
-    };
+    let options = options_from_config(config);
     let python_version = command
         .first()
         .and_then(|program| detect_python_version_from_executable(program))
-        .and_then(python_version_tuple)
-        .unwrap_or_default();
+        .and_then(supported_python_version);
     let result = chronon_perf::run_spawn_with_target(command, running, options, |pid| {
         print_attaching(pid);
         let capture_metadata = super::build_capture_metadata(pid, config)?;
-        let collector_factory =
-            collector_factory(collector_request(config, python_version, capture_metadata));
+        let collector_factory = collector_factory(
+            collector_request(config, python_version, capture_metadata),
+            pid,
+        )?;
         Ok(collector_factory)
     });
 
@@ -109,7 +106,7 @@ pub(super) fn run_spawn(
             exit_code
         }
         Err(err) if is_replay_cancelled(err.as_ref()) => replay_cancelled(),
-        Err(err) => fatal_with(perf_error_diagnostic(err, config.opts.capture.kernel())),
+        Err(err) => fatal_with(perf_run_error_diagnostic(err, config)),
     }
 }
 
@@ -128,19 +125,14 @@ pub(super) fn validate_spawn_command(
         .map_err(|err| perf_error_diagnostic(err, requested_kernel))
 }
 
-fn options_from_config(config: &RunConfig) -> Result<PerfRunOptions, CliDiagnostic> {
-    if config.primary_format() == crate::cli::OutputFormat::Pyroscope {
-        return Err(CliDiagnostic::error("`--perf` requires a local output format.").fix(
-            "Choose one of flamegraph, binary, gecko, speedscope, chrometrace, or stackcollapse.",
-        ));
-    }
+fn options_from_config(config: &RunConfig) -> PerfRunOptions {
     #[cfg(target_os = "linux")]
     crate::profiler::gsym_cache::start_for(
         config.opts.capture.native_symbols(),
         config.opts.capture.generates_gsym(),
     );
 
-    Ok(PerfRunOptions {
+    PerfRunOptions {
         output: config.output.clone(),
         duration: config.duration.unwrap_or(Duration::ZERO),
         rate: config
@@ -156,36 +148,43 @@ fn options_from_config(config: &RunConfig) -> Result<PerfRunOptions, CliDiagnost
             .map(|value| u32::try_from(value.get().get()).unwrap_or(u32::MAX)),
         kernel_unavailable: Some(Arc::new(warn_kernel_unavailable)),
         progress: perf_progress_callback(config),
-        replay_progress: perf_replay_progress_callback(config),
-    })
+    }
 }
 
 fn collector_request(
     config: &RunConfig,
-    python_version: (u8, u8, u8),
+    python_version: Option<PythonVersion>,
     capture_metadata: chronon_formats::collectors::CaptureMetadata,
 ) -> PerfCollectorRequest<'_> {
     PerfCollectorRequest {
         output: &config.output,
-        format: config.primary_format(),
-        options: CollectorOptions {
-            binary_compression: config.opts.binary_compression_enabled(),
-            gecko_skip_idle: config.opts.gecko_skip_idle,
-            full_filenames: config.opts.full_filenames,
-            filters: chronon_formats::collectors::FrameFilters {
-                python_runtime: !config.opts.capture.show_python_runtime(),
-                importlib: config.opts.capture.hide_importlib(),
-            },
-        },
+        local_format: config
+            .formats
+            .iter()
+            .copied()
+            .find(|format| format.writes_local_file()),
         python_version,
         capture_metadata,
+        options: crate::profiler::collector::RunCollectorOptions {
+            collector: CollectorOptions {
+                filters: chronon_formats::collectors::FrameFilters {
+                    python_runtime: config.opts.capture.filters_python_runtime(),
+                    importlib: config.opts.capture.hide_importlib(),
+                },
+                binary_compression: config.opts.binary_compression_enabled(),
+                gecko_skip_idle: config.opts.gecko_skip_idle,
+                full_filenames: config.opts.full_filenames,
+            },
+            pyroscope: config.opts.pyroscope.clone(),
+            profiling_mode: chronon::ProfilingMode::Cpu,
+            native_only: config.opts.capture.native_only(),
+        },
+        streams_pyroscope: config.has_format(crate::cli::OutputFormat::Pyroscope),
     }
 }
 
-fn python_version_tuple(version: DetectedPythonVersion) -> Option<(u8, u8, u8)> {
-    PythonVersion::try_from((version.major, version.minor, version.patch.unwrap_or(0)))
-        .ok()
-        .map(PythonVersion::as_tuple)
+fn supported_python_version(version: DetectedPythonVersion) -> Option<PythonVersion> {
+    PythonVersion::try_from((version.major, version.minor, version.patch.unwrap_or(0))).ok()
 }
 
 fn print_attaching(pid: i32) {

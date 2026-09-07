@@ -1,4 +1,3 @@
-use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -6,12 +5,12 @@ use std::process::ExitStatus;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chronon_formats::collectors::{PreparedReplay, PreparedStackId};
 use chronon_native_engine::{
-    NativeSymbol as ChrononNativeSymbol, SharedSymbolMaps, SymModule as ChrononSymModule,
-    SymbolizerWrapper,
+    DirectImageSource, ExactSymModule as ChrononSymModule, ExactSymModuleIdentity,
+    NativeSymbol as ChrononNativeSymbol, SharedSymbolMaps, SymModule, SymbolizerWrapper,
 };
 use chronon_unwind::{
     FrameInfo, FrameList, HybridFrame, LocationInfo, NativeFrame as ChrononNativeFrame,
@@ -19,32 +18,38 @@ use chronon_unwind::{
     SourceLocation as UnwindSourceLocation, ThreadStatus,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use stackpulse::process::{RunningProcess, SuspendedLaunchedProcess};
-use stackpulse::{
-    AttachMode, FrameFlags, FrameKind, FrameRecord, NativeSymbolizer, PerfRecorder,
-    PerfRecorderOptions, PerfSpoolReplayReader, PerfSymbolizer, PerfSymbolizerBuilder,
-    ReplaySampleStack, ResolvedFrame, SourceLocation as StackpulseSourceLocation,
-    SymModule as StackpulseSymModule, SymbolsRc as StackpulseSymbolsRc, MAX_SAMPLE_USER_STACK,
+use stackpulse::process::{Child, Launch};
+use stackpulse::profile::{
+    AddressSpace, Frame as ResolvedFrame, FrameKey, NativeFrame as StackpulseNativeFrame,
+    NativeSymbol as StackpulseNativeSymbol, ResolvedStack,
+    SourceLocation as StackpulseSourceLocation,
 };
+use stackpulse::record::{ProcessScope, RecorderBuilder, MAX_SAMPLE_USER_STACK};
+use stackpulse::spool::{LiveReader, ReadStatus, Sample, Spool};
+use stackpulse::symbolize::{
+    CachedBatch, NativeBatch, NativeImageId, NativeImageSource, NativeLookup, NativeMapping,
+    NativeSymbolizer, NativeSymbols, StackEntry,
+};
+use stackpulse::{Pid, Recorder as PerfRecorder, Replay};
 
 use crate::{
-    spool_name_tail, spool_owner_pid, stackpulse_spool_path, PerfCollectorContext,
-    PerfCommandError, PerfExitStatus, PerfOutputError, PerfProgressCallback, PerfProgressSnapshot,
-    PerfReplayCancelled, PerfReplayProgressCallback, PerfReplayProgressSnapshot, PerfReplaySummary,
+    PerfCollectorContext, PerfCommandError, PerfExitStatus, PerfOutputError, PerfProgressCallback,
+    PerfProgressPhase, PerfProgressSnapshot, PerfReplayCancelled, PerfReplaySummary,
     PerfRunOptions, PerfRunOutcome, Result, PYTHON_PERF_SUPPORT_ENV,
 };
 
 mod replay;
 mod spool;
 mod symbolizer;
+mod tail;
 
 use replay::*;
 use spool::*;
 use symbolizer::*;
+use tail::*;
 
-const MICROS_PER_SECOND: u64 = 1_000_000;
-const REPLAY_PROGRESS_CHECK_STRIDE: u64 = 64;
-const REPLAY_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(80);
+const LIVE_REPLAY_STACK_CACHE_LIMIT: usize = 4_096;
+const LIVE_CONVERTED_FRAME_CACHE_LIMIT: usize = 16_384;
 
 pub fn run_attach<F>(
     pid: i32,
@@ -53,53 +58,51 @@ pub fn run_attach<F>(
     collector_factory: F,
 ) -> Result<PerfRunOutcome>
 where
-    F: Fn(PerfCollectorContext) -> Result<PreparedReplay>,
+    F: FnOnce(PerfCollectorContext) -> Result<PreparedReplay> + Send,
 {
     let pid = thread_group_id(pid);
-    let pid_u32 = u32::try_from(pid)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid must be positive"))?;
+    let stackpulse_pid = Pid::try_from(pid)?;
     let effective_rate = effective_frequency(options.rate)?;
     let perf_options = recorder_options(effective_rate, &options)?;
-    let stackpulse_spool = SpoolCleanup::new(stackpulse_spool_path(&options.output));
+    let (_spool_path, spool_writer) = temporary_spool()?;
 
-    let mut recorder = PerfRecorder::attach(
-        pid_u32,
-        stackpulse_spool.path(),
-        AttachMode::StopAttachEnableResume,
-        perf_options,
-    )?;
-    if options.inherit_child_processes {
-        // perf inherit only covers children forked after attach
-        for child in chronon_process::children::discover_all_descendants(
-            chronon_process::Pid::from_raw(pid),
-        )? {
-            if let Ok(child_u32) = u32::try_from(child.as_raw()) {
-                let _ = recorder.open_process(child_u32, AttachMode::StopAttachEnableResume);
-            }
-        }
-    }
+    let mut recorder = perf_options.attach(stackpulse_pid, spool_writer)?;
+    let live_tail = recorder.take_reader()?;
     notify_start(&options, &recorder);
     let start = Instant::now();
-    run_recording_loop(
-        pid,
-        &mut recorder,
-        &running,
-        options.duration,
-        None,
-        false,
-        options.progress.as_ref(),
+    let mut observed_processes = FxHashSet::default();
+    let (elapsed_secs, summary, replay) = record_with_live_tail(
+        recorder,
+        live_tail,
+        &mut observed_processes,
+        LiveTailContext {
+            root_pid: pid,
+            output: &options.output,
+            include_kernel: options.include_kernel,
+            running: &running,
+        },
+        collector_factory,
+        |recorder, worker_error| {
+            run_recording_loop(
+                recorder,
+                &running,
+                options.duration,
+                None,
+                false,
+                RecordingLoopServices {
+                    progress: options.progress.as_ref(),
+                    worker_error,
+                },
+            )?;
+            emit_progress(
+                options.progress.as_ref(),
+                PerfProgressPhase::Finalizing,
+                start,
+                recorder,
+            );
+            Ok(start.elapsed().as_secs_f64())
+        },
     )?;
-    let summary = recorder.finish()?;
-    let elapsed_secs = start.elapsed().as_secs_f64();
-    let replay = replay_stackpulse_spool(
-        stackpulse_spool.path(),
-        pid,
-        &running,
-        &options,
-        None,
-        &collector_factory,
-    )?;
-
     Ok(PerfRunOutcome {
         summary,
         elapsed_secs,
@@ -109,18 +112,6 @@ where
     })
 }
 
-pub fn run_spawn<F>(
-    command: &[String],
-    running: Arc<AtomicBool>,
-    options: PerfRunOptions,
-    collector_factory: F,
-) -> Result<PerfRunOutcome>
-where
-    F: Fn(PerfCollectorContext) -> Result<PreparedReplay>,
-{
-    run_spawn_with_target(command, running, options, move |_pid| Ok(collector_factory))
-}
-
 pub fn run_spawn_with_target<F>(
     command: &[String],
     running: Arc<AtomicBool>,
@@ -128,60 +119,34 @@ pub fn run_spawn_with_target<F>(
     on_target: impl FnOnce(i32) -> Result<F>,
 ) -> Result<PerfRunOutcome>
 where
-    F: Fn(PerfCollectorContext) -> Result<PreparedReplay>,
+    F: FnOnce(PerfCollectorContext) -> Result<PreparedReplay> + Send,
 {
     let (program, args) = command
         .split_first()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing command"))?;
     preflight_spawn_command(command)?;
-    let command_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let env_vars = [(OsString::from(PYTHON_PERF_SUPPORT_ENV), OsString::from("1"))];
-    let suspended = SuspendedLaunchedProcess::launch_in_suspended_state(
-        &OsString::from(program),
-        &command_args,
-        &env_vars,
-    )
-    .map_err(|err| command_error(program, err))?;
-
-    let pid_u32 = suspended.pid();
-    let pid = match i32::try_from(pid_u32) {
-        Ok(pid) => pid,
-        Err(_) => {
-            drop(suspended);
-            return Err(
-                io::Error::new(io::ErrorKind::InvalidData, "child pid exceeds i32::MAX").into(),
-            );
-        }
-    };
-    let setup = || -> Result<(u32, SpoolCleanup, PerfRecorder)> {
-        let effective_rate = effective_frequency(options.rate)?;
-        let perf_options = recorder_options(effective_rate, &options)?;
-        let stackpulse_spool = SpoolCleanup::new(stackpulse_spool_path(&options.output));
-        let recorder = PerfRecorder::attach(
-            pid_u32,
-            stackpulse_spool.path(),
-            AttachMode::AttachWithEnableOnExec,
-            perf_options,
-        )?;
-        Ok((effective_rate, stackpulse_spool, recorder))
-    };
-    let (effective_rate, stackpulse_spool, mut recorder) = match setup() {
-        Ok(setup) => setup,
-        Err(err) => {
-            drop(suspended);
-            return Err(err);
-        }
-    };
-    let process = match suspended.unsuspend_and_run() {
-        Ok(process) => process,
-        Err(err) => {
-            let _ = recorder.finish();
-            return Err(command_error(program, err));
-        }
-    };
+    let launch = Launch::new(program)
+        .args(args)
+        .env(PYTHON_PERF_SUPPORT_ENV, "1");
+    let effective_rate = effective_frequency(options.rate)?;
+    let (stackpulse_spool, spool_writer) = temporary_spool()?;
+    let mut prepared = recorder_options(effective_rate, &options)?
+        .prepare(launch, spool_writer)
+        .map_err(|err| {
+            if err.kind() == stackpulse::ErrorKind::ProcessLaunch {
+                command_error(program, err)
+            } else {
+                err.into()
+            }
+        })?;
+    let pid = prepared.pid().get();
+    let live_tail = prepared.take_reader()?;
+    let (recorder, mut process) = prepared
+        .start()
+        .map_err(|err| command_error(program, err))?;
     // Metadata callbacks must observe the executed target, not the suspended
     // pre-exec fork that the recorder attaches to.
-    let mut perf_map_cleanup = PerfMapCleanup::new(stackpulse_spool.path(), pid);
+    let mut perf_map_cleanup = PerfMapCleanup::new(&stackpulse_spool, pid);
     let collector_factory = match on_target(pid) {
         Ok(factory) => factory,
         Err(err) => {
@@ -194,15 +159,60 @@ where
     notify_start(&options, &recorder);
 
     let start = Instant::now();
-    let recording_result = run_recording_loop(
-        pid,
-        &mut recorder,
-        &running,
-        options.duration,
-        Some(&process),
-        options.inherit_child_processes,
-        options.progress.as_ref(),
+    let mut observed_processes = FxHashSet::default();
+    let replay_result = record_with_live_tail(
+        recorder,
+        live_tail,
+        &mut observed_processes,
+        LiveTailContext {
+            root_pid: pid,
+            output: &options.output,
+            include_kernel: options.include_kernel,
+            running: &running,
+        },
+        collector_factory,
+        |recorder, worker_error| {
+            let recording_result = run_recording_loop(
+                recorder,
+                &running,
+                options.duration,
+                Some(&mut process),
+                options.inherit_child_processes,
+                RecordingLoopServices {
+                    progress: options.progress.as_ref(),
+                    worker_error,
+                },
+            );
+            let exit_status = recording_exit_status(pid, process, recording_result)?;
+            emit_progress(
+                options.progress.as_ref(),
+                PerfProgressPhase::Finalizing,
+                start,
+                recorder,
+            );
+            Ok((exit_status, start.elapsed().as_secs_f64()))
+        },
     );
+    for process_id in observed_processes {
+        perf_map_cleanup.track_process(process_id);
+    }
+    let ((exit_status, elapsed_secs), summary, replay) = replay_result?;
+    perf_map_cleanup.finish_tracking();
+
+    Ok(PerfRunOutcome {
+        summary,
+        elapsed_secs,
+        exit_status,
+        replay,
+        effective_rate,
+    })
+}
+
+fn recording_exit_status(
+    pid: i32,
+    mut process: Child,
+    recording_result: Result<RecordingLoopOutcome>,
+) -> Result<Option<PerfExitStatus>> {
     let exit_status = match recording_result {
         Ok(outcome) if !outcome.stopped => outcome.exit_status.map(PerfExitStatus::from),
         Ok(outcome) => {
@@ -217,28 +227,10 @@ where
                 kill_process_tree(pid);
             }
             let _ = process.wait();
-            let _ = recorder.finish();
             return Err(err);
         }
     };
-    let summary = recorder.finish()?;
-    let elapsed_secs = start.elapsed().as_secs_f64();
-    let replay = replay_stackpulse_spool(
-        stackpulse_spool.path(),
-        pid,
-        &running,
-        &options,
-        Some(&mut perf_map_cleanup),
-        &collector_factory,
-    )?;
-
-    Ok(PerfRunOutcome {
-        summary,
-        elapsed_secs,
-        exit_status,
-        replay,
-        effective_rate,
-    })
+    Ok(exit_status)
 }
 
 fn command_error(
@@ -256,7 +248,7 @@ pub fn preflight_spawn_command(command: &[String]) -> Result<()> {
 }
 
 fn effective_frequency(rate: u64) -> Result<u32> {
-    let kernel_max = stackpulse::max_sample_rate()
+    let kernel_max = stackpulse::record::max_sample_rate()
         .unwrap_or(u64::from(u32::MAX))
         .min(u64::from(u32::MAX));
     let selected = if rate == 0 {
@@ -271,16 +263,19 @@ fn effective_frequency(rate: u64) -> Result<u32> {
         .map_err(|_| io::Error::other("effective perf sample rate exceeds u32::MAX").into())
 }
 
-fn recorder_options(frequency: u32, options: &PerfRunOptions) -> Result<PerfRecorderOptions> {
+fn recorder_options(frequency: u32, options: &PerfRunOptions) -> Result<RecorderBuilder> {
     let stack_size = resolve_stack_size(options.native_stack_size)?;
-    Ok(PerfRecorderOptions {
-        frequency,
-        stack_size,
-        include_kernel: options.include_kernel,
-        inherit_child_processes: options.inherit_child_processes,
-        start_timestamp_us: now_us(),
-        sample_interval_us: (MICROS_PER_SECOND / u64::from(frequency)).max(1),
-    })
+    Ok(
+        PerfRecorder::builder(stackpulse::SampleRate::hz(frequency)?)
+            .stack_size(stack_size)
+            .include_kernel(options.include_kernel)
+            .scope(if options.inherit_child_processes {
+                ProcessScope::Descendants
+            } else {
+                ProcessScope::Process
+            })
+            .publish_interval(Duration::from_millis(500)),
+    )
 }
 
 pub fn perf_event_paranoid() -> Option<i64> {
@@ -305,7 +300,7 @@ pub fn thread_group_id(pid: i32) -> i32 {
 
 fn notify_start(options: &PerfRunOptions, recorder: &PerfRecorder) {
     if let Some(callback) = options.kernel_unavailable.as_ref() {
-        if options.include_kernel && !recorder.summary().kernel_enabled {
+        if options.include_kernel && !recorder.stats().kernel_enabled {
             callback();
         }
     }
@@ -332,72 +327,64 @@ fn resolve_stack_size(requested: Option<u32>) -> Result<u32> {
     }
 }
 
-fn now_us() -> u64 {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_micros(),
-    )
-    .unwrap_or(u64::MAX)
-}
-
 fn run_recording_loop(
-    pid: i32,
     recorder: &mut PerfRecorder,
     running: &AtomicBool,
     duration: Duration,
-    process: Option<&RunningProcess>,
+    mut process: Option<&mut Child>,
     wait_for_descendants: bool,
-    progress: Option<&PerfProgressCallback>,
+    services: RecordingLoopServices<'_>,
 ) -> Result<RecordingLoopOutcome> {
     let start = Instant::now();
     let mut exit_status = None;
     loop {
-        if let Some(process) = process {
+        if let Some(process) = process.as_deref_mut() {
             if exit_status.is_none() {
                 exit_status = process.try_wait()?;
             }
         }
 
-        if take_recording_interrupt(running) {
-            return Ok(RecordingLoopOutcome {
-                exit_status,
-                stopped: true,
-            });
-        }
-        if !duration.is_zero() && start.elapsed() >= duration {
+        if take_recording_interrupt(running) || (!duration.is_zero() && start.elapsed() >= duration)
+        {
             return Ok(RecordingLoopOutcome {
                 exit_status,
                 stopped: true,
             });
         }
 
-        recorder.wait()?;
-        recorder.consume_available()?;
-        if let Ok(pid_u32) = u32::try_from(pid) {
-            recorder.refresh_threads(pid_u32)?;
+        if services.worker_error.load(Ordering::SeqCst) {
+            return Err(OutputWorkerFailed.into());
         }
-        emit_progress(progress, start, recorder);
+        let activity = recorder.poll(Duration::from_millis(100))?;
+        emit_progress(
+            services.progress,
+            PerfProgressPhase::Recording,
+            start,
+            recorder,
+        );
 
         if process.is_some() {
             if exit_status.is_some()
                 && (!wait_for_descendants
-                    || (!recorder.has_active_processes_except(pid)
-                        && !recorder.has_pending_events()))
+                    || (activity.active_processes() == 0 && !activity.pending_events()))
             {
                 return Ok(RecordingLoopOutcome {
                     exit_status,
                     stopped: false,
                 });
             }
-        } else if !recorder.process_is_active(pid) && !recorder.has_active_processes_except(pid) {
+        } else if activity.active_processes() == 0 && !activity.pending_events() {
             return Ok(RecordingLoopOutcome {
                 exit_status: None,
                 stopped: false,
             });
         }
     }
+}
+
+struct RecordingLoopServices<'a> {
+    progress: Option<&'a PerfProgressCallback>,
+    worker_error: &'a AtomicBool,
 }
 
 fn take_recording_interrupt(running: &AtomicBool) -> bool {
@@ -412,17 +399,19 @@ struct RecordingLoopOutcome {
 
 fn emit_progress(
     progress: Option<&PerfProgressCallback>,
+    phase: PerfProgressPhase,
     start: Instant,
-    recorder: &mut PerfRecorder,
+    recorder: &PerfRecorder,
 ) {
     let Some(callback) = progress else {
         return;
     };
 
     callback(PerfProgressSnapshot {
-        summary: recorder.summary(),
+        phase,
+        summary: recorder.stats(),
         elapsed_secs: start.elapsed().as_secs_f64(),
-        active_processes: recorder.active_process_count(),
+        active_processes: recorder.last_poll().active_processes(),
     });
 }
 

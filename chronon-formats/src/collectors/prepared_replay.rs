@@ -89,17 +89,28 @@ impl PreparedReplayError {
     }
 }
 
+/// Defines how a collector prepares reusable stacks and consumes sample groups.
+///
+/// `PreparedReplay` owns the stack handles and batching protocol. Implementors
+/// provide only the representation and state needed by one collector.
 pub(super) trait ReplayStrategy: Collector {
+    /// Collector state that is meaningful only while replaying.
     type State: Default + 'static;
+    /// Collector-specific representation of a prepared stack.
     type Stack: 'static;
+    /// Error returned while preparing or collecting a stack.
     type Error: std::error::Error + Send + Sync + 'static;
 
+    /// Prepare a stack for reuse across any number of compatible samples.
+    ///
+    /// Return `None` when this collector filters the stack.
     fn prepare_stack(
         &mut self,
         state: &mut Self::State,
         frame_list: &FrameList,
     ) -> Result<Option<Self::Stack>, Self::Error>;
 
+    /// Collect an ordered group of samples that share one thread and stack.
     fn collect_stack(
         &mut self,
         state: &mut Self::State,
@@ -109,6 +120,16 @@ pub(super) trait ReplayStrategy: Collector {
         stack: &Self::Stack,
         samples: &[ReplaySampleInfo],
     ) -> Result<(), Self::Error>;
+
+    /// Release state tied to prepared stack handles.
+    fn reset_state(&mut self, state: &mut Self::State) {
+        *state = Self::State::default();
+    }
+
+    /// Return this collector's local-output count, if it writes local output.
+    fn local_sample_count(&self) -> Option<u64> {
+        Some(self.sample_count())
+    }
 }
 
 struct Adapter<C: ReplayStrategy> {
@@ -157,7 +178,11 @@ trait ErasedPreparedReplay {
 
     fn flush(&mut self) -> Result<(), PreparedReplayError>;
 
+    fn reset_stacks(&mut self) -> Result<(), PreparedReplayError>;
+
     fn sample_count(&self) -> u64;
+
+    fn local_sample_count(&self) -> Option<u64>;
 
     fn finish(self: Box<Self>) -> Result<(), PreparedReplayError>;
 }
@@ -254,8 +279,20 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
         Ok(())
     }
 
+    fn reset_stacks(&mut self) -> Result<(), PreparedReplayError> {
+        self.flush()?;
+        self.replay_id = ReplayId::fresh();
+        self.collector.reset_state(&mut self.state);
+        self.stacks.clear();
+        Ok(())
+    }
+
     fn sample_count(&self) -> u64 {
         self.collector.sample_count()
+    }
+
+    fn local_sample_count(&self) -> Option<u64> {
+        self.collector.local_sample_count()
     }
 
     fn finish(mut self: Box<Self>) -> Result<(), PreparedReplayError> {
@@ -277,6 +314,198 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
     }
 }
 
+struct MultiplexChild {
+    replay: PreparedReplay,
+    // Indexed by multiplex stack id; every child keeps this table aligned.
+    stacks: Vec<Option<PreparedStackId>>,
+}
+
+struct MultiplexPreparedReplay {
+    replay_id: ReplayId,
+    children: Vec<MultiplexChild>,
+    pending_key: Option<PreparedBatchKey>,
+    pending_samples: Vec<ReplaySampleInfo>,
+}
+
+impl MultiplexPreparedReplay {
+    fn new(replays: Vec<PreparedReplay>) -> Self {
+        Self {
+            replay_id: ReplayId::fresh(),
+            children: replays
+                .into_iter()
+                .map(|replay| MultiplexChild {
+                    replay,
+                    stacks: Vec::new(),
+                })
+                .collect(),
+            pending_key: None,
+            pending_samples: Vec::with_capacity(8),
+        }
+    }
+
+    fn collect_child(
+        child: &mut MultiplexChild,
+        stack_id: PreparedStackId,
+        thread: ThreadKey,
+        samples: &[ReplaySampleInfo],
+    ) -> Result<(), PreparedReplayError> {
+        let stack = child.stacks.get(stack_id.index()).copied().ok_or(
+            PreparedReplayError::InvalidStackHandle {
+                index: stack_id.index,
+                len: child.stacks.len(),
+            },
+        )?;
+        for sample in samples {
+            let prepared = child.replay.prepare_sample(
+                thread.process_id() as i32,
+                thread.tid(),
+                sample.timestamp_us,
+                sample.status,
+            )?;
+            if let (Some(stack), Some(prepared)) = (stack, prepared) {
+                child.replay.collect_sample(stack, prepared)?;
+            }
+        }
+        child.replay.flush()
+    }
+}
+
+impl ErasedPreparedReplay for MultiplexPreparedReplay {
+    fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        for child in &mut self.children {
+            child.replay.set_capture_metadata(metadata);
+        }
+    }
+
+    fn prepare_sample(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        timestamp_us: u64,
+        status: ThreadStatus,
+    ) -> Result<Option<PreparedSample>, PreparedReplayError> {
+        Ok(Some(PreparedSample {
+            replay_id: self.replay_id,
+            thread: ThreadKey::new(process_id, thread_id),
+            info: ReplaySampleInfo {
+                timestamp_us,
+                status,
+            },
+        }))
+    }
+
+    fn prepare_stack(
+        &mut self,
+        frame_list: &FrameList,
+    ) -> Result<Option<PreparedStackId>, PreparedReplayError> {
+        let stack_count = self.children[0].stacks.len();
+        let id = PreparedStackId::from_len(self.replay_id, stack_count)?;
+        for index in 0..self.children.len() {
+            let stack = self.children[index].replay.prepare_stack(frame_list);
+            let stack = match stack {
+                Ok(stack) => stack,
+                Err(error) => {
+                    // Restore table alignment when a later child fails.
+                    for child in &mut self.children[..index] {
+                        child.stacks.truncate(stack_count);
+                    }
+                    return Err(error);
+                }
+            };
+            self.children[index].stacks.push(stack);
+        }
+        Ok(Some(id))
+    }
+
+    fn collect_sample(
+        &mut self,
+        stack: PreparedStackId,
+        sample: PreparedSample,
+    ) -> Result<(), PreparedReplayError> {
+        if stack.replay_id != self.replay_id {
+            return Err(PreparedReplayError::ForeignStackHandle);
+        }
+        if sample.replay_id != self.replay_id {
+            return Err(PreparedReplayError::ForeignSample);
+        }
+        if stack.index() >= self.children[0].stacks.len() {
+            return Err(PreparedReplayError::InvalidStackHandle {
+                index: stack.index,
+                len: self.children[0].stacks.len(),
+            });
+        }
+        let key = PreparedBatchKey {
+            thread: sample.thread,
+            stack,
+        };
+        if self.pending_key.is_some_and(|pending| pending != key) {
+            self.flush()?;
+        }
+        self.pending_key = Some(key);
+        self.pending_samples.push(sample.info);
+        if self.pending_samples.len() >= PREPARED_BATCH_LIMIT {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), PreparedReplayError> {
+        let Some(key) = self.pending_key else {
+            return Ok(());
+        };
+        let mut first_error = None;
+        for child in &mut self.children {
+            let result = Self::collect_child(child, key.stack, key.thread, &self.pending_samples);
+            if first_error.is_none() {
+                first_error = result.err();
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        self.pending_key = None;
+        self.pending_samples.clear();
+        Ok(())
+    }
+
+    fn reset_stacks(&mut self) -> Result<(), PreparedReplayError> {
+        self.flush()?;
+        for child in &mut self.children {
+            child.replay.reset_stacks()?;
+            child.stacks.clear();
+        }
+        self.replay_id = ReplayId::fresh();
+        Ok(())
+    }
+
+    fn sample_count(&self) -> u64 {
+        self.children
+            .iter()
+            .map(|child| child.replay.sample_count())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn local_sample_count(&self) -> Option<u64> {
+        self.children
+            .iter()
+            .filter_map(|child| child.replay.local_sample_count())
+            .max()
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<(), PreparedReplayError> {
+        self.flush()?;
+        let mut first_error = None;
+        for child in self.children {
+            let result = child.replay.finish();
+            if first_error.is_none() {
+                first_error = result.err();
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
 /// A configured collector adapted for stable-stack replay.
 ///
 /// Construction freezes collector configuration and keeps all replay-only
@@ -289,6 +518,24 @@ pub struct PreparedReplay(Box<dyn ErasedPreparedReplay>);
 impl PreparedReplay {
     fn new<C: ReplayStrategy + 'static>(collector: C) -> Self {
         Self(Box::new(Adapter::new(collector)))
+    }
+
+    /// Combine independently prepared collectors into one replay.
+    ///
+    /// Each collector retains its own filtering and prepared-stack state while
+    /// receiving the same input stream.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `replays` is empty.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn multiplex(mut replays: Vec<Self>) -> Self {
+        assert!(!replays.is_empty(), "prepared replay set cannot be empty");
+        if replays.len() == 1 {
+            return replays.pop().expect("prepared replay length was checked");
+        }
+        Self(Box::new(MultiplexPreparedReplay::new(replays)))
     }
 
     /// Attach self-describing capture metadata to the wrapped collector.
@@ -347,10 +594,26 @@ impl PreparedReplay {
         self.0.flush()
     }
 
+    /// Flush pending samples and release prepared stacks.
+    ///
+    /// Previously returned stack ids must not be reused after this call.
+    #[doc(hidden)]
+    pub fn reset_stacks(&mut self) -> Result<(), PreparedReplayError> {
+        self.0.reset_stacks()
+    }
+
     #[must_use]
     #[inline]
     pub fn sample_count(&self) -> u64 {
         self.0.sample_count()
+    }
+
+    /// Return the number of samples accepted by the local output collector.
+    ///
+    /// Returns `None` when this replay has no local output collector.
+    #[must_use]
+    pub fn local_sample_count(&self) -> Option<u64> {
+        self.0.local_sample_count()
     }
 
     /// Flush pending samples, finish the wrapped collector, and write its output.
@@ -383,11 +646,103 @@ impl_from_collector!(
 );
 #[cfg(feature = "chrometrace")]
 impl_from_collector!(ChrometraceCollector);
+#[cfg(feature = "pyroscope")]
+impl_from_collector!(super::pyroscope::PyroscopeCollector);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use chronon_process::FrameInfo;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[derive(Clone)]
+    struct CountingStats {
+        prepared: Rc<Cell<u64>>,
+        collected: Rc<Cell<u64>>,
+        resets: Rc<Cell<u64>>,
+        finished: Rc<Cell<u64>>,
+        failure: Rc<Cell<Option<&'static str>>>,
+    }
+
+    struct CountingCollector(CountingStats);
+
+    impl Collector for CountingCollector {
+        fn collect(
+            &mut self,
+            _process_id: i32,
+            _thread_id: u64,
+            _timestamp_us: u64,
+            _frame_list: &FrameList,
+            _status: ThreadStatus,
+        ) -> io::Result<()> {
+            unreachable!("prepared replay uses collect_stack")
+        }
+
+        fn snapshot(&mut self, _output: &str) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn finish(self: Box<Self>) -> io::Result<()> {
+            self.0.finished.set(self.0.finished.get() + 1);
+            self.0
+                .failure
+                .get()
+                .map_or(Ok(()), |message| Err(io::Error::other(message)))
+        }
+
+        fn sample_count(&self) -> u64 {
+            self.0.collected.get()
+        }
+    }
+
+    impl ReplayStrategy for CountingCollector {
+        type State = ();
+        type Stack = ();
+        type Error = io::Error;
+
+        fn prepare_stack(
+            &mut self,
+            _state: &mut Self::State,
+            _frame_list: &FrameList,
+        ) -> io::Result<Option<Self::Stack>> {
+            self.0.prepared.set(self.0.prepared.get() + 1);
+            Ok(Some(()))
+        }
+
+        fn collect_stack(
+            &mut self,
+            _state: &mut Self::State,
+            _process_id: i32,
+            _thread_id: u64,
+            _stack_id: PreparedStackId,
+            _stack: &Self::Stack,
+            samples: &[ReplaySampleInfo],
+        ) -> io::Result<()> {
+            if let Some(message) = self.0.failure.get() {
+                return Err(io::Error::other(message));
+            }
+            self.0
+                .collected
+                .set(self.0.collected.get() + samples.len() as u64);
+            Ok(())
+        }
+
+        fn reset_state(&mut self, _state: &mut Self::State) {
+            self.0.resets.set(self.0.resets.get() + 1);
+        }
+    }
+
+    fn counting_replay() -> (PreparedReplay, CountingStats) {
+        let stats = CountingStats {
+            prepared: Rc::new(Cell::new(0)),
+            collected: Rc::new(Cell::new(0)),
+            resets: Rc::new(Cell::new(0)),
+            finished: Rc::new(Cell::new(0)),
+            failure: Rc::new(Cell::new(None)),
+        };
+        (PreparedReplay::new(CountingCollector(stats.clone())), stats)
+    }
 
     fn frame_list() -> FrameList {
         let mut frame = FrameInfo::synthetic("work");
@@ -543,5 +898,113 @@ mod tests {
         replay.finish().unwrap();
 
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn multiplex_replays_and_resets_every_child() {
+        let (first, first_stats) = counting_replay();
+        let (second, second_stats) = counting_replay();
+        let mut replay = PreparedReplay::multiplex(vec![first, second]);
+
+        for timestamp_us in [10, 20] {
+            let stack = replay.prepare_stack(&frame_list()).unwrap().unwrap();
+            let sample = replay
+                .prepare_sample(1, 2, timestamp_us, ThreadStatus::ON_CPU)
+                .unwrap()
+                .unwrap();
+            replay.collect_sample(stack, sample).unwrap();
+            replay.reset_stacks().unwrap();
+            let sample = replay
+                .prepare_sample(1, 2, timestamp_us, ThreadStatus::ON_CPU)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                replay.collect_sample(stack, sample),
+                Err(PreparedReplayError::ForeignStackHandle)
+            ));
+        }
+
+        for stats in [first_stats, second_stats] {
+            assert_eq!(stats.prepared.get(), 2);
+            assert_eq!(stats.collected.get(), 2);
+            assert_eq!(stats.resets.get(), 2);
+        }
+    }
+
+    #[test]
+    fn failed_reset_preserves_pending_samples_and_handles() {
+        let (mut replay, stats) = counting_replay();
+        let stack = replay.prepare_stack(&frame_list()).unwrap().unwrap();
+        let sample = replay
+            .prepare_sample(1, 2, 3, ThreadStatus::ON_CPU)
+            .unwrap()
+            .unwrap();
+        replay.collect_sample(stack, sample).unwrap();
+        stats.failure.set(Some("flush failed"));
+
+        assert_eq!(
+            replay.reset_stacks().unwrap_err().to_string(),
+            "prepared replay strategy failed: flush failed"
+        );
+        assert_eq!(stats.resets.get(), 0);
+        stats.failure.set(None);
+        let sample = replay
+            .prepare_sample(1, 2, 4, ThreadStatus::ON_CPU)
+            .unwrap()
+            .unwrap();
+        replay.collect_sample(stack, sample).unwrap();
+        replay.reset_stacks().unwrap();
+        assert_eq!(stats.collected.get(), 2);
+        assert_eq!(stats.resets.get(), 1);
+        let sample = replay
+            .prepare_sample(1, 2, 5, ThreadStatus::ON_CPU)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            replay.collect_sample(stack, sample),
+            Err(PreparedReplayError::ForeignStackHandle)
+        ));
+    }
+
+    #[test]
+    fn multiplex_flush_visits_every_child_and_returns_first_error() {
+        let (first, first_stats) = counting_replay();
+        let (second, second_stats) = counting_replay();
+        let (third, third_stats) = counting_replay();
+        first_stats.failure.set(Some("first output failed"));
+        second_stats.failure.set(Some("second output failed"));
+        let mut replay = PreparedReplay::multiplex(vec![first, second, third]);
+        let stack = replay.prepare_stack(&frame_list()).unwrap().unwrap();
+        let sample = replay
+            .prepare_sample(1, 2, 3, ThreadStatus::ON_CPU)
+            .unwrap()
+            .unwrap();
+        replay.collect_sample(stack, sample).unwrap();
+
+        assert_eq!(
+            replay.flush().unwrap_err().to_string(),
+            "prepared replay strategy failed: first output failed"
+        );
+        assert_eq!(third_stats.collected.get(), 1);
+        assert_eq!(first_stats.finished.get(), 0);
+        assert_eq!(second_stats.finished.get(), 0);
+    }
+
+    #[test]
+    fn multiplex_finish_visits_every_child_and_returns_first_error() {
+        let (first, first_stats) = counting_replay();
+        let (second, second_stats) = counting_replay();
+        let (third, third_stats) = counting_replay();
+        first_stats.failure.set(Some("first output failed"));
+        second_stats.failure.set(Some("second output failed"));
+        let replay = PreparedReplay::multiplex(vec![first, second, third]);
+
+        assert_eq!(
+            replay.finish().unwrap_err().to_string(),
+            "first output failed"
+        );
+        for stats in [first_stats, second_stats, third_stats] {
+            assert_eq!(stats.finished.get(), 1);
+        }
     }
 }

@@ -3,54 +3,70 @@ use std::num::NonZeroU64;
 use chronon_formats::collectors::{CaptureMetadata, PreparedReplay};
 use chronon_perf::{PerfCollectorContext, PerfOutputError};
 
-use super::collector::{build_file_collector, CollectorContext, CollectorOptions, OutputFormat};
+use super::collector::{
+    build_file_collector, build_pyroscope_collector, resolve_pyroscope_target_options,
+    CollectorContext, OutputFormat, RunCollectorOptions,
+};
 use super::PythonVersion;
 
 pub(crate) struct PerfCollectorRequest<'a> {
     pub(crate) output: &'a str,
-    pub(crate) format: OutputFormat,
-    pub(crate) options: CollectorOptions,
-    pub(crate) python_version: (u8, u8, u8),
+    pub(crate) local_format: Option<OutputFormat>,
+    pub(crate) options: RunCollectorOptions,
+    pub(crate) python_version: Option<PythonVersion>,
     pub(crate) capture_metadata: CaptureMetadata,
+    pub(crate) streams_pyroscope: bool,
 }
 
 pub(crate) fn collector_factory(
-    request: PerfCollectorRequest<'_>,
-) -> impl Fn(PerfCollectorContext) -> chronon_perf::Result<PreparedReplay> + '_ {
-    move |context| build_collector(&request, context)
+    mut request: PerfCollectorRequest<'_>,
+    pid: i32,
+) -> chronon_perf::Result<impl Fn(PerfCollectorContext) -> chronon_perf::Result<PreparedReplay> + '_>
+{
+    if request.streams_pyroscope {
+        request.options.pyroscope =
+            resolve_pyroscope_target_options(request.options.pyroscope, pid)?;
+    }
+    Ok(move |context| build_collector(&request, context))
 }
 
 fn build_collector(
     request: &PerfCollectorRequest<'_>,
     context: PerfCollectorContext,
 ) -> chronon_perf::Result<PreparedReplay> {
-    let (major, minor, micro) = request.python_version;
-    let mut collector = build_file_collector(
-        request.format,
-        &CollectorContext {
-            pid: context.root_pid,
-            output: request.output,
-            python_version: PythonVersion {
-                major,
-                minor,
-                micro,
-            },
-            start_timestamp_us: context.start_timestamp_us,
-            sample_interval_us: NonZeroU64::new(context.sample_interval_us),
-        },
-        &request.options,
-        None,
-    )
-    .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-        Box::new(PerfOutputError::new(request.output, Box::new(error)))
-    })?
-    .into_prepared_replay();
-    collector.set_capture_metadata(&request.capture_metadata);
-    Ok(collector)
+    let collector_context = CollectorContext {
+        pid: context.root_pid,
+        output: request.output,
+        python_version: request.python_version,
+        start_timestamp_us: context.start_timestamp_us,
+        sample_interval_us: NonZeroU64::new(context.sample_interval_us),
+    };
+    let output_error = |error| PerfOutputError::new(request.output, Box::new(error));
+    let mut replays = Vec::with_capacity(2);
+    if let Some(format) = request.local_format {
+        let mut collector =
+            build_file_collector(format, &collector_context, &request.options.collector, None)
+                .map_err(output_error)?
+                .into_prepared_replay();
+        collector.set_capture_metadata(&request.capture_metadata);
+        replays.push(collector);
+    }
+    if request.streams_pyroscope {
+        let collector = build_pyroscope_collector(
+            &collector_context,
+            &request.options,
+            request.options.pyroscope.clone(),
+            None,
+        )
+        .map_err(output_error)?;
+        replays.push(PreparedReplay::from(collector));
+    }
+    Ok(PreparedReplay::multiplex(replays))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::collector::CollectorOptions;
     use super::*;
 
     #[test]
@@ -60,15 +76,21 @@ mod tests {
         let output_path = output.to_string_lossy().into_owned();
         let request = PerfCollectorRequest {
             output: &output_path,
-            format: OutputFormat::Binary,
-            options: CollectorOptions {
-                filters: chronon_formats::collectors::FrameFilters {
-                    python_runtime: true,
-                    importlib: false,
+            local_format: Some(OutputFormat::Binary),
+            options: RunCollectorOptions {
+                collector: CollectorOptions {
+                    filters: chronon_formats::collectors::FrameFilters {
+                        python_runtime: true,
+                        importlib: false,
+                    },
+                    ..Default::default()
                 },
-                ..Default::default()
+                pyroscope: Default::default(),
+                profiling_mode: chronon::ProfilingMode::Cpu,
+                native_only: false,
             },
-            python_version: (0, 0, 0),
+            streams_pyroscope: false,
+            python_version: None,
             capture_metadata: CaptureMetadata {
                 profiler_version: Some("test-version".to_string()),
                 processes: Vec::new(),

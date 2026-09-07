@@ -36,7 +36,7 @@ mach2 = "0.4"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 flate2 = { version = "1", features = ["zlib-rs"] }
-framehop = { package = "framehop-stackpulse", version = "0.16.3" }
+framehop = { package = "framehop-stackpulse", version = "0.16.5" }
 object.workspace = true
 tokio = { version = "1.38", features = ["rt", "io-util", "sync", "time", "net"] }
 wholesym = { git = "https://github.com/mstange/samply", rev = "1920bd32c569de5650d1129eb035f43bd28ace27", features = ["api"] }

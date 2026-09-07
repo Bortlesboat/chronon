@@ -1,6 +1,8 @@
 //! Tests for the Linux perf implementation.
 
 use super::*;
+use chronon_formats::collectors::StackCountCollector;
+use stackpulse::profile::FrameFlags;
 
 #[test]
 fn perf_map_cleanup_removes_owned_file_but_preserves_replacement() {
@@ -32,8 +34,7 @@ fn perf_map_cleanup_defers_removal_until_process_is_gone() {
     let path = crate::python_perf_map_path(process_id);
     std::fs::write(&path, "owned").unwrap();
 
-    let mut cleanup = PerfMapCleanup::default();
-    cleanup.track_process(process_id);
+    let cleanup = PerfMapCleanup::new(&path.with_extension("missing.stackpulse"), process_id);
     drop(cleanup);
 
     assert!(!path.exists());
@@ -49,91 +50,86 @@ fn recording_interrupt_is_consumed_without_erasing_a_later_interrupt() {
     assert!(!running.load(Ordering::SeqCst));
 }
 
-#[test]
-fn replay_cancellation_precedes_spool_open_and_preserves_output() {
-    let temp = tempfile::tempdir().unwrap();
-    let output = temp.path().join("profile.txt");
-    std::fs::write(&output, "previous profile").unwrap();
-    let mut options = perf_run_options(false);
-    options.output = output.to_string_lossy().into_owned();
-    let running = AtomicBool::new(false);
-
-    let error = replay_stackpulse_spool(
-        &temp.path().join("missing.stackpulse"),
-        1,
-        &running,
-        &options,
-        None,
-        &|_| unreachable!("cancelled replay must not build a collector"),
-    )
-    .unwrap_err();
-
-    assert!(error.is::<PerfReplayCancelled>());
-    assert_eq!(std::fs::read_to_string(output).unwrap(), "previous profile");
-}
-
-#[test]
-fn cancelled_replay_progress_finishes_at_current_position() {
-    let snapshots = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let callback_snapshots = Arc::clone(&snapshots);
-    let callback: PerfReplayProgressCallback = Arc::new(move |snapshot| {
-        callback_snapshots.lock().unwrap().push(snapshot);
-    });
-    let mut progress = PerfReplayProgress::new(Some(&callback), 100);
-    progress.start(0, 0);
-    assert!(progress.inc(1));
-    progress.cancel(1, 0);
-
-    let snapshots = snapshots.lock().unwrap();
-    let terminal = snapshots.last().unwrap();
-    assert!(terminal.finished);
-    assert_eq!(terminal.processed_samples, 1);
-    assert_eq!(terminal.total_samples, 100);
-}
-
-#[test]
-fn convert_sym_module_recognizes_python_runtime_names() {
-    for name in ["python3.14", "python3.14t", "libpython3.14.so.1.0"] {
-        assert!(is_python_runtime_module(false, Path::new(name)));
-    }
-    assert!(!is_python_runtime_module(false, Path::new("libc.so.6")));
-    assert!(is_python_runtime_module(true, Path::new("custom-runtime")));
-}
-
-#[test]
-fn abandoned_spool_cleanup_requires_positive_exit_evidence() {
-    use chronon_process::state::ProcessLiveness;
-
-    assert!(should_reap_spool(Some(ProcessLiveness::Gone)));
-    assert!(!should_reap_spool(Some(ProcessLiveness::Alive)));
-    assert!(!should_reap_spool(None));
-    assert_eq!(spool_owner_liveness(u32::MAX), None);
-}
-
-#[test]
-fn native_symbolizer_rejects_negative_process_id() {
-    let Err(error) = ChrononNativeSymbolizer::try_new(-1, SharedSymbolMaps::new()) else {
-        panic!("negative process id was accepted");
-    };
-
-    assert!(matches!(
-        error,
-        ChrononNativeSymbolizerInitError::InvalidProcessId { pid: -1 }
-    ));
-}
-
-fn perf_run_options(inherit_child_processes: bool) -> PerfRunOptions {
+fn perf_run_options() -> PerfRunOptions {
     PerfRunOptions {
         output: "profile.svg".to_string(),
         duration: Duration::ZERO,
         rate: 100,
         include_kernel: false,
-        inherit_child_processes,
+        inherit_child_processes: false,
         native_stack_size: None,
         kernel_unavailable: None,
         progress: None,
-        replay_progress: None,
     }
+}
+
+fn is_perf_permission_error(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+        {
+            return true;
+        }
+        let Some(source) = error.source() else {
+            return false;
+        };
+        error = source;
+    }
+}
+
+#[test]
+fn perf_spawn_argument_failure_remains_a_command_error() {
+    let error = run_spawn_with_target(
+        &["/bin/true".into(), "invalid\0argument".into()],
+        Arc::new(AtomicBool::new(true)),
+        perf_run_options(),
+        |_| Ok(|_| Ok(StackCountCollector::collapsed("unused.collapsed").into())),
+    )
+    .unwrap_err();
+    let command = error.downcast_ref::<PerfCommandError>().unwrap();
+    assert_eq!(command.program(), "/bin/true");
+    let source = std::error::Error::source(command)
+        .unwrap()
+        .downcast_ref::<stackpulse::Error>()
+        .unwrap();
+    assert_eq!(source.kind(), stackpulse::ErrorKind::ProcessLaunch);
+    assert_eq!(
+        source.io_error().unwrap().kind(),
+        io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn perf_run_processes_samples() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("profile.collapsed");
+    let mut options = perf_run_options();
+    options.output = output.to_string_lossy().into_owned();
+    let command = [
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "i=0; while [ $i -lt 500000 ]; do i=$((i + 1)); done".to_owned(),
+    ];
+
+    let outcome =
+        match run_spawn_with_target(&command, Arc::new(AtomicBool::new(true)), options, |_| {
+            Ok(|_| Ok(StackCountCollector::collapsed(output.to_str().unwrap()).into()))
+        }) {
+            Ok(outcome) => outcome,
+            Err(error) if is_perf_permission_error(error.as_ref()) => {
+                eprintln!("skipping real perf capture: {error}");
+                return;
+            }
+            Err(error) => panic!("perf run failed: {error:#}"),
+        };
+
+    assert!(outcome.replay.output_samples > 0);
+    assert_eq!(
+        outcome.replay.local_output_samples,
+        outcome.replay.output_samples
+    );
+    assert!(output.exists());
 }
 
 fn native_frame(name: &str) -> HybridFrame {
@@ -180,30 +176,10 @@ fn keeps_short_stack_without_evaluator_trampoline() {
 }
 
 #[test]
-fn keeps_partial_stack_with_truncation_marker() {
-    let frame = FrameRecord {
-        module_id: None,
-        file_relative_ip: 0,
-        abs_ip: 0x1234,
-        mode: stackpulse::FrameMode::User,
-    };
-
-    assert!(has_usable_stack_frames(&[
-        frame,
-        FrameRecord::truncated_stack_marker(),
-    ]));
-}
-
-#[test]
-fn filters_stack_with_only_truncation_marker() {
-    assert!(!has_usable_stack_frames(&[
-        FrameRecord::truncated_stack_marker(),
-    ]));
-}
-
-#[test]
 fn converts_truncation_marker_to_visible_frame() {
-    let converted = convert_native_frame(&stackpulse::NativeFrame::truncated_stack_marker());
+    let HybridFrame::Native(converted) = convert_frame(&ResolvedFrame::TruncatedStack) else {
+        panic!("expected visible native truncation frame");
+    };
 
     assert_eq!(
         converted
@@ -218,15 +194,6 @@ fn converts_truncation_marker_to_visible_frame() {
 #[test]
 fn resolve_stack_size_defaults_to_perf_max() {
     assert_eq!(resolve_stack_size(None).unwrap(), MAX_SAMPLE_USER_STACK);
-}
-
-#[test]
-fn recorder_options_uses_child_inheritance_flag() {
-    let without_children = recorder_options(100, &perf_run_options(false)).unwrap();
-    let with_children = recorder_options(100, &perf_run_options(true)).unwrap();
-
-    assert!(!without_children.inherit_child_processes);
-    assert!(with_children.inherit_child_processes);
 }
 
 #[test]
@@ -246,20 +213,13 @@ fn resolve_stack_size_rounds_up_to_eight_byte_multiple() {
 
 #[test]
 fn kernel_frames_follow_replay_option_and_preserve_symbol_name() {
-    let frame = stackpulse::NativeFrame {
+    let frame = StackpulseNativeFrame {
         pc: 0xffff_ffff_8000_106d,
-        sp: 0,
-        symbol: Some(stackpulse::NativeSymbol::new(
-            "do_syscall_64+0x6d",
-            StackpulseSourceLocation::default(),
-            "[kernel]",
-            0x6d,
-            false,
-            false,
-        )),
-        is_python_runtime: false,
-        kind: FrameKind::Kernel,
-        origin: stackpulse::SymbolOrigin::KernelSymbols,
+        symbol: Some(
+            StackpulseNativeSymbol::new("do_syscall_64+0x6d", "[kernel]").with_offset(0x6d),
+        ),
+        address_space: AddressSpace::Kernel,
+        origin: stackpulse::profile::SymbolOrigin::KernelSymbols,
         flags: FrameFlags::empty(),
     };
 
@@ -283,13 +243,11 @@ fn kernel_frames_follow_replay_option_and_preserve_symbol_name() {
 
 #[test]
 fn convert_native_frame_preserves_kernel_fallback_pc() {
-    let frame = stackpulse::NativeFrame {
+    let frame = StackpulseNativeFrame {
         pc: 0xffff_ffff_8000_1234,
-        sp: 0,
         symbol: None,
-        is_python_runtime: false,
-        kind: FrameKind::Kernel,
-        origin: stackpulse::SymbolOrigin::KernelSymbols,
+        address_space: AddressSpace::Kernel,
+        origin: stackpulse::profile::SymbolOrigin::KernelSymbols,
         flags: FrameFlags::empty(),
     };
 
@@ -318,4 +276,68 @@ fn resolve_stack_size_rejects_above_perf_max() {
             MAX_SAMPLE_USER_STACK + 1
         )
     );
+}
+
+#[test]
+fn native_runtime_and_visibility_survive_conversion_independently() {
+    for runtime in [false, true] {
+        for hidden in [false, true] {
+            let symbol = StackpulseNativeSymbol::new("function", "module");
+            let mut frame = StackpulseNativeFrame::from_address(42);
+            frame.symbol = Some(if hidden {
+                symbol.hidden_by_default()
+            } else {
+                symbol
+            });
+            frame.flags.set(FrameFlags::PYTHON_RUNTIME, runtime);
+            let converted = convert_native_frame(&frame);
+            let symbol = converted.symbol().unwrap();
+            assert_eq!(converted.is_python_runtime, runtime);
+            assert_eq!(symbol.is_python_runtime, runtime);
+            assert_eq!(symbol.hidden_by_default, hidden);
+        }
+    }
+}
+
+#[test]
+fn python_frame_conversion_preserves_positions_and_shares_strings() {
+    use stackpulse::profile::{PythonFrame, PythonSourceLocation};
+
+    for (position, expected) in [
+        (None, -1),
+        (Some(0), 0),
+        (Some(42), 42),
+        (Some(i32::MAX as u32), i32::MAX),
+        (Some(i32::MAX as u32 + 1), -1),
+        (Some(u32::MAX), -1),
+    ] {
+        let mut frame = PythonFrame::new("/tmp/example.py", "function");
+        frame.location = PythonSourceLocation {
+            line: position,
+            end_line: position,
+            column: position,
+            end_column: position,
+        };
+        frame.opcode = Some(83);
+        let frame = ResolvedFrame::Python(frame);
+        let HybridFrame::Python(converted) = convert_frame(&frame) else {
+            panic!("expected Python frame");
+        };
+        let ResolvedFrame::Python(original) = &frame else {
+            unreachable!();
+        };
+        assert_eq!(
+            converted.location,
+            LocationInfo {
+                lineno: expected,
+                end_lineno: expected,
+                column: expected,
+                end_column: expected,
+            }
+        );
+        assert!(Rc::ptr_eq(&converted.file_name, original.file_name_rc()));
+        assert!(Rc::ptr_eq(&converted.func_name, &original.func_name));
+        assert_eq!(converted.opcode, Some(83));
+        assert_eq!(converted.basename(), "example.py");
+    }
 }

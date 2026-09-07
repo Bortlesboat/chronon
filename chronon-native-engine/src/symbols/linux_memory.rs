@@ -465,20 +465,19 @@ impl SymbolizerWrapper {
         self.image_states.get(path)?.mapped_build_id.get().cloned()
     }
 
-    pub(super) fn expected_build_id(
-        &mut self,
-        path: &Path,
-        image_base: Option<ModuleImageBase>,
-        backing: MappingBacking,
-    ) -> Option<Rc<[u8]>> {
-        image_base
-            .and_then(|base| self.mapped_build_id(path, base))
-            .map(|build_id| build_id.bytes)
-            .or_else(|| {
-                (backing == MappingBacking::Linked)
-                    .then(|| read_linux_build_id(path))
-                    .flatten()
-            })
+    pub(super) fn expected_build_id(&mut self, image: &ResolvedImage<'_>) -> Option<Rc<[u8]>> {
+        if image.process_memory_allowed() {
+            self.mapped_build_id(image.path, image.image_base)
+                .map(|build_id| build_id.bytes)
+                .or_else(|| {
+                    image
+                        .image_path()
+                        .filter(|_| image.backing == MappingBacking::Linked)
+                        .and_then(read_linux_build_id)
+                })
+        } else {
+            image.image_path().and_then(read_linux_build_id)
+        }
     }
 
     pub(super) fn lookup_function_symbol(
@@ -486,9 +485,9 @@ impl SymbolizerWrapper {
         image: &ResolvedImage,
         scope: ElfSymbolScope,
     ) -> Option<String> {
-        self.ensure_function_symbols_loaded(&image.path, image.image_base, scope, image.backing);
+        self.ensure_function_symbols_loaded(image, scope);
         self.image_states
-            .get(image.path.as_ref())?
+            .get(image.path)?
             .function_symbols
             .get()?
             .lookup(image.svma)
@@ -497,11 +496,10 @@ impl SymbolizerWrapper {
 
     pub(super) fn ensure_function_symbols_loaded(
         &mut self,
-        path: &Path,
-        image_base: ModuleImageBase,
+        image: &ResolvedImage,
         scope: ElfSymbolScope,
-        backing: MappingBacking,
     ) {
+        let path = image.path;
         if self
             .image_states
             .get(path)
@@ -510,7 +508,12 @@ impl SymbolizerWrapper {
             return;
         }
 
-        let expected_build_id = self.expected_build_id(path, Some(image_base), backing);
+        let image_path = image.image_path();
+        let image_base = image.image_base;
+        let backing = image.backing;
+        let allow_logical_path = image.logical_path_allowed();
+        let allow_process_memory = image.process_memory_allowed();
+        let expected_build_id = self.expected_build_id(image);
         let mut symbol_tables = Vec::new();
         let mut build_id_debug_file = None;
         if matches!(scope, ElfSymbolScope::All) {
@@ -526,8 +529,11 @@ impl SymbolizerWrapper {
                     build_id_debug_file = Some(debug_file);
                 }
             }
-            if backing == MappingBacking::Linked {
-                if let Some(debug_file) = gnu_debuglink_file(path).map(|file| file.path) {
+            if let Some(image_path) =
+                image_path.filter(|_| backing == MappingBacking::Linked && allow_logical_path)
+            {
+                if let Some(debug_file) = gnu_debuglink_file(path, image_path).map(|file| file.path)
+                {
                     if build_id_debug_file.as_ref() != Some(&debug_file) {
                         if let Some(symbols) =
                             elf_function_table_for_image(&debug_file, scope, None)
@@ -539,12 +545,15 @@ impl SymbolizerWrapper {
             }
         }
         let loaded_detached = !symbol_tables.is_empty();
-        let disk_symbols = (backing == MappingBacking::Linked)
-            .then(|| elf_function_table_for_image(path, scope, expected_build_id.as_deref()))
-            .flatten();
+        let disk_symbols = image_path
+            .filter(|_| backing == MappingBacking::Linked || !allow_process_memory)
+            .and_then(|image_path| {
+                elf_function_table_for_image(image_path, scope, expected_build_id.as_deref())
+            });
         let loaded_disk = disk_symbols.is_some();
         symbol_tables.extend(disk_symbols);
-        let use_mapped_image = backing == MappingBacking::Deleted || !loaded_disk;
+        let use_mapped_image =
+            allow_process_memory && (backing == MappingBacking::Deleted || !loaded_disk);
         let mapped_symbols = if use_mapped_image {
             // TODO: Deferred symbolization can reach this after `dlclose`,
             // `exec`, or process exit removes a deleted mapping. Live memory
@@ -582,22 +591,20 @@ impl SymbolizerWrapper {
             .store_option(symbols);
     }
 
-    /// For a deleted module, recover its build ID from memory and load the
-    /// matching debug file into the wholesym map cache. Caches None outcomes
-    /// too so we don't retry every sample.
-    pub(super) fn ensure_memory_symbol_map(
-        &mut self,
-        path: &Path,
-        image_base: ModuleImageBase,
-        backing: MappingBacking,
-    ) {
+    pub(super) fn ensure_memory_symbol_map(&mut self, image: &ResolvedImage<'_>) {
+        let path = image.path;
         if self.image_states.get(path).is_some_and(|state| {
             state.symbol_map.get().is_some()
                 || matches!(state.memory_symbol_map, AttemptState::Complete)
         }) {
             return;
         }
-        if backing == MappingBacking::Deleted {
+        let image_path = image.image_path();
+        let image_base = image.image_base;
+        let backing = image.backing;
+        let allow_logical_path = image.logical_path_allowed();
+        let allow_process_memory = image.process_memory_allowed();
+        if allow_process_memory && backing == MappingBacking::Deleted {
             let local_debug_file = self.mapped_build_id(path, image_base).and_then(|build_id| {
                 find_linux_debug_file_for_build_id(&build_id.bytes, &self.local_debug_dirs)
             });
@@ -612,15 +619,17 @@ impl SymbolizerWrapper {
                 }
             }
         }
-        if backing == MappingBacking::Linked {
-            let mapped_build_id = self.mapped_build_id(path, image_base);
+        if let Some(image_path) =
+            image_path.filter(|_| backing == MappingBacking::Linked || !allow_process_memory)
+        {
+            let expected_build_id = self.expected_build_id(image);
             let path_matches = || {
-                mapped_build_id.as_ref().is_none_or(|expected| {
-                    read_linux_build_id(path).as_deref() == Some(expected.bytes.as_ref())
+                expected_build_id.as_ref().is_none_or(|expected| {
+                    read_linux_build_id(image_path).as_deref() == Some(expected.as_ref())
                 })
             };
             if path_matches() {
-                self.ensure_symbol_map_loaded(path);
+                self.ensure_symbol_map_loaded(path, image_path, allow_logical_path);
             }
             let loaded = self
                 .image_states
@@ -634,10 +643,19 @@ impl SymbolizerWrapper {
                 self.image_state_mut(path).symbol_map = LoadState::Unloaded;
             }
         }
-        self.ensure_memory_symbol_map_loaded(path, image_base);
+        if allow_process_memory {
+            self.ensure_memory_symbol_map_loaded(path, image_base, allow_logical_path);
+        } else {
+            self.image_state_mut(path).memory_symbol_map = AttemptState::Complete;
+        }
     }
 
-    fn ensure_memory_symbol_map_loaded(&mut self, path: &Path, image_base: ModuleImageBase) {
+    fn ensure_memory_symbol_map_loaded(
+        &mut self,
+        path: &Path,
+        image_base: ModuleImageBase,
+        allow_logical_path: bool,
+    ) {
         let should_attempt = self.image_states.get(path).is_none_or(|state| {
             state.symbol_map.get().is_none()
                 && matches!(state.memory_symbol_map, AttemptState::Pending)
@@ -650,7 +668,7 @@ impl SymbolizerWrapper {
             self.fail_symbol_map(path);
             return;
         };
-        match self.recover_symbol_map_from_memory(path, &build_id) {
+        match self.recover_symbol_map_from_memory(path, &build_id, allow_logical_path) {
             Ok(Some(map)) => {
                 tracing::debug!(
                     target: "chronon::native::symbols",
@@ -685,6 +703,7 @@ impl SymbolizerWrapper {
         &mut self,
         path: &Path,
         build_id: &MappedBuildId,
+        allow_logical_path: bool,
     ) -> crate::Result<Option<WholeSymbolMap>> {
         use wholesym::samply_symbols::DebugIdExt;
         use wholesym::{debugid::DebugId, CodeId, ElfBuildId, LibraryInfo};
@@ -694,9 +713,17 @@ impl SymbolizerWrapper {
         };
         let name = name.to_owned();
         let debug_id = DebugId::from_identifier(&build_id.bytes, build_id.little_endian);
-        let path_str = path.to_str().map(ToOwned::to_owned);
+        let path_str = allow_logical_path
+            .then_some(path)
+            .and_then(Path::to_str)
+            .map(ToOwned::to_owned);
 
-        self.symbol_manager.add_known_library(LibraryInfo {
+        self.ensure_symbol_manager();
+        let symbol_manager = self
+            .symbol_manager
+            .as_mut()
+            .expect("symbol manager was initialized");
+        symbol_manager.add_known_library(LibraryInfo {
             debug_name: Some(name.clone()),
             debug_id: Some(debug_id),
             debug_path: path_str.clone(),
@@ -707,7 +734,7 @@ impl SymbolizerWrapper {
         });
         let symbol_map = self
             .runtime
-            .block_on(self.symbol_manager.load_symbol_map(&name, debug_id))
+            .block_on(symbol_manager.load_symbol_map(&name, debug_id))
             .map_err(|source| crate::Error::SymbolManager {
                 operation: "load recovered symbol map",
                 path: path.to_path_buf(),

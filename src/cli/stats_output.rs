@@ -585,7 +585,9 @@ const fn miss_cause_label(cause: chronon::MissCause) -> &'static str {
     }
 }
 
-const fn native_unwind_fallback_label(kind: chronon::NativeUnwindFallbackKind) -> &'static str {
+pub(crate) const fn native_unwind_fallback_label(
+    kind: chronon::NativeUnwindFallbackKind,
+) -> &'static str {
     match kind {
         chronon::NativeUnwindFallbackKind::NoModule => "No module:",
         chronon::NativeUnwindFallbackKind::NoModuleUnwindData => "No module unwind data:",

@@ -6,15 +6,74 @@ use std::io::Write;
 use colored::{Color, Colorize};
 
 use crate::cli::output::{symbols, warn_with, write_profile_summary, write_status_line};
-use crate::cli::stats_output::{format_count, print_section_header, print_stat};
+use crate::cli::stats_output::{
+    format_count, native_unwind_fallback_label, print_section_header, print_stat,
+};
 
 use super::diagnostics::{high_perf_loss_diagnostic, zero_perf_samples_diagnostic};
 use super::RunConfig;
 
+const fn native_unwind_fallback_kind(
+    kind: chronon_perf::UnwindFallbackKind,
+) -> Option<chronon::NativeUnwindFallbackKind> {
+    match kind {
+        chronon_perf::UnwindFallbackKind::NoModule => {
+            Some(chronon::NativeUnwindFallbackKind::NoModule)
+        }
+        chronon_perf::UnwindFallbackKind::NoModuleUnwindData => {
+            Some(chronon::NativeUnwindFallbackKind::NoModuleUnwindData)
+        }
+        chronon_perf::UnwindFallbackKind::EhFrameHdrLookup => {
+            Some(chronon::NativeUnwindFallbackKind::EhFrameHdrLookup)
+        }
+        chronon_perf::UnwindFallbackKind::DwarfCfiIndexLookup => {
+            Some(chronon::NativeUnwindFallbackKind::DwarfCfiIndexLookup)
+        }
+        chronon_perf::UnwindFallbackKind::DwarfFdeRead => {
+            Some(chronon::NativeUnwindFallbackKind::DwarfFdeRead)
+        }
+        chronon_perf::UnwindFallbackKind::DwarfUnwindInfo => {
+            Some(chronon::NativeUnwindFallbackKind::DwarfUnwindInfo)
+        }
+        chronon_perf::UnwindFallbackKind::DwarfStackPointerMovedBackwards => {
+            Some(chronon::NativeUnwindFallbackKind::DwarfStackPointerMovedBackwards)
+        }
+        chronon_perf::UnwindFallbackKind::DwarfDidNotAdvance => {
+            Some(chronon::NativeUnwindFallbackKind::DwarfDidNotAdvance)
+        }
+        chronon_perf::UnwindFallbackKind::DwarfCouldNotRecoverCfa => {
+            Some(chronon::NativeUnwindFallbackKind::DwarfCouldNotRecoverCfa)
+        }
+        chronon_perf::UnwindFallbackKind::DwarfCouldNotRecoverReturnAddress => {
+            Some(chronon::NativeUnwindFallbackKind::DwarfCouldNotRecoverReturnAddress)
+        }
+        chronon_perf::UnwindFallbackKind::DwarfCouldNotRecoverFramePointer => {
+            Some(chronon::NativeUnwindFallbackKind::DwarfCouldNotRecoverFramePointer)
+        }
+        _ => None,
+    }
+}
+
+pub(super) const fn unwind_fallback_key(kind: chronon_perf::UnwindFallbackKind) -> &'static str {
+    match native_unwind_fallback_kind(kind) {
+        Some(kind) => kind.key(),
+        None => "other_unwind_format",
+    }
+}
+
+pub(super) const fn unwind_fallback_description(
+    kind: chronon_perf::UnwindFallbackKind,
+) -> &'static str {
+    match native_unwind_fallback_kind(kind) {
+        Some(kind) => native_unwind_fallback_label(kind),
+        None => "Other unwind format:",
+    }
+}
+
 pub(super) fn finish_perf_run(config: &RunConfig, outcome: chronon_perf::PerfRunOutcome) {
     write_perf_summary(&outcome, config);
 
-    if outcome.replay.output_samples > 0 {
+    if outcome.replay.local_output_samples > 0 {
         write_profile_summary(&config.output, config.primary_format());
     }
 }
@@ -64,8 +123,18 @@ pub(super) fn perf_stats_json_value(outcome: &chronon_perf::PerfRunOutcome) -> s
     let recording_failures = summary.sample_events.saturating_sub(summary.samples);
     let sample_errors: serde_json::Map<String, serde_json::Value> = summary
         .error_stats
-        .iter_nonzero()
+        .nonzero_counts()
         .map(|(kind, count)| (format!("{kind:?}"), serde_json::json!(count)))
+        .collect();
+    let unwind_fallbacks: serde_json::Map<String, serde_json::Value> = summary
+        .unwind_fallbacks
+        .nonzero_counts()
+        .map(|(kind, count)| {
+            (
+                unwind_fallback_key(kind).to_owned(),
+                serde_json::json!(count),
+            )
+        })
         .collect();
     serde_json::json!({
         "perf_stats": {
@@ -90,8 +159,10 @@ pub(super) fn perf_stats_json_value(outcome: &chronon_perf::PerfRunOutcome) -> s
                 "ignored_user_callchain_frames": summary.ignored_user_callchain_frames,
                 "filtered_stack_samples": outcome.replay.filtered_stack_samples,
                 "sample_error_total": summary.error_stats.total(),
+                "frame_pointer_fallbacks": summary.unwind_fallbacks.total(),
             },
             "sample_errors": sample_errors,
+            "unwind_fallbacks": unwind_fallbacks,
         }
     })
 }
@@ -173,6 +244,10 @@ fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
         outcome.replay.filtered_stack_samples,
     );
     print_perf_counter("Sample decode errors:", summary.error_stats.total());
+    print_perf_counter(
+        "Successful frame-pointer fallback steps:",
+        summary.unwind_fallbacks.total(),
+    );
     print_stat(
         "Kernel stacks:",
         if summary.kernel_enabled {
@@ -196,6 +271,23 @@ fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
     for line in error_stats.lines() {
         write_status_line(format_args!("{line}"));
     }
+    let fallback_total = summary.unwind_fallbacks.total();
+    if fallback_total != 0 {
+        write_status_line(format_args!(
+            "\n{}",
+            "Frame-pointer Fallback Reasons:".cyan().bold()
+        ));
+        for (kind, count) in summary.unwind_fallbacks.nonzero_counts() {
+            print_stat(
+                unwind_fallback_description(kind),
+                format!(
+                    "{count} ({:.1}% of fallbacks)",
+                    percentage(count, fallback_total)
+                ),
+                Color::Yellow,
+            );
+        }
+    }
 }
 
 fn format_perf_error_stats(
@@ -207,7 +299,7 @@ fn format_perf_error_stats(
     const BAR_WIDTH: usize = 20;
 
     let total_errors = stats.total();
-    let entries: Vec<_> = stats.iter_nonzero().collect();
+    let entries: Vec<_> = stats.nonzero_counts().collect();
     let description_width = entries
         .iter()
         .map(|(kind, _)| kind.description().len() + 1)
