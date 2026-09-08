@@ -70,6 +70,15 @@ pub(super) const fn unwind_fallback_description(
     }
 }
 
+fn native_unwind_error_description(kind: chronon_perf::SampleErrorKind) -> &'static str {
+    match kind {
+        chronon_perf::SampleErrorKind::NativeFramehopMovedBackwards => {
+            "Frame-pointer unwind stopped (non-forward pointer)"
+        }
+        _ => kind.description(),
+    }
+}
+
 pub(super) fn finish_perf_run(config: &RunConfig, outcome: chronon_perf::PerfRunOutcome) {
     write_perf_summary(&outcome, config);
 
@@ -243,7 +252,7 @@ fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
         "Chronon filtered bad stacks:",
         outcome.replay.filtered_stack_samples,
     );
-    print_perf_counter("Sample decode errors:", summary.error_stats.total());
+    print_perf_counter("Native unwind issues:", summary.error_stats.total());
     print_perf_counter(
         "Successful frame-pointer fallback steps:",
         summary.unwind_fallbacks.total(),
@@ -264,7 +273,7 @@ fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
 
     write_status_line(format_args!(
         "\n{}",
-        "Perf Sample Error Statistics".cyan().bold()
+        "Native Unwind Issue Statistics".cyan().bold()
     ));
     let error_stats =
         format_perf_error_stats(&summary.error_stats, summary.sample_events, summary.samples);
@@ -275,7 +284,7 @@ fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
     if fallback_total != 0 {
         write_status_line(format_args!(
             "\n{}",
-            "Frame-pointer Fallback Reasons:".cyan().bold()
+            "Successful Frame-pointer Fallback Reasons:".cyan().bold()
         ));
         for (kind, count) in summary.unwind_fallbacks.nonzero_counts() {
             print_stat(
@@ -292,8 +301,8 @@ fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
 
 fn format_perf_error_stats(
     stats: &chronon_perf::SampleErrorStats,
-    total_samples: u64,
-    successful_samples: u64,
+    perf_events: u64,
+    decoded_samples: u64,
 ) -> String {
     const MIN_DESCRIPTION_WIDTH: usize = 24;
     const BAR_WIDTH: usize = 20;
@@ -302,7 +311,7 @@ fn format_perf_error_stats(
     let entries: Vec<_> = stats.nonzero_counts().collect();
     let description_width = entries
         .iter()
-        .map(|(kind, _)| kind.description().len() + 1)
+        .map(|(kind, _)| native_unwind_error_description(*kind).len() + 1)
         .max()
         .unwrap_or(MIN_DESCRIPTION_WIDTH)
         .max(MIN_DESCRIPTION_WIDTH);
@@ -310,34 +319,34 @@ fn format_perf_error_stats(
     writeln!(output, "\nOverview:").expect("writing to a String cannot fail");
     writeln!(
         output,
-        "  Total samples:       {}",
-        format_count(total_samples)
+        "  Perf events:          {}",
+        format_count(perf_events)
     )
     .expect("writing to a String cannot fail");
     writeln!(
         output,
-        "  Successful:          {} ({:.2}%)",
-        format_count(successful_samples),
-        percentage(successful_samples, total_samples)
+        "  Decoded samples:      {} ({:.2}%)",
+        format_count(decoded_samples),
+        percentage(decoded_samples, perf_events)
     )
     .expect("writing to a String cannot fail");
     writeln!(
         output,
-        "  Sample errors:       {} ({:.2}%)",
-        format_count(total_errors),
-        percentage(total_errors, total_samples)
+        "  Native unwind issues: {}",
+        format_count(total_errors)
     )
     .expect("writing to a String cannot fail");
 
     if total_errors == 0 {
-        writeln!(output, "\n  No sample errors recorded").expect("writing to a String cannot fail");
+        writeln!(output, "\n  No native unwind issues recorded")
+            .expect("writing to a String cannot fail");
         return output;
     }
 
-    writeln!(output, "\nNative Unwinding:").expect("writing to a String cannot fail");
+    writeln!(output, "\nIssue reasons:").expect("writing to a String cannot fail");
     for (kind, count) in entries {
         let error_percentage = percentage(count, total_errors);
-        let sample_percentage = percentage(count, total_samples);
+        let sample_percentage = percentage(count, decoded_samples);
         let filled = ((error_percentage / 100.0) * BAR_WIDTH as f64).round() as usize;
         let bar = format!(
             "{}{}",
@@ -346,13 +355,20 @@ fn format_perf_error_stats(
         );
         writeln!(
             output,
-            "  {:3} {:<description_width$} {:>8} ({:>5.1}% of errors, {:>5.2}% of samples)  {}",
+            "  {:3} {:<description_width$} {:>8} ({:>5.1}% of issues, {:>5.2}% of samples)  {}",
             "●",
-            format!("{}:", kind.description()),
+            format!("{}:", native_unwind_error_description(kind)),
             format_count(count),
             error_percentage,
             sample_percentage,
             bar
+        )
+        .expect("writing to a String cannot fail");
+    }
+    if stats.count(chronon_perf::SampleErrorKind::NativeFramehopMovedBackwards) != 0 {
+        writeln!(
+            output,
+            "\n  Framehop does not pair terminal frame-pointer errors with fallback reasons."
         )
         .expect("writing to a String cannot fail");
     }

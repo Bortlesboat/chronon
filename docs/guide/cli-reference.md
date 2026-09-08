@@ -255,7 +255,8 @@ Supported commands:
 
 Frame-pointer fallback counters report successful recovery steps, not failed
 samples. Their reason breakdown identifies missing modules or unusable unwind
-metadata. Sample errors are reported separately.
+metadata. Native unwind issues are reported separately; Framehop does not pair
+terminal frame-pointer errors with fallback reasons.
 
 Use `--quiet` for scripts and CI: status lines, per-subprocess attach
 chatter, and the final summary all disappear, leaving only warnings and
