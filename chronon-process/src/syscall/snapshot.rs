@@ -90,6 +90,11 @@ impl PreStopObservation {
     }
 
     #[must_use]
+    pub(super) fn is_uninterruptible(self) -> bool {
+        crate::state::is_uninterruptible_linux_state(self.linux_state)
+    }
+
+    #[must_use]
     pub(super) fn without_ptrace(self) -> SyscallCapture {
         match self.cpu_state() {
             crate::state::CpuState::Running => SyscallCapture::Running,
@@ -853,17 +858,41 @@ mod tests {
 
     #[test]
     fn recognizes_uninterruptible_or_parked_snapshots() {
-        for (state, expected) in [
+        // GIVEN
+        let cases = [
             (Some(b'D'), true),
             (Some(b'P'), true),
             (Some(b'R'), false),
             (Some(b'S'), false),
             (None, false),
-        ] {
-            assert_eq!(
+        ];
+
+        // WHEN
+        let results = cases.map(|(state, expected)| {
+            (
+                expected,
                 observation(SyscallCapture::Unavailable, state).is_kernel_blocked(),
-                expected
-            );
+            )
+        });
+
+        // THEN
+        for (expected, actual) in results {
+            assert_eq!(actual, expected);
         }
+    }
+
+    #[test]
+    fn distinguishes_uninterruptible_from_parked_snapshots() {
+        // GIVEN
+        let uninterruptible = observation(SyscallCapture::Unavailable, Some(b'D'));
+        let parked = observation(SyscallCapture::Unavailable, Some(b'P'));
+
+        // WHEN
+        let d_state = uninterruptible.is_uninterruptible();
+        let parked_state = parked.is_uninterruptible();
+
+        // THEN
+        assert!(d_state);
+        assert!(!parked_state);
     }
 }

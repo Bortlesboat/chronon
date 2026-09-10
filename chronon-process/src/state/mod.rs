@@ -200,6 +200,19 @@ pub fn thread_cpu_state(pid: Pid, tid: NativeThreadId) -> CpuState {
     cpu_state_from_linux_state(linux_thread_state(pid, tid))
 }
 
+/// Return true if procfs reports `D` (uninterruptible sleep) for this thread.
+/// Return false for other states or a read error. Does not stop the thread.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn thread_is_uninterruptible(pid: Pid, tid: NativeThreadId) -> bool {
+    is_uninterruptible_linux_state(linux_thread_state(pid, tid))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn is_uninterruptible_linux_state(state: Option<u8>) -> bool {
+    matches!(state, Some(b'D'))
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn linux_thread_state(pid: Pid, tid: NativeThreadId) -> Option<u8> {
     platform::thread_state(pid.as_raw(), tid)
@@ -300,11 +313,35 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn maps_linux_thread_states_to_cpu_states() {
-        assert_eq!(cpu_state_from_linux_state(Some(b'R')), CpuState::Running);
-        for state in *b"SDPTtZIX" {
-            assert_eq!(cpu_state_from_linux_state(Some(state)), CpuState::Idle);
-        }
-        assert_eq!(cpu_state_from_linux_state(Some(b'?')), CpuState::Unknown);
-        assert_eq!(cpu_state_from_linux_state(None), CpuState::Unknown);
+        // GIVEN
+        let idle_states = *b"SDPTtZIX";
+
+        // WHEN
+        let running = cpu_state_from_linux_state(Some(b'R'));
+        let idle = idle_states.map(|state| cpu_state_from_linux_state(Some(state)));
+        let unknown = [
+            cpu_state_from_linux_state(Some(b'?')),
+            cpu_state_from_linux_state(None),
+        ];
+
+        // THEN
+        assert_eq!(running, CpuState::Running);
+        assert!(idle.into_iter().all(|state| state == CpuState::Idle));
+        assert!(unknown.into_iter().all(|state| state == CpuState::Unknown));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recognizes_only_d_as_uninterruptible() {
+        // GIVEN
+        let other_states = [Some(b'P'), Some(b'R'), Some(b'S'), None];
+
+        // WHEN
+        let d_state = is_uninterruptible_linux_state(Some(b'D'));
+        let other_results = other_states.map(is_uninterruptible_linux_state);
+
+        // THEN
+        assert!(d_state);
+        assert!(other_results.into_iter().all(|result| !result));
     }
 }

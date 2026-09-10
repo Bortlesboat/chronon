@@ -64,6 +64,11 @@ impl SyscallObservation {
     pub fn is_kernel_blocked(&self) -> bool {
         self.pre_stop.is_kernel_blocked()
     }
+
+    #[must_use]
+    pub fn is_uninterruptible(&self) -> bool {
+        self.pre_stop.is_uninterruptible()
+    }
 }
 
 /// Coordinates procfs observations, stopped registers, and argument decoding.
