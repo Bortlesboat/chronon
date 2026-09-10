@@ -59,7 +59,7 @@ impl Hash for InternedString {
 ///
 /// Hashes by string contents (not `Rc` pointer identity) so logically-equal
 /// frames produced by separate symbolizer invocations collapse to one entry.
-/// Native frames deliberately omit the per-PC byte offset: two samples landing
+/// Resolved native frames omit the per-PC byte offset: two samples landing
 /// on different return addresses inside the same function are one flame node,
 /// not siblings.
 #[derive(Eq, PartialEq, Hash, Clone)]
@@ -329,8 +329,7 @@ impl StringHashCache {
     }
 }
 
-/// FxHash of a [`FrameKeyRef`], reusing per-string hashes from `string_cache`
-/// so each unique string is byte-hashed at most once across the whole profile.
+/// Hash a frame key while the bounded side cache still holds its string hashes.
 #[inline]
 #[must_use]
 fn frame_key_hash(string_cache: &mut StringHashCache, key: &FrameKeyRef<'_>) -> u64 {

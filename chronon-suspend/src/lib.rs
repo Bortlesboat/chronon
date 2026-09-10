@@ -36,6 +36,7 @@
 //!
 //! // 3. Stop each thread individually before capturing.
 //! let capture = LinuxLiveCapture::new(
+//!     pid,
 //!     NonZeroUsize::new(32 * 1024).unwrap_or(NonZeroUsize::MIN),
 //! );
 //! let config = NativeConfig::default();

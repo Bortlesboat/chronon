@@ -26,6 +26,10 @@ pub struct SymModule {
 }
 
 impl SymModule {
+    /// Define one half-open mapping and its optional image-wide base.
+    ///
+    /// `image_base` is `(AVMA, SVMA)`. Symbol lookup is skipped while it is
+    /// absent.
     #[must_use]
     pub fn new(
         path: PathBuf,
@@ -74,6 +78,7 @@ impl From<&MacOSModuleInfo> for SymModule {
 }
 
 #[derive(PartialEq)]
+/// Fields that decide whether cached state for one image is still valid.
 pub(super) struct MappingLayout {
     avma_range: Range<u64>,
     image_base: Option<ModuleImageBase>,
@@ -108,6 +113,8 @@ fn image_layouts(modules: &[SymModule]) -> HashMap<&Path, Vec<MappingLayout>> {
 }
 
 pub(super) fn stale_image_paths(old: &[SymModule], new: &[SymModule]) -> Vec<PathBuf> {
+    // Only paths that owned old state need eviction. A path present only in
+    // `new` has no cached state yet.
     let old_layouts = image_layouts(old);
     let new_layouts = image_layouts(new);
     old_layouts
@@ -124,6 +131,7 @@ pub(super) struct MappingId(pub(super) usize);
 pub(super) struct ModuleAddressIndexEntry {
     pub(super) start: u64,
     pub(super) end: u64,
+    /// Largest end address at or before this entry in start order.
     pub(super) max_end: u64,
     pub(super) mapping: MappingId,
 }
@@ -154,6 +162,9 @@ pub(super) fn find_mapping(
     addr: u64,
     executable_only: bool,
 ) -> Option<MappingId> {
+    // Start with the latest mapping whose start can contain the address. Scan
+    // backward through overlaps until the prefix maximum proves that no older
+    // range can reach the address. This gives later starts priority.
     let mut idx = index.partition_point(|entry| entry.start <= addr);
 
     while idx > 0 {

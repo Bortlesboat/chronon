@@ -1,3 +1,5 @@
+//! Manages the process-wide GSYM cache and its restricted conversion workers.
+
 use chronon_native_engine::{
     debug_directories_from_environment, debuginfod_cache_directory, GsymBuildOutcome,
     GsymBuildQueue, GsymBuildRequest, GsymCacheRequest, GsymCacheSession, NativeSymbolizationMode,
@@ -40,6 +42,10 @@ type WorkerResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 static START_ATTEMPTED: OnceLock<()> = OnceLock::new();
 
+/// Install the process-wide cache session when full symbolization needs it.
+///
+/// Startup is attempted once. A failed attempt is not retried in the same
+/// process because callers may already have started symbolization without it.
 pub(crate) fn start_for(mode: NativeSymbolizationMode, generate: bool) {
     if mode == NativeSymbolizationMode::Full {
         START_ATTEMPTED.get_or_init(|| start_inner(generate));
@@ -87,6 +93,7 @@ fn cache_root_override(runtime: Option<OsString>, built_in: Option<&str>) -> Opt
         .or_else(|| built_in.filter(|value| !value.is_empty()).map(Into::into))
 }
 
+/// Serialize conversion workers and coalesce cache bookkeeping between builds.
 fn run_scheduler(queue: GsymBuildQueue) {
     let mut prune_attempted = false;
     let mut publications_since_prune = 0_u64;
@@ -99,6 +106,8 @@ fn run_scheduler(queue: GsymBuildQueue) {
                 continue;
             }
         };
+        // Pruning can scan the whole cache. Run it once at startup, then after
+        // enough successful publications or published bytes have accumulated.
         let should_prune = !prune_attempted
             || publications_since_prune >= PRUNE_INTERVAL
             || bytes_since_prune >= PRUNE_BYTES;
@@ -123,6 +132,8 @@ fn run_scheduler(queue: GsymBuildQueue) {
 }
 
 fn record_pending_access(queue: &GsymBuildQueue) {
+    // Access notifications are coalesced by build ID. Recheck each entry so a
+    // notification cannot recreate metadata for an entry removed by pruning.
     for build_id in queue.take_pending_access() {
         if queue.cache().lookup(&build_id).ok().flatten().is_some() {
             drop(queue.cache().record_access(&build_id));
@@ -130,6 +141,7 @@ fn record_pending_access(queue: &GsymBuildQueue) {
     }
 }
 
+/// Convert one image in a child process with bounded CPU, memory, and output.
 fn run_conversion_child(
     cache: &Cache,
     request: &GsymBuildRequest,
@@ -187,6 +199,10 @@ fn wait_for_child(child: &mut Child, timeout: Duration) -> bool {
     }
 }
 
+/// Run the hidden GSYM worker command before normal CLI parsing.
+///
+/// `None` means this invocation belongs to the public CLI. `Some` is the exit
+/// code for a worker invocation and must be returned directly by `main`.
 pub(crate) fn dispatch_hidden_worker() -> Option<ExitCode> {
     let mut arguments = std::env::args_os();
     let _program = arguments.next();
@@ -233,6 +249,8 @@ fn configure_worker(expected_parent: u32) -> WorkerResult<()> {
     rustix::process::set_parent_process_death_signal(Some(Signal::TERM))?;
     let actual_parent =
         rustix::process::getppid().and_then(|pid| u32::try_from(pid.as_raw_nonzero().get()).ok());
+    // The parent-death signal has a race between fork and prctl. Checking the
+    // recorded parent closes that gap before expensive conversion starts.
     if actual_parent != Some(expected_parent) {
         return Err("GSYM worker parent exited during startup".into());
     }
@@ -250,6 +268,7 @@ fn cap_resource(resource: Resource, limit: u64) -> std::io::Result<()> {
     )?)
 }
 
+/// Lower both sides of an inherited resource limit without raising either one.
 fn tightened_limit(current: Rlimit, requested: u64) -> Rlimit {
     let maximum = current
         .maximum
@@ -264,6 +283,7 @@ fn tightened_limit(current: Rlimit, requested: u64) -> Rlimit {
     }
 }
 
+/// Acquire one cache population lease, convert the image, and publish atomically.
 fn populate(
     cache: &Cache,
     build_id: &BuildId,
@@ -273,6 +293,8 @@ fn populate(
     if should_prune {
         prune(cache);
     }
+    // A separate profiler may own the lease. Wait for its publication instead
+    // of starting duplicate work, but do not block this worker indefinitely.
     let deadline = Instant::now() + BUSY_WAIT;
     let population = loop {
         match cache.try_begin_population(build_id)? {
@@ -299,6 +321,8 @@ fn populate(
         population.record_failure_for(FailureKind::MissingInput, MISSING_DEBUG_TTL)?;
         return Err("conversion found no DWARF functions".into());
     }
+    // The population writer owns the temporary entry. Only publish after the
+    // complete GSYM payload has been written successfully.
     let mut writer = population.into_writer()?;
     if let Err(error) = report.builder.write_to(&mut writer) {
         let (kind, lifetime) = conversion_failure(&error);

@@ -37,6 +37,7 @@ pub(super) fn success_rate_color(rate: f64) -> Color {
     }
 }
 
+/// Attempt counters shown in a sampling summary.
 pub(super) struct SamplingCounts {
     pub(super) total_attempts: u64,
     pub(super) successful_count: u64,
@@ -134,6 +135,7 @@ impl ImpactMetrics {
     }
 }
 
+/// Data rendered in the final sampling summary.
 pub(super) struct SamplingStatsSummary {
     title: &'static str,
     wall_time_secs: f64,
@@ -216,6 +218,7 @@ impl SamplingStatsSummary {
         let uninterrupted_runtime_secs = self.wall_time_secs - self.impact.target_stop_time_secs;
         // Need a floor of uninterrupted time, else a near-zero or negative
         // denominator yields a meaningless multiplier.
+
         if uninterrupted_runtime_secs > 0.001 {
             Some(self.wall_time_secs / uninterrupted_runtime_secs)
         } else {
@@ -471,6 +474,7 @@ pub(super) fn print_sampling_stats_summary(stats: &SamplingStatsSummary) {
     }
 }
 
+/// A statistic and the information needed to render it.
 enum UnwinderStatValue {
     Count(u64),
     Ratio(f64),
@@ -510,6 +514,7 @@ impl UnwinderStatValue {
     }
 }
 
+/// One labeled row in an unwinder statistics section.
 struct UnwinderStatRow {
     key: &'static str,
     label: &'static str,
@@ -565,6 +570,7 @@ macro_rules! stat_rows {
     };
 }
 
+/// A named group of unwinder statistics.
 struct UnwinderStatSection {
     key: &'static str,
     title: &'static str,
@@ -612,6 +618,7 @@ pub(crate) const fn native_unwind_fallback_label(
     }
 }
 
+/// Unwinder counters arranged for text or JSON output.
 pub(super) struct UnwinderStatsSummary {
     total_samples: u64,
     memory_reads: u64,
@@ -621,6 +628,7 @@ pub(super) struct UnwinderStatsSummary {
 }
 
 impl UnwinderStatsSummary {
+    /// Arrange raw unwinder and cache counters into stable output sections.
     pub(super) fn new(unwinder: &InitializedAnyUnwinder, stats: &chronon::UnwinderStats) -> Self {
         let frame_cache = unwinder.frame_cache_stats().map(|stats| {
             let attempts = stats.hits + stats.partial_hits + stats.misses;
@@ -908,11 +916,13 @@ fn percent(hits: u64, total: u64) -> f64 {
     fraction(hits, total) * 100.0
 }
 
+/// Count for one failed-sample category.
 struct FailedSampleEntry {
     kind: chronon::SampleErrorKind,
     count: u64,
 }
 
+/// Failed-sample counts arranged for text or JSON output.
 pub(super) struct FailedSampleSummary {
     sample_count: u64,
     successful: u64,

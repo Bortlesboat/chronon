@@ -3,6 +3,10 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+/// Checks that a command path, or one matching `PATH` entry, is executable.
+///
+/// When no candidate succeeds, a non-executable candidate takes precedence
+/// over `NotFound`.
 pub fn preflight_command(program: &str) -> io::Result<()> {
     if command_has_path_separator(program) {
         return preflight_command_path(Path::new(program));

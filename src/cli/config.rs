@@ -80,6 +80,7 @@ fn unwinder_config_from_env() -> chronon::UnwinderConfig {
     "--native-only cannot be used with --mode {}. GIL and exception modes require a Python process.",
     .mode.name()
 )]
+/// Python-specific profiling mode used with native-only capture.
 pub(super) struct NativeOnlyModeError {
     mode: ProfileMode,
 }
@@ -89,6 +90,7 @@ pub(super) struct NativeOnlyModeError {
     "`--mode {}` retains only on-CPU threads, but syscall inspection describes blocked off-CPU threads",
     mode.name()
 )]
+/// CPU-only sampling used with blocked-syscall inspection.
 pub(crate) struct SyscallModeError {
     mode: ProfileMode,
 }
@@ -105,6 +107,7 @@ pub(crate) struct CaptureOptions {
 }
 
 #[derive(Clone, Copy, Default)]
+/// Records whether a native limit came from an explicit CLI argument.
 struct ExplicitNativeTuning {
     stack_size: bool,
     max_frames: bool,

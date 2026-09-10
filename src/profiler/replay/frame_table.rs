@@ -21,11 +21,13 @@ use chronon_unwind::{
 use super::types::FrameTable;
 
 #[derive(Default)]
+/// Rebuilds frames while interning strings across all replay sources it sees.
 pub(crate) struct FrameTableBuilder {
     strings: FxHashSet<Rc<str>>,
 }
 
 impl FrameTableBuilder {
+    /// Build the indexed frame table for one profile reader.
     pub(crate) fn build(&mut self, reader: &ProfileReader) -> Result<FrameTable, Error> {
         let shared_strings: Vec<_> = reader
             .strings()

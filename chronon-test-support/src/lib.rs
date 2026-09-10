@@ -50,7 +50,9 @@ pub fn assert_chrometrace_trace(path: impl AsRef<Path>) {
     );
 }
 
-/// Remove ANSI control sequences from rendered output for plain-text assertions.
+/// Remove CSI-style escape sequences that end in an ASCII letter.
+///
+/// Other ANSI control sequences are left unchanged.
 #[must_use]
 pub fn strip_ansi(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -71,6 +73,12 @@ pub fn strip_ansi(value: &str) -> String {
 }
 
 #[derive(Clone, Default)]
+/// In-memory [`ProcessMemory`] implementation for unit tests.
+///
+/// Reads may start at an inserted address or at an offset within one inserted
+/// region. Writes update a containing region when possible and create a new
+/// region otherwise. Inserted regions must not overlap. If they do, containing
+/// region lookup depends on hash-map iteration order.
 pub struct MockProcess {
     memory: RefCell<HashMap<usize, Vec<u8>>>,
     pid: i32,

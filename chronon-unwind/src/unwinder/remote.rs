@@ -51,6 +51,7 @@ pub(super) struct MacThreadSnapshot {
     pub(super) libproc_handle: chronon_process::LibprocThreadHandle,
 }
 
+/// Shared process state, caches, and scratch buffers for one remote unwinder.
 pub(crate) struct UnwinderCore<P: ProcessMemory, C: ThreadCapture> {
     pub(crate) handle: P,
     pub(crate) runtime_start_address: RemoteAddress,
@@ -117,6 +118,7 @@ pub(crate) struct UnwinderCore<P: ProcessMemory, C: ThreadCapture> {
 }
 
 #[derive(Clone, Copy)]
+/// Runtime features that affect Python frame and object reads.
 pub(crate) struct PythonRuntimeConfig {
     pub(crate) gc: bool,
     pub(crate) opcodes: bool,
@@ -448,9 +450,8 @@ fn discover_debug_offsets<P: crate::ProcessMemory>(
 /// and, for the patched 3.12 fork (where the prefix layout is statically
 /// known), the relevant fields from `PyRuntimePrefix312`: three init flags
 /// (`inner_initialized`, `core_initialized`, `initialized`) plus the
-/// `finalizing` thread-state pointer. All four being zero is the smoking gun
-/// for "libpython is mapped but `Py_Initialize` has not run", which is
-/// otherwise indistinguishable from a chronon bug.
+/// `finalizing` thread-state pointer. All four being zero usually means that
+/// `Py_Initialize` has not run yet or the interpreter is mid-finalize.
 ///
 /// `context_suffix` is appended after the headline so the live-PID and
 /// core-file callers can disambiguate without each duplicating the body.
@@ -542,6 +543,7 @@ impl RemoteUnwinder<Process, NoNativeCapture, Uninitialized> {
 }
 
 #[cfg(target_os = "linux")]
+/// Uninitialized Python-only unwinder backed by a Linux core file.
 pub type CoreFileUnwinder =
     RemoteUnwinder<Process, crate::native::CoreFileCapture<Process>, Uninitialized>;
 
@@ -596,9 +598,11 @@ impl CoreFileUnwinder {
 }
 
 #[cfg(target_os = "linux")]
+/// Uninitialized live unwinder with native stack support on Linux.
 pub type HybridUnwinder = RemoteUnwinder<Process, crate::native::LinuxLiveCapture, Uninitialized>;
 
 #[cfg(target_os = "macos")]
+/// Uninitialized live unwinder with native stack support on macOS.
 pub type HybridUnwinder = RemoteUnwinder<Process, crate::native::MacOSLiveCapture, Uninitialized>;
 
 /// Initialized live unwinder with native stack support (Linux).
@@ -687,6 +691,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         self.native_unwinder.is_some()
     }
 
+    /// Native statistics, or `None` for a Python-only unwinder.
     pub fn native_unwinder_stats(&self) -> Option<&crate::native::NativeUnwinderStats> {
         self.native_unwinder
             .as_ref()
@@ -883,6 +888,9 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
     }
 
     #[must_use]
+    /// Whether the runtime exports both fields needed for frame bookmarks.
+    ///
+    /// This does not mean that the cache is enabled in the current config.
     pub fn supports_frame_cache(&self) -> bool {
         self.bookmark_offsets().is_some()
     }
@@ -900,6 +908,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         self.core.caches.frame_cache()
     }
 
+    /// Statistics for an enabled frame cache.
     pub fn frame_cache_stats(&self) -> Option<&FrameCacheStats> {
         self.frame_cache().map(FrameCache::stats)
     }
@@ -962,6 +971,7 @@ impl<P: ProcessMemory, C: ThreadCapture, S> RemoteUnwinder<P, C, S> {
         )
     }
 
+    /// TLBC statistics for a free-threaded runtime.
     pub fn tlbc_cache_stats(&self) -> Option<&TLBCCacheStats> {
         self.core.caches.tlbc().map(TLBCCache::stats)
     }

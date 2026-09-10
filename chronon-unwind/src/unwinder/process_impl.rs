@@ -38,6 +38,7 @@ use chronon_python_engine::{
 
 type RawNativeUnwindResult = std::result::Result<chronon_native_engine::RawNativeStack, Error>;
 
+/// Native capture form produced by the active platform backend.
 enum CapturedNativeState {
     Live(CapturedState),
     #[cfg(target_os = "macos")]
@@ -66,11 +67,15 @@ struct StoppedThreadState {
 }
 
 #[derive(Clone, Copy, Default)]
+/// Ownership state of a sampling stop.
 enum SamplingThreadStop {
+    /// No stop was acquired. Core files and nonblocking read paths use this.
     #[default]
     Unavailable,
+    /// A Linux interrupt was sent, but its stop event has not arrived.
     #[cfg(target_os = "linux")]
     Pending(u64),
+    /// The controller owns a completed stop token.
     Stopped(chronon_suspend::ThreadStopped),
 }
 
@@ -129,12 +134,14 @@ fn thread_sample_context(
     }
 }
 
+/// Interpreter state and speculative data captured in one sampling read.
 struct InterpreterRead {
     state: RemoteInterpreterState,
     thread_snapshot: Option<ThreadStateSnapshot>,
     code_object_generation: Option<u64>,
 }
 
+/// One callback sample with owned storage for deferred delivery.
 struct OwnedThreadSample {
     interpreter_id: Option<i64>,
     thread_info: ThreadInfo,
@@ -143,9 +150,12 @@ struct OwnedThreadSample {
 }
 
 // Keeping thread samples inline avoids a heap allocation on every sampled thread.
+/// Events sent to a sampling callback in traversal order.
 #[allow(clippy::large_enum_variant)]
 enum ThreadSampleEvent {
+    /// Starts the interpreter group for following thread events.
     BeginInterpreter(i64),
+    /// Owns one thread sample until the callback handles it.
     Thread(OwnedThreadSample),
 }
 
@@ -172,6 +182,7 @@ fn emit_nonempty_thread_sample<F>(sample: &OwnedThreadSample, callback: &mut F) 
 where
     F: FnMut(ThreadSample<'_>) -> Result<()>,
 {
+    // Stop-state events must reach the caller even when no stack was safe to read.
     if sample.thread_info.stack.is_empty() && sample.stop_state == crate::ThreadStopState::None {
         return Ok(());
     }
@@ -235,8 +246,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
         self.core.tstate_addr = tstate_addr;
 
         if self.is_core_file() {
-            // Core files are immutable, so the frame cache cannot safely write
-            // `last_profiled_frame` markers back into thread state.
+            // Core-file targets have no writable thread state for
+            // `last_profiled_frame` bookmarks.
             self.disable_frame_cache();
         }
 
@@ -408,6 +419,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     where
         F: FnMut(ThreadSampleEvent) -> Result<()>,
     {
+        // Scratch walkers are moved out and always restored after the traversal.
+        // Error cleanup also releases pending live-process stops.
         if self.core.collect_stats {
             self.core.stats.total_samples += 1;
         }
@@ -553,6 +566,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 if !self.core.tstate_addr.is_null()
                     || matches!(self.core.thread_selection, ThreadSelection::OnlyActive)
                 {
+                    // A single-thread walk still validates the next link for a
+                    // cycle or limit violation before it stops.
                     thread_walk
                         .visit(current_tstate)
                         .map_err(|error| self.thread_list_error(error))?;
@@ -580,6 +595,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
         let mut scratch = std::mem::take(&mut self.core.interpreter_scratch);
         scratch.resize(read_size, 0);
+        // Keep early errors in `result` so the scratch buffer is restored below.
         let result = (|| {
             if let Some((predicted_tstate, predicted_frame)) =
                 self.interpreter_read_prediction(addr)
@@ -619,6 +635,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         &self,
         addr: InterpreterStateAddr,
     ) -> Option<(ThreadStateAddr, Option<FrameAddr>)> {
+        // Suspension provides a stable read window and does not need speculative
+        // batching. Predictions are for the nonblocking path only.
         if self.needs_thread_suspension() {
             return None;
         }
@@ -636,6 +654,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         predicted_frame: Option<FrameAddr>,
         interpreter_buffer: &mut [u8],
     ) -> Result<Option<InterpreterRead>> {
+        // Read predicted state in one vectored operation. Any failed speculative
+        // batch returns `None`, and the caller performs the normal read.
         let read_size = read_spec.byte_len();
         let thread_state_read = self.core.thread_state_read_spec;
         let thread_read_len = thread_state_read.byte_len();

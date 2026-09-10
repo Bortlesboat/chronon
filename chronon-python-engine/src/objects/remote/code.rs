@@ -141,6 +141,8 @@ impl RemoteCodeObject {
             return Err(TlbcArrayError::Unavailable);
         }
 
+        // The remote array starts with a signed count. Native-endian pointers
+        // follow the count without padding.
         let size = handle
             .read_value::<isize>(array_address)
             .map_err(|error| TlbcArrayError::Read(error.into()))?;

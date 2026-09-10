@@ -331,7 +331,9 @@ where
     }
 }
 
+/// Converts engine-local values to the stable strings used by assertions.
 trait LocalFrameDataByThreadExt {
+    /// Render every binding with the test harness width.
     fn into_bindings(self) -> LocalsByThread;
 }
 

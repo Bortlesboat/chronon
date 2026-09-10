@@ -8,6 +8,7 @@ use super::thread::{GeckoFrame, ThreadData as InternalThreadData};
 use super::{Category, GeckoCollector, StackIdx};
 
 impl GeckoCollector {
+    /// Intern leaf-first frame data as a root-prefix Gecko stack.
     pub(super) fn build_stack_idx<'a>(
         thread: &mut InternalThreadData,
         frame_data: impl DoubleEndedIterator<Item = &'a GeckoFrame>,
@@ -41,6 +42,8 @@ impl GeckoCollector {
         Ok(())
     }
 
+    /// Convert and filter a leaf-first unwinder stack without interning it into
+    /// a thread table.
     pub(super) fn collect_frame_list_data(
         &mut self,
         frame_list: &FrameList,

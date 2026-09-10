@@ -7,6 +7,7 @@
 use clap::ValueEnum;
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+/// Thread-selection and status mode requested by the CLI.
 pub(crate) enum ProfileMode {
     /// All threads, no CPU status check (fastest)
     Wall,
@@ -59,6 +60,7 @@ impl From<chronon::ProfilingMode> for ProfileMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+/// Amount of interpreter state included with local values.
 pub(crate) enum LocalsDisplayMode {
     /// Show user-facing local values and hide interpreter bookkeeping.
     Normal,
@@ -85,6 +87,7 @@ impl LocalsDisplayMode {
 }
 
 #[derive(Clone, ValueEnum)]
+/// Shared-library discovery method for Linux core files.
 pub(crate) enum CoreLibMethod {
     /// Try rendezvous first, fall back to `NT_FILE`
     Auto,
@@ -95,6 +98,7 @@ pub(crate) enum CoreLibMethod {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+/// Machine-readable or terminal-oriented statistics output.
 pub(crate) enum StatsFormat {
     /// Human-readable text format
     Text,
@@ -105,6 +109,7 @@ pub(crate) enum StatsFormat {
 pub(crate) use crate::profiler::collector::OutputFormat;
 
 #[derive(Clone, Copy)]
+/// CLI presentation and capability data for one output format.
 struct FormatMeta {
     default_filename: &'static str,
     cli_name: &'static str,
@@ -215,6 +220,7 @@ impl OutputFormat {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+/// Local output formats accepted by profile replay.
 pub(crate) enum ReplayOutputFormat {
     /// Flamegraph SVG output
     Flamegraph,

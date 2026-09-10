@@ -152,6 +152,7 @@ pub(in crate::cli) fn bundle_replay_diagnostic(error: &BundleReplayError) -> Cli
     }
 }
 
+/// Adapts merged replay progress to the CLI progress bar.
 pub(in crate::cli) struct CliMergeProgress(pub(in crate::cli) Option<indicatif::ProgressBar>);
 
 impl CliMergeProgress {

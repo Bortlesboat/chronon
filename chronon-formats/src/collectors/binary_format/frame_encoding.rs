@@ -4,12 +4,26 @@ use std::io::{Seek, Write};
 use super::{Error, FrameKind, ProfileFramePosition, ProfileWriter, Result};
 
 #[derive(Clone, Copy)]
+/// Select how an unwinder frame maps to binary frame identity and positions.
 pub enum FrameEncoding {
+    /// Keep source identity, Python opcode, and available native line and column.
     Source,
-    Module { include_positions: bool },
+    /// Use module identity and optionally keep full Python positions and opcode.
+    ///
+    /// Native columns are omitted. Kernel frames are stored as native frames in
+    /// this mode. An oversized native line is treated as missing.
+    Module {
+        /// Keep Python end positions, columns, and opcode when set.
+        /// Otherwise, keep only the Python start line.
+        include_positions: bool,
+    },
 }
 
 impl FrameEncoding {
+    /// Convert source positions according to this encoding policy.
+    ///
+    /// `Source` reports native line or column overflow as an error. `Module`
+    /// reports an oversized native line as missing.
     pub fn position(self, frame: &FrameRef<'_>) -> Result<ProfileFramePosition> {
         match (self, frame) {
             (Self::Source, FrameRef::Python(frame)) => Ok(ProfileFramePosition {
@@ -54,6 +68,11 @@ impl FrameEncoding {
 }
 
 impl<W: Write + Seek> ProfileWriter<W> {
+    /// Intern an unwinder frame and return its stored position and frame index.
+    ///
+    /// Resolved native frames use their source file in `Source` mode and their
+    /// module in `Module` mode. Unresolved frames use their module or the shared
+    /// unknown label.
     pub fn intern_frame_ref(
         &mut self,
         frame: &FrameRef<'_>,

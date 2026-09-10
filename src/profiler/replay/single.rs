@@ -1,3 +1,5 @@
+//! Replay of one binary profile into another output format.
+
 use std::path::Path;
 
 use chronon_formats::collectors::binary_format::{Error as BinaryProfileError, ProfileReader};
@@ -11,6 +13,7 @@ use super::{
 };
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while opening, preparing, or replaying one profile.
 pub(crate) enum SingleReplayError {
     #[error("could not open replay input: {0}")]
     Open(#[source] BinaryProfileError),
@@ -24,10 +27,12 @@ pub(crate) enum SingleReplayError {
     Replay(#[from] ReplayError),
 }
 
+/// Open input profile retained across validation and replay setup.
 pub(crate) struct SingleReplay {
     reader: ProfileReader,
 }
 
+/// Output collector and shared frame table ready for record replay.
 pub(crate) struct PreparedSingleReplay {
     collector: Box<dyn Collector>,
     frame_table: FrameTable,
@@ -49,6 +54,7 @@ impl SingleReplay {
         Ok(())
     }
 
+    /// Build the output collector and materialize the input frame table.
     pub(crate) fn prepare(
         &self,
         format: OutputFormat,
@@ -86,6 +92,7 @@ impl SingleReplay {
         })
     }
 
+    /// Decode all samples and return the collector for finalization.
     pub(crate) fn replay(
         &self,
         mut prepared: PreparedSingleReplay,

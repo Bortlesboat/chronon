@@ -49,6 +49,7 @@ impl<'a> TargetRole<'a> {
 }
 
 #[derive(Clone, Copy)]
+/// Result used to count one descendant dump attempt.
 pub(super) enum LiveDumpOutcome {
     Dumped,
     Skipped,
@@ -56,6 +57,7 @@ pub(super) enum LiveDumpOutcome {
 }
 
 #[derive(Default)]
+/// Counts emitted in the descendant dump summary.
 struct DescendantDumpSummary {
     dumped: usize,
     skipped: usize,
@@ -148,17 +150,11 @@ fn warn_if_unstable(
     }
 }
 
-/// Fire the `chronon::runtime::search` ELF + /proc/PID/maps diagnostics on
-/// every dump-path failure. The diagnostic function self-gates on
-/// `tracing::enabled!(... DEBUG)`, so this is a no-op unless the user opted
-/// into `RUST_LOG=debug`. Once they have, give them everything we know
-/// regardless of the failure flavor: even on permission denials and
-/// vanished processes, the maps/cmdline/ELF data is independent of attach
-/// success and tells the user *which* libpython was loaded and what the
-/// target's identity is.
+/// Write Linux runtime-search diagnostics for a failed primary Python dump.
 ///
-/// On non-Linux platforms the diagnostics function is absent, so this is a
-/// no-op build there.
+/// Callers use this after Python detection, attach, or initialization fails.
+/// The diagnostic function writes only when debug tracing is enabled. This is a
+/// no-op on non-Linux platforms.
 fn dump_python_runtime_diagnostics_for_failure(pid: i32) {
     #[cfg(target_os = "linux")]
     chronon_python_engine::runtime::dump_runtime_search_diagnostics(pid, "PyRuntime", "python");
@@ -357,7 +353,8 @@ pub(super) fn dump_descendants(
     // warnings, so a merged stream (`2>&1 | less`) keeps every dump ahead of
     // the line that describes it. When the primary was skipped, e.g. a
     // non-Python root under `--subprocesses`, the buffer is empty and the
-    // flush is a no-op.)
+    // flush is a no-op.
+
     out.flush()?;
 
     if descendants.is_empty() {
@@ -380,6 +377,7 @@ pub(super) fn dump_descendants(
         )?;
         // Flush this child's frames before the next child's warning (or, on the
         // final iteration, before the summary) can reach the merged stream.
+
         out.flush()?;
         summary.record(outcome);
     }
@@ -453,6 +451,7 @@ pub(super) fn finish_dump_report(
     print_results(out, &rendered, header, primary_thread_id_for_pid(pid))?;
     // Flush the frames before the instability warning (stderr) so the warning
     // follows the dump it describes on a merged stream, not precedes it.
+
     out.flush()?;
     warn_if_unstable(role, pid, opts.capture, complete);
     Ok(LiveDumpOutcome::Dumped)

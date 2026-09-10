@@ -9,10 +9,16 @@ use chronon_process::{FrameInfo, FrameRef};
 use super::frame_key::{intern_frame, FrameKeyRef, FrameKeyTable, StringHashCache};
 
 #[derive(Clone, Copy)]
+/// Select whether synthetic Python frames retain their placeholder filename.
 pub(super) struct PythonFramePolicy {
     pub(super) drop_synthetic_file: bool,
 }
 
+/// Format-neutral metadata retained for an interned frame.
+///
+/// Basename offsets are byte offsets into their matching UTF-8 strings.
+/// Resolved native frames use the source file when present and fall back to the
+/// module. Oversized native positions are stored as missing.
 pub(super) struct FrameMetadata<K> {
     pub(super) name: Rc<str>,
     pub(super) file: Option<Rc<str>>,
@@ -26,6 +32,7 @@ pub(super) struct FrameMetadata<K> {
     pub(super) kind: K,
 }
 
+/// A content-keyed frame table shared by structured output collectors.
 pub(super) struct FrameInternTable<K: Copy> {
     cache: FrameKeyTable,
     string_hashes: StringHashCache,
@@ -52,6 +59,7 @@ impl<K: Copy> FrameInternTable<K> {
     }
 
     #[cfg(feature = "chrometrace")]
+    /// Append a synthetic frame that must remain distinct from cached frames.
     pub(super) fn push_uncached(&mut self, frame: FrameMetadata<K>) -> io::Result<u32> {
         let idx = frame_index(self.frames.len())?;
         self.frames.push(frame);

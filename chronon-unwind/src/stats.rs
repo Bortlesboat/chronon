@@ -165,6 +165,10 @@ impl fmt::Display for SampleErrorKind {
 ///
 /// Uses a fixed-size array indexed by [`SampleErrorKind`] discriminant
 /// for O(1) access with no allocations. Thread-safe via atomic operations.
+/// Counters use relaxed atomic ordering.
+///
+/// Each accessor is an independent snapshot. Concurrent updates can make a
+/// total differ from counts read immediately before or after it.
 pub struct SampleErrorStats {
     counts: [AtomicU64; ERROR_KIND_COUNT],
 }
@@ -243,7 +247,6 @@ mod tests {
     }
 
     // SampleErrorStats basic operations
-
     #[test]
     fn test_new_stats_are_zero() {
         let stats = SampleErrorStats::default();
@@ -304,7 +307,6 @@ mod tests {
     }
 
     // Thread safety (basic verification)
-
     #[test]
     fn test_concurrent_recording() {
         use std::sync::Arc;

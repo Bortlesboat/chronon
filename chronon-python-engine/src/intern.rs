@@ -14,6 +14,8 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use crate::types::address::CodeObjectAddr;
 use crate::types::frame::LocationInfo;
 
+// Handles store the owner in the high 32 bits and a one-based index in the
+// low 32 bits. Rotating the owner invalidates every handle from an old table.
 static NEXT_OWNER_ID: AtomicU32 = AtomicU32::new(1);
 
 #[inline]
@@ -190,6 +192,7 @@ impl CodeTable {
     }
 
     #[must_use]
+    /// Look up an address and update hit or miss statistics.
     pub fn lookup(&mut self, addr: CodeObjectAddr) -> Option<CodeId> {
         match self.by_addr.get(&addr) {
             Some(&id) => {
@@ -239,6 +242,7 @@ impl CodeTable {
 
     #[inline]
     #[must_use]
+    /// Return a cached location only when `code_id` belongs to this generation.
     pub fn get_location(&self, code_id: CodeId, bytecode_offset: usize) -> Option<&LocationInfo> {
         if !self.owns(code_id) {
             return None;
@@ -247,6 +251,9 @@ impl CodeTable {
     }
 
     #[inline]
+    /// Cache a location when `code_id` belongs to this generation.
+    ///
+    /// Stale IDs are ignored because their address may have been reused.
     pub fn insert_location(&mut self, code_id: CodeId, bytecode_offset: usize, info: LocationInfo) {
         if self.owns(code_id) {
             self.location_cache.insert((code_id, bytecode_offset), info);

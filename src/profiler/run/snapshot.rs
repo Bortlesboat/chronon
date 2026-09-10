@@ -1,3 +1,5 @@
+//! Snapshot publication for direct collectors and live merge bundles.
+
 use std::path::{Path, PathBuf};
 
 use super::sampling::SamplingCollector;
@@ -8,6 +10,7 @@ use crate::profiler::replay::{
     prepare_bundle_replay, BundleReplayError, MergeReplayOptions, MergeReplayProgress,
 };
 
+/// Write a direct snapshot and return its final path when a file was produced.
 pub(crate) fn write_direct_snapshot(
     collector: &mut SamplingCollector,
     output: &mut String,
@@ -36,6 +39,7 @@ pub(crate) fn write_spool_atomic(
     Ok(())
 }
 
+/// Replays atomic per-process spools into one user-facing snapshot.
 pub(crate) struct MergeSnapshotter {
     snap_dir: PathBuf,
     output: String,
@@ -67,6 +71,7 @@ impl MergeSnapshotter {
         let _ = std::fs::create_dir_all(&self.snap_dir);
     }
 
+    /// Replay the current spool generation into an unfinished collector.
     pub(crate) fn prepare<P: MergeReplayProgress>(
         &self,
         sequence: u32,
@@ -87,6 +92,7 @@ impl MergeSnapshotter {
     }
 }
 
+/// Snapshot output whose collector still needs finalization.
 pub(crate) struct PreparedMergedSnapshot {
     output: String,
     collector: Box<dyn Collector>,

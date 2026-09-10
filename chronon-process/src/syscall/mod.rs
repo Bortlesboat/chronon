@@ -22,15 +22,23 @@ use resolver::ThreadResolver;
 use snapshot::{PreStopObservation, SyscallObserver};
 pub use snapshot::{SnapshotError, SyscallCapture, SyscallSnapshot};
 
+/// Best-effort text produced from one procfs syscall snapshot.
+///
+/// A partial description can be present with an argument error. This happens
+/// when the syscall number and some arguments resolve before a memory read fails.
 pub struct Inspection {
+    /// Decoded syscall text, or `None` when the thread is not blocked in a call.
     pub description: Option<String>,
+    /// The first error that prevented full argument decoding.
     pub argument_error: Option<ArgumentResolutionError>,
 }
 
 /// Syscall metadata ready to attach to one stack sample.
 #[derive(Debug)]
 pub struct SampledSyscall {
+    /// Reconciled thread state for the sample instant.
     pub capture: SyscallCapture,
+    /// Best-effort text for a blocked or recently completed call.
     pub description: Option<Box<str>>,
 }
 
@@ -52,6 +60,7 @@ impl SyscallObservation {
     }
 
     #[must_use]
+    /// Test whether procfs placed the thread in an uninterruptible or parked state.
     pub fn is_kernel_blocked(&self) -> bool {
         self.pre_stop.is_kernel_blocked()
     }
@@ -64,6 +73,10 @@ pub struct SyscallSampler {
 }
 
 impl SyscallSampler {
+    /// Create a sampler only when the target and profiler use the same word size.
+    ///
+    /// Argument decoding stays disabled if procfs cannot be opened, but syscall
+    /// state capture can still continue.
     #[must_use]
     pub fn new(pid: Pid) -> Option<Self> {
         let observer = SyscallObserver::new(pid).or_else(|| {
@@ -94,6 +107,9 @@ impl SyscallSampler {
     }
 
     #[must_use]
+    /// Read procfs immediately before the caller stops this thread.
+    ///
+    /// Pass the returned token to [`Self::finish`] after the stop completes.
     pub fn observe(&self, thread_id: NativeThreadId) -> SyscallObservation {
         let pre_stop = self.observer.observe(thread_id);
         let capture = pre_stop.without_ptrace();
@@ -107,6 +123,10 @@ impl SyscallSampler {
     }
 
     #[must_use]
+    /// Reconcile a pre-stop observation with registers captured at the stop.
+    ///
+    /// `stopped` is `None` when registers could not be read. Set
+    /// `is_interrupt_stop` only for a stop requested by the profiler.
     pub fn finish(
         &self,
         observation: SyscallObservation,
@@ -163,6 +183,9 @@ impl SyscallSampler {
     }
 }
 
+/// Reads live syscall state and resolves arguments through procfs.
+///
+/// The inspector caches its process-memory descriptor and reopens it after exec.
 pub struct Inspector {
     process: Process,
     memory: RefCell<MemoryReader>,

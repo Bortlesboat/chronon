@@ -467,7 +467,8 @@ mod flamegraph_collector {
                 .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
                 .unwrap();
 
-            // THEN — empty input must not inflate the sample count.
+            // THEN
+            // Empty input must not inflate the sample count.
             assert_eq!(
                 collector.sample_count(),
                 0,

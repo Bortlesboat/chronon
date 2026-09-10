@@ -3,6 +3,8 @@
 use super::*;
 
 #[derive(Default)]
+/// Replay caches global frame data first, then interns stack prefixes separately
+/// in each thread because Gecko stack indices are thread-local.
 pub(in crate::collectors) struct GeckoReplayState {
     frames: Vec<GeckoFrame>,
     frame_index: FxHashMap<GeckoFrame, u32>,
@@ -94,6 +96,8 @@ impl ReplayStrategy for GeckoCollector {
     }
 
     fn reset_state(&mut self, state: &mut Self::State) {
+        // Collector string, frame, sample, and marker tables remain valid.
+        // Only handles owned by the prepared replay are reset.
         state.frames.clear();
         state.frame_index.clear();
         state.thread_stacks.clear();

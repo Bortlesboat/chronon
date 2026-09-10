@@ -34,12 +34,14 @@ pub(crate) const PYROSCOPE_BEARER_TOKEN_ENV: &str = "CHRONON_PYROSCOPE_BEARER_TO
 pub(crate) const PYROSCOPE_HEADERS_ENV: &str = "CHRONON_INTERNAL_PYROSCOPE_HEADERS";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+/// Controls which user-interface messages are printed.
 pub(crate) enum UiVerbosity {
     Normal,
     Quiet,
 }
 
 #[derive(Clone, Copy, PartialEq)]
+/// Message classes used by quiet-mode filtering.
 enum UiEventKind {
     Progress,
     Info,
@@ -849,8 +851,7 @@ enum BufferedStdoutKind<'a> {
     Block(io::BufWriter<io::StdoutLock<'a>>),
 }
 
-// 64KiB block buffer comfortably holds a many-thread `chronon dump` (50 threads
-// × ~30 colored frames) in one syscall. Default 8KiB would flush ~8 times.
+// Use a 64 KiB block buffer to reduce writes for non-terminal dump output.
 const BLOCK_BUFFER_CAPACITY: usize = 64 * 1024;
 
 impl BufferedStdout<'_> {

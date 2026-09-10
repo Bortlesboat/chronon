@@ -1,9 +1,9 @@
 //! Python 3.12 (patched fork) specific structures.
 //!
-//! The patched 3.12 fork has `debug_offsets` at a non-zero offset and uses a
-//! 9-byte cookie. It backports some 3.15 features (`holds_gil`, `base_frame`, etc.)
-//! and exports later additions through an extensible tail block. It still lacks
-//! free-threaded-only features such as TLBC.
+//! The patched 3.12 fork has `debug_offsets` at a non-zero offset. Its 8-byte
+//! cookie is stored in a 9-byte field. It backports some 3.15 features
+//! (`holds_gil`, `base_frame`, etc.) and exports later additions through an
+//! extensible tail block. It still lacks free-threaded-only features such as TLBC.
 
 use crate::{ErrorContext, Result as PythonResult};
 use bytemuck::{Pod, Zeroable};
@@ -239,7 +239,9 @@ pub fn read_code_object_generation<P: ProcessMemory>(
     })
 }
 
-/// Parse debug offsets for patched Python 3.12 fork (9-byte cookie at the runtime offset).
+/// Parse debug offsets for the patched Python 3.12 fork.
+///
+/// The parser checks the 8-byte cookie at the start of its 9-byte wire field.
 #[must_use]
 pub(super) fn parse(data: &[u8]) -> Option<PyDebugOffsets> {
     let expected_size = std::mem::size_of::<PyDebugOffsets312>();
@@ -249,7 +251,7 @@ pub(super) fn parse(data: &[u8]) -> Option<PyDebugOffsets> {
 
     let offsets312: &PyDebugOffsets312 = bytemuck::from_bytes(&data[..expected_size]);
 
-    // Validate 9-byte cookie (first 8 bytes should be "xdebugpy")
+    // The 9-byte field starts with the 8-byte `xdebugpy` cookie.
     if &offsets312.cookie[..8] != PY_DEBUG_COOKIE {
         return None;
     }

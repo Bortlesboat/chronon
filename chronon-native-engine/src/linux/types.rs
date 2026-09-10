@@ -10,6 +10,10 @@ use std::sync::Arc;
 
 use chronon_process::elf::LoadSegment;
 
+/// ELF section bytes backed by an owned buffer or a retained read-only map.
+///
+/// The validated range is part of the value. Clones keep the backing storage
+/// alive and do not copy the section.
 #[derive(Clone)]
 pub struct ElfSectionData {
     storage: ElfSectionStorage,
@@ -71,17 +75,19 @@ impl PartialEq for ElfSectionData {
     }
 }
 
-/// Information about a loaded module/DSO in the target process.
-///
-/// Each `ModuleInfo` represents a single memory mapping, not a whole library.
-/// Multiple entries may share the same path but have different `avma_range`
-/// values while sharing the same image-wide base.
+/// Describes whether a pathname still refers to the mapped inode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MappingBacking {
+    /// The mapped inode is still linked at the reported path.
     Linked,
+    /// The inode was unlinked. The path can now refer to different bytes.
     Deleted,
 }
 
+/// One mapping of a loaded ELF image.
+///
+/// Mappings of the same image have separate AVMA ranges and file offsets, but
+/// share an image base and unwind-section data after ELF correlation.
 #[derive(Debug, PartialEq)]
 pub struct ModuleInfo {
     /// Module name (e.g., "libpython3.12.so.1.0")
@@ -91,6 +97,7 @@ pub struct ModuleInfo {
     pub path: PathBuf,
 
     /// Address range in process memory (AVMA - Actual Virtual Memory Address)
+    /// Half-open range in the target address space.
     pub avma_range: Range<u64>,
 
     /// Image-wide base addresses resolved from the ELF object.
@@ -115,6 +122,7 @@ pub struct ModuleInfo {
     /// ELF section information for framehop. Wrapped in `Arc` so multiple
     /// mappings of the same library and the elf-section cache share storage
     /// without deep-cloning `Box<[LoadSegment]>` per copy.
+    /// Image-wide data shared by all mappings of this load.
     pub(super) section_info: Option<Arc<ElfSectionInfo>>,
 }
 

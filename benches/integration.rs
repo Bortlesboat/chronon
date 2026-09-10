@@ -1,4 +1,4 @@
-//! Integration benchmarks for chronon-rs
+//! Integration benchmarks for Chronon.
 //!
 //! These benchmarks spawn Python subprocess fixtures and measure the performance
 //! of stack trace collection under various scenarios.
@@ -26,7 +26,12 @@ fn python_path() -> String {
     })
 }
 
+/// Stop and reap a benchmark target without waiting indefinitely.
+///
+/// Send `SIGTERM` first. Escalate to `SIGKILL` when the child does not exit
+/// within the bounded waits.
 fn terminate_fixture(child: &mut Child, pid: i32) {
+    // SAFETY: pid belongs to the child passed to this fixture cleanup helper.
     unsafe {
         libc::kill(pid, libc::SIGTERM);
     }
@@ -46,6 +51,7 @@ fn terminate_fixture(child: &mut Child, pid: i32) {
         }
     }
 
+    // SAFETY: pid still names the owned child if graceful shutdown timed out.
     unsafe {
         libc::kill(pid, libc::SIGKILL);
     }
@@ -186,6 +192,7 @@ impl PythonFixture {
         }
     }
 
+    /// Retry attachment up to ten times with exponential backoff.
     fn create_unwinder_with_retry(
         pid: i32,
         config: FixtureConfig,
@@ -275,6 +282,7 @@ impl HybridFixture {
         }
     }
 
+    /// Retry attachment up to ten times with exponential backoff.
     fn create_unwinder_with_retry(
         pid: i32,
         full_symbols: bool,
@@ -337,6 +345,7 @@ impl Drop for HybridFixture {
 // - min_time=2s: Ensures enough data for stable results
 // - skip_ext_time=true: Excludes setup/teardown noise from measurements
 
+// Each benchmark primes the unwinder before Divan starts timing.
 /// Benchmark: Basic workload with frame caching enabled
 #[divan::bench(
     sample_count = 500,
@@ -397,7 +406,7 @@ fn many_threads(bencher: Bencher) {
         .bench_local(|| black_box(fixture.unwinder().get_stack_trace()));
 }
 
-/// Benchmark: Basic workload with warm cache (pre-warmed with 100 iterations)
+/// Benchmark: Basic workload with warm cache (pre-warmed with 200 iterations)
 #[divan::bench(
     sample_count = 500,
     sample_size = 10,

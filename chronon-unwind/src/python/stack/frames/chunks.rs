@@ -15,10 +15,12 @@ use chronon_python_engine::offsets::{
 };
 use chronon_python_engine::{FrameAddr, ThreadStateAddr};
 
-/// Maximum reasonable size for a stack chunk (64 MB).
+/// Maximum reasonable size for a stack chunk (64 MiB).
 /// This prevents OOM if we read a corrupted/garbage size value.
+/// The size comes from target memory.
 const MAX_STACK_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 
+/// Validate and copy one chunk, then return the address of the previous chunk.
 fn process_single_stack_chunk<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     chunk_addr: RemoteAddress,
@@ -103,6 +105,8 @@ pub(in crate::python::stack) fn copy_stack_chunks<P: ProcessMemory, C: ThreadCap
     tstate_addr: ThreadStateAddr,
 ) -> Result<StackChunkList> {
     // Maximum stack chunks to prevent infinite loops from corrupted chunk list
+    // Chunks are copied from current to previous. A direct self-link is reported
+    // as a cycle; longer cycles terminate at this corruption bound.
     const MAX_STACK_CHUNKS: usize = 1024;
 
     debug_log!(

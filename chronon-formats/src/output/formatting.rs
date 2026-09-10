@@ -12,6 +12,10 @@ use chronon_process::{unresolved_module_display_name, UnresolvedFrameIdentity};
 use crate::collectors::binary_format::{FrameKind, ResolvedFrame};
 
 #[inline]
+/// Escape bytes that have structural meaning in collapsed-stack text.
+///
+/// Percent is escaped first so different input strings cannot produce the
+/// same encoded component.
 fn write_collapsed_component(component: &str, buf: &mut String) {
     if !component
         .as_bytes()

@@ -10,7 +10,9 @@ unsafe extern "C" {
     fn poll(fds: *mut c_void, count: usize, timeout: c_int) -> c_int;
 }
 
+/// Callback invoked from the Rust portion of a hybrid stack.
 type HybridCallback = extern "C" fn(*mut c_void);
+/// Releases the opaque callback argument after the callback returns.
 type HybridCleanup = extern "C" fn(*mut c_void);
 
 const LEAF_SIGNAL_SINGLE_THREAD: u8 = 0;
@@ -24,6 +26,8 @@ const READY_NATIVE_ONLY: &[u8] = b"native_ready\n";
 
 #[inline(never)]
 fn send_ready_signal(fd: c_int, signal: &[u8]) {
+    // SAFETY: signal is readable for its length. The fixture supplies a live
+    // pipe descriptor and ignores write failure during process teardown.
     unsafe {
         let _ = write(fd, signal.as_ptr().cast(), signal.len());
     }
@@ -39,18 +43,23 @@ fn rust_leaf_signal() -> &'static [u8] {
 
 #[inline(never)]
 #[no_mangle]
+/// Enter the Rust fixture and retain a separate stack frame around the callback.
 pub extern "C" fn rust_entry(callback: HybridCallback, callback_arg: *mut c_void) {
     rust_middle(callback, callback_arg);
 } // line_marker:rust_entry
 
 #[inline(never)]
 #[no_mangle]
+/// Invoke `callback` once with the opaque argument supplied by the caller.
 pub extern "C" fn rust_middle(callback: HybridCallback, callback_arg: *mut c_void) {
     callback(callback_arg);
 } // line_marker:rust_middle
 
 #[inline(never)]
 #[no_mangle]
+/// Signal readiness, then run a busy Rust leaf loop.
+///
+/// This function does not return.
 pub extern "C" fn rust_leaf(ready_fd: c_int) -> ! {
     send_ready_signal(ready_fd, rust_leaf_signal());
 
@@ -63,10 +72,15 @@ pub extern "C" fn rust_leaf(ready_fd: c_int) -> ! {
 
 #[inline(never)]
 #[no_mangle]
+/// Signal readiness, then block in a native-only Rust thread.
+///
+/// This function does not return.
 pub extern "C" fn rust_native_leaf(ready_fd: c_int) -> ! {
     send_ready_signal(ready_fd, READY_NATIVE_ONLY);
 
     loop {
+        // SAFETY: a null array with count zero is valid. A negative timeout
+        // blocks until a signal interrupts the fixture thread.
         unsafe {
             poll(std::ptr::null_mut(), 0, -1); // line_marker:rust_native_leaf_loop_start
         }
@@ -76,6 +90,10 @@ pub extern "C" fn rust_native_leaf(ready_fd: c_int) -> ! {
 
 #[inline(never)]
 #[no_mangle]
+/// Start a detached Rust thread that enters the hybrid callback stack.
+///
+/// The caller must keep `callback_arg` valid until `cleanup` receives it.
+/// `cleanup` runs once if the callback returns.
 pub extern "C" fn rust_spawn_hybrid_thread(
     callback: HybridCallback,
     callback_arg: *mut c_void,
@@ -92,6 +110,7 @@ pub extern "C" fn rust_spawn_hybrid_thread(
 
 #[inline(never)]
 #[no_mangle]
+/// Start a detached thread in [`rust_native_leaf`].
 pub extern "C" fn rust_spawn_native_thread(ready_fd: c_int) {
     std::thread::spawn(move || rust_native_leaf(ready_fd));
 }

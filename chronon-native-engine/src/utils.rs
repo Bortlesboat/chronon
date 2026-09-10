@@ -1,4 +1,5 @@
 //! Shared native helpers.
+//! Native module-name extraction.
 
 #[cfg(target_os = "linux")]
 pub(crate) use chronon_process::is_python_module;

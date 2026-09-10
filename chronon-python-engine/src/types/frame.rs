@@ -8,6 +8,7 @@ pub use chronon_process::{EntryFrameState, FrameInfo, LocationInfo, SYNTHETIC_FI
 pub struct StackChunkInfo {
     pub remote_addr: RemoteAddress,
     pub size: usize,
+    /// Complete local copy. Its length is equal to `size`.
     pub local_copy: Vec<u8>,
 }
 
@@ -34,7 +35,6 @@ mod tests {
     fn test_basename_with_directory() {
         // GIVEN
         let frame = test_frame("/path/to/file.py", "func");
-
         // WHEN / THEN
         assert_eq!(frame.basename(), "file.py");
     }
@@ -43,7 +43,6 @@ mod tests {
     fn test_basename_without_directory() {
         // GIVEN
         let frame = test_frame("file.py", "func");
-
         // WHEN / THEN
         assert_eq!(frame.basename(), "file.py");
     }
@@ -65,7 +64,6 @@ mod tests {
     fn test_is_func_match() {
         // GIVEN
         let frame = test_frame("test.py", "my_function");
-
         // WHEN / THEN
         assert!(frame.is_func("my_function"));
         assert!(!frame.is_func("other_function"));
@@ -75,13 +73,10 @@ mod tests {
     fn test_is_synthetic() {
         // GIVEN
         let frame = FrameInfo::synthetic("<native>");
-
         // WHEN / THEN
         assert!(frame.is_synthetic());
-
         // GIVEN
         let regular = test_frame("test.py", "func");
-
         // WHEN / THEN
         assert!(!regular.is_synthetic());
     }

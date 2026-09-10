@@ -1,6 +1,7 @@
 //! Typed failures from replay mechanics and workflows.
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while decoding records or sending them to a replay collector.
 pub(crate) enum ReplayError {
     #[error("failed to read replay record: {0}")]
     Profile(#[source] chronon_formats::collectors::binary_format::Error),

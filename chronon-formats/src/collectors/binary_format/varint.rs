@@ -78,6 +78,7 @@ impl<'a> ReadCursor<'a> {
     }
 }
 
+/// Supplies bytes while normalizing truncated varints to `InvalidVarint`.
 trait VarintRead {
     fn read_varint_byte(&mut self) -> Result<u8>;
 }

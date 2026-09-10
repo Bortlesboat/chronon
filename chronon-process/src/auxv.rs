@@ -1,3 +1,6 @@
+/// Iterates native-endian auxiliary vector pairs until `AT_NULL`.
+///
+/// The word size must be 4 or 8. A trailing partial pair is ignored.
 pub(crate) struct AuxvEntries<'a> {
     entries: std::slice::ChunksExact<'a, u8>,
     word_size: usize,

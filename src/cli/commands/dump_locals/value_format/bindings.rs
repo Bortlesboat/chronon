@@ -486,9 +486,10 @@ mod tests {
     #[test]
     fn no_truncate_keeps_engine_reported_omission_visible() {
         // No-truncate skips the CLI's width clip, but an omission the engine
-        // itself reported still surfaces — the flag governs display fitting, not
+        // itself reported still surfaces. The flag governs display fitting, not
         // whatever the capture already dropped. (In practice verbose capture
         // reports None, but the CLI must not silently swallow a real count.)
+
         colored::control::set_override(true);
         let value = string("hello", Omitted::Count(5));
         let lines = binding_lines_no_truncate(&binding("msg", value, NodeKind::String), 80);

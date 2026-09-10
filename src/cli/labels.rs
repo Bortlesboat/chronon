@@ -4,6 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 #[derive(Clone, Debug, PartialEq)]
+/// Parsed `KEY=VALUE` profile label.
 pub(crate) struct ProfileLabel {
     name: String,
     value: String,
@@ -39,6 +40,7 @@ impl fmt::Display for ProfileLabel {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Profile label populated from a target environment variable.
 pub(crate) struct LabelFromEnv {
     name: String,
     variable: String,

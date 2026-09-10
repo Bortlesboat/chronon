@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 #[derive(Debug, PartialEq, thiserror::Error)]
+/// Invalid, out-of-range, or unsupported duration input.
 pub(super) enum DurationParseError {
     #[error("invalid duration: '{input}'")]
     Invalid { input: String },
@@ -49,7 +50,7 @@ fn parse_duration(input: &str, default_unit: DurationUnit) -> Result<Duration, D
         DurationUnit::Millis => NANOS_PER_MILLI,
         DurationUnit::Seconds => NANOS_PER_SECOND,
     };
-    // Longest suffix first — `ms` must beat `s`.
+    // Longest suffix first, `ms` must beat `s`.
     const SUFFIXES: &[(&[u8], u64)] = &[
         (b"ns", 1),
         (b"us", NANOS_PER_MICRO),
@@ -67,9 +68,10 @@ fn parse_duration(input: &str, default_unit: DurationUnit) -> Result<Duration, D
         },
     })?;
     // A positive value that truncates to zero would otherwise be silently
-    // accepted as `Duration::ZERO` — which means "unlimited" for `--duration`
+    // accepted as `Duration::ZERO`. Zero means "unlimited" for `--duration`
     // and trips the `parse_positive_millis_default` minimum check with a
     // misleading message. Surface it as a precision error instead.
+
     if num_part.bytes().any(|digit| matches!(digit, b'1'..=b'9')) && nanos == 0 {
         return Err(DurationParseError::BelowNanosecond {
             input: input.to_string(),
@@ -98,6 +100,7 @@ pub(super) fn split_suffix<'a, V: Copy>(
     })
 }
 
+/// Failure while converting a decimal value into scaled integer units.
 pub(super) enum ScaledDecimalError {
     Invalid,
     Overflow,
@@ -125,6 +128,8 @@ pub(super) fn parse_scaled_decimal(num_part: &str, scale: u64) -> Result<u64, Sc
         .checked_mul(scale)
         .ok_or(ScaledDecimalError::Overflow)?;
 
+    // Fold from the least significant digit. This computes the truncated
+    // fraction in integer arithmetic and avoids floating-point rounding.
     let fractional_scaled = fraction
         .unwrap_or_default()
         .bytes()
@@ -207,7 +212,7 @@ mod tests {
             parse_seconds_default("1.5h"),
             Ok(Duration::from_secs(5_400))
         );
-        // Trailing dot is fine — `f64::from_str` accepts `34.`.
+        // Trailing dot is fine, `f64::from_str` accepts `34.`.
         assert_eq!(
             parse_seconds_default("34.ms"),
             Ok(Duration::from_millis(34))

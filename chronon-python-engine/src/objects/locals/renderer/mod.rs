@@ -39,6 +39,7 @@ fn nonnegative_size(value: isize, field: &'static str) -> crate::Result<usize> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// One rendered local or namespace binding.
 pub struct LocalBinding {
     pub name: Bounded<String>,
     pub value: Preview,
@@ -48,18 +49,16 @@ pub struct LocalBinding {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
+/// Select compact or expanded, but still bounded, local previews.
 pub enum LocalRenderMode {
     Normal,
     Verbose,
 }
 
-/// The single source of truth for every render limit, selected once per frame
-/// from the [`LocalRenderMode`] and threaded through every reader — scalar and
-/// name lengths, container/object/scanned/slot breadth, graph node/edge budgets,
-/// and depth — so no reader keeps its own separate limit.
+/// Mode-dependent render limits shared by the readers for one frame.
 ///
 /// Normal mode keeps conservative values that yield a compact preview. Verbose
-/// uses much larger — but still finite — values.
+/// uses much larger but still finite values.
 #[derive(Clone, Copy)]
 pub(super) struct RenderPolicy {
     /// Codepoints/octets read for a single scalar value (str/bytes/repr).
@@ -115,10 +114,10 @@ impl RenderPolicy {
         render_mode: LocalRenderMode::Normal,
     };
 
-    /// Limits for `--locals=verbose`: much larger, but every one still finite so
-    /// a corrupt length, a pathological container, or the interpreter's own
-    /// bookkeeping graph cannot exhaust memory or stall the dump. Depth stays at
-    /// the normal cap so a value nested past it still shows `...`.
+    /// Limits for `--locals=verbose`. The limits stay finite so corrupt lengths,
+    /// pathological containers, and interpreter bookkeeping cannot exhaust
+    /// memory or stall a dump. Depth stays at the normal cap, so a value nested
+    /// past it still shows `...`.
     const VERBOSE: Self = Self {
         max_value_chars: 1 << 20, // 1 MiB of codepoints/octets
         max_name_chars: 64 * 1024,
@@ -188,6 +187,10 @@ const SUBCLASS_MASK: u64 = PY_TPFLAGS_LONG_SUBCLASS
     | PY_TPFLAGS_UNICODE_SUBCLASS
     | PY_TPFLAGS_DICT_SUBCLASS;
 
+/// Renders all bindings for one frame under a shared node budget.
+///
+/// Each call to [`Self::render`] adds to the frame total. Create a new renderer
+/// for the next frame.
 pub(super) struct Renderer<'a, P: ProcessMemory> {
     handle: &'a P,
     adapter: PythonGraphAdapter<'a>,
@@ -598,7 +601,7 @@ fn classify_type<P: ProcessMemory>(
     let subclass_bits = flags & SUBCLASS_MASK;
 
     // Fast path: types identifiable purely by their subclass flag bit.
-    // No tp_name read needed — saves one remote memory access per object.
+    // No tp_name read needed, saves one remote memory access per object.
     match subclass_bits {
         PY_TPFLAGS_LIST_SUBCLASS => return Ok((NodeKind::List, String::new())),
         PY_TPFLAGS_TUPLE_SUBCLASS => return Ok((NodeKind::Tuple, String::new())),

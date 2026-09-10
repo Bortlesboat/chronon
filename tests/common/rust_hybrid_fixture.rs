@@ -17,8 +17,11 @@ const MARKER_RUST_NATIVE_LEAF_LOOP_START: &str = "line_marker:rust_native_leaf_l
 const MARKER_RUST_NATIVE_LEAF_LOOP_END: &str = "line_marker:rust_native_leaf_loop_end";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Stack shape produced by the Rust and Python fixture.
 pub(crate) enum RustHybridScenario {
+    /// Python enters Rust and calls back into Python on one thread.
     SingleThread,
+    /// Rust creates separate hybrid and native-only worker threads.
     MixedThreads,
 }
 
@@ -32,8 +35,11 @@ impl RustHybridScenario {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Inclusive one-based source-line range.
 pub(crate) struct LineRange {
+    /// First line in the range.
     pub(crate) start: u32,
+    /// Last line in the range.
     pub(crate) end: u32,
 }
 
@@ -45,19 +51,34 @@ impl LineRange {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One-based source lines used to check fixture stack frames.
 pub(crate) struct SourceLineMarkers {
+    /// Line containing the `rust_entry` marker.
     pub(crate) rust_entry_line: u32,
+    /// Line containing the `rust_middle` marker.
     pub(crate) rust_middle_line: u32,
+    /// Lines occupied by the busy Rust leaf loop.
     pub(crate) rust_leaf_line_range: LineRange,
+    /// Lines occupied by the blocking native-only leaf loop.
     pub(crate) rust_native_leaf_line_range: LineRange,
 }
 
+/// Rendered Python driver and the source lines used in assertions.
 pub(crate) struct RenderedRustHybridScript {
+    /// Complete Python source.
     pub(crate) script: String,
+    /// One-based line where Python calls into Rust.
     pub(crate) py_callback_line: u32,
+    /// One-based module line for the single-thread scenario.
+    ///
+    /// Mixed-thread scripts return `None` because their callback runs in a
+    /// worker function.
     pub(crate) module_line: Option<u32>,
 }
 
+/// Compiled Rust library, Python extension, and driver template.
+///
+/// The temporary build directory stays alive for the lifetime of this value.
 pub(crate) struct CompiledRustHybridFixture {
     _build_dir: TempDir,
     module_dir: PathBuf,
@@ -67,6 +88,7 @@ pub(crate) struct CompiledRustHybridFixture {
 }
 
 impl CompiledRustHybridFixture {
+    /// Compile the debug Rust library and its C Python extension.
     #[must_use]
     pub(crate) fn build() -> Self {
         let fixture_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -115,6 +137,9 @@ impl CompiledRustHybridFixture {
     }
 
     #[must_use]
+    /// Substitute the module directory, port, and scenario in the driver.
+    ///
+    /// The returned line numbers refer to the rendered script.
     pub(crate) fn render_script(
         &self,
         port: u16,
@@ -143,6 +168,7 @@ impl CompiledRustHybridFixture {
 }
 
 #[allow(dead_code)]
+/// Running Python process backed by a compiled hybrid fixture.
 pub(crate) struct PythonRustHybridFixture {
     python: PythonFixture,
     compiled: CompiledRustHybridFixture,
@@ -152,6 +178,7 @@ pub(crate) struct PythonRustHybridFixture {
 
 #[allow(dead_code)]
 impl PythonRustHybridFixture {
+    /// Build the libraries, render the selected driver, and spawn Python.
     pub(crate) fn spawn(port: u16, scenario: RustHybridScenario) -> Self {
         let compiled = CompiledRustHybridFixture::build();
         let rendered = compiled.render_script(port, scenario);
@@ -190,6 +217,9 @@ impl PythonRustHybridFixture {
     }
 }
 
+/// Return the one-based line containing `marker`.
+///
+/// Panics when the marker is absent.
 fn marker_line(text: &str, marker: &str) -> u32 {
     text.lines()
         .position(|line| line.contains(marker))
@@ -308,6 +338,8 @@ fn compile_python_extension_module(
     command
         .arg(module_source_path)
         .arg(library_path)
+        // The extension and Rust library share the temporary build directory.
+        // Embed that path so the loader can resolve the Rust library.
         .arg(format!("-Wl,-rpath,{}", build_dir.display()))
         .arg("-o")
         .arg(module_path);

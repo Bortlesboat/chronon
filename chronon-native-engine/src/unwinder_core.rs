@@ -97,7 +97,9 @@ fn trim_native_bootstrap_suffix(frames: &mut Vec<NativeFrame>) {
 /// monotonic and contiguous. Inline frames repeat the index of their raw input
 /// frame, and an unresolved input still produces one output frame.
 pub trait SymbolizedNativeFrameSink {
+    /// Reserve space for at least the raw input frame count.
     fn reserve_frames(&mut self, frame_count: usize);
+    /// Add one resolved or unresolved output frame for an input position.
     fn push_frame(&mut self, input_index: usize, frame: NativeFrame);
 }
 
@@ -143,6 +145,7 @@ pub struct NativeUnwinderCore {
 }
 
 #[doc(hidden)]
+/// Owns symbol state and reuses batch buffers across samples.
 pub struct NativeStackSymbolizer {
     symbolizer: Box<SymbolizerWrapper>,
     addr_buf: Vec<u64>,
@@ -217,6 +220,7 @@ impl NativeStackSymbolizer {
     }
 
     /// Symbolize an already-unwound native stack.
+    /// Removes the outer native bootstrap suffix.
     #[must_use]
     pub fn symbolize_stack(
         &mut self,
@@ -234,6 +238,7 @@ impl NativeStackSymbolizer {
     }
 
     /// Symbolize raw frames directly into a caller-owned output.
+    /// Symbolizes raw frames without filtering runtime or bootstrap frames.
     #[doc(hidden)]
     pub fn symbolize_frames_into(
         &mut self,
@@ -263,6 +268,7 @@ impl NativeStackSymbolizer {
             .enumerate()
         {
             if symbols.is_empty() {
+                // Preserve one output for an unresolved input and attach its module if safe.
                 failures += 1;
                 let resolution = symbolizer
                     .module_for_address(frame.pc)
@@ -310,6 +316,7 @@ impl NativeUnwinderCore {
     }
 
     #[must_use]
+    /// Applies configured runtime filtering, symbolization, and bootstrap trimming.
     pub fn process_stack(
         &mut self,
         symbolizer: &mut NativeStackSymbolizer,
@@ -322,6 +329,7 @@ impl NativeUnwinderCore {
     }
 
     #[doc(hidden)]
+    /// Emits symbolized frames without applying stack-level filtering or trimming.
     pub fn process_frames_into(
         &mut self,
         symbolizer: &mut NativeStackSymbolizer,
@@ -346,7 +354,12 @@ impl NativeUnwinderCore {
         self.stats.record_module_refresh();
     }
 
+    /// Merge counters completed by a separate deferred symbolization pass.
+    ///
+    /// Frame, module-refresh, and fallback counters stay with the capture pass
+    /// and are not merged here.
     pub fn record_deferred_symbolization(&mut self, stats: &NativeUnwinderStats) {
+        // Deferred work owns separate counters until the result joins this unwinder.
         self.stats.record_deferred_symbolization(stats);
     }
 
@@ -405,6 +418,7 @@ impl NativeUnwinderCore {
         }
     }
 
+    /// Unwinds one captured stack using the modules that are already loaded.
     pub fn unwind_captured_raw<F>(
         &mut self,
         captured: &mut CapturedState,
@@ -416,6 +430,10 @@ impl NativeUnwinderCore {
         self.unwind_captured_raw_lazy(captured, |_| None, is_python_runtime)
     }
 
+    /// Unwinds one capture and asks `inject_modules` before each frame lookup.
+    ///
+    /// The result starts with the captured instruction pointer. Caller frames
+    /// use return-address lookup semantics.
     pub fn unwind_captured_raw_lazy<M, F>(
         &mut self,
         captured: &mut CapturedState,
@@ -436,6 +454,7 @@ impl NativeUnwinderCore {
         )
     }
 
+    /// Unwinds captured registers through a caller-supplied stack word reader.
     pub fn unwind_with_memory_reader_raw_lazy<R, E, M, F>(
         &mut self,
         regs: &CapturedRegs,
@@ -485,6 +504,7 @@ impl NativeUnwinderCore {
             }
 
             let addr = frame_addr.address_for_lookup();
+            // Load unwind data before recording and unwinding this address.
             if let Some((path, modules)) = inject_modules(addr) {
                 self.add_framehop_modules_for_path(path, modules);
             }
@@ -504,10 +524,12 @@ impl NativeUnwinderCore {
             ) {
                 Ok(outcome) => {
                     let Some(return_address) = outcome.return_address() else {
+                        // No return address is the normal end of a complete stack.
                         break;
                     };
                     match FrameAddress::from_return_address(return_address) {
                         Some(next) => {
+                            // Count only fallbacks that produced a usable caller frame.
                             if let Some(reason) = outcome.fallback_reason() {
                                 self.stats
                                     .record_unwind_fallback(classify_framehop_fallback(reason));
@@ -617,6 +639,7 @@ fn ptr_auth_mask() -> PtrAuthMask {
         let addr_bits = if bit_count == 0 && (1..=64).contains(&value) {
             value as u32
         } else {
+            // 47 address bits match the lowest common macOS arm64 address width.
             47
         };
         let mask_bits = 64 - addr_bits;

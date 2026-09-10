@@ -2,7 +2,7 @@
 //!
 //! Fitting a scalar to a character budget: reserve the affixes' fixed width
 //! (quotes, `b` prefix, `Type(…)` call, `[…]` brackets) and a truncation marker,
-//! then take leading *whole* units whose escaped width fits the rest — never
+//! then take leading *whole* units whose escaped width fits the rest, without
 //! splitting a code point or an escape sequence.
 
 use chronon_python_engine::preview::Omitted;
@@ -55,7 +55,7 @@ impl Affixes {
 /// separated marker text, and the total rendered width. Keeping the marker
 /// separate lets the caller style it distinctly from the body.
 pub(super) struct FittedScalar {
-    /// The affixed, escaped body — e.g. `"hello`, `b"\xff`, `PosixPath('/tm`.
+    /// The affixed, escaped body, e.g. `"hello`, `b"\xff`, `PosixPath('/tm`.
     /// Includes the opening (and, when it fits, closing) affixes.
     pub(super) body: String,
     /// The trailing marker (`...` / `...(+N)`), or empty.

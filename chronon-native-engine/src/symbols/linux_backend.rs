@@ -1,3 +1,5 @@
+//! Linux symbolization policy and debug-file discovery.
+
 use super::{
     build_native_symbol, ElfSymbolScope, PlatformBackend, ResolvedImage, SymbolizationBackend,
     SymbolizerWrapper, SymbolsRc,
@@ -10,7 +12,10 @@ use wholesym::{LookupAddress, SymbolManagerConfig};
 
 const DEFAULT_DEBUG_DIR: &str = "/usr/lib/debug";
 
-/// Returns debug roots in runtime, build-time, then system-default order.
+/// Return the first configured set of debug roots.
+///
+/// Runtime configuration replaces the build-time value. The system default is
+/// used only when neither source is set. Duplicate roots keep first position.
 pub fn debug_directories_from_environment() -> Vec<PathBuf> {
     let dirs = std::env::var_os("CHRONON_DEBUG_DIRS")
         .filter(|dirs| !dirs.is_empty())
@@ -74,7 +79,13 @@ pub(super) fn build_id_relative_path(build_id: &str, extension: &str) -> Option<
     )
 }
 
+/// Select the debuginfod cache root from Chronon, XDG, or home settings.
+///
+/// If none is usable, the temporary path is suffixed with the owner of
+/// `/proc/self`, or with the process ID if that lookup fails.
 pub fn debuginfod_cache_directory() -> PathBuf {
+    // Prefer the Chronon override, then absolute XDG and home locations. The
+    // fallback suffix separates temporary caches owned by different users.
     if let Some(path) =
         std::env::var_os("CHRONON_DEBUGINFOD_CACHE_DIR").filter(|path| !path.is_empty())
     {
@@ -116,6 +127,8 @@ pub(super) fn build_symbol_manager_config(debug_dirs: &[PathBuf]) -> SymbolManag
 
 fn with_elf_object<T>(path: &Path, read: impl FnOnce(&object::File<'_>) -> Option<T>) -> Option<T> {
     let file = std::fs::File::open(path).ok()?;
+    // SAFETY: the object is parsed and used only while the read-only map is
+    // alive. The caller treats the file as immutable for this operation.
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.ok()?;
     let object = object::File::parse(&mmap[..]).ok()?;
     read(&object)
@@ -173,6 +186,8 @@ pub(super) fn gnu_debuglink_file(path: &Path, image_path: &Path) -> Option<GnuDe
         .chain(system)
         .find_map(|candidate| {
             let file = std::fs::File::open(&candidate).ok()?;
+            // SAFETY: CRC and object metadata are read before the map drops.
+            // This operation assumes the candidate is not modified meanwhile.
             let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.ok()?;
             if crc32fast::hash(&mmap) != expected_crc {
                 return None;
@@ -218,6 +233,8 @@ impl SymbolizationBackend for PlatformBackend {
                 .unwrap_or_default();
         }
 
+        // Full mode prefers GSYM, then Wholesym or recovered memory symbols.
+        // A final function-table lookup still names frames without line data.
         if let Some(symbols) = symbolizer.symbolize_with_gsym(image) {
             if !symbols.is_empty() {
                 return symbols;

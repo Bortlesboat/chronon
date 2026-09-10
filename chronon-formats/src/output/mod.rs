@@ -17,7 +17,7 @@ use crate::collectors::output_fs::write_atomic;
 #[cfg(feature = "flamegraph")]
 const FLAMEGRAPH_IO_CAPACITY: usize = 256 * 1024;
 
-/// Write collapsed stack format to the output file and generate SVG.
+/// Render lexically sorted collapsed stacks and atomically replace `output`.
 ///
 /// # Errors
 /// Returns an I/O error if writing the SVG file fails.

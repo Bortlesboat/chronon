@@ -9,6 +9,7 @@ use crate::collectors::frame_key::RcStrPtrCache;
 
 const POINTER_CACHE_CAPACITY: usize = 4096;
 
+/// Content-interned Gecko strings with a bounded pointer lookup cache.
 pub(super) struct StringTable {
     pub(super) strings: Vec<Rc<str>>,
     map: FxHashMap<Rc<str>, StringIdx>,

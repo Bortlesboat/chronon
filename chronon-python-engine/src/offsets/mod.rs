@@ -6,7 +6,9 @@
 //! Version-specific layouts are handled by separate submodules, with all
 //! versions being converted to the canonical format for uniform handling.
 
+/// Validates one raw debug-offset field and converts it to its stored type.
 trait FromWireField {
+    /// Return `None` when the wire value cannot represent this field type.
     fn from_wire(value: u64) -> Option<Self>
     where
         Self: Sized;
@@ -48,6 +50,9 @@ macro_rules! wire_offset_group {
     };
 }
 
+// Conversion modes preserve wire order. `store` validates and retains a field;
+// `validate` and `validate_size` validate then drop it; `ignore` only consumes
+// its wire position. Optional stored offsets map zero to `None`.
 macro_rules! wire_offsets {
     (
         $(#[$meta:meta])*
@@ -433,7 +438,9 @@ pub fn validate_buffer_sizes(offsets: &PyDebugOffsets) -> Result<(), BufferSizeE
 /// `_PyRuntime`.
 #[derive(Debug)]
 pub enum CookieVariant {
+    /// Standard CPython 3.13+ layout with the table at offset zero.
     Standard,
+    /// Patched CPython 3.12 layout with the table after `_PyRuntimeState`.
     Patched312Fork,
 }
 
@@ -454,8 +461,8 @@ pub enum DebugOffsetsError {
     #[error("unparseable CPython {major}.{minor} debug-offset table")]
     Unparseable { major: u32, minor: u32 },
 
-    /// A memory read failed (permission, evicted/torn mapping). Carries the
-    /// underlying error and its `.with_context` cause chain.
+    /// A memory read or candidate-address calculation failed.
+    /// The source keeps the `.with_context` cause chain when one is available.
     #[error("failed to read CPython debug offsets")]
     Read(#[source] crate::Error),
 }

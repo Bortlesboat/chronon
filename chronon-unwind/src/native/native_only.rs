@@ -2,6 +2,7 @@
 //!
 //! Uses `ProcessController` for seize-once pattern with polling-based
 //! library load notification.
+//! Native-only sampling for live processes and Linux core files.
 #[cfg(target_os = "linux")]
 mod linux_core;
 #[cfg(target_os = "linux")]
@@ -126,6 +127,7 @@ pub struct NativeOnlyUnwinder {
 }
 
 #[cfg(target_os = "linux")]
+/// One stopped Linux thread and the native state captured from that stop.
 struct CapturedNativeSample {
     thread_id: crate::NativeThreadId,
     state: CapturedState,
@@ -145,6 +147,7 @@ pub struct CoreNativeOnlyUnwinder {
 }
 
 #[cfg(target_os = "macos")]
+/// Native-only unwinder for profiling non-Python processes.
 pub struct NativeOnlyUnwinder {
     /// Target process ID.
     pub pid: i32,
@@ -162,6 +165,7 @@ pub struct NativeOnlyUnwinder {
 }
 
 impl NativeOnlyUnwinder {
+    /// Create a native-only unwinder that processes frames on the sampling thread.
     pub fn new(pid: i32, config: crate::UnwinderConfig) -> Result<Self> {
         Self::new_with_processing(pid, config, crate::native::NativeProcessing::Immediate)
     }
@@ -171,6 +175,10 @@ impl NativeOnlyUnwinder {
         Self::new_with_processing(pid, config, crate::native::NativeProcessing::Deferred)
     }
 
+    /// Sample selected OS threads and invoke `callback` for usable results.
+    ///
+    /// Per-thread capture failures are skipped. A callback error stops the
+    /// sample and is returned.
     pub fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
     where
         F: FnMut(ThreadSample<'_>) -> Result<()>,
@@ -210,6 +218,7 @@ impl NativeOnlyUnwinder {
         }
     }
 
+    /// Return statistics when collection was enabled in the config.
     pub fn get_stats(&self) -> Result<&UnwinderStats> {
         get_stats_gated(self.collect_stats, &self.stats)
     }
@@ -219,6 +228,7 @@ impl NativeOnlyUnwinder {
         self.native_unwinder.stats()
     }
 
+    /// Detach all controlled threads and return a root-process exit captured during sampling.
     pub fn detach_and_take_root_process_exit(
         &mut self,
     ) -> Result<Option<chronon_suspend::ProcessExit>> {
@@ -231,6 +241,7 @@ impl NativeOnlyUnwinder {
         Ok(self.controller.detach()?)
     }
 
+    /// Load modules and initialize thread control for a live target.
     pub fn init(&mut self) -> Result<()> {
         self.native_unwinder.refresh_modules()?;
         self.setup_process_controller()?;
@@ -245,6 +256,7 @@ impl NativeOnlyUnwinder {
         )
     }
 
+    /// Drop image-specific state and load the replacement process image.
     pub fn handle_exec_transition(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         {

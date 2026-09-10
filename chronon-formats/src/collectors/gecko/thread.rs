@@ -34,6 +34,7 @@ macro_rules! soa_table {
             $(, $column:ident => $field:ident: $type:ty)* $(,)?
         }
     ) => {
+        /// A Gecko structure-of-arrays table whose columns always have equal lengths.
         $visibility struct $table {
             $first_column: Vec<$first_type>,
             $($column: Vec<$type>,)*
@@ -211,6 +212,8 @@ impl ThreadData {
         category: Category,
         data: MarkerData,
     ) -> std::io::Result<()> {
+        // JSON numbers must be finite, and duration intervals cannot run
+        // backward.
         if !start.is_finite() || !end.is_finite() || end < start {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -227,6 +230,9 @@ impl ThreadData {
         })
     }
 
+    /// Intern one frame and its resource, function, and root-prefix stack row.
+    ///
+    /// Gecko expects Python functions in the `isJS` compatibility column.
     pub(super) fn intern_stack_frame(
         &mut self,
         frame: GeckoFrame,

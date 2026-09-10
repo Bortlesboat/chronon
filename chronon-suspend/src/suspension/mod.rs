@@ -38,6 +38,7 @@ pub use linux::{reap_process, DeferredThreadStop, ProcessController, ReapProcess
 pub use macos::ProcessController;
 
 /// Why a thread stopped internally.
+/// Reason reported for a Linux ptrace stop.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy)]
 enum StopReason {

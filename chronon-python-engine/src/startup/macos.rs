@@ -35,9 +35,7 @@ pub fn process_has_loaded_libpython(pid: i32) -> Result<bool, ExecutableClassifi
     let task = chronon_process::process::macos::get_task_for_pid(pid)
         .map_err(|source| ExecutableClassificationError::MappedImages { pid, source })?;
 
-    // Advisory only — if region enumeration fails (e.g. restricted task
-    // port), report "not seen" and let the runtime-search path produce
-    // the authoritative permission diagnostic.
+    // Keep region-enumeration failures visible to the caller.
     let result = chronon_process::process::macos::for_each_mapped_region(pid, &task, |region| {
         if is_python_runtime_image(region.path) {
             std::ops::ControlFlow::Break(())
@@ -57,8 +55,8 @@ pub(super) fn classify_executable_path(
         path: path.to_owned(),
         source,
     })?;
-    // SAFETY: Memory-mapping a file is safe when the file is opened read-only
-    // and we do not modify the backing storage while the mapping is live.
+    // SAFETY: `file` is valid for the mapping call. This assumes that the
+    // executable is not modified in place while the read-only map is alive.
     let mmap =
         (unsafe { Mmap::map(&file) }).map_err(|source| ExecutableClassificationError::Map {
             path: path.to_owned(),

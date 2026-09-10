@@ -1,4 +1,5 @@
 //! Frame list types for efficient stack representation.
+//! Compact frame lists in leaf-to-root stack order.
 
 use std::borrow::Cow;
 use std::iter::FusedIterator;
@@ -26,6 +27,7 @@ enum FrameListInner {
     /// Owned vector of frames (no caching)
     Owned(Vec<FrameInfo>),
     /// Cached frames with optional fresh frames on top
+    /// Fresh frames followed by a suffix of a shared cached tail.
     Cached {
         /// Fresh frames read from memory (top of stack)
         fresh: Vec<FrameInfo>,
@@ -50,6 +52,7 @@ enum FrameListInner {
 ///
 /// Users iterate over frames using the provided methods rather than
 /// pattern matching on internal representation.
+/// Frames are stored in leaf-to-root order.
 #[derive(Debug, Clone)]
 pub struct FrameList {
     inner: FrameListInner,
@@ -75,6 +78,7 @@ impl<'a> FrameRef<'a> {
     }
 
     /// Get the function name for this frame.
+    /// Return `<unknown>` when a native frame has no symbol.
     #[must_use]
     pub fn func_name(&self) -> &'a str {
         match self {
@@ -166,6 +170,7 @@ impl FrameList {
     /// Create a frame list from a hybrid stack (Python + native frames).
     ///
     /// This is primarily used internally by the hybrid unwinder.
+    /// Keep a mixed stack in its existing leaf-to-root order.
     #[inline]
     #[must_use]
     pub fn from_hybrid(hybrid: Vec<HybridFrame>) -> Self {
@@ -241,6 +246,7 @@ impl FrameList {
     ///
     /// For hybrid stacks, this only returns Python frames (native frames are skipped).
     /// Use `iter_all()` to iterate over all frames including native.
+    /// Native-only stacks are empty through this compatibility iterator.
     #[inline]
     #[must_use]
     #[doc(hidden)]

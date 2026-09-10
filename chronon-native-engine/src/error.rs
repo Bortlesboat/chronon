@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Failure from capture, module discovery, unwinding, or symbolization.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]
@@ -16,12 +17,15 @@ pub enum Error {
     },
     #[error("{0}")]
     Process(#[from] chronon_process::Error),
+    /// A module's half-open range has `start >= end`.
     #[error("invalid module address range 0x{start:x}..0x{end:x}")]
     InvalidModuleRange { start: u64, end: u64 },
+    /// Sorted module ranges overlap and cannot support unambiguous lookup.
     #[error(
         "module address range starting at 0x{start:x} overlaps the previous range ending at 0x{previous_end:x}"
     )]
     OverlappingModuleRange { previous_end: u64, start: u64 },
+    /// Captured registers do not match the unwinder architecture.
     #[error("cannot use {actual} registers on {expected} platform")]
     RegisterArchitectureMismatch {
         expected: &'static str,
@@ -33,6 +37,9 @@ pub enum Error {
         #[source]
         source: goblin::error::Error,
     },
+    /// Reconstructing an ELF image from live process memory failed.
+    ///
+    /// Some validation failures have text but no underlying source error.
     #[error("memory {stage} recovery (pid {pid}): {detail}")]
     ElfRecovery {
         pid: i32,
@@ -78,12 +85,14 @@ pub enum Error {
         end: usize,
         file_size: usize,
     },
+    /// A borrowed Mach-O data source rejected a requested range or read.
     #[error("invalid Mach-O {context}: {source}")]
     MachODataSource {
         context: &'static str,
         #[source]
         source: goblin::error::Error,
     },
+    /// An owned or remote Mach-O data operation failed.
     #[error("failed to {operation} Mach-O data: {source}")]
     MachODataError {
         operation: &'static str,
@@ -109,11 +118,13 @@ pub enum Error {
 }
 
 impl Error {
+    /// Test the full source chain for a permission-denied error.
     #[must_use]
     pub fn is_permission_denied(&self) -> bool {
         chronon_process::is_permission_denied(self)
     }
 
+    /// Return the first raw OS error code in the source chain.
     pub fn os_error_code(&self) -> Option<i32> {
         chronon_process::os_error_code(self)
     }

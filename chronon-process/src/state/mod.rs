@@ -39,9 +39,12 @@ pub enum ProcessExitState {
     Exited,
 }
 
+/// Result of an immediate process-liveness query.
 #[derive(Debug, PartialEq)]
 pub enum ProcessLiveness {
+    /// The process still exists at the time of the query.
     Alive,
+    /// The platform reports that the process is gone.
     Gone,
 }
 
@@ -88,14 +91,15 @@ impl ProcessExitWatcher {
     }
 }
 
-/// Snapshot of a process's on-disk executable and a marker that changes across
-/// `exec` calls, used to detect when a target process replaces its image.
+/// Snapshot of a process's on-disk executable and a best-effort marker used to
+/// detect when a target process replaces its image.
 pub struct ProcessImageIdentity {
     /// Filesystem path to the running executable (e.g. `/usr/bin/python3`).
     executable_path: String,
-    /// Platform-specific value that changes when the process `exec`s, even if
-    /// the new executable has the same path (e.g. AT_RANDOM cookie on Linux,
-    /// executable base address on macOS).
+    /// Platform-specific value that can change when the process `exec`s, even
+    /// if the new executable has the same path. Linux prefers the AT_RANDOM
+    /// cookie and can fall back to the executable base address. macOS uses the
+    /// executable base address.
     image_marker: Option<u64>,
 }
 

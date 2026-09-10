@@ -13,6 +13,7 @@ pub(in crate::objects) type CursorItem = GraphEdge;
 /// remote process memory.  Each call to [`next`](ChildCursor::next) reads
 /// the next child (or key-value pair) from the remote address space.
 pub(in crate::objects) trait ChildCursor<P: ProcessMemory> {
+    /// Read and return the next child edge.
     fn next(&mut self, handle: &P) -> Result<Option<CursorItem>>;
 
     /// True when the cursor stopped without enumerating everything it knows may
@@ -41,7 +42,7 @@ pub(in crate::objects) trait GraphAdapter<P: ProcessMemory> {
 
     /// Build a scalar object (int, float, str, ...) into a [`ScalarPreview`] of
     /// raw data. Any memory bound (e.g. how many codepoints of a string to read)
-    /// is the adapter's own concern via its limits — the display width is the
+    /// is the adapter's own concern via its limits. The display width is the
     /// CLI's, not the engine's.
     fn build_scalar(
         &self,

@@ -695,6 +695,7 @@ fn detach_all_removes_threads_reaped_during_initial_drain() {
         .seize_all_threads()
         .expect("failed to seize sleep fixture threads");
 
+    // SAFETY: pid belongs to the live child owned by fixture.
     let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
     assert_eq!(killed, 0, "failed to kill sleep fixture");
     std::thread::sleep(Duration::from_millis(25));

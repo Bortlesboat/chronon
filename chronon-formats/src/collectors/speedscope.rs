@@ -22,6 +22,7 @@ const THREAD_SPOOL_MAGIC: &[u8] = b"CHSSTSPL2";
 type SpeedscopeFrame = FrameMetadata<()>;
 
 #[derive(Default)]
+/// One root-first stack run and its total duration in microseconds.
 struct RunRecord {
     weight_us: u64,
     stack: Vec<u32>,
@@ -61,6 +62,7 @@ impl SpoolRecord for RunRecord {
     }
 }
 
+/// Spool and accumulated duration for one process and thread pair.
 struct ProfileData {
     name: String,
     spool: ThreadSpool<RunRecord>,

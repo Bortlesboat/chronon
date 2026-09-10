@@ -36,6 +36,9 @@ enum ElfSectionSource {
 ///
 /// Supports polling-based change detection via `check_for_changes()` which
 /// monitors the tail of the `link_map` chain for new library loads.
+///
+/// Link-map polling is an advisory change signal. `/proc/<pid>/maps` remains
+/// the source for the module layout.
 pub struct ModuleManager {
     process: chronon_process::LinuxProcess,
     python_runtime_address: Option<u64>,
@@ -47,7 +50,7 @@ pub struct ModuleManager {
 
     /// Address of the last `link_map` entry (the one with `l_next == NULL`).
     /// When a new library is loaded, glibc appends it after this entry,
-    /// so its `l_next` becomes non-NULL — that's how we detect changes.
+    /// so its `l_next` becomes non-NULL. That is how we detect changes.
     last_link_map_tail: u64,
 
     /// Whether we've detected a change that still needs a successful
@@ -55,9 +58,12 @@ pub struct ModuleManager {
     refresh_pending: bool,
 }
 
+/// Changes produced while ensuring unwind data for one address.
 pub struct EnsureUnwindModulesResult {
     /// `(owning_path, framehop_modules)` for the address, if any modules loaded.
+    /// Newly built modules for the image that contains the requested address.
     pub path_modules: Option<(PathBuf, Box<[framehop::Module<FramehopSectionData>]>)>,
+    /// Image metadata that changed and must reach the symbolizer first.
     pub metadata_path: Option<PathBuf>,
 }
 
@@ -71,7 +77,9 @@ impl EnsureUnwindModulesResult {
 }
 
 /// Minimal reader interface for Linux linker map polling.
+/// Reads a consistent link-map snapshot and follows its next pointers.
 pub(super) trait LinkMapReader {
+    /// Return whether the dynamic linker permits a stable traversal now.
     fn is_consistent(&self) -> Result<bool>;
     fn read_link_map_next(&self, addr: u64) -> Result<u64>;
     fn link_map_tail(&self) -> Result<u64>;
@@ -129,6 +137,10 @@ impl ModuleManager {
     /// Returns `true` if a refresh is needed (libraries may have changed).
     /// Returns `false` if no change is detected or the linker state cannot be
     /// read consistently. Transient read failures are retried on later polls.
+    ///
+    /// The first successful poll records a baseline. An inconsistent or
+    /// unreadable linker state returns `false`; a pending refresh stays pending
+    /// until mappings and the new tail have both been read successfully.
     pub fn check_for_changes<P: ProcessMemory>(
         &mut self,
         r_debug_reader: Option<&RDebugReader<P>>,
@@ -174,6 +186,8 @@ impl ModuleManager {
                 self.refresh_pending = true;
                 true
             }
+            // Mapping changes can remove the saved tail. Read the full list tail
+            // before deciding whether the baseline still identifies this image.
             Err(_) => match reader.link_map_tail() {
                 Ok(new_tail) if new_tail != self.last_link_map_tail => {
                     self.refresh_pending = true;
@@ -181,6 +195,8 @@ impl ModuleManager {
                 }
                 Ok(_) => false,
                 Err(_) => {
+                    // Neither pointer is usable. Clear the baseline and force a
+                    // refresh so a later successful read starts from known state.
                     self.last_link_map_tail = 0;
                     self.refresh_pending = true;
                     true
@@ -221,7 +237,9 @@ impl ModuleManager {
         }
     }
 
-    /// Get the current generation (incremented on each refresh).
+    /// Return the mapping generation.
+    ///
+    /// It changes after an actual layout change or an exec reset.
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
@@ -373,6 +391,9 @@ impl ModuleManager {
 
     /// Load ELF sections for DWARF unwinding. Falls back to reading them out of
     /// the target's mapped memory when the backing file is gone.
+    ///
+    /// Deleted images use mapped memory. Linked images try the file first and
+    /// use mapped memory only when an ELF header mapping is available.
     fn load_elf_sections(&mut self, path: &Path) -> Result<Arc<ElfSectionInfo>> {
         if let Some(cached) = self.elf_cache.get(path) {
             return Ok(Arc::clone(cached));
@@ -543,6 +564,10 @@ impl ModuleManager {
     /// Lazily build framehop modules for the executable mapping containing `addr`.
     /// `metadata_path` is `Some` only when ELF metadata was newly attached
     /// (caller must refresh symbol modules for that path before symbolization).
+    ///
+    /// Each path is attempted once until a mapping refresh or exec reset.
+    /// `metadata_path` must be applied to the symbolizer before it handles the
+    /// current address.
     pub fn ensure_unwind_modules_for_address(&mut self, addr: u64) -> EnsureUnwindModulesResult {
         if self.has_attempted_framehop_for_address(addr) {
             return EnsureUnwindModulesResult::empty();

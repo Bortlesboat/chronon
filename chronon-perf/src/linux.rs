@@ -51,6 +51,10 @@ use tail::*;
 const LIVE_REPLAY_STACK_CACHE_LIMIT: usize = 4_096;
 const LIVE_CONVERTED_FRAME_CACHE_LIMIT: usize = 16_384;
 
+/// Attach perf events to an existing thread group and replay samples while recording.
+///
+/// The collector runs on a worker thread. The first cleared `running` flag stops
+/// capture; a second clear after capture completes cancels replay.
 pub fn run_attach<F>(
     pid: i32,
     running: Arc<AtomicBool>,
@@ -112,6 +116,10 @@ where
     })
 }
 
+/// Spawn a command under perf and replay samples while it runs.
+///
+/// `on_target` runs after the child has executed. This lets callers inspect the
+/// real target before they create collectors that store target metadata.
 pub fn run_spawn_with_target<F>(
     command: &[String],
     running: Arc<AtomicBool>,
@@ -208,6 +216,10 @@ where
     })
 }
 
+/// Reap a spawned target after recording and preserve the recording result.
+///
+/// A requested stop or recording error kills a process tree that is still
+/// running. A natural exit keeps the status observed by the recording loop.
 fn recording_exit_status(
     pid: i32,
     mut process: Child,
@@ -240,6 +252,9 @@ fn command_error(
     Box::new(PerfCommandError::new(program, Box::new(err)))
 }
 
+/// Check that the first command element resolves to an executable file.
+///
+/// This does not start the command.
 pub fn preflight_spawn_command(command: &[String]) -> Result<()> {
     let (program, _) = command
         .split_first()
@@ -247,6 +262,10 @@ pub fn preflight_spawn_command(command: &[String]) -> Result<()> {
     chronon_process::command::preflight_command(program).map_err(|err| command_error(program, err))
 }
 
+/// Select the perf sampling frequency in hertz.
+///
+/// Zero selects the kernel maximum. A positive value is limited to that
+/// maximum.
 fn effective_frequency(rate: u64) -> Result<u32> {
     let kernel_max = stackpulse::record::max_sample_rate()
         .unwrap_or(u64::from(u32::MAX))
@@ -278,6 +297,9 @@ fn recorder_options(frequency: u32, options: &PerfRunOptions) -> Result<Recorder
     )
 }
 
+/// Read Linux's system-wide perf access setting.
+///
+/// Returns `None` when procfs is unavailable or contains an invalid value.
 pub fn perf_event_paranoid() -> Option<i64> {
     std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
         .ok()?
@@ -364,6 +386,8 @@ fn run_recording_loop(
         );
 
         if process.is_some() {
+            // Descendant recording ends only after the target has exited and
+            // perf has drained every descendant and pending event.
             if exit_status.is_some()
                 && (!wait_for_descendants
                     || (activity.active_processes() == 0 && !activity.pending_events()))
@@ -374,6 +398,8 @@ fn run_recording_loop(
                 });
             }
         } else if activity.active_processes() == 0 && !activity.pending_events() {
+            // An attached target has no child handle to wait on. Perf activity
+            // is the only authoritative completion signal available here.
             return Ok(RecordingLoopOutcome {
                 exit_status: None,
                 stopped: false,
@@ -392,6 +418,7 @@ fn take_recording_interrupt(running: &AtomicBool) -> bool {
     !running.swap(true, Ordering::SeqCst)
 }
 
+/// Why a spawned recording loop returned and any status it observed.
 struct RecordingLoopOutcome {
     exit_status: Option<ExitStatus>,
     stopped: bool,

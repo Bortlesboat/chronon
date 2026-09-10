@@ -23,6 +23,7 @@ use chronon_python_engine::FrameAddr;
 use chronon_python_engine::ThreadStateAddr;
 
 #[derive(Clone, Copy)]
+/// Addresses and thread identity that bound one Python frame walk.
 pub(super) struct FrameWalkContext {
     pub(super) initial_frame: FrameAddr,
     pub(super) base_frame: FrameAddr,

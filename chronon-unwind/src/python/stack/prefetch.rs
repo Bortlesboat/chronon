@@ -1,4 +1,7 @@
 //! Typed snapshots from speculative batched Python reads.
+//!
+//! A predicted frame is accepted only when the later thread-state read still
+//! points to it. Callers fall back to normal reads if the batch fails.
 
 use crate::Result;
 use chronon_python_engine::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
@@ -23,6 +26,7 @@ pub(crate) fn read_frame_then_tstate<P: crate::ProcessMemory>(
     ])?)
 }
 
+/// Buffers and addresses used by one ordered speculative read.
 pub(crate) struct InterpreterReadBuffers<'a> {
     pub(crate) frame_address: FrameAddr,
     pub(crate) frame_buffer: &'a mut [u8],
@@ -96,6 +100,8 @@ impl ThreadStateSnapshot {
     ) -> Result<Self> {
         let state = thread_state.parse_array(thread_buffer);
         let current_frame = state.current_frame()?;
+        // The thread-state read follows the speculative frame read and validates
+        // that both observations describe the same top frame.
         let top_frame = frame_read
             .filter(|frame_read| current_frame == frame_read.addr)
             .map(|frame_read| FrameSnapshot {

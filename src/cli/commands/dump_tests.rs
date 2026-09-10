@@ -214,6 +214,7 @@ fn display_filters_show_importlib_disables_both_tracking_and_hiding() {
     // --show-importlib is a single opt-out that turns off both
     // synthetic frames and the importlib hiding, giving the raw
     // `_find_and_load_unlocked` tower.
+
     let raw = dump_opts_from_flags(PythonAwareArgs {
         show_importlib: true,
         ..Default::default()

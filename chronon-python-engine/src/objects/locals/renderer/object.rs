@@ -70,6 +70,8 @@ pub(super) fn read_attr_count_hint<P: ProcessMemory>(
     slot_attrs_cache: &RefCell<HashMap<RemoteAddress, SlotAttrRead>>,
     limits: ObjectAttrLimits,
 ) -> crate::Result<Option<usize>> {
+    // A non-empty dictionary is enough for quota planning. Slot counts are
+    // added only when no dictionary entries are visible.
     let source = locate_attribute_source(handle, offsets, addr)?;
     let dict_count = match source {
         Some(AttributeSource::Dict(dict_addr)) => {
@@ -157,6 +159,10 @@ impl ObjectAttrPolicy {
 }
 
 impl ObjectAttrCursor {
+    /// Open attributes in descriptor-first order, followed by instance data.
+    ///
+    /// The cursor can be empty but incomplete when a bounded descriptor scan
+    /// found no usable values.
     pub(super) fn new<P: ProcessMemory>(
         handle: &P,
         offsets: &PyDebugOffsets,
@@ -228,6 +234,8 @@ fn cached_slot_attrs<P: ProcessMemory>(
 
 impl<P: ProcessMemory> ChildCursor<P> for ObjectAttrCursor {
     fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
+        // Data descriptors shadow instance values. Raw-name deduplication below
+        // preserves that order without invoking Python attribute lookup.
         while let Some(slot) = self.slots.get(self.slot_idx) {
             let name = slot.name.clone();
             let value_addr = slot.value_addr;
@@ -320,6 +328,8 @@ fn locate_attribute_source<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     obj_addr: RemoteAddress,
 ) -> crate::Result<Option<AttributeSource>> {
+    // Prefer managed storage, including 3.12 tagged split values and 3.13+
+    // inline values. Fall back only to a positive legacy `tp_dictoffset`.
     let Some(type_info) = TypeInfo::read(handle, offsets, obj_addr)? else {
         return Ok(None);
     };

@@ -69,6 +69,7 @@ fn parse_pyroscope_duration(value: &str) -> Result<PyroscopeDuration, DurationPa
 }
 
 #[derive(Args, Default)]
+/// Stack-capture flags shared by run and dump commands.
 pub(crate) struct BaseProfileArgs {
     /// Enable native stack unwinding (hybrid Python + C stacks)
     #[arg(long, group = "native_mode", help_heading = "Stack Unwinding")]
@@ -80,6 +81,7 @@ pub(crate) struct BaseProfileArgs {
 }
 
 #[derive(Args, Default)]
+/// Python-specific stack and frame filtering flags.
 pub(crate) struct PythonAwareArgs {
     /// Profile as native-only (skip Python detection entirely)
     #[arg(
@@ -109,13 +111,14 @@ pub(crate) struct PythonAwareArgs {
     /// loaded, so flamegraphs show which import is responsible for each
     /// region of startup time. Pass this flag to see the raw
     /// `_find_and_load_unlocked` / `_gcd_import` /
-    /// `_call_with_frames_removed` tower instead — useful for debugging
+    /// `_call_with_frames_removed` tower instead. This is useful for debugging
     /// the import machinery itself.
     #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
     pub(super) show_importlib: bool,
 }
 
 #[derive(Args, Default)]
+/// Native unwinder and symbolization limits.
 pub(super) struct NativeTuningArgs {
     /// Native symbol detail: exported names, all function names, or full debug info
     #[arg(
@@ -153,6 +156,7 @@ pub(super) struct NativeTuningArgs {
 }
 
 #[derive(Args)]
+/// Capture-mode flags accepted by `chronon run`.
 pub(crate) struct RunCaptureArgs {
     #[command(flatten)]
     pub(crate) base: BaseProfileArgs,
@@ -221,6 +225,7 @@ pub(crate) struct RunCaptureArgs {
 }
 
 #[derive(Args)]
+/// Pyroscope connection, authentication, and buffering arguments.
 struct PyroscopeArgs {
     /// Pyroscope server base URL; the push path is appended (--format pyroscope)
     #[arg(
@@ -425,6 +430,7 @@ fn pyroscope_auth_from_env() -> Option<PyroscopeAuth> {
 }
 
 #[derive(Args)]
+/// Raw command-line arguments for a profiling run.
 pub(crate) struct RunArgs {
     /// PID of running process to attach to
     #[arg(short = 'p', long, value_parser = parse_positive_i32, allow_hyphen_values = true)]
@@ -604,6 +610,7 @@ pub(crate) struct RunArgs {
 // The `target` group lets `--subprocesses` (requires = "target") accept either
 // PID form, and keeps the positional from being combined with `--pid`/`--core`.
 #[command(group = ArgGroup::new("target").args(["pid", "pid_positional", "core"]))]
+/// Raw command-line arguments for a live or core-file stack dump.
 pub(crate) struct DumpArgs {
     /// Process ID to dump (mutually exclusive with --core)
     #[arg(
@@ -706,6 +713,7 @@ pub(crate) struct DumpArgs {
 }
 
 #[derive(Args)]
+/// Raw command-line arguments for profile replay.
 pub(crate) struct ReplayArgs {
     /// Path(s) to binary profile files or directories to search
     #[arg(required = true, value_hint = ValueHint::AnyPath)]
@@ -745,11 +753,13 @@ pub(crate) struct ReplayArgs {
     pub(super) hide_importlib: bool,
 }
 
+/// Validated run target plus its normalized configuration.
 pub(crate) struct ResolvedRunArgs {
     pub(crate) target: Result<commands::run::RunTarget, crate::cli::output::CliDiagnostic>,
     pub(crate) config: commands::run::RunConfig,
 }
 
+/// Validated dump target plus its normalized configuration.
 pub(crate) struct ResolvedDumpArgs {
     pub(crate) target: Result<commands::dump::DumpTarget, crate::cli::output::CliDiagnostic>,
     pub(crate) lib_method: CoreLibMethod,
@@ -757,6 +767,7 @@ pub(crate) struct ResolvedDumpArgs {
 }
 
 impl RunArgs {
+    /// Normalize defaults and keep target-selection errors as CLI diagnostics.
     pub(crate) fn resolve(self) -> ResolvedRunArgs {
         let formats = self.format;
         let primary_format = OutputFormat::primary(&formats);

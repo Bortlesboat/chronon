@@ -1,7 +1,6 @@
 //! Core types for binary profile format.
 //!
-//! These types represent the in-memory representation of profile data.
-//! Both Python and native frames are stored uniformly as `ProfileFrame`.
+//! Python, native, and kernel frames share one table representation.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -15,6 +14,7 @@ use super::error::{Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
+/// A nonzero process ID that fits in the positive `i32` range.
 pub struct ProfileProcessId(NonZeroU32);
 
 impl ProfileProcessId {
@@ -96,6 +96,9 @@ impl StackEncoding {
 }
 
 /// Aggregate counts for status flags across stored samples.
+///
+/// Status flags are independent. One sample can increment several fields,
+/// including both `on_cpu` and `cpu_unknown` if the input contains both bits.
 #[derive(Default)]
 pub struct StatusCounts {
     /// Number of samples recorded.
@@ -164,16 +167,21 @@ impl FrameKind {
     }
 }
 
-/// A frame in the profile (stored in frame table).
+/// Source position and optional Python opcode stored in a frame-table entry.
 ///
-/// Both Python frames and native frames are stored identically.
-/// This ensures readers can process all frames uniformly.
+/// Negative position values mean missing data. Opcode byte 255 is reserved as
+/// `None`, so an actual opcode with that value cannot be represented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ProfileFramePosition {
+    /// Start line, or a negative value when missing.
     pub lineno: i32,
+    /// End line, or a negative value when missing.
     pub end_lineno: i32,
+    /// Start column, or a negative value when missing.
     pub column: i32,
+    /// End column, or a negative value when missing.
     pub end_column: i32,
+    /// Python opcode, when present and representable.
     pub opcode: Option<u8>,
 }
 
@@ -193,7 +201,7 @@ impl ProfileFramePosition {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProfileFrame {
-    /// Whether this frame is Python or native.
+    /// Python, native, or kernel frame domain.
     pub kind: FrameKind,
     /// Index into string table for file name.
     pub file_name_idx: u32,
@@ -210,13 +218,13 @@ pub struct ProfileFrame {
 /// the on-disk negative sentinel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ResolvedFrame<'a> {
-    /// Whether the frame is Python or native.
+    /// Python, native, or kernel frame domain.
     pub kind: FrameKind,
     /// Source file or native module path.
     pub file_name: &'a str,
     /// Python or native function name.
     pub func_name: &'a str,
-    /// Source line, or a non-positive value when unavailable.
+    /// Source line, or a negative value when unavailable. Line zero is valid.
     pub line: i32,
     /// End source line, when available.
     pub end_line: Option<i32>,
@@ -268,6 +276,7 @@ impl ProfileFrame {
 pub struct ProfileSample {
     /// Thread identifier (native thread ID).
     pub thread_id: NativeThreadId,
+    /// Positive process ID.
     pub process_id: ProfileProcessId,
     /// Timestamp in microseconds (absolute, not delta).
     pub timestamp_us: u64,

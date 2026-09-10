@@ -11,6 +11,9 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 impl CoreNativeOnlyUnwinder {
+    /// Open a core file and build native unwind state from its modules.
+    ///
+    /// A core file with no captured thread state is rejected.
     pub fn from_core_file(
         path: &Path,
         lib_method: LibDiscoveryMethod,
@@ -36,11 +39,15 @@ impl CoreNativeOnlyUnwinder {
         })
     }
 
+    /// Return statistics when collection was enabled in the config.
     pub fn get_stats(&self) -> Result<&UnwinderStats> {
         get_stats_gated(self.collect_stats, &self.stats)
     }
 
     /// Sample all threads in the core file and invoke the callback for each native stack.
+    ///
+    /// Empty stacks and per-thread capture or unwind failures are skipped.
+    /// Callback errors stop the traversal.
     pub fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
     where
         F: FnMut(ThreadSample<'_>) -> Result<()>,

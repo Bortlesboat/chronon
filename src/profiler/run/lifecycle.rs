@@ -18,6 +18,7 @@ pub(super) const FORCED_CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(1);
 const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, thiserror::Error)]
+/// Target image change that invalidates a Python-aware profiling session.
 pub(crate) enum ProcessWatchError {
     #[error("target process {pid} executed a new image: '{previous}' -> '{current}'")]
     ExecTransition {
@@ -27,6 +28,11 @@ pub(crate) enum ProcessWatchError {
     },
 }
 
+/// Combines authoritative exit watching with periodic liveness and image probes.
+///
+/// A watcher failure disables that watcher. An image-read failure is retried at
+/// the next cadence, but repeated diagnostics are suppressed. Neither failure
+/// ends the session without separate confirmation that the process exited.
 pub(crate) struct ProcessWatch {
     pid: i32,
     allow_exec_transitions: bool,
@@ -97,6 +103,10 @@ impl ProcessWatch {
         }
     }
 
+    /// Check for an executable image change at the configured probe cadence.
+    ///
+    /// Returns `true` after an allowed transition so the caller can reset
+    /// native state. A Python-aware session reports the transition as an error.
     pub(crate) fn check_exec_transition(&mut self) -> Result<bool, ProcessWatchError> {
         if !should_run_periodic_probe(&mut self.last_exec_probe, EXEC_TRANSITION_PROBE_INTERVAL) {
             return Ok(false);
@@ -135,6 +145,8 @@ impl ProcessWatch {
                         current: current.to_string(),
                     });
                 }
+                // Upgrade a path-only baseline when a later probe can read a
+                // stronger image marker. This is not an exec transition.
                 if initial.image_marker().is_none() && current.image_marker().is_some() {
                     self.initial_process_image = Some(current);
                 }
@@ -155,6 +167,10 @@ impl ProcessWatch {
         Ok(false)
     }
 
+    /// Decide whether a sample result is enough to end the session.
+    ///
+    /// Exit-like errors and empty iterations get an immediate confirmation.
+    /// Other attempts still run the rate-limited liveness fallback.
     pub(crate) fn should_stop_after_sample_attempt(
         &mut self,
         sample_result: &chronon::Result<()>,
@@ -308,6 +324,7 @@ pub(crate) fn child_pid(child: &Child) -> chronon::Result<i32> {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while checking whether a spawned child exited before attach.
 pub(crate) enum EarlyChildExitError {
     #[error("could not represent the spawned process ID: {0}")]
     ProcessId(#[source] chronon::Error),
@@ -356,6 +373,11 @@ pub(crate) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) -> O
     shutdown_profiled_child_with_reaped_root_exit(child, profiled_pid, None)
 }
 
+/// Stop a spawned target tree and return the root exit if it is available.
+///
+/// A Python wrapper may have promoted another process as the profiling target.
+/// In that case the wrapper gets time to reap its children before forced
+/// cleanup, and the promoted process is checked separately after wrapper exit.
 pub(crate) fn shutdown_profiled_child_with_reaped_root_exit(
     child: &mut Child,
     profiled_pid: i32,
@@ -382,6 +404,8 @@ pub(crate) fn shutdown_profiled_child_with_reaped_root_exit(
     };
 
     'shutdown: {
+        // Let normal program shutdown win before sending any signal. This also
+        // preserves a root exit already reaped through ptrace.
         if let Ok(waited_exit) = wait_for_child_exit(child, CHILD_EXIT_GRACE_PERIOD) {
             exit_status = waited_exit.or(exit_status);
             break 'shutdown;

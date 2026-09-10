@@ -2,14 +2,15 @@
 //!
 //! The header is 64 bytes at the start of the file, the footer is 32 bytes at the end.
 //! Both use little-endian byte order with endianness detection via the magic number.
-
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use super::error::{Error, Result};
 use super::fields::FieldBuf;
 use super::varint::ReadCursor;
 
-/// File magic number: "TACH" = 0x54414348 in little-endian.
+/// Numeric file magic `0x54414348`.
+///
+/// New little-endian files start with `HCAT`. Byte-swapped files start with `TACH`.
 pub(super) const MAGIC: u32 = 0x5441_4348;
 
 /// Byte-swapped magic for endianness detection.

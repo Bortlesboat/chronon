@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+//! Live-process module discovery tests for Linux.
 
 use chronon_native_engine::{ModuleManager, ModuleSource};
 

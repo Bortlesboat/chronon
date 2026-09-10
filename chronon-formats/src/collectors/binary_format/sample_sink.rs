@@ -6,6 +6,10 @@ use super::error::{Error, Result};
 /// Disk-backed sink for encoded sample bytes.
 ///
 /// Keeps peak resident memory bounded regardless of profile duration.
+///
+/// The operating system unlinks the temporary file when it closes. Each copy
+/// rewinds the file first, so the same sample stream can be used for repeated
+/// snapshots. Copy methods return the number of bytes written to the output.
 pub(super) struct SampleSink {
     file: File,
 }

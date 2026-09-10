@@ -53,6 +53,8 @@ fn write_finalized<W: Write + Seek>(out: &mut W, parts: FinalizeParts<'_>) -> Re
         thread_count,
     } = parts;
 
+    // The writer already contains a placeholder header. Append variable-size
+    // sections first so their offsets and the final file size are known.
     let sample_data_size = match compression {
         Compression::None => sample_sink.copy_plain_into(out)?,
         Compression::Zstd => sample_sink.copy_zstd_into(out, DEFAULT_ZSTD_LEVEL)?,
@@ -114,6 +116,7 @@ fn write_finalized<W: Write + Seek>(out: &mut W, parts: FinalizeParts<'_>) -> Re
         Compression::Zstd => COMPRESSION_ZSTD,
     };
 
+    // Backfill the header after every count and offset is final.
     out.seek(SeekFrom::Start(0))?;
     header.write(out)?;
     out.flush()?;
@@ -212,6 +215,7 @@ impl ProfileWriter<BufWriter<File>> {
 }
 
 impl<W: Write + Seek> ProfileWriter<W> {
+    /// Return the number of accepted samples, including pending repeat entries.
     pub fn sample_count(&self) -> u32 {
         self.sample_count
     }

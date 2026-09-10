@@ -74,17 +74,20 @@ enum ThreadState {
     Stopped { reason: StopReason, generation: u64 },
 }
 
+/// Ptrace wait result after removing events that do not change ownership.
 enum WaitStatusKind {
     Stop { pid: Pid, reason: StopReason },
     Terminal { tid: i32, exit: ProcessExit },
     Ignored,
 }
 
+/// Whether a seize established ownership or raced with thread exit.
 enum SeizeOutcome {
     Seized,
     Gone,
 }
 
+/// Rules that differ between the first task scan and later refreshes.
 enum ThreadScan {
     Initial,
     Refresh,
@@ -93,16 +96,23 @@ enum ThreadScan {
 /// Result of a sampling stop that may still be queued in the kernel.
 #[derive(Debug)]
 pub enum DeferredThreadStop {
+    /// The thread stopped within the initial wait budget.
     Stopped(ThreadStopped),
+    /// The stop is still pending with this generation.
     Pending(u64),
 }
 
+/// Result of resolving an ambiguous ESRCH from a resume request.
 enum ResumeAfterEsrch {
     Resumed,
     Gone,
 }
 
 #[must_use]
+/// Owns ptrace state for every seized thread in one Linux process.
+///
+/// The controller keeps threads seized between samples. Drop tries to resume
+/// and detach every thread that it still owns.
 pub struct ProcessController {
     controller_id: u64,
     next_stop_generation: u64,
@@ -122,6 +132,7 @@ pub struct ProcessController {
 }
 
 impl ProcessController {
+    /// Create an unattached controller for `pid`.
     pub fn new(pid: i32) -> Self {
         Self {
             controller_id: next_controller_id(),
@@ -154,11 +165,16 @@ impl ProcessController {
         Some((tid, exit))
     }
 
+    /// Detach all tracked threads and return any root exit seen while detaching.
     pub fn detach_and_take_root_process_exit(&mut self) -> Result<Option<ProcessExit>> {
         self.detach()?;
         Ok(self.root_process_exit.take())
     }
 
+    /// Resume and detach all tracked threads.
+    ///
+    /// Threads that cannot be detached remain tracked so a later call or drop
+    /// can try again.
     pub fn detach(&mut self) -> Result<()> {
         self.detach_all()
     }
@@ -237,6 +253,8 @@ impl ProcessController {
                         Ok(next_generation)
                     }
                     Err(nix::errno::Errno::ESRCH) => {
+                        // ESRCH can race a terminal wait status. Drain that status
+                        // before deciding that the thread is gone.
                         self.drain_one_thread(tid)?;
                         if !self.threads.contains_key(&tid) {
                             return Err(Error::ThreadNotFound {
@@ -289,6 +307,10 @@ impl ProcessController {
             .collect()
     }
 
+    /// Seize every current thread and add it to the controller.
+    ///
+    /// Thread creation can race with the scan, so this repeats the scan until
+    /// it finds no new threads. Later sampling calls also scan at a fixed rate.
     pub fn seize_all_threads(&mut self) -> Result<()> {
         if self.threads.is_empty() && matches!(self.seize_one_thread(self.pid)?, SeizeOutcome::Gone)
         {
@@ -403,6 +425,10 @@ impl ProcessController {
         self.seize_untracked_threads(ThreadScan::Refresh)
     }
 
+    /// Stop a seized thread and wait for its matching ptrace event.
+    ///
+    /// A timed-out interrupt stays pending. A later call waits for the same
+    /// stop instead of sending another interrupt.
     pub fn stop_thread(&mut self, native_tid: NativeThreadId) -> Result<ThreadStopped> {
         let tid = i32::try_from(native_tid.as_u64()).map_err(|_| Error::InvalidNativeThreadId {
             tid: i128::from(native_tid.as_u64()),
@@ -553,6 +579,8 @@ impl ProcessController {
         };
 
         let resume_result = if matches!(reason, StopReason::GroupStop) {
+            // PTRACE_LISTEN keeps a group-stopped tracee from executing while it
+            // waits for SIGCONT.
             trace!(target: "chronon::ptrace::thread", tid, "resuming group-stopped thread with PTRACE_LISTEN");
             ptrace_listen(nix_tid)
         } else {
@@ -635,6 +663,7 @@ impl ProcessController {
         }
     }
 
+    /// Consume pending ptrace events and periodically discover new threads.
     pub fn drain_events(&mut self) -> Result<()> {
         self.drain_events_internal()?;
         if self
@@ -786,6 +815,9 @@ impl ProcessController {
                         if timeout.is_zero() {
                             return Ok(DeferredThreadStop::Pending(generation));
                         }
+                        // A timed wait can expire because the thread exited or
+                        // because the interrupt is slow. Check both lifetimes and
+                        // keep this generation only while the target remains live.
                         if thread_is_terminal(self.pid, target) {
                             self.threads.remove(&target);
                             return Err(Error::ThreadNotFound {

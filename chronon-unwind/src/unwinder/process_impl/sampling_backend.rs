@@ -19,6 +19,7 @@ use super::{
 };
 
 impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
+    /// Capture one thread and resume it before slower native processing.
     pub(super) fn unwind_thread_complete(
         &mut self,
         ctx: threads::ThreadSampleContext,
@@ -28,6 +29,9 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         threads::ThreadUnwindResult,
         Option<chronon_native_engine::RawNativeStack>,
     )> {
+        // The nonblocking path reads Python state directly. The suspended path
+        // captures Python and native state, resumes the thread, then returns any
+        // Python error or performs slower native processing.
         if !self.needs_thread_suspension() {
             #[cfg(target_os = "linux")]
             let observation = if self.core.syscall_sampler.is_some() {
@@ -99,6 +103,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             });
         }
 
+        // A pending stop has no stable read window. It still produces thread
+        // identity and status, but frame collection is skipped.
         let unwind_result = time_phase!(
             self.core.collect_stats,
             self.core.stats.phase_timing.python_unwind,
@@ -113,6 +119,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         );
         #[cfg(target_os = "macos")]
         self.unwind_native_while_stopped(&mut state);
+        // Resume before propagating a Python walk error.
         let native_state = self.finish_thread_unwind(state)?;
         let mut unwind_result = unwind_result?;
         unwind_result.stop_state = stop_state;
@@ -177,6 +184,9 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
     /// Stream non-empty thread samples without collecting `Vec<ThreadInfo>`.
     ///
+    /// Pending and completed stop events are emitted even when they contain no
+    /// frames.
+    ///
     /// # Errors
     /// Returns an error if reading thread/frame state fails or the callback returns an error.
     pub fn for_each_thread_sample<F>(&mut self, mut callback: F) -> Result<()>
@@ -223,6 +233,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             );
             Ok(())
         });
+        // Finalize metadata even after an error so captured threads remain
+        // decodable by the deferred processor.
         self.update_deferred_batch(state, &mut batch);
         let thread_count = batch.thread_count();
         (batch, thread_count, outcome)

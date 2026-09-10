@@ -154,9 +154,11 @@ impl<C: ReplayStrategy> Adapter<C> {
     }
 }
 
+/// Object-safe prepared replay operations used by multiplex collectors.
 trait ErasedPreparedReplay {
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata);
 
+    /// Apply the collector's sample filter and bind accepted data to this replay.
     fn prepare_sample(
         &mut self,
         process_id: i32,
@@ -165,25 +167,30 @@ trait ErasedPreparedReplay {
         status: ThreadStatus,
     ) -> Result<Option<PreparedSample>, PreparedReplayError>;
 
+    /// Prepare a stack and return a handle scoped to this replay generation.
     fn prepare_stack(
         &mut self,
         frame_list: &FrameList,
     ) -> Result<Option<PreparedStackId>, PreparedReplayError>;
 
+    /// Queue one compatible sample, flushing when its batch key changes.
     fn collect_sample(
         &mut self,
         stack: PreparedStackId,
         sample: PreparedSample,
     ) -> Result<(), PreparedReplayError>;
 
+    /// Send the pending batch to the replay strategy.
     fn flush(&mut self) -> Result<(), PreparedReplayError>;
 
+    /// Flush pending samples and invalidate all prepared stack handles.
     fn reset_stacks(&mut self) -> Result<(), PreparedReplayError>;
 
     fn sample_count(&self) -> u64;
 
     fn local_sample_count(&self) -> Option<u64>;
 
+    /// Flush pending samples and consume the collector to finish its output.
     fn finish(self: Box<Self>) -> Result<(), PreparedReplayError>;
 }
 
@@ -274,6 +281,8 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
                 &self.pending_samples,
             )
             .map_err(PreparedReplayError::strategy)?;
+        // Clear the batch only after the strategy accepts it. On error, keep
+        // the batch in place. Retry safety depends on the strategy.
         self.pending_key = None;
         self.pending_samples.clear();
         Ok(())
@@ -461,6 +470,8 @@ impl ErasedPreparedReplay for MultiplexPreparedReplay {
             }
         }
         if let Some(error) = first_error {
+            // Some children may already have accepted this batch. Retrying a
+            // multiplex flush can therefore duplicate data in those children.
             return Err(error);
         }
         self.pending_key = None;
@@ -589,6 +600,12 @@ impl PreparedReplay {
     }
 
     /// Record any pending samples before inspecting collection progress.
+    ///
+    /// [`Self::sample_count`] and [`Self::local_sample_count`] do not include a
+    /// batch that has not been flushed. A multiplex flush error is terminal.
+    /// Some children can accept the batch before a later child fails, so a
+    /// retry can duplicate samples in those children. Do not use the replay
+    /// again after this error.
     #[inline]
     pub fn flush(&mut self) -> Result<(), PreparedReplayError> {
         self.0.flush()
@@ -604,6 +621,7 @@ impl PreparedReplay {
 
     #[must_use]
     #[inline]
+    /// Return the wrapped collector's count of flushed logical samples.
     pub fn sample_count(&self) -> u64 {
         self.0.sample_count()
     }

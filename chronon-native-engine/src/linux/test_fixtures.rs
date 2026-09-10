@@ -51,6 +51,7 @@ pub(super) fn fake_exec_section_info() -> Arc<ElfSectionInfo> {
 
 /// Hard-case section info with 4 segments and non-zero text offsets,
 /// matching the samply hard-case test scenario.
+/// Section info whose text SVMA is `0x1000` above its file offset.
 pub(super) fn fake_hard_case_section_info() -> Arc<ElfSectionInfo> {
     Arc::new(ElfSectionInfo {
         base_svma: 0,

@@ -1,3 +1,5 @@
+//! Per-symbolizer GSYM publication polling and build retries.
+
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -8,6 +10,7 @@ use super::{GsymBuildRequest, GsymCacheSession};
 
 const GSYM_CACHE_RECHECK_BATCHES: u16 = 4096;
 
+/// Tracks cache publications and sends background build requests between batches.
 pub(super) struct GsymClient {
     session: Option<GsymCacheSession>,
     generation: u64,
@@ -33,6 +36,7 @@ impl GsymClient {
     }
 
     pub(super) fn set_session(&mut self, session: GsymCacheSession) {
+        // Requests belong to the old queue and cannot move to a new session.
         self.clear_pending();
         self.generation = session.generation();
         self.recheck_batches = GSYM_CACHE_RECHECK_BATCHES;
@@ -68,6 +72,7 @@ impl GsymClient {
             self.recheck_batches = GSYM_CACHE_RECHECK_BATCHES;
             published
         } else if self.recheck_batches == 0 {
+            // A periodic full check also covers publications lost from the bounded log.
             self.recheck_batches = GSYM_CACHE_RECHECK_BATCHES;
             PublishedBuilds::RecheckCache
         } else {
@@ -96,10 +101,12 @@ impl GsymClient {
         while let Some(request) = self.pending_builds.pop_front() {
             match session.request_build(request) {
                 Err(BuildRequestError::Full(request)) => {
+                    // Preserve FIFO order and wait before probing a full queue again.
                     self.pending_builds.push_front(request);
                     break;
                 }
                 Err(BuildRequestError::Disconnected) => {
+                    // The queue cannot recover without installing a new session.
                     self.pending_builds.clear();
                     self.retry_at = None;
                     return;

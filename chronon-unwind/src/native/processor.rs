@@ -1,3 +1,5 @@
+//! Deferred native symbolization and Python/native stack merging.
+
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -21,6 +23,7 @@ const MERGE_ERROR_KINDS: [crate::SampleErrorKind; 2] = [
     crate::SampleErrorKind::MergeUnmappedEntryFrame,
 ];
 
+/// Python frame encoded with batch-local string IDs.
 struct EncodedPythonFrame {
     file: u32,
     function: u32,
@@ -30,6 +33,7 @@ struct EncodedPythonFrame {
     basename_start: u32,
 }
 
+/// Thread metadata and its range in the batch frame array.
 struct EncodedThread {
     interpreter_id: Option<i64>,
     thread_id: NativeThreadId,
@@ -43,13 +47,17 @@ struct EncodedThread {
     syscall: Option<u32>,
 }
 
+/// Module update for deferred symbolization.
 pub(crate) enum ModuleTransition {
+    /// Apply a normal module-map change within the same process image.
     Update(Vec<SymModule>),
+    /// Discard image-specific state after `exec`.
     HardReset(Vec<SymModule>),
 }
 
 #[doc(hidden)]
 #[derive(Default)]
+/// Reusable encoded transfer from capture to deferred native processing.
 pub struct CapturedSampleBatch {
     definitions: Vec<Box<str>>,
     reset_strings: bool,
@@ -65,11 +73,13 @@ impl CapturedSampleBatch {
     }
 
     pub(crate) fn thread_count(&self) -> u32 {
+        // The public transport count cannot represent more than u32::MAX.
         u32::try_from(self.threads.len()).unwrap_or(u32::MAX)
     }
 }
 
 #[derive(Default)]
+/// Assigns stable IDs to strings shared across deferred batches.
 struct StringInterner {
     by_pointer: FxHashMap<*const (), (Rc<str>, u32)>,
     by_value: FxHashMap<Rc<str>, u32>,
@@ -78,6 +88,8 @@ struct StringInterner {
 
 impl StringInterner {
     fn intern_rc(&mut self, value: &Rc<str>, definitions: &mut Vec<Box<str>>) -> u32 {
+        // Keep the Rc alive in the pointer map. Otherwise an allocator could
+        // reuse its address for different text and return the old ID.
         let pointer = Rc::as_ptr(value).cast::<()>();
         if let Some((_, id)) = self.by_pointer.get(&pointer) {
             return *id;
@@ -106,12 +118,15 @@ impl StringInterner {
         if self.by_value.len() < MAX_STRING_DEFINITIONS && self.bytes < MAX_STRING_BYTES {
             return;
         }
+        // IDs can reset only at a batch boundary, where the consumer can reset
+        // its dictionary before decoding any thread.
         *self = Self::default();
         batch.reset_strings = true;
     }
 }
 
 #[doc(hidden)]
+/// Capture-side state paired with one deferred native processor.
 pub struct DeferredCaptureState {
     strings: StringInterner,
     pub(super) symbol_revision: u64,
@@ -137,6 +152,8 @@ impl DeferredCaptureState {
             raw_native,
             fatal_native_truncation,
         } = captured;
+        // Every thread and frame in a batch uses one string dictionary. Reset
+        // its IDs only before the first thread is encoded.
         if batch.threads.is_empty() {
             self.strings.begin_batch(batch);
         }
@@ -175,6 +192,7 @@ impl DeferredCaptureState {
 }
 
 #[doc(hidden)]
+/// Initial capture and processor state for a deferred native pipeline.
 pub struct DeferredNativeSetup {
     capture: DeferredCaptureState,
     processor: NativeProcessorSetup,
@@ -197,6 +215,7 @@ impl DeferredNativeSetup {
 }
 
 #[doc(hidden)]
+/// Sequential decoder, symbolizer, and hybrid-stack merger for captured batches.
 pub struct NativeSampleProcessor {
     symbolizer: NativeStackSymbolizer,
     hide_python_runtime: bool,
@@ -209,6 +228,7 @@ pub struct NativeSampleProcessor {
 }
 
 #[doc(hidden)]
+/// Processed batch storage and whether a fatal thread stopped the batch.
 pub struct NativeBatchResult {
     batch: CapturedSampleBatch,
     failed: bool,
@@ -243,6 +263,10 @@ impl NativeSampleProcessor {
         })
     }
 
+    /// Decode one batch in order and invoke the callback for each completed thread.
+    ///
+    /// A fatal native result stops the remaining threads and sets the returned
+    /// failure flag. Callback errors return immediately.
     pub fn process_batch<E>(
         &mut self,
         mut batch: CapturedSampleBatch,
@@ -290,6 +314,8 @@ impl NativeSampleProcessor {
     }
 
     fn prepare_batch(&mut self, batch: &mut CapturedSampleBatch) {
+        // Module state and string IDs must match the batch before any thread is
+        // decoded.
         match batch.module_transition.take() {
             Some(ModuleTransition::Update(modules)) => self.symbolizer.set_symbol_modules(modules),
             Some(ModuleTransition::HardReset(modules)) => {
@@ -341,6 +367,8 @@ impl NativeSampleProcessor {
         let (native_frames, mut sink) = match prepared {
             Ok(prepared) => prepared,
             Err((error, _)) => {
+                // A truncated native walk can fail alignment as an expected
+                // consequence. Do not count that as an ordinary merge error.
                 if !native_truncated {
                     let kind = error.error_kind();
                     let index = MERGE_ERROR_KINDS
@@ -374,6 +402,7 @@ impl NativeSampleProcessor {
 }
 
 #[doc(hidden)]
+/// Deferred native-processing results that are merged into `UnwinderStats`.
 pub struct NativeProcessorStats {
     pub(super) native: NativeUnwinderStats,
     merge_errors: [u64; MERGE_ERROR_KINDS.len()],

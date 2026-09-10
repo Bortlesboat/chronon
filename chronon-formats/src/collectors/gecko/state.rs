@@ -163,6 +163,9 @@ impl CodeIntervals {
 }
 
 /// Tracks state transitions for one thread and emits interval markers.
+///
+/// An `UNKNOWN` sample still updates CPU state but leaves GIL, code type, GIL
+/// wait, exception, and garbage-collection intervals unchanged.
 #[derive(Default)]
 pub(super) struct ThreadState {
     gil: BinaryInterval,
@@ -219,7 +222,7 @@ impl ThreadState {
         self.initialized = true;
     }
 
-    /// Close all open state intervals at `end_time`.
+    /// Report all open intervals at `end_time` without changing this state.
     pub(super) fn finalize(&self, end_time: f64, markers: &mut Vec<PendingMarker>) {
         markers.clear();
         self.gil.finalize(end_time, GIL_LABELS, markers);

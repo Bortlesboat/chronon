@@ -25,6 +25,8 @@ pub(super) fn path_flavor_for_type<P: ProcessMemory>(
     type_addr: RemoteAddress,
     type_name: &str,
 ) -> crate::Result<Option<PathFlavor>> {
+    // Match the stdlib class through its MRO and `__module__`. The dotted-prefix
+    // check accepts pathlib submodules but rejects packages such as pathlib2.
     let mut has_pure_path = false;
     let mut flavor = None;
 
@@ -54,9 +56,10 @@ pub(super) fn render_path<P: ProcessMemory>(
     flavor: PathFlavor,
     max_units: usize,
 ) -> crate::Result<Option<ScalarPreview>> {
-    // `max_units` is the reader budget — how many source codepoints to pull. The
+    // `max_units` is the reader budget, how many source codepoints to pull. The
     // CLI's fitter reserves the `TypeName('…')` affixes at display time, so we
     // must not also reserve them here (that would double-count).
+
     let slots = PathSlotAddrs::read(handle, offsets, addr)?;
     let cached = read_cached_path_string(handle, offsets, slots.cached_str, max_units)?;
     let path = match cached {
@@ -118,6 +121,8 @@ fn read_raw_path_string<P: ProcessMemory>(
     flavor: PathFlavor,
     max_units: usize,
 ) -> crate::Result<Option<Bounded<String>>> {
+    // Read CPython's cached path segments directly. This does not call `repr`
+    // or execute Python code. Unreadable segments are skipped.
     let Some(raw_paths_addr) = raw_paths_addr else {
         return Ok(None);
     };
@@ -155,6 +160,7 @@ fn joined_omission(raw_paths: &[Bounded<String>]) -> Omitted {
 }
 
 fn join_raw_paths(flavor: PathFlavor, raw_paths: &[Bounded<String>]) -> Bounded<String> {
+    // A later absolute segment resets the accumulated path, as pathlib does.
     if flavor == PathFlavor::Windows {
         return join_windows_raw_paths(raw_paths);
     }
@@ -184,6 +190,8 @@ fn join_raw_paths(flavor: PathFlavor, raw_paths: &[Bounded<String>]) -> Bounded<
 }
 
 fn join_windows_raw_paths(raw_paths: &[Bounded<String>]) -> Bounded<String> {
+    // A rooted segment keeps the current drive. A drive-relative segment does
+    // not become absolute.
     let mut out = String::new();
 
     for raw in raw_paths.iter().filter(|raw| !raw.as_str().is_empty()) {

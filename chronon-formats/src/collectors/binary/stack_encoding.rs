@@ -1,3 +1,10 @@
+//! Per-thread stack interning for the binary collector.
+//!
+//! Live stacks arrive leaf first but are cached and written root first. The
+//! cache keeps at most 4,096 threads and 65,536 retained vector slots. Prepared
+//! replay bypasses this per-thread cache because its stack handles already
+//! provide reuse.
+
 use std::fs::File;
 use std::io::BufWriter;
 use std::num::NonZeroUsize;
@@ -14,6 +21,7 @@ use super::super::binary_format::{
 use super::super::stacks::{FrameFilters, FramePreprocessor};
 use super::super::thread_key::ThreadKey;
 
+/// Interns visible stacks and reuses the unchanged root-first suffix per thread.
 pub(super) struct StackEncoder {
     frame_indices: Vec<u32>,
     preprocessor: FramePreprocessor,
@@ -80,6 +88,7 @@ const STACK_CACHE_CAPACITY: usize = 4096;
 // Bound retained stack storage independently of the number of cached threads.
 const STACK_CACHE_MAX_FRAME_SLOTS: usize = 65_536;
 
+/// Frame identity retained for comparison with the next sample.
 enum CachedFrameKey {
     Python {
         func: Rc<str>,
@@ -137,6 +146,7 @@ impl CachedFrameKey {
     }
 }
 
+/// Cached frame identity, source position, and writer table index.
 struct CachedFrame {
     key: CachedFrameKey,
     position: ProfileFramePosition,
@@ -154,11 +164,13 @@ impl CachedFrame {
 }
 
 #[derive(Default)]
+/// Previous visible stack and filters for one thread.
 struct CachedStack {
     filters: FrameFilters,
     frames: Vec<CachedFrame>,
 }
 
+/// LRU thread stack cache bounded by entry count and retained vector capacity.
 struct StackCache {
     entries: LruCache<ThreadKey, CachedStack>,
     retained_frame_slots: usize,
@@ -206,6 +218,8 @@ impl StackCache {
         let should_remove =
             result.is_err() || stack.frames.is_empty() || current_slots > self.max_frame_slots;
 
+        // A failed or oversized update cannot remain as the basis for the next
+        // suffix comparison.
         if should_remove {
             let removed = self.entries.pop(&owner);
             debug_assert!(removed.is_some());
@@ -256,6 +270,7 @@ impl StackCache {
 }
 
 #[inline]
+/// Reuse the unchanged root suffix and re-intern the changed leaf prefix.
 fn update_cached_stack(
     writer: &mut ProfileWriter<BufWriter<File>>,
     frame_indices: &mut Vec<u32>,
@@ -264,6 +279,7 @@ fn update_cached_stack(
     cached_stack: &mut CachedStack,
     frame_list: &FrameList,
 ) -> BinaryResult<()> {
+    // A filter change changes stack identity, so no cached prefix is valid.
     let mut rebuilding = cached_stack.filters.python_runtime != filters.python_runtime
         || cached_stack.filters.importlib != filters.importlib;
     if rebuilding {
@@ -285,6 +301,8 @@ fn update_cached_stack(
                 }
             }
             cached_stack.frames.truncate(frame_index);
+            // The frames before the first mismatch are still a valid root
+            // prefix. Rebuild only the changed leaf portion.
             rebuilding = true;
         }
 

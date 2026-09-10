@@ -21,6 +21,7 @@ use std::ops::ControlFlow;
 // mode-independent: they bound classification work, not user-facing display, so
 // verbose must not lift them. The display path takes its name/scan caps from the
 // RenderPolicy instead.
+
 const MAX_ATTR_NAME_CHARS: usize = 128;
 const MAX_CLASS_DICT_SCAN: usize = 512;
 
@@ -33,6 +34,7 @@ pub(super) struct SlotAttr {
 #[derive(Clone)]
 pub(super) struct SlotAttrRead {
     pub(super) attrs: Vec<SlotAttr>,
+    /// A read or configured scan bound prevented a complete descriptor walk.
     pub(super) incomplete: bool,
 }
 
@@ -180,6 +182,8 @@ fn read_slot_attr_from_descriptor<P: ProcessMemory>(
     let member_flags = get_member_i32(&member, member_layout.flags)?;
     let member_offset = get_member_isize(&member, member_layout.offset)?;
 
+    // This renderer supports absolute T_OBJECT_EX entries. Relative entries
+    // and other member types need different address or decoding rules.
     if !member_def_is_absolute_object_slot(member_type, member_flags, member_offset) {
         return Ok(None);
     }
@@ -216,6 +220,8 @@ fn scan_slot_descriptors<P: ProcessMemory>(
         &mut DescriptorTypeCache,
     ) -> crate::Result<ControlFlow<()>>,
 ) -> crate::Result<bool> {
+    // MRO order and raw-name deduplication preserve Python's descriptor
+    // shadowing rules. This scan never invokes a descriptor or other Python code.
     let Some(type_info) = read_heap_type_info(handle, offsets, obj_addr)? else {
         return Ok(false);
     };

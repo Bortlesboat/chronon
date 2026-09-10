@@ -3,6 +3,7 @@ use std::iter::Sum;
 use std::ops::AddAssign;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Saturating microseconds used for window arithmetic.
 pub(super) struct Micros(pub(super) u64);
 
 impl Micros {
@@ -35,6 +36,7 @@ impl Micros {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Saturating signed nanoseconds used by pprof sample values.
 pub(super) struct Nanos(pub(super) i64);
 
 impl Nanos {

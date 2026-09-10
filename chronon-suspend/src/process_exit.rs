@@ -15,6 +15,7 @@ pub enum ProcessExit {
 }
 
 impl ProcessExit {
+    /// Convert a standard-library exit status without losing Unix signals.
     #[must_use]
     pub fn from_exit_status(status: ExitStatus) -> Self {
         if let Some(code) = status.code() {

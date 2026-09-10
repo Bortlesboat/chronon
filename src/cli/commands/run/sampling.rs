@@ -239,6 +239,8 @@ fn snapshot_merge<'a>(
         return Ok(spool.to_string_lossy());
     };
 
+    // Keep a failed sequence available for retry. A successful prepare owns
+    // the output path and commits the sequence when `finish` returns.
     let snapshot_sequence = session_control.reserve_snapshot_unchecked();
     let mut progress = CliMergeProgress(None);
     let merged = match snapshotter.prepare(
@@ -311,6 +313,7 @@ fn fan_out_snapshot(child_control_dir: Option<&std::path::Path>, reply_path: Str
     }
 }
 
+/// CLI state used by the shared sampling loop.
 struct CliSamplingFrontend<'a> {
     control: Option<&'a mut ControlChannel>,
     next_control_poll: Option<Instant>,
@@ -349,6 +352,8 @@ impl SnapshotSink<'_> {
     ) -> Result<Cow<'_, str>, SnapshotError> {
         match self {
             SnapshotSink::Direct { output_base } => {
+                // A failed or empty write releases its number for the next
+                // request. A successful write commits the number.
                 let sequence = session_control.reserve_snapshot_checked().ok_or_else(|| {
                     warn_with(CliDiagnostic::warning(
                         "Chronon exhausted the live snapshot sequence.",
@@ -393,6 +398,10 @@ impl SnapshotSink<'_> {
     clippy::cognitive_complexity,
     reason = "sampling timing and control form one state machine"
 )]
+/// Collect samples until the duration, process lifetime, or control state ends the run.
+///
+/// Control commands run before each wait. Process exit is checked on both sides
+/// of a scheduled wait so a dead target does not trigger another capture pass.
 pub(super) fn sample_loop(
     unwinder: &mut InitializedAnyUnwinder,
     collector: &mut SamplingCollector,
@@ -442,6 +451,8 @@ pub(super) fn sample_loop(
                 break;
             }
 
+            // Apply pause, resume, snapshot, and stop before waiting for the
+            // next capture deadline.
             if let Some(command) = frontend
                 .poll_command(Instant::now())
                 .map_err(SamplingError::Control)?
@@ -540,6 +551,8 @@ pub(super) fn sample_loop(
             }
             collector.check_health(unwinder)?;
             if !session_control.collection_enabled() {
+                // Deferred collectors can still hold stopped threads. Let the
+                // collector release them while normal capture is paused.
                 collector.while_paused(unwinder)?;
                 if process_watch.should_stop_while_paused() {
                     break;
@@ -564,6 +577,8 @@ pub(super) fn sample_loop(
                 }
                 SampleCollection::Dropped(sample_result) => {
                     result.dropped_iterations = result.dropped_iterations.saturating_add(1);
+                    // A dropped iteration did not inspect the target's thread
+                    // list. Keep the count nonzero so it cannot confirm exit.
                     (sample_result, 1)
                 }
             };
@@ -601,6 +616,7 @@ pub(super) fn sample_loop(
         Ok(result)
     };
     let result = run();
+    // Clear pending deferred work on both the success and error paths.
     collector.end_sampling();
     result.map_err(sampling_error_diagnostic)
 }

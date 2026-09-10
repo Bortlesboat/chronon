@@ -43,6 +43,7 @@ fn build_frame_formatter<'a>(
     }
 }
 
+/// Native dump collector that renders frames as they are collected.
 pub(super) struct RenderNativeDump<'a> {
     pub(super) opts: &'a DumpOptions,
 }

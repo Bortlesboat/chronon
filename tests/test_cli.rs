@@ -1803,6 +1803,7 @@ parent_worker()
         struct KillOnDrop(i32);
         impl Drop for KillOnDrop {
             fn drop(&mut self) {
+                // SAFETY: this PID came from the live child started by the fixture.
                 unsafe { libc::kill(self.0, libc::SIGKILL) };
             }
         }
@@ -3153,6 +3154,8 @@ profiled_sleep()
         );
         write_script(&wrapper_path, &wrapper);
 
+        // Report the wrapper PID before it executes Python. `exec` keeps the
+        // PID, so Chronon must update the child without losing its history.
         let root_script = format!(
             "import socket, subprocess, time\n\
              sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\

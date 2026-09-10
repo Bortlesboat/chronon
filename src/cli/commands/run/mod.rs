@@ -30,6 +30,7 @@ pub(crate) use config::{RunConfig, RunOptions};
 
 const MAX_PYROSCOPE_RATE_HZ: u64 = 1_000_000;
 
+/// The process selected by the `run` command.
 pub(crate) enum RunTarget {
     Attach(i32),
     Spawn(Vec<String>),
@@ -88,7 +89,7 @@ fn resolve_env_labels(
 
 #[cfg(target_os = "linux")]
 fn reserve_perf_file_descriptors() {
-    // Stackpulse retains module files while recording. Growing a shared Linux
+    // Chronon retains module files while recording. Growing a shared Linux
     // fd table waits for an RCU grace period, which can overflow the perf rings.
     // Reserve 1024 slots before the target starts; the duplicate closes here.
     let result = std::fs::File::open("/dev/null")

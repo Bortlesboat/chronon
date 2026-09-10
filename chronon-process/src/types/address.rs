@@ -72,7 +72,7 @@ impl RemoteAddress {
         Self(self.0 & !bits)
     }
 
-    /// Return the signed 16-bit instruction offset from `base`.
+    /// Return the signed distance from `base` in two-byte instruction units.
     #[inline]
     #[must_use]
     pub const fn instruction_offset_from(self, base: Self) -> i128 {

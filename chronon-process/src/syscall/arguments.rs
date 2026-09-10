@@ -1,16 +1,25 @@
 use std::borrow::Cow;
 
+/// Resolves process-relative syscall arguments for display.
 pub(super) trait ArgumentResolver {
+    /// Describe an open file descriptor in the target thread.
     fn fd_target(&self, fd: i32) -> Option<String>;
+    /// Return the target thread's current directory.
     fn current_directory(&self) -> Option<String>;
+    /// Read a NUL-terminated path from the target address space.
     fn path_at(&self, address: u64) -> Option<String>;
 }
 
+/// How to render a syscall argument that needs process context.
 #[derive(Clone, Copy)]
 enum ArgumentKind {
+    /// Resolve the target of this file descriptor when possible.
     Fd,
+    /// Keep this file descriptor as a number.
     RawFd,
+    /// Resolve `AT_FDCWD` or the target directory descriptor.
     DirFd,
+    /// Read a NUL-terminated path from target memory.
     Path,
 }
 
@@ -142,6 +151,8 @@ pub(super) fn format_syscall(
     arguments: [u64; 6],
     resolver: &impl ArgumentResolver,
 ) -> String {
+    // Unknown calls keep their number. Known calls show only arguments whose
+    // meaning is listed above and whose remote values can be read.
     let syscall = usize::try_from(syscall_number)
         .ok()
         .and_then(syscalls::Sysno::new);

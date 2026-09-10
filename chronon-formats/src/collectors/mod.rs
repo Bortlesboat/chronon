@@ -40,6 +40,10 @@ pub use stacks::{is_importlib_frame, FrameFilters};
 const SYSCALL_FRAME_PREFIX: &str = "syscall: ";
 const MAX_SYSCALL_LABEL_BYTES: usize = 1024;
 
+/// Build the synthetic leaf frame used for a thread blocked in a system call.
+///
+/// The UTF-8 label is limited to 1,024 bytes, including the prefix and the
+/// ellipsis used for a truncated description.
 #[must_use]
 pub fn blocked_syscall_frame(description: &str) -> chronon_process::FrameInfo {
     let mut label = format!("{SYSCALL_FRAME_PREFIX}{description}");
@@ -58,6 +62,7 @@ fn is_blocked_syscall_frame(name: &str, file: Option<&str>) -> bool {
 
 macro_rules! frame_filter_builders {
     () => {
+        /// Set the frame filters applied before this collector stores a stack.
         #[must_use]
         pub fn with_filters(mut self, filters: FrameFilters) -> Self {
             self.filters = filters;
@@ -67,6 +72,7 @@ macro_rules! frame_filter_builders {
     (opcodes) => {
         $crate::collectors::frame_filter_builders!();
 
+        /// Set the Python opcode table used to add synthetic opcode frames.
         #[must_use]
         pub fn with_opcode_labels(mut self, labels: Option<OpcodeLabels>) -> Self {
             self.opcode_labels = labels;
@@ -80,6 +86,9 @@ use chronon_process::{FrameList, ThreadStatus};
 use std::num::NonZeroU64;
 
 const DEFAULT_SAMPLE_INTERVAL_US: u64 = 1_000;
+/// An optional sampling interval in microseconds.
+///
+/// Formats that need an interval use 1,000 microseconds when this is `None`.
 pub type SampleInterval = Option<NonZeroU64>;
 
 fn effective_sample_interval_us(interval: SampleInterval) -> u64 {
@@ -166,13 +175,17 @@ pub trait Collector {
 
     /// Write a point-in-time snapshot of the profile collected so far.
     ///
-    /// The collector remains usable after this call — new samples can
+    /// The collector remains usable after this call. New samples can
     /// continue to be collected and subsequent snapshots will include them.
     ///
     /// # Errors
     /// Returns an I/O error if writing the output fails.
     fn snapshot(&mut self, output: &str) -> std::io::Result<()>;
 
+    /// Return whether [`Self::snapshot`] is supported by this collector.
+    ///
+    /// Multiplex collectors use this to skip children that cannot write a
+    /// snapshot. The default is `true`.
     fn supports_snapshot(&self) -> bool {
         true
     }

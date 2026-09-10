@@ -58,8 +58,8 @@ pub(crate) fn render_preview(pv: &Preview, budget: usize) -> Rendered {
     clamp_to_budget(rendered, budget)
 }
 
-/// Backstop the budget invariant at the single render exit point: a rendered
-/// value must never occupy more than `budget` visible columns.
+/// Enforce the character-budget limit at the render exit point.
+/// The reported width and rendered value do not exceed `budget`.
 fn clamp_to_budget(rendered: Rendered, budget: usize) -> Rendered {
     if rendered.width <= budget {
         return rendered;
@@ -473,10 +473,10 @@ fn render_composite(
 }
 
 /// Fit and style a container prefix to `budget`, returning styled text and its
-/// visible width. A fixed prefix (`frozenset(`, or none) is emitted whole — the
-/// clamp is its backstop. A dynamic prefix (a generic type name) is unbounded
-/// engine data, so it is width-fit with a proper counted marker (`LongNa...(+66)`)
-/// rather than left to overflow into the clamp's countless bare `...`.
+/// visible width. A fixed prefix (`frozenset(`, or none) is emitted whole and
+/// the final clamp handles it. A dynamic prefix (a generic type name) is
+/// unbounded engine data, so it is width-fit with a counted marker
+/// (`LongNa...(+66)`) rather than left to overflow into a bare `...`.
 fn fit_prefix(b: &Brackets, kind: NodeKind, budget: usize) -> (String, usize) {
     if b.prefix.is_empty() {
         return (String::new(), 0);
@@ -562,8 +562,8 @@ fn render_edge(edge: &Edge, budget: usize, kv_sep: &'static str) -> Rendered {
     }
 }
 
-/// Build the edge into `b`, or return `None` if any part cannot fit — in which
-/// case the caller discards the whole edge.
+/// Build the edge into `b`, or return `None` if any part cannot fit. In that
+/// case, the caller discards the whole edge.
 fn render_edge_into(b: &mut EdgeBuilder, edge: &Edge, kv_sep: &'static str) -> Option<()> {
     let kv_sep_len = chars_count(kv_sep);
     match edge {
@@ -854,7 +854,7 @@ mod tests {
 
     /// Every container shape, empty and populated (incl. a long generic type
     /// name and a boundary singleton), must fit the budget in both the reported
-    /// `width` and the actual rendered string — down to a zero budget.
+    /// `width` and the actual rendered string, even at a zero budget.
     #[test]
     fn no_container_shape_ever_exceeds_its_budget() {
         let long = "T".repeat(96);
@@ -916,10 +916,11 @@ mod tests {
 
     #[test]
     fn long_generic_name_is_fit_with_a_counted_marker() {
-        // The reviewer's case: an empty `T…T<>` whose name alone dwarfs the
-        // budget. The name is unbounded engine data, so it is width-fit with a
-        // *counted* marker inside the angle brackets — not flattened to a bare
+        // An empty `T…T<>` can exceed the budget on its type name alone. The
+        // name is unbounded engine data, so it is width-fit with a
+        // *counted* marker inside the angle brackets, not flattened to a bare
         // `...` by the clamp, which would throw the drop count away.
+
         let pv = composite(NodeKind::Generic, &"T".repeat(96), vec![], Omitted::None);
         let out = plain(&pv, 40);
         assert!(
@@ -1028,7 +1029,7 @@ mod tests {
     fn multiline_skips_edges_that_cannot_fit_and_counts_them() {
         // A dict entry whose key alone exhausts the line budget renders empty in
         // render_edge. It must be skipped, not emitted as a blank comma-only line
-        // that swallows the value — and it must be counted in the trailing marker.
+        // that swallows the value, and it must be counted in the trailing marker.
         let items = vec![
             Edge::KeyValue {
                 key: str_scalar("k", Omitted::None),

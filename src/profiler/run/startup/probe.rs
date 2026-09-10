@@ -1,8 +1,8 @@
 //! Core startup probe loop and the helpers it composes.
 //!
-//! The loop runs after we spawn a target process, before steady-
-//! state sampling starts. The goal is to decide "is Python unwindable yet?"
-//! quickly and reliably, then hand off to the normal sampling path.
+//! The loop runs after we spawn a target process, before steady-state sampling
+//! starts. The goal is to decide "is Python unwindable yet?" quickly and
+//! reliably, then hand off to the normal sampling path.
 
 use std::time::{Duration, Instant};
 
@@ -227,6 +227,7 @@ fn record_probe_error(
     Ok(())
 }
 
+/// Poll runtime readiness and an optional wrapper child until the deadline.
 pub(super) fn run_startup_loop(
     pid: i32,
     context: StartupProbeContext<'_>,
@@ -254,6 +255,8 @@ pub(super) fn run_startup_loop(
             match candidates.as_slice() {
                 [] => diagnostic_pid = pid,
                 &[child_pid] => {
+                    // A timeout should describe the wrapper's sole Python child.
+                    // Ignore an attach error if that child exited during the probe.
                     diagnostic_pid = child_pid;
                     match context.create_unwinder(child_pid) {
                         Ok(unwinder) => return Ok(StartupTarget::new(child_pid, unwinder)),

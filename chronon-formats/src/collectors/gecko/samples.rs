@@ -61,6 +61,7 @@ impl SpoolRecord for SampleRecord {
     }
 }
 
+/// Per-thread sample spool, interval state, and Gecko tables.
 pub(super) struct GeckoThread {
     pub(super) data: InternalThreadData,
     pub(super) spool: Option<ThreadSpool<SampleRecord>>,
@@ -92,6 +93,8 @@ impl GeckoThread {
             self.spool = Some(spool_dir.create_spool(format!("{thread_key}.samples"))?);
         }
 
+        // A backward timestamp records a zero delta but still becomes the base
+        // for the next sample.
         let delta_us = self.last_timestamp_us.map_or(timestamp_us, |previous_us| {
             timestamp_us.saturating_sub(previous_us)
         });
@@ -137,6 +140,9 @@ impl GeckoThread {
         Ok(true)
     }
 
+    /// Extend the pending run without materializing its logical samples.
+    ///
+    /// This fails once the first record has left the pending slot.
     pub(super) fn extend_last_sample(&mut self, timestamp_us: u64, count: u64) -> io::Result<()> {
         let Some(previous) = self.last_timestamp_us.replace(timestamp_us) else {
             return Err(io::Error::other("Gecko run has no first sample"));

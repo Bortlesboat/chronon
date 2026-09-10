@@ -28,6 +28,10 @@ impl Frontier {
     }
 }
 
+/// Plans one bounded remote-object graph.
+///
+/// Quota counters stay with the planner across calls to [`Self::plan`]. Create
+/// a new planner for each independent graph.
 pub(in crate::objects) struct GraphPlanner {
     quota: TraversalQuota,
     state: TraversalQuotaState,
@@ -47,6 +51,11 @@ impl GraphPlanner {
         self.state.nodes
     }
 
+    /// Plan each remote address once, breadth first by depth.
+    ///
+    /// Edges still consume quota when two parents share a node. Within a depth,
+    /// salience lets small non-empty containers run before large or empty ones.
+    /// Adapter errors abort the plan.
     pub(in crate::objects) fn plan<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
@@ -93,6 +102,7 @@ impl GraphPlanner {
         Some((item_id, *current_depth))
     }
 
+    /// Read one selected node and add its visible children to the frontier.
     fn expand_frontier_item<P: ProcessMemory, A: GraphAdapter<P>>(
         &mut self,
         handle: &P,
@@ -143,6 +153,8 @@ impl GraphPlanner {
                 break;
             }
 
+            // A key-value edge can consume two node slots. If either slot is
+            // unavailable, the parent is incomplete and expansion stops.
             let (edge, first_id, second_id) = match cursor_item {
                 CursorItem::Value(addr) => {
                     let Some(id) =
@@ -326,6 +338,8 @@ impl GraphPlanner {
 }
 
 fn salience_score(summary: &NodeSummary, depth: usize) -> i32 {
+    // Prefer useful bounded expansions: non-empty containers, then scalars.
+    // Empty and very large containers yield to other nodes at the same depth.
     let mut score = 0i32;
     if summary.is_expandable {
         score += 3;

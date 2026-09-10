@@ -10,14 +10,14 @@ use chronon_process::{ProcessMemory, RemoteAddress};
 // bounded. Real MROs are small; this prevents corrupt targets from driving an
 // unbounded remote read. Intentionally mode-independent: a corruption guard,
 // not a user-facing render limit, so verbose does not lift it.
+
 const MAX_MRO_ENTRIES: usize = 64;
 // Maximum entries to scan in a type dict when looking for `__module__`. The
 // scan is only a best-effort classifier for special renderers such as pathlib,
 // so it is a fixed functional bound, not a mode-varying render limit.
 const MAX_TYPE_DICT_SCAN: usize = 256;
-// Extra chars read past the prefix so a match can distinguish `pathlib` from
-// `pathlib._local` without accepting `pathlib2`. Real module names fit within
-// this headroom, keeping the prefix-boundary char visible to the check below.
+// Read past the prefix so the matcher can accept `pathlib._local` without
+// accepting `pathlib2`. The bound also limits reads from a corrupt string.
 const MODULE_PREFIX_READ_AHEAD: usize = 16;
 // Word sizes used when reading CPython object fields from the target process.
 const PTR_BYTES: usize = std::mem::size_of::<usize>();
@@ -110,6 +110,8 @@ fn read_c_string<P: ProcessMemory>(
     addr: RemoteAddress,
     max_len: usize,
 ) -> crate::Result<String> {
+    // Type names are bounded and decoded lossily. A missing terminator at the
+    // bound is not reported separately.
     if addr.is_null() {
         return Ok(String::new());
     }
@@ -141,6 +143,8 @@ pub(super) fn type_module_has_prefix<P: ProcessMemory>(
     type_addr: RemoteAddress,
     module_prefix: &str,
 ) -> crate::Result<bool> {
+    // Scan a bounded prefix of the type dictionary. Skip unreadable entries
+    // that do not match.
     let dict_addr = read_type_dict(handle, offsets, type_addr)?;
     if dict_addr.is_null() {
         return Ok(false);
@@ -203,6 +207,8 @@ pub(super) fn read_type_mro<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     type_addr: RemoteAddress,
 ) -> crate::Result<Vec<RemoteAddress>> {
+    // Null, empty, and all-null MROs fall back to the type itself. The fixed cap
+    // prevents a corrupt tuple length from causing an unbounded read.
     let layout = type_object_layout(offsets);
     let mro_addr = read_type_ptr_field(handle, type_addr, layout.tp_mro)?;
     if mro_addr.is_null() {
@@ -243,7 +249,8 @@ mod tests {
 
     #[test]
     fn module_prefix_read_budget_reads_real_module_names_whole() {
-        // Budget = prefix + read-ahead, enough to read any real module name whole.
+        // The extra units expose the character after the requested prefix, so
+        // `pathlib2` cannot match `pathlib`.
         let module_prefix = "pathlib";
         assert_eq!(
             module_prefix_read_chars(module_prefix),

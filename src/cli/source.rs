@@ -6,6 +6,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 
+/// Caches successful source-file reads for one dump.
+///
+/// Missing files are not cached, so a later frame can retry the read.
 pub(super) struct SourceProvider {
     cache: HashMap<String, Vec<String>>,
 }

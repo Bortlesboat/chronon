@@ -14,7 +14,7 @@
 //!
 //! **Live process, Python frames only** -- Use [`PythonUnwinder`]. It reads
 //! process memory directly without stopping threads (unless you enable
-//! `blocking` mode). Fastest option, but no C/Rust frames.
+//! `blocking` mode). It does not include C/Rust frames.
 //!
 //! **Live process, Python + native frames** -- Use [`HybridUnwinder`]. It
 //! stops threads via ptrace (Linux) or Mach APIs (macOS), captures
@@ -63,7 +63,8 @@
 //!
 //! # Filtering threads
 //!
-//! Use [`ThreadSelection::OnlyActive`] to skip idle threads and reduce noise:
+//! Use [`ThreadSelection::OnlyActive`] to select each locked interpreter's
+//! current GIL holder:
 //!
 //! ```rust,no_run
 //! use chronon_unwind::{PythonUnwinder, ThreadSelection, UnwinderConfig};
@@ -84,10 +85,11 @@
 //! analysis. `Cpu` filters to threads actually running on a core -- use
 //! this for CPU-bound workloads. `Gil` gives you only the GIL holder --
 //! use this to find the bottleneck in GIL-contended applications.
-//! `Exception` gives you threads with a live exception (Python 3.15 only).
+//! `Exception` gives you threads with a live exception when the runtime layout
+//! supports exception detection.
 //!
 //! [`ThreadSelection`] controls scope: `AllThreads` samples everything,
-//! `OnlyActive` skips idle threads to reduce noise.
+//! while `OnlyActive` starts from each locked interpreter's current GIL holder.
 //!
 //! # How do I tune the profiler?
 //!
@@ -341,7 +343,9 @@ pub use chronon_process::{
 /// Result of unwinding all threads in an interpreter.
 #[derive(Debug)]
 pub struct InterpreterResult {
+    /// CPython interpreter ID.
     pub interpreter_id: i64,
+    /// Sampled threads that belong to this interpreter.
     pub threads: Vec<ThreadInfo>,
 }
 
@@ -361,15 +365,21 @@ pub struct IncompleteFrameWalkReason {
 /// are not registered with a Python interpreter carry `None`; they also have no
 /// frame-walk incompleteness reason.
 pub struct ThreadSample<'a> {
+    /// Owning Python interpreter, or `None` for a native-only thread.
     pub interpreter_id: Option<i64>,
+    /// Native OS thread ID.
     pub thread_id: NativeThreadId,
+    /// Status flags computed for the configured profiling mode.
     pub status: ThreadStatus,
+    /// Borrowed frames valid only for the callback invocation.
     pub frames: &'a FrameList,
+    /// Reason a Python walk stopped before its expected base.
     pub incomplete_reason: Option<&'a IncompleteFrameWalkReason>,
     /// Linux sampling-stop state used by the CLI's delayed-sample path.
     #[doc(hidden)]
     pub stop_state: ThreadStopState,
     #[cfg(target_os = "linux")]
+    /// Syscall observed while the Linux thread was stopped, when requested.
     pub syscall_description: Option<&'a str>,
 }
 
@@ -379,18 +389,26 @@ pub(crate) struct CapturedThreadSample<'a> {
     pub(crate) fatal_native_truncation: FatalNativeTruncation,
 }
 
+/// What to do when native truncation makes a hybrid merge unsafe.
 #[derive(Clone, Copy)]
 pub(crate) enum FatalNativeTruncation {
+    /// Reject the complete captured sample.
     FailSample,
+    /// Keep the sample with an empty stack.
     DiscardStack,
+    /// Keep the native frames that were captured before truncation.
     KeepPartial,
 }
 
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// Progress of an asynchronous sampling stop.
 pub enum ThreadStopState {
+    /// No asynchronous stop is associated with the sample.
     #[default]
     None,
+    /// The stop request is still outstanding. The value is its generation ID.
     Pending(u64),
+    /// The stop completed before this sample was emitted. The value is its generation ID.
     Completed(u64),
 }

@@ -30,6 +30,7 @@ use crate::profiler::run::lifecycle::{
 };
 
 #[must_use]
+/// Stops the subprocess tracker and waits for tracked children when dropped.
 pub(super) struct TrackerGuard {
     root_pid: i32,
     handle: Option<std::thread::JoinHandle<subprocess_tracker::TrackerRun>>,
@@ -54,6 +55,8 @@ impl TrackerGuard {
     }
 
     pub(super) fn shutdown_while_waiting(&mut self, mut on_wait: impl FnMut()) {
+        // Stop discovery before waiting. This fixes the set of children that
+        // `wait_for_children` must drain.
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }

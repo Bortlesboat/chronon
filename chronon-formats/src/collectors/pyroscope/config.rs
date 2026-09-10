@@ -36,6 +36,9 @@ pub struct PyroscopeBasicAuth {
 }
 
 impl PyroscopeBasicAuth {
+    /// Validate and store a nonempty username and its password.
+    ///
+    /// Passwords may be empty because some servers allow that form.
     pub fn new(
         username: impl Into<String>,
         password: impl Into<String>,
@@ -60,12 +63,14 @@ impl PyroscopeBasicAuth {
 }
 
 #[derive(Clone)]
+/// A bearer token with its validated HTTP Authorization value.
 pub struct PyroscopeBearerToken {
     token: String,
     authorization: HeaderValue,
 }
 
 impl PyroscopeBearerToken {
+    /// Validate a nonempty token and build its `Bearer` header value.
     pub fn new(token: impl AsRef<str>) -> Result<Self, PyroscopeConfigError> {
         let token = token.as_ref();
         if token.trim().is_empty() {
@@ -79,6 +84,7 @@ impl PyroscopeBearerToken {
         })
     }
 
+    /// Return the token without the `Bearer ` prefix.
     pub fn expose(&self) -> &str {
         &self.token
     }
@@ -95,6 +101,10 @@ pub enum PyroscopeAuth {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+/// A validated custom HTTP header.
+///
+/// Names follow HTTP case-insensitive normalization. Duplicate and managed
+/// headers are rejected when options are validated.
 pub struct PyroscopeHeader {
     name: HeaderName,
     value: HeaderValue,
@@ -102,6 +112,7 @@ pub struct PyroscopeHeader {
 }
 
 impl PyroscopeHeader {
+    /// Parse an HTTP header name and value.
     pub fn new(
         name: impl AsRef<str>,
         value: impl AsRef<str>,
@@ -127,15 +138,18 @@ impl PyroscopeHeader {
         })
     }
 
+    /// Return the normalized header name.
     pub fn name(&self) -> &str {
         self.name.as_str()
     }
 
+    /// Return the header value exactly as supplied to [`Self::new`].
     pub fn value(&self) -> &str {
         &self.visible_value
     }
 }
 
+/// Runtime labels attached to each uploaded series.
 pub struct PyroscopeRuntime {
     name: &'static str,
     version: String,
@@ -151,10 +165,18 @@ impl PyroscopeRuntime {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The Pyroscope series and sample type to upload.
+///
+/// This choice controls time weighting. The collector does not inspect thread
+/// status bits when deciding whether to include a sample.
 pub enum PyroscopeProfileKind {
+    /// Bill one sample interval per sample and do not bridge gaps.
     ProcessCpu,
+    /// Bill elapsed wall time between nearby samples.
     Wall,
+    /// Use GIL series labels and bridge nearby sample gaps.
     Gil,
+    /// Use exception series labels and bridge nearby sample gaps.
     Exception,
 }
 
@@ -186,17 +208,29 @@ pub(super) struct ProfileTypeSpec {
 
 #[derive(Clone)]
 pub struct PyroscopeOptions {
+    /// Base server URL. The default is `http://127.0.0.1:4040`.
     pub url: String,
+    /// Series service name. The caller supplies a fallback when this is absent.
     pub service_name: Option<String>,
+    /// Static series labels. Configured values can replace generated defaults
+    /// except for the managed `__name__` and `service_name` labels.
     pub labels: Vec<(String, String)>,
     /// `(label name, target environment variable)` pairs resolved once the target PID is known.
     pub labels_from_env: Vec<(String, String)>,
     pub tenant_id: Option<String>,
     pub auth: Option<PyroscopeAuth>,
+    /// Custom request headers. Content framing is managed by the uploader.
     pub headers: Vec<PyroscopeHeader>,
+    /// Profile window length. The default is 10 seconds.
     pub upload_interval: Duration,
+    /// Timeout for each request. The default is 10 seconds and the maximum is
+    /// 30 seconds.
     pub upload_timeout: Duration,
+    /// Number of ordinary completed windows retained for upload. The default is
+    /// 6 and must be nonzero.
     pub queue_size: usize,
+    /// Number of retries after the first request. The default is 3 and the
+    /// maximum is 10.
     pub max_retries: u32,
 }
 
@@ -219,6 +253,7 @@ impl Default for PyroscopeOptions {
 }
 
 impl PyroscopeOptions {
+    /// Validate syntax and option conflicts without making a network request.
     pub fn validate(&self) -> PyroscopeResult<()> {
         self.validated_endpoint(
             &[PUSH_SERVICE, PUSH_METHOD],
@@ -274,6 +309,11 @@ pub(super) struct PyroscopeUploadConfig {
 }
 
 impl PyroscopeConfig {
+    /// Validate options and build a collector configuration.
+    ///
+    /// The push RPC path is appended to the base URL and any fragment is
+    /// removed. Labels are sorted by name. Target environment labels must have
+    /// been resolved and moved into `labels` before this call.
     pub fn new(
         options: PyroscopeOptions,
         fallback_service_name: String,

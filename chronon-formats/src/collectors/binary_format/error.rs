@@ -1,5 +1,4 @@
 //! Error types for binary profile format operations.
-
 use std::io;
 
 /// Error type for binary profile format operations.

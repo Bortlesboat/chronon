@@ -132,6 +132,8 @@ impl<'a> MachOData<'a> {
         let mut previous = 0u64;
         let mut bytes = data;
 
+        // LC_FUNCTION_STARTS stores cumulative image-relative deltas.
+        // A malformed tail leaves the valid prefix available as boundaries.
         while let Some((delta, rest)) = read_uleb128(bytes) {
             if delta == 0 {
                 break;
@@ -257,6 +259,7 @@ fn dyld_shared_cache_candidate_paths() -> impl Iterator<Item = PathBuf> {
     #[cfg(target_arch = "x86_64")]
     const ARCHES: &[&str] = &["x86_64h", "x86_64"];
 
+    // Prefer the Cryptex cache, then try the system cache path.
     [
         "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
         "/System/Library/dyld",
@@ -273,6 +276,7 @@ fn dyld_shared_cache_candidate_paths() -> impl Iterator<Item = PathBuf> {
 fn load_dyld_subcaches(root_path: &Path) -> Box<[Mmap]> {
     let mut subcaches = Vec::with_capacity(8);
 
+    // Numbered subcaches are contiguous. The first gap ends the sequence.
     for index in 1.. {
         let plain = with_path_suffix(root_path, &format!(".{index}"));
         let padded = with_path_suffix(root_path, &format!(".{index:02}"));
@@ -330,6 +334,7 @@ fn next_boundary_after(boundaries: &BTreeSet<u64>, start: u64) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
+/// Build lookup ranges from Mach-O symbols, exports, and function starts.
 fn build_symbol_table(
     obj: &object::File<'_>,
     image_base: u64,
@@ -352,6 +357,8 @@ fn build_symbol_table(
         })
         .collect();
 
+    // Symbols and exports provide names. All known starts and section ends
+    // provide the upper bounds, including unnamed LC_FUNCTION_STARTS entries.
     let mut symbols_by_start = BTreeMap::<u64, String>::new();
     let mut boundaries = BTreeSet::<u64>::new();
 
@@ -508,6 +515,7 @@ fn load_symbols_from_file(path: &Path) -> SymbolTable {
 
 /// Get the image base address for relative address calculation.
 /// For Mach-O, this is typically the __TEXT segment's vmaddr.
+/// Returns the `__TEXT` VM address, or zero when the segment is absent.
 #[cfg(target_os = "macos")]
 fn get_image_base(obj: &object::File<'_>) -> u64 {
     use object::{Object, ObjectSegment};
@@ -531,6 +539,7 @@ impl SymbolizationBackend for PlatformBackend {
     const CACHE_MISSING_IMAGE_BASE: bool = true;
 
     fn resolve(symbolizer: &mut SymbolizerWrapper, image: &ResolvedImage) -> SymbolsRc {
+        // Full mode uses wholesym for non-system images so it can return lines and inlines.
         if symbolizer.symbolization_mode == NativeSymbolizationMode::Full
             && !is_macos_system_library(image.path)
         {
@@ -543,6 +552,7 @@ impl SymbolizationBackend for PlatformBackend {
             }
         }
 
+        // The compact table is the fallback and the only path for system cache images.
         let Some(image_path) = image.image_path() else {
             return SymbolsRc::default();
         };

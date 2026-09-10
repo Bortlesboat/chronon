@@ -1,3 +1,5 @@
+//! Validation and mapping of Python capture options.
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::num::NonZeroU64;
@@ -40,6 +42,7 @@ impl From<chronon::ProfilingMode> for SamplingMode {
 }
 
 #[derive(Clone, Copy)]
+/// Validated options shared by file and streaming capture.
 pub(crate) struct CaptureConfig {
     sample_interval_us: NonZeroU64,
     pub(crate) options: chronon::SamplingOptions,

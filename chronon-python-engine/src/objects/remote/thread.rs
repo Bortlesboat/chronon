@@ -71,6 +71,9 @@ impl RemoteThreadState {
 
 impl RemoteThreadStateReadSpec {
     #[inline]
+    /// Compute the smallest prefix that contains every sampled field.
+    ///
+    /// This includes nested `exc_state.exc_value` when both offsets exist.
     pub fn new(debug_offsets: &PyDebugOffsets) -> Result<Self> {
         let exc_state_exc_value_offset = debug_offsets
             .thread_state
@@ -99,7 +102,10 @@ impl RemoteThreadStateReadSpec {
 
     #[inline]
     #[must_use]
+    /// Parse a buffer whose first [`Self::byte_len`] bytes were read from the target.
     pub fn parse_array(self, buffer: [u8; SIZEOF_THREAD_STATE]) -> RemoteThreadState {
+        // Callers fill only `read_len`; the unused tail stays zero. All selected
+        // offsets were checked against the prefix when the spec was built.
         RemoteThreadState {
             buffer,
             offsets: self.offsets,

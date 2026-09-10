@@ -12,11 +12,13 @@ mod processor;
 mod unwinder;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
+/// Select processing on the sampling thread or a deferred processor.
 pub(crate) enum NativeProcessing {
     Immediate,
     Deferred,
 }
 
+/// Symbolized frames or raw frames for deferred processing.
 pub(crate) enum ProcessedNativeStack {
     Inline(NativeStack),
     Deferred(RawNativeStack),

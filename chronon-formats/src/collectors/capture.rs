@@ -76,6 +76,7 @@ impl CaptureMetadata {
     }
 
     #[must_use]
+    /// Return the last nonempty name recorded for `pid`.
     pub fn process_name(&self, pid: i32) -> Option<&str> {
         self.processes.iter().rev().find_map(|process| {
             let (process_pid, name) = normalized_process_name(process)?;
@@ -125,6 +126,9 @@ fn write_optional_string_field(
 }
 
 /// Write capture metadata as a JSON object value.
+///
+/// Field names use lower camel case. Optional strings and empty label maps are
+/// omitted. Processes keep input order, and labels use `BTreeMap` key order.
 pub(crate) fn write_capture_metadata_json(
     writer: &mut impl Write,
     metadata: &CaptureMetadata,

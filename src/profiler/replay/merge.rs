@@ -20,25 +20,34 @@ use super::{
 };
 
 #[derive(Debug)]
+/// Capture settings that all sources contribute to a merged output.
 pub(crate) struct MergeReplaySummary {
     pub(crate) total_samples: u64,
+    /// Earliest source start time in microseconds since the Unix epoch.
     pub(crate) start_timestamp: u64,
+    /// Common source interval in microseconds, when recorded.
     pub(crate) sample_interval: Option<NonZeroU64>,
+    /// Common Python version for binary output, or the first source version for other formats.
     pub(crate) python_version: PythonVersion,
 }
 
+/// Progress callbacks for merged replay setup and sample decoding.
 pub(crate) trait MergeReplayProgress {
+    /// Set the recorded sample count used as the progress total.
     fn begin(&mut self, total_samples: u64);
+    /// Report decoded records in batches.
     fn advance(&mut self, count: u64);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Whether replay wrote a bundle output or found no input samples.
 pub(crate) enum MergeBundleOutcome {
     Written,
     Empty,
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Output path that cannot be used safely for replay.
 pub(crate) enum ReplayOutputError {
     #[error("could not inspect replay path {}", path.display())]
     OutputIdentity {
@@ -51,6 +60,7 @@ pub(crate) enum ReplayOutputError {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure after merge inputs have been discovered.
 pub(crate) enum MergeWorkflowError {
     #[error("No profile sources were available to merge.")]
     NoSources,
@@ -67,6 +77,7 @@ pub(crate) enum MergeWorkflowError {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while loading and replaying a capture bundle.
 pub(crate) enum BundleReplayError {
     #[error("could not load merge bundle: {0}")]
     Load(#[source] io::Error),
@@ -95,6 +106,7 @@ pub(crate) fn prepare_bundle_replay<P: MergeReplayProgress>(
     build_merged_replay(&mut sources, format, output, options, progress).map_err(Into::into)
 }
 
+/// Validate compatible inputs, remap identities, and replay into one collector.
 pub(crate) fn build_merged_replay<P: MergeReplayProgress>(
     sources: &mut [MergeSource],
     format: OutputFormat,
@@ -140,6 +152,7 @@ pub(crate) fn build_merged_replay<P: MergeReplayProgress>(
     Ok(collector)
 }
 
+/// Derive shared output metadata and reject incompatible source settings.
 pub(crate) fn summarize_merged_sources(
     sources: &[MergeSource],
     format: OutputFormat,
@@ -160,6 +173,8 @@ pub(crate) fn summarize_merged_sources(
     if interval_examples.len() > 1 {
         return Err(MergeWorkflowError::MixedSampleIntervals(interval_examples));
     }
+    // Binary has one Python-version field in its header. Other collectors can
+    // switch opcode labels before each source is replayed.
     if format == OutputFormat::Binary {
         let version_examples = distinct_source_values(sources, |source| source.python_version);
         if version_examples.len() > 1 {
@@ -204,6 +219,7 @@ fn distinct_source_values<T: Copy + Eq + std::hash::Hash>(
     examples
 }
 
+/// Reject an existing output file that aliases any replay input.
 pub(crate) fn validate_replay_output_path<'a>(
     output: &Path,
     inputs: impl IntoIterator<Item = &'a Path>,
@@ -251,21 +267,26 @@ fn file_identity(path: &Path) -> io::Result<Option<PathBuf>> {
     }
 }
 
+/// Open cursor and metadata for one prepared replay spool.
 pub(crate) struct MergeSource {
     pub(crate) path: PathBuf,
     pub(crate) sample_count: u32,
+    /// Profile start time in microseconds since the Unix epoch.
     pub(crate) start_timestamp: u64,
+    /// Recorded sample interval in microseconds.
     pub(crate) sample_interval: Option<NonZeroU64>,
     pub(crate) python_version: PythonVersion,
     pub(crate) frame_table: FrameTable,
     pub(crate) cursor: ReplayCursor,
     pub(crate) identity_group: IdentityGroup,
     pub(crate) process_name: Option<String>,
+    /// Metadata PID used to synthesize process details, or zero when absent.
     pub(crate) pid_fallback: i32,
     pub(crate) opcode_labels: Option<OpcodeLabels>,
     pub(crate) capture_metadata: Option<CaptureMetadata>,
 }
 
+/// Assigns distinct output PIDs when unrelated captures reuse process IDs.
 pub(crate) struct MergeIdentityNamespaces {
     enabled: bool,
     next_synthetic_pid: i32,
@@ -292,6 +313,9 @@ impl MergeIdentityNamespaces {
             return Ok(OutputPid(raw_pid));
         }
 
+        // The mapping is stable for the whole replay. Starting at i32::MAX
+        // keeps synthetic IDs away from the small positive PIDs usually found
+        // in capture metadata.
         use std::collections::hash_map::Entry;
         match self.mapped_pids.entry((group, raw_pid)) {
             Entry::Occupied(entry) => Ok(*entry.get()),
@@ -307,6 +331,7 @@ impl MergeIdentityNamespaces {
     }
 }
 
+/// Combine process metadata after applying the same PID mapping as samples.
 pub(crate) fn merge_capture_metadata(
     sources: &[MergeSource],
     identity_namespaces: &mut MergeIdentityNamespaces,
@@ -359,6 +384,7 @@ pub(crate) fn merge_capture_metadata(
     }
 }
 
+/// Return the profiler version only when every source records the same value.
 pub(crate) fn agreed_profiler_version<'a>(
     mut versions: impl Iterator<Item = Option<&'a str>>,
 ) -> Option<String> {
@@ -379,6 +405,7 @@ fn mapped_output_pid(
     u32::try_from(output_pid.0).ok()
 }
 
+/// Replay sources in order, preserving one downsampling counter per output PID.
 pub(crate) fn replay_merged_sources(
     sources: &mut [MergeSource],
     collector: &mut dyn Collector,
@@ -401,6 +428,8 @@ pub(crate) fn replay_merged_sources(
     let mut driver = ReplayDriver::new(collector, Some(progress), REPLAY_PREPARED_BATCH_LIMIT);
 
     for source in sources.iter_mut() {
+        // Opcode names depend on the source Python version, so update the
+        // collector before consuming each spool.
         driver
             .collector_mut()
             .set_opcode_labels(source.opcode_labels.clone());
@@ -417,6 +446,7 @@ pub(crate) fn replay_merged_sources(
     Ok(())
 }
 
+/// Applies PID namespacing and per-process downsampling during merged replay.
 struct MergedReplayPolicy<'a> {
     identity_group: IdentityGroup,
     downsample_stride: Option<NonZeroUsize>,
@@ -455,6 +485,8 @@ impl ReplayPolicy for MergedReplayPolicy<'_> {
 }
 
 fn merged_effective_thread_id(raw_pid: i32, thread_id: u64, output_pid: OutputPid) -> u64 {
+    // Linux main-thread IDs equal the PID. Keep that relationship after a PID
+    // remap so output formats still recognize the main thread.
     if raw_pid > 0 && thread_id == u64::from(raw_pid as u32) && output_pid.0 != raw_pid {
         return u64::from(output_pid.0 as u32);
     }

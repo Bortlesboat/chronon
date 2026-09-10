@@ -13,6 +13,10 @@ use super::*;
 pub(super) const DETACH_FINAL_RETRY_TIMEOUT: Duration = Duration::from_millis(100);
 
 impl ProcessController {
+    /// Update tracking after one ptrace detach attempt.
+    ///
+    /// ESRCH is final only when a matching wait status or procfs confirms that
+    /// the thread exited. Otherwise a concurrent stop can still arrive.
     fn handle_detach_result(&mut self, tid: i32, result: nix::Result<()>) -> bool {
         match result {
             Ok(()) | Err(nix::errno::Errno::ECHILD) => {
@@ -39,6 +43,7 @@ impl ProcessController {
         }
     }
 
+    /// Detach one tracked thread and report whether tracking changed.
     pub(super) fn detach_single_thread(&mut self, tid: i32) -> bool {
         #[cfg(test)]
         if let Some(errno) = self.test_detach_errno.remove(&tid) {
@@ -49,6 +54,9 @@ impl ProcessController {
         self.handle_detach_result(tid, ptrace::detach(nix_tid, None))
     }
 
+    /// Drain events, request missing stops, and detach threads that are stopped.
+    ///
+    /// With no deadline, pending stops remain for a later best-effort pass.
     fn detach_convergence_iteration(
         &mut self,
         pending_stop_deadline: Option<Instant>,
@@ -111,6 +119,7 @@ impl ProcessController {
         Ok(made_progress)
     }
 
+    /// Drive every tracked thread to a detached or terminal state.
     pub(super) fn detach_all(&mut self) -> Result<()> {
         self.next_thread_discovery = None;
         self.detach_timed_out = false;
@@ -144,6 +153,7 @@ impl ProcessController {
         }
     }
 
+    /// Retry detach during cleanup without propagating an error.
     pub(super) fn detach_all_best_effort(&mut self) {
         if self.detach_timed_out {
             self.best_effort_final_detach_pass();
@@ -161,6 +171,7 @@ impl ProcessController {
         }
     }
 
+    /// Make a short nonblocking pass after normal convergence has failed.
     fn best_effort_final_detach_pass(&mut self) {
         if self.threads.is_empty() {
             self.detach_timed_out = false;
@@ -194,6 +205,7 @@ impl ProcessController {
         self.detach_timed_out = !self.threads.is_empty();
     }
 
+    /// Consume a terminal status that raced with `PTRACE_DETACH`.
     fn reap_detach_race(&mut self, tid: i32) -> bool {
         let nix_tid = Pid::from_raw(tid);
         match waitpid_tid_only(nix_tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {

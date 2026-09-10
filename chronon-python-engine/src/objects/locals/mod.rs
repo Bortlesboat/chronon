@@ -18,9 +18,14 @@ const CO_FAST_LOCAL: u8 = 0x20;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 #[non_exhaustive]
+/// Local bindings read from one interpreter frame.
+///
+/// Bindings can come from fast locals or a namespace mapping. `truncated`
+/// reports a configured cap. An unreadable value does not set it.
 pub struct FrameBindings {
     is_globals_namespace: bool,
     truncated: bool,
+    /// Bindings in locals-plus or mapping iteration order.
     pub bindings: Vec<LocalBinding>,
 }
 
@@ -58,6 +63,10 @@ impl FrameBindings {
 }
 
 #[derive(Default)]
+/// Reusable locals reader for one unwind batch.
+///
+/// The code cache is keyed by remote address and mode. Do not keep it across a
+/// code-generation change because CPython can reuse code-object addresses.
 pub struct LocalsReader {
     code_cache: HashMap<(CodeObjectAddr, LocalRenderMode), LocalsLayout>,
 }
@@ -203,6 +212,8 @@ fn read_localsplus_slots<P: ProcessMemory>(
     frame_addr: FrameAddr,
     slot_count: usize,
 ) -> Result<Vec<RemoteAddress>> {
+    // Bound corrupt slot counts and remove `_PyStackRef` tag bits from every
+    // address before object rendering.
     let count = slot_count.min(MAX_LOCALS);
     if count == 0 {
         return Ok(Vec::new());
@@ -253,6 +264,8 @@ fn read_localsplus_names<P: ProcessMemory>(
     for i in 0..count {
         let item_ptr =
             RemoteAddress::new(crate::buffer::get_member_usize(&items_buf, i * ptr_size)?);
+        // Keep the remaining locals when one remote name is null or unreadable.
+        // The index-based name still identifies its value slot.
         let name = if item_ptr.is_null() {
             Bounded::complete(format!("local_{i}"))
         } else {

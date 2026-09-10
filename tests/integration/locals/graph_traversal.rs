@@ -175,7 +175,7 @@ first_func()
     let local = binding_value(first, "nested").expect("nested missing");
 
     // A non-empty container at the depth limit must render the truncation marker,
-    // not the empty-container marker — `{"a": {"b": {"c": {}}}}` would be
+    // not the empty-container marker. `{"a": {"b": {"c": {}}}}` would be
     // indistinguishable from an actually-empty inner dict.
     assert!(
         !local.contains("{}"),

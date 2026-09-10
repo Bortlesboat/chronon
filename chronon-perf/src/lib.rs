@@ -14,6 +14,7 @@ pub use stackpulse::record::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
+/// Environment variable that asks supported Python runtimes to write perf maps.
 pub const PYTHON_PERF_SUPPORT_ENV: &str = "PYTHONPERFSUPPORT";
 
 #[derive(Debug, thiserror::Error)]
@@ -65,11 +66,13 @@ impl PerfOutputError {
 /// Replay stopped after a second user interrupt.
 pub struct PerfReplayCancelled;
 
+/// Return the conventional path for a process's Python perf map.
 #[must_use]
 pub fn python_perf_map_path(pid: i32) -> PathBuf {
     PathBuf::from(format!("/tmp/perf-{pid}.map"))
 }
 
+/// Callback for progress snapshots emitted during capture and replay.
 pub type PerfProgressCallback = Arc<dyn Fn(PerfProgressSnapshot) + Send + Sync + 'static>;
 /// Invoked once, right after attach, when kernel stacks were requested but
 /// the recorder's permission fallback had to disable them.
@@ -87,25 +90,37 @@ pub struct PerfCollectorContext {
 }
 
 #[derive(Clone)]
+/// Settings for one attach or spawn recording.
 pub struct PerfRunOptions {
+    /// Path or endpoint handled by the output collector.
     pub output: String,
+    /// Maximum capture time. Zero records until the process exits or the user stops it.
     pub duration: Duration,
+    /// Requested samples per second. Zero uses the kernel limit.
     pub rate: u64,
+    /// Include kernel frames when permissions allow it.
     pub include_kernel: bool,
+    /// Keep recording descendants after their parent exits.
     pub inherit_child_processes: bool,
     /// Native stack capture size in bytes. `None` defaults to
     /// [`MAX_SAMPLE_USER_STACK`], the largest sample stack the kernel
     /// accepts.
     pub native_stack_size: Option<u32>,
+    /// Called when the recorder must drop requested kernel stacks.
     pub kernel_unavailable: Option<KernelUnavailableCallback>,
+    /// Called periodically during recording and finalization.
     pub progress: Option<PerfProgressCallback>,
 }
 
+/// A point-in-time view of perf capture progress.
 #[derive(Clone, Debug)]
 pub struct PerfProgressSnapshot {
+    /// Current recording phase.
     pub phase: PerfProgressPhase,
     pub summary: PerfSummary,
+    /// Seconds since recording started.
     pub elapsed_secs: f64,
+    /// Processes that still have active perf events.
     pub active_processes: usize,
 }
 
@@ -129,6 +144,10 @@ pub struct PerfReplaySummary {
     pub filtered_stack_samples: u64,
 }
 
+/// Count samples that could not become profile entries.
+///
+/// This excludes stack samples that replay filtered after decoding. Those are
+/// reported by [`PerfReplaySummary::filtered_stack_samples`].
 #[must_use]
 pub fn dropped_sample_count(summary: &PerfSummary) -> u64 {
     summary.missing_pid_samples
@@ -138,25 +157,34 @@ pub fn dropped_sample_count(summary: &PerfSummary) -> u64 {
         + summary.empty_stack_samples
 }
 
+/// Exit information for a spawned recording target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PerfExitStatus {
+    /// Normal process exit code, when the process called `exit` or returned.
     pub code: Option<i32>,
+    /// Signal that terminated the process, when applicable.
     pub signal: Option<i32>,
 }
 
 impl PerfExitStatus {
+    /// Convert the status to the shell convention of `128 + signal`.
     #[must_use]
     pub fn exit_code(self) -> Option<i32> {
         self.code.or_else(|| self.signal.map(|signal| 128 + signal))
     }
 }
 
+/// Final counters and target status from one perf recording.
 #[derive(Clone, Debug)]
 pub struct PerfRunOutcome {
     pub summary: PerfSummary,
+    /// Recording time before finalization.
     pub elapsed_secs: f64,
+    /// Spawned target status. Attach recordings do not own the target.
     pub exit_status: Option<PerfExitStatus>,
+    /// Counters produced while converting the spool to output formats.
     pub replay: PerfReplaySummary,
+    /// Sample rate selected after applying the kernel limit.
     pub effective_rate: u32,
 }
 

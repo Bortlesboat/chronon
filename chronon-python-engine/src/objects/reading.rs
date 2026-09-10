@@ -103,6 +103,7 @@ pub(super) fn read_py_long<P: ProcessMemory>(
     let shift = PYLONG_BITS_IN_DIGIT; // Typically 30 bits per digit
 
     // CPython offset values fit in usize on 64-bit platforms
+
     let long_obj_size = offsets.long_object.size.as_usize();
     let long_obj = handle
         .read_memory(address, long_obj_size)
@@ -117,7 +118,7 @@ pub(super) fn read_py_long<P: ProcessMemory>(
     let lv_tag = get_member_usize(&long_obj, offsets.long_object.lv_tag.as_usize())?;
 
     let negative = (lv_tag & PYLONG_SIGN_MASK) == PYLONG_SIGN_NEGATIVE;
-    // Shift past the sign bits to recover the digit count; won't exceed isize::MAX.
+    // Bits above the tag contain the flexible-array digit count.
     let size = (lv_tag >> PYLONG_NON_SIZE_BITS) as isize;
 
     if size == 0 {
@@ -151,10 +152,8 @@ pub(super) fn read_py_long<P: ProcessMemory>(
             cause,
         },
     };
-    // Reconstruct as Σ(digit[i] * 2^(30*i)). Accumulate in u128 so single
-    // digits past 64 bits don't wrap silently mid-loop; per-step `checked_*`
-    // guards a runaway shift, and the final bounds check rejects any merged
-    // value that overflows i64.
+    // Accumulate in a wider unsigned type. Per-step checks catch corrupt shifts
+    // before the final signed-range check.
     let accumulate = |bytes: &[u8], base: usize| -> Result<u128> {
         (0..size).try_fold(0u128, |acc, i| {
             let digit = get_member_u32(bytes, base + i * PYLONG_DIGIT_BYTES)?;
@@ -186,6 +185,7 @@ pub(super) fn read_py_long<P: ProcessMemory>(
 
     // Positive ints cap at 2^63 - 1 = i64::MAX; negative ints get one extra
     // bit (i64::MIN = -2^63), so accept magnitudes up to 2^63 when negative.
+
     let bound: u128 = if negative {
         1u128 << 63
     } else {
@@ -197,6 +197,7 @@ pub(super) fn read_py_long<P: ProcessMemory>(
     let value = if negative {
         // value <= 2^63 here, so the cast to i128 cannot overflow; negate in i128
         // to keep -2^63 representable (i64::checked_neg would reject i64::MIN).
+
         -(value as i128) as i64
     } else {
         value as i64
@@ -364,7 +365,7 @@ mod tests {
     fn test_read_py_bytes_raw_small_cap_never_empty_for_nonempty_source() {
         // Regression: unlike the display reader (which reserves marker overhead
         // and can return empty at tiny caps), the raw reader must yield >=1 octet
-        // for cap>0 — the `co_localspluskinds` case (cap == small local count).
+        // for cap>0, the `co_localspluskinds` case (cap == small local count).
         let mock = MockProcess::new(1234);
         let offsets = create_bytes_test_debug_offsets();
         setup_bytes_object(&mock, &offsets, 0x150000, &[0x20u8, 0x20u8]);
@@ -426,7 +427,7 @@ mod tests {
         assert_eq!(full.omitted, Omitted::None);
 
         // Clipped: keep max_units source codepoints, count the rest. No marker
-        // in the value — that is the CLI's job.
+        // in the value, that is the CLI's job.
         let cut =
             read_py_unicode_preview(&mock, &offsets, RemoteAddress::new(0x190000), 5).unwrap();
         assert_eq!(cut.value, "hello");
@@ -461,11 +462,11 @@ mod tests {
         offsets
     }
 
-    /// Helper to setup a `PyLongObject` in mock memory.
+    /// Encode an `i64` as a `PyLongObject` in mock memory.
     ///
-    /// `PyLong` format (`CPython` 3.12+):
-    /// - `lv_tag`: bits 0-1 = sign (0=positive, 2=negative), bits 3+ = digit count
-    /// - `ob_digit`: array of 30-bit digits (stored as u32)
+    /// `lv_tag` stores the digit count above its low three bits. CPython tag
+    /// values 0, 1, and 2 mean positive, zero, and negative. This helper writes
+    /// tag 0 with no digits for zero, which the reader accepts for this fixture.
     fn setup_long_object(mock: &MockProcess, offsets: &PyDebugOffsets, addr: usize, value: i64) {
         let lv_tag_off = offsets.long_object.lv_tag.as_usize();
         let ob_digit_off = offsets.long_object.ob_digit.as_usize();

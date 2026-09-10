@@ -1,3 +1,5 @@
+//! Background live sampling as a Python iterator.
+
 use crate::capture::{parse_capture_duration, validate_pid, CaptureConfig, SamplingMode};
 use crate::convert::{snapshot_threads_from, StreamInterners, ThreadSnapshot};
 use crate::error::SamplingError;
@@ -15,6 +17,7 @@ const STREAM_CHANNEL_CAPACITY: usize = 128;
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// One streamed sample containing per-thread snapshots.
 pub(crate) struct SampleRecord {
+    /// Sample time in microseconds since the Unix epoch.
     #[pyo3(get)]
     timestamp_us: u64,
     #[pyo3(get)]
@@ -162,6 +165,8 @@ pub(crate) fn stream_process(
         .name(format!("chronon-stream-process-{pid}"))
         .spawn(move || {
             let mut interners = StreamInterners::with_capacity(256);
+            // A closed receiver makes the callback stop sampling. A final
+            // error send is best effort because the receiver can already be gone.
             let result = sample_until_stream(
                 pid,
                 config,

@@ -94,6 +94,8 @@ impl<P: ProcessMemory> ChildCursor<P> for SetCursor {
             let entry_addr = crate::types::checked_remote_add(self.table, i * self.entry_size)?;
             let entry_buf = match handle.read_memory(entry_addr, self.entry_size) {
                 Ok(buf) => buf,
+                // An unreadable entry ends this cursor without failing the
+                // complete locals read.
                 Err(_) => return Ok(None),
             };
             let key_addr = RemoteAddress::new(get_member_usize(&entry_buf, self.key_off)?);

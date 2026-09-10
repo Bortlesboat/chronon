@@ -20,6 +20,8 @@ use super::super::{Initialized, OwnedThreadSample, RemoteUnwinder, ThreadSampleE
 
 impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Unwind a native-only thread (no Python frames).
+    ///
+    /// Report it only when it has frames, deferred raw data, or a stop event.
     fn unwind_native_only_thread(
         &mut self,
         tid: NativeThreadId,
@@ -42,6 +44,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             .finish_thread_unwind(state)?
             .and_then(|state| self.unwind_native_stack(state));
         let (stack, raw_native) = match native_result {
+            // A fatally truncated stack has no usable frames. Keep the other
+            // sample state, including its stop state.
             Some(Ok(raw_stack))
                 if crate::native::is_fatal_native_truncation(
                     raw_stack.stop_reason().framehop_error_kind(),
@@ -98,6 +102,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         F: FnMut(ThreadSampleEvent) -> Result<()>,
     {
         let os_threads = self.enumerate_os_threads()?;
+        // Keep early errors in `result` so the macOS thread buffer is restored.
         let result = (|| {
             if os_threads.is_empty() {
                 return Ok(());

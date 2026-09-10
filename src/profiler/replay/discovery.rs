@@ -13,12 +13,14 @@ use crate::profiler::PythonVersion;
 
 use super::{FrameTableBuilder, IdentityGroup, MergeSource};
 
+/// Explicit profile paths or one already loaded capture bundle.
 pub(crate) enum MergeSourceInput<'a> {
     Paths(&'a [PathBuf]),
     Bundle(&'a MergeBundle),
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while locating and opening merged replay sources.
 pub(crate) enum MergeDiscoveryError {
     #[error("could not inspect merge input {}", path.display())]
     InputMetadata {
@@ -80,6 +82,7 @@ pub(crate) enum MergeDiscoveryError {
     AllSpoolsEmpty(Vec<PathBuf>),
 }
 
+/// Discover input spools and prepare their frame tables and replay cursors.
 pub(crate) fn discover_merge_sources(
     input: MergeSourceInput<'_>,
     format: OutputFormat,
@@ -88,6 +91,8 @@ pub(crate) fn discover_merge_sources(
 ) -> Result<Vec<MergeSource>, MergeDiscoveryError> {
     let mut source_specs = Vec::new();
     let mut next_identity_group = IdentityGroup(0);
+    // An empty process spool is valid inside a bundle. Explicit path replay
+    // treats an all-empty selection as a user error.
     let reject_empty_spools = matches!(input, MergeSourceInput::Paths(_));
     let path_inputs = match input {
         MergeSourceInput::Paths(inputs) => Some(inputs),
@@ -131,6 +136,7 @@ pub(crate) fn discover_merge_sources(
                     source,
                 }
             })?;
+            // Spools in one bundle already share a process-ID namespace.
             source_specs.extend(load_bundle_specs(&bundle, next_identity_group));
             next_identity_group.0 += 1;
             continue;
@@ -155,6 +161,7 @@ pub(crate) fn discover_merge_sources(
     )
 }
 
+/// Open discovered spools and unify their frame tables and metadata checks.
 fn prepare_sources(
     source_specs: Vec<SourceSpec>,
     format: OutputFormat,
@@ -202,6 +209,8 @@ fn prepare_sources(
                     path: spec.path.clone(),
                     source,
                 })?;
+        // Prime before dropping the reader because the cursor owns the file
+        // handle and must also distinguish an empty stream from bad input.
         let (cursor, has_records) =
             cursor
                 .prime()
@@ -248,6 +257,7 @@ fn prepare_sources(
     Ok(sources)
 }
 
+/// A replay input after path discovery but before its profile is opened.
 struct SourceSpec {
     path: PathBuf,
     identity_group: IdentityGroup,
@@ -286,6 +296,7 @@ fn load_source_spec(
     })
 }
 
+/// Find bundle roots and loose profiles without descending into a bundle.
 fn scan_merge_inputs(path: &Path) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     fn walk(dir: &Path, bundles: &mut Vec<PathBuf>, spools: &mut Vec<PathBuf>) -> io::Result<()> {
         if merge_bundle::is_bundle_dir(dir) {

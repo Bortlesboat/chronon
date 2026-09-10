@@ -262,7 +262,7 @@ impl ProfileReader {
     /// Iterate over all samples (streaming, zero-copy).
     ///
     /// Returns a [`SampleCursor`] that yields [`SampleRef`] values whose
-    /// frame slices borrow from internal decoder state — zero per-sample
+    /// frame slices borrow from internal decoder state, with zero per-sample
     /// heap allocation. Call [`SampleRef::to_owned`] when the data must
     /// outlive the next [`SampleCursor::next_sample`] call.
     ///
@@ -271,7 +271,7 @@ impl ProfileReader {
     /// ```ignore
     /// let mut cursor = reader.samples()?;
     /// while let Some(Ok(sample)) = cursor.next_sample() {
-    ///     // sample.frames is &[u32] — zero allocation
+    ///     // sample.frames is &[u32], with zero allocation
     /// }
     /// ```
     pub fn samples(&self) -> Result<SampleCursor> {
@@ -345,12 +345,19 @@ fn optional_position(value: i32) -> Option<i32> {
 
 /// Statistics about a profile file.
 pub struct ReaderStats {
+    /// Complete file size in bytes.
     pub file_size: u64,
+    /// Logical sample count declared by the header.
     pub sample_count: u32,
+    /// Distinct process and thread pairs declared by the header.
     pub thread_count: u32,
+    /// Decoded string-table entry count.
     pub string_count: u32,
+    /// Decoded frame-table entry count.
     pub frame_count: u32,
+    /// Encoded sample-section size in file bytes.
     pub sample_data_size: usize,
+    /// `"none"`, `"zstd"`, or `"unknown"` for an unrecognized header code.
     pub compression: &'static str,
 }
 
@@ -363,6 +370,11 @@ pub struct SampleCursor {
 }
 
 impl SampleCursor {
+    /// Decode the next logical sample.
+    ///
+    /// The returned frame slice expires at the next call. Discard the cursor
+    /// after an error because decoding can consume part of a large repeat
+    /// record before detecting invalid input.
     pub fn next_sample(&mut self) -> Option<Result<SampleRef<'_>>> {
         let decoded = match self.core.next_decoded()? {
             Ok(d) => d,
@@ -406,6 +418,10 @@ impl ReplayCursor {
         }
     }
 
+    /// Decode the next single sample or bounded repeated-stack chunk.
+    ///
+    /// Returned slices expire at the next call. Discard the cursor after an
+    /// error.
     pub fn next_record(&mut self) -> Option<Result<ReplayRecordRef<'_>>> {
         let kind = match self.primed.take() {
             Some(kind) => kind,
@@ -449,6 +465,9 @@ impl ReplayCursor {
 /// Chunked stream buffer that reads from a `Box<dyn Read>` in fixed-size
 /// chunks, compacts consumed data, and tracks EOF.  This isolates all
 /// buffer management from decode logic.
+///
+/// The undecoded buffer can grow beyond one read chunk until a complete
+/// non-repeat record is available.
 struct StreamBuffer {
     stream: Option<Box<dyn Read>>,
     /// Accumulated undecoded bytes.
@@ -468,6 +487,7 @@ struct IteratorCore {
     frame_count: u32,
     thread_states: FxHashMap<ThreadKey, ThreadDecoderState>,
     pending_repeat: Option<PendingRepeatState>,
+    /// Repeat records are returned in forward-order chunks of at most 4,096.
     /// Reusable decode output buffer. Repeat records are filled in bounded
     /// forward-order chunks so both `samples()` and `replay_records()` stay
     /// memory-bounded even when the underlying record is huge.
@@ -564,6 +584,7 @@ impl IteratorCore {
         }
     }
 
+    /// Expand the next bounded part of a repeat record into prepared samples.
     fn fill_pending_repeat_chunk(&mut self) -> Option<Result<DecodedRecordKind>> {
         let mut pending = self.pending_repeat?;
         let start_timestamp = self.start_timestamp;
@@ -590,6 +611,8 @@ impl IteratorCore {
                 continue;
             }
 
+            // Decode through a temporary cursor. Commit the buffer position
+            // and timestamp only after the complete repeat entry is available.
             let result = {
                 let mut cursor = ReadCursor::from_offset(&self.stream_buf.buf, self.stream_buf.pos);
                 match varint::decode_u64(&mut cursor) {
@@ -738,9 +761,9 @@ impl IteratorCore {
         }
     }
 
-    /// Low-level: advance to the next decoded sample metadata.
+    /// Advance to the next decoded sample metadata.
     ///
-    /// Frame indices are *not* included — they live in
+    /// Frame indices are not included. They live in
     /// `thread_states[ThreadKey].current_stack` and
     /// can be borrowed from there without allocation.
     fn next_decoded(&mut self) -> Option<Result<DecodedSample>> {

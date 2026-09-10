@@ -28,6 +28,7 @@ impl MergeAlignmentCause {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while attaching, sampling, unwinding, or merging stacks.
 pub enum Error {
     #[error("{0}")]
     Process(#[from] chronon_process::Error),
@@ -83,8 +84,11 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Add diagnostic context while preserving the typed source chain.
 pub trait ErrorContext<T> {
+    /// Wrap an error with an eager context string.
     fn context<C: Into<String>>(self, context: C) -> Result<T>;
+    /// Wrap an error with context that is built only on failure.
     fn with_context<C: Into<String>, F: FnOnce() -> C>(self, f: F) -> Result<T>;
 }
 
@@ -102,6 +106,7 @@ where
 }
 
 impl Error {
+    /// Wrap this error without discarding its concrete type from the source chain.
     #[must_use]
     pub fn with_context(self, context: impl Into<String>) -> Self {
         Self::WithContext {
@@ -116,6 +121,7 @@ impl Error {
         Self::NativePythonMergeAlignmentFailed { source }
     }
 
+    /// Return true when a process or suspension source says the target exited.
     #[must_use]
     pub fn is_process_gone(&self) -> bool {
         chronon_process::is_process_gone(self)
@@ -126,20 +132,24 @@ impl Error {
             })
     }
 
+    /// Return true when any source reports an access-denied OS error.
     #[must_use]
     pub fn is_permission_denied(&self) -> bool {
         chronon_process::is_permission_denied(self)
     }
 
+    /// Return true when Linux denied an attempt to trace the profiler itself.
     #[must_use]
     pub fn is_self_ptrace_denied(&self) -> bool {
         chronon_process::is_self_ptrace_denied(self)
     }
 
+    /// Return the first OS error code in the source chain.
     pub fn os_error_code(&self) -> Option<i32> {
         chronon_process::os_error_code(self)
     }
 
+    /// Return true when any source is a native/Python alignment failure.
     #[must_use]
     pub fn is_native_python_merge_alignment_failed(&self) -> bool {
         chronon_process::error_chain(self).any(|error| {
@@ -149,11 +159,13 @@ impl Error {
         })
     }
 
+    /// Return true when this chain reports that the target is not Python.
     #[must_use]
     pub fn is_not_python(&self) -> bool {
         is_not_python(self)
     }
 
+    /// Return an unsupported Python version found in the source chain.
     #[must_use]
     pub fn unsupported_python_version(&self) -> Option<(u32, u32)> {
         chronon_process::error_chain(self).find_map(|error| {
@@ -167,6 +179,7 @@ impl Error {
 }
 
 #[must_use]
+/// Return true when an unwind or Python-engine error says the target is not Python.
 pub fn is_not_python(err: &(dyn StdError + 'static)) -> bool {
     chronon_process::error_chain(err).any(|error| {
         error

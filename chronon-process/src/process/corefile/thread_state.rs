@@ -79,8 +79,11 @@ const AARCH64_REG_PC: usize = 32;
 #[cfg(any(target_arch = "aarch64", test))]
 pub(super) const ARM_PAC_MASK_SIZE: usize = 2 * std::mem::size_of::<u64>();
 
+/// A native thread ID and register set saved in `NT_PRSTATUS`.
 pub struct CoreThreadState {
+    /// Native thread ID from the note header.
     pub tid: NativeThreadId,
+    /// Architecture-specific register subset used for unwinding.
     pub regs: CapturedRegs,
 }
 
@@ -181,5 +184,6 @@ pub(super) fn parse_arm_code_pointer_mask(data: &[u8], endian: Endian) -> Result
             context: "NT_ARM_PAC_MASK".to_string(),
             source: Box::new(source),
         })?;
+    // The note stores authentication bits. Captured registers store bits to keep.
     Ok(!instruction_mask)
 }

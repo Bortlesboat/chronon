@@ -14,7 +14,6 @@
 //! cargo build
 //! cargo test --test test_native_only
 //! ```
-
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 mod common;
@@ -506,6 +505,7 @@ impl NativeFixture {
 
 impl Drop for NativeFixture {
     fn drop(&mut self) {
+        // SAFETY: pid belongs to the child owned by this fixture.
         unsafe {
             libc::kill(self.pid, libc::SIGKILL);
         }

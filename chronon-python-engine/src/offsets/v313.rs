@@ -98,6 +98,8 @@ pub(super) struct PyDebugOffsets313 {
 #[must_use]
 pub(super) fn convert_to_canonical(src: &PyDebugOffsets313) -> Option<PyDebugOffsets> {
     let mut interpreter_state: InterpreterStateOffsets = src.interpreter_state.try_into().ok()?;
+    // The 3.13 table omits `threads_main`. It follows `threads_head` in this
+    // exact interpreter-state layout.
     interpreter_state.threads_main = src
         .interpreter_state
         .threads_head

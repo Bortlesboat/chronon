@@ -1,3 +1,5 @@
+//! Conversion from Rust unwinder results to owned Python objects.
+
 use crate::thread_flags::{impl_thread_flag_getters, py_bool, repr_fields};
 use chronon::ThreadStatus;
 use pyo3::prelude::*;
@@ -6,6 +8,11 @@ use std::sync::Arc;
 
 const STRING_INTERNER_CAPACITY: usize = 4096;
 
+/// Bounded string interning for live samples.
+///
+/// Python may keep old snapshots after this table is cleared. Each snapshot
+/// owns its `Arc`, so clearing the table only stops later snapshots from sharing
+/// those strings.
 pub(crate) struct StreamInterners {
     strings: HashSet<Arc<str>>,
 }
@@ -22,6 +29,7 @@ impl StreamInterners {
             return Arc::clone(existing);
         }
         if self.strings.len() >= STRING_INTERNER_CAPACITY {
+            // Keep memory use bounded without invalidating prior snapshots.
             self.strings.clear();
         }
         let interned: Arc<str> = Arc::from(value);
@@ -36,6 +44,7 @@ impl StreamInterners {
 pub(crate) struct FrameSnapshot {
     function: Arc<str>,
     file: Arc<str>,
+    /// Source line, or `-1` when no source line is available.
     #[pyo3(get)]
     line: i32,
     #[pyo3(get)]
@@ -73,6 +82,7 @@ impl FrameSnapshot {
 #[derive(Clone, PartialEq, Eq, Hash)]
 /// A thread snapshot returned by live sampling.
 pub(crate) struct ThreadSnapshot {
+    /// Native thread ID in the target process.
     #[pyo3(get)]
     id: u64,
     flags: ThreadStatus,

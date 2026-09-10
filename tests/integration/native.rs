@@ -200,7 +200,6 @@ const RUST_HYBRID_SOURCE_SUFFIX: &str = "tests/fixtures/rust_hybrid_ctypes/lib.r
 // These assertion helpers are also defined in tests/test_api.rs (for `Frame`)
 // and python/tests/test_integration_recording.py (for `FrameSnapshot`).
 // Keep in sync when modifying expected frame data or assertion logic.
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn extract_expected_hybrid_subsequence(
     frames: &FrameList,
@@ -565,7 +564,8 @@ fn run_gcore(pid: i32) -> Option<GeneratedCoreFile> {
     }
 }
 
-/// Generate a core file using gcore. Returns path on success, None if gcore unavailable.
+/// Generate a core file with `gcore`. Returns its path on success, or `None`
+/// if `gcore` is unavailable or fails.
 #[cfg(target_os = "linux")]
 fn generate_core_file(pid: i32) -> Option<PathBuf> {
     run_gcore(pid).map(|core| core.path)
@@ -730,6 +730,8 @@ fn gdb_output_has_native_only_worker_stack(gdb_output: &str) -> bool {
 fn probe_gcore_threaded_core_support() -> Option<GcoreThreadedCoreSupport> {
     let gdb_version = gdb_version_string()?;
 
+    // Installed gcore builds differ in how they capture large threaded stacks.
+    // Use a real mixed-thread core and require both worker stack shapes.
     let (listener, port) = create_server_socket_ephemeral();
     let fixture = PythonRustHybridFixture::spawn(port, RustHybridScenario::MixedThreads);
     let mut stream = accept_with_timeout(&listener).expect("accept");
@@ -1452,6 +1454,7 @@ first_func()
 impl Drop for DeletedRuntimePythonFixture {
     fn drop(&mut self) {
         let panicking = std::thread::panicking();
+        // SAFETY: pid belongs to the child owned by this fixture.
         unsafe {
             libc::kill(self.pid, libc::SIGKILL);
         }

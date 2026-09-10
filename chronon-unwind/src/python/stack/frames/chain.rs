@@ -256,6 +256,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         self.walk_until(self.ctx.initial_frame, stop_after)
     }
 
+    /// Walk from `start` until the base or requested stop frame is emitted.
     fn walk_until(
         &mut self,
         start: FrameAddr,

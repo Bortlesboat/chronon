@@ -25,27 +25,28 @@
 //!
 //! let pid = 12345;
 //!
-//! // Step 1 — stop the thread.
+//! // Step 1: stop the thread.
 //! // ProcessController ptrace-seizes every thread in /proc/<pid>/task/.
 //! let mut ctl = ProcessController::new(pid);
 //! ctl.seize_all_threads()?;
 //! let tid = NativeThreadId::try_from(12345_u64)?;
 //! let stopped = ctl.stop_thread_scoped(tid)?;
 //!
-//! // Step 2 — capture registers + stack while stopped.
+//! // Step 2: capture registers + stack while stopped.
 //! // LinuxLiveCapture reads registers via ptrace(GETREGS) and copies
 //! // 32 KiB of stack via process_vm_readv.
 //! let capture = LinuxLiveCapture::new(
+//!     pid,
 //!     NonZeroUsize::new(32 * 1024).unwrap_or(NonZeroUsize::MIN),
 //! );
 //! let mut captured = capture.capture_inner(CapturedThreadIdentity::Native(tid))?;
 //!
-//! // Step 3 — resume the thread.
+//! // Step 3: resume the thread.
 //! // Linux capture owns the complete stack snapshot, so resume before doing
 //! // the slower frame walk.
 //! stopped.resume(None)?;
 //!
-//! // Step 4 — unwind.
+//! // Step 4: unwind.
 //! // The is_python_runtime callback marks CPython runtime activations for
 //! // callers that want to filter them. Pass |_| false to keep every frame.
 //! let config = NativeConfig::default();
@@ -54,7 +55,7 @@
 //! let raw = unwinder.unwind_captured_raw(&mut captured, |_pc| false)?;
 //! let native_stack = unwinder.process_stack(&mut symbolizer, raw);
 //!
-//! // Step 5 — inspect the result.
+//! // Step 5: inspect the result.
 //! // NativeStack is ordered innermost (top of stack) to outermost (main).
 //! println!(
 //!     "{} frames ({:?})",

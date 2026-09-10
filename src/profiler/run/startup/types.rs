@@ -16,6 +16,7 @@ use crate::profiler::StackMode;
 /// Convenience alias for startup-probing operations.
 pub(super) type StartupResult<T> = Result<T, StartupError>;
 
+/// Uninitialized unwinder for the process selected by startup polling.
 pub(crate) struct StartupTarget {
     pub(crate) pid: i32,
     pub(crate) unwinder: AnyUnwinder,
@@ -61,6 +62,7 @@ pub(crate) struct StartupProbeContext<'a> {
 }
 
 #[derive(Clone, Copy)]
+/// Profiling and stack modes needed during startup discovery.
 pub(crate) struct StartupCapture {
     pub(crate) mode: ProfilingMode,
     pub(crate) stack_mode: StackMode,

@@ -33,6 +33,8 @@ impl SymbolizerWrapper {
         image_path: &Path,
         _allow_logical_path: bool,
     ) {
+        // A load is attempted once per image state. Module invalidation creates
+        // a fresh state and permits another attempt.
         if self.symbol_map_attempted(path) {
             return;
         }
@@ -66,12 +68,15 @@ impl SymbolizerWrapper {
         self.load_symbol_map_from_path_keyed(path, load_path, load_path);
     }
 
+    /// Load symbols from an exact file while keeping the logical module key.
     fn load_symbol_map_from_path_keyed(
         &mut self,
         path: &Path,
         load_path: &Path,
         cache_path: &Path,
     ) {
+        // The shared cache is weak and keyed by both the logical cache path and
+        // the metadata of the file that Wholesym opens. Failures stay local.
         let shared = self
             .shared_symbol_maps
             .clone()
@@ -140,6 +145,8 @@ impl SymbolizerWrapper {
         {
             return;
         }
+        // Prefer a build-ID file. A debuglink is safe only when the logical
+        // image path still names the mapped file.
         let debug_file = find_linux_debug_file(image_path, &self.local_debug_dirs)
             .map(LinuxDebugFile::BuildId)
             .or_else(|| {

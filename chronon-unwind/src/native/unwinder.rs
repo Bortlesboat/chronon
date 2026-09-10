@@ -18,6 +18,7 @@ use chronon_native_engine::{
 use chronon_process::capture::CapturedState;
 
 #[doc(hidden)]
+/// Resources transferred from the sampling side to a deferred processor.
 pub struct NativeProcessorSetup {
     #[cfg(target_os = "linux")]
     pub(crate) process: chronon_process::LinuxProcess,
@@ -54,6 +55,10 @@ pub(super) fn map_native_error(error: NativeError) -> Error {
 }
 
 /// Main native stack unwinder.
+/// Native module manager, raw stack unwinder, and optional symbolizer.
+///
+/// Immediate mode resolves frames in the sampling thread. Deferred mode exports
+/// raw stacks with revisions that keep processor state in sync.
 pub struct NativeUnwinder {
     #[cfg(target_os = "linux")]
     module_manager: ModuleManager,
@@ -178,6 +183,7 @@ impl NativeUnwinder {
     }
 
     #[must_use]
+    /// Return cumulative native unwind and symbolization statistics.
     pub fn stats(&self) -> &NativeUnwinderStats {
         self.core.stats()
     }
@@ -334,6 +340,8 @@ impl NativeUnwinder {
         state: &mut DeferredCaptureState,
         batch: &mut CapturedSampleBatch,
     ) {
+        // An exec changes the process image identity and requires a hard reset.
+        // A symbol revision within one image needs only a module update.
         let transition = if state.image_epoch != self.image_epoch {
             Some(ModuleTransition::HardReset(self.symbol_modules()))
         } else if state.symbol_revision != self.symbol_revision {
@@ -418,6 +426,10 @@ impl NativeUnwinder {
     }
 
     #[cfg(target_os = "linux")]
+    /// Unwind from registers with a caller-supplied target-word reader.
+    ///
+    /// A reader error means that the requested stack word is unavailable and
+    /// is reported as a native unwind failure.
     pub fn unwind_with_memory_reader<F, E>(
         &mut self,
         regs: &CapturedRegs,
@@ -473,6 +485,8 @@ impl NativeUnwinder {
                 |addr| python_ranges.iter().any(|range| range.contains(&addr)),
             )
             .map_err(map_native_error);
+        // Publish paths found before a later unwind error, then restore the
+        // scratch allocation for the next unwind.
         let paths = std::mem::take(&mut self.lazy_metadata_paths);
         self.sync_symbol_modules_for_paths(&paths);
         self.lazy_metadata_paths = paths;
@@ -483,6 +497,10 @@ impl NativeUnwinder {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
+    /// Poll the Linux change indicator and refresh modules when it fires.
+    ///
+    /// `true` means that a refresh check ran. The module generation can remain
+    /// unchanged.
     pub fn check_and_refresh_modules<P: crate::ProcessMemory>(
         &mut self,
         r_debug_reader: Option<&super::RDebugReader<P>>,
@@ -511,6 +529,7 @@ impl NativeUnwinder {
     }
 
     #[cfg(target_os = "macos")]
+    /// Poll the macOS image timestamp and refresh modules after a change.
     pub fn check_and_refresh_modules(&mut self) -> Result<bool> {
         if self.module_manager.check_for_changes() {
             self.refresh_modules()?;

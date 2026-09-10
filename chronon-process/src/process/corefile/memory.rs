@@ -20,6 +20,7 @@ pub(super) struct CachedElf {
 
 impl CoreFileProcess {
     fn find_segment(&self, addr: u64) -> Option<&ProgramHeader> {
+        // Core PT_LOAD entries are sorted by virtual address at open time.
         let idx = self
             .segments
             .binary_search_by(|seg| seg.p_vaddr.cmp(&addr))
@@ -57,6 +58,7 @@ impl CoreFileProcess {
     }
 
     // 64-bit only target: ELF u64 addresses and offsets fit in usize
+    /// Reads only bytes stored in the core image, without library fallback.
     pub(super) fn read_from_core(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
         let segment = self.find_segment(addr).ok_or_else(|| Error::MemoryRead {
             address: addr as usize,
@@ -88,6 +90,8 @@ impl CoreFileProcess {
             }
         }
 
+        // The dumped PT_LOAD bytes are authoritative. Use disk only when the
+        // complete range is absent from the core file.
         self.read_from_elf_fallback(addr, buf)
     }
 
@@ -141,6 +145,7 @@ impl CoreFileProcess {
     }
 
     // 64-bit only target: ELF u64 addresses and offsets fit in usize
+    /// Fill a memory gap from the backing ELF segment when the core omitted it.
     fn read_from_elf_file(
         &self,
         path: &Path,
@@ -196,6 +201,7 @@ impl CoreFileProcess {
 
     /// Read from an ELF file at a known file offset (used by per-mapping NT_FILE entries).
     // 64-bit only target: ELF u64 addresses and offsets fit in usize
+    /// Reads an `NT_FILE` mapping from its recorded file offset.
     fn read_from_elf_file_at_offset(
         &self,
         path: &Path,
@@ -231,6 +237,8 @@ impl CoreFileProcess {
             Error::Io(e).with_context(format!("cannot open ELF file '{}'", path.display()))
         })?;
 
+        // SAFETY: cached ELF data borrows this read-only map. The backing file
+        // must not be modified in place while the cache entry exists.
         let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
             Error::Io(e).with_context(format!("cannot memory map ELF file '{}'", path.display()))
         })?;
@@ -266,6 +274,7 @@ impl ProcessMemory for CoreFileProcess {
 
     fn pid(&self) -> nix::unistd::Pid {
         // Core files do not have a live process ID.
+        // PID zero is the sentinel for a non-live process handle.
         nix::unistd::Pid::from_raw(0)
     }
 }

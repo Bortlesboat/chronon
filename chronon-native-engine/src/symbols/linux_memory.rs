@@ -34,10 +34,13 @@ impl MappedBuildId {
 }
 
 pub(super) enum SymEntries {
+    /// Ranges fit in the low 4 GiB of image-relative address space.
     Compact(Box<[MemSymEntry]>),
+    /// At least one range needs a 64-bit image-relative address.
     Wide(Box<[SymEntry<u64>]>),
 }
 
+/// A half-open function range and a byte range in the name store.
 pub(super) struct SymEntry<A> {
     pub(super) address: Range<A>,
     pub(super) name: Range<u32>,
@@ -50,7 +53,9 @@ pub(super) struct ElfFunction<'a> {
 
 pub(super) type MemSymEntry = SymEntry<u32>;
 
+/// Address width accepted by the compact and wide symbol tables.
 pub(super) trait SymAddr: Copy + Ord + Into<u64> {
+    /// Return the next representable address, saturating at the maximum.
     fn next(self) -> Self;
 }
 
@@ -81,7 +86,9 @@ where
 }
 
 pub(super) enum SymbolNames {
+    /// Names point into the mapped ELF file.
     Mapped(Mmap),
+    /// Names were copied while merging or recovering tables.
     Owned(Box<str>),
 }
 
@@ -162,6 +169,7 @@ impl MemSymTable {
         if tables.len() == 1 {
             return tables.pop();
         }
+        // A function from an earlier table wins when several tables use its start.
         let mut starts: FxHashSet<_> = tables
             .first()?
             .functions()
@@ -256,10 +264,12 @@ where
             .cmp(&address(b).start)
             .then_with(|| tie_break(a, b))
     });
+    // One start must map to one name so lookup can use a binary partition.
     entries.dedup_by_key(|entry| address(entry).start);
     for index in 0..entries.len() {
         let current = address(&entries[index]);
         if current.end <= current.start {
+            // Give zero-sized symbols the range up to the next symbol, or one byte.
             let floor = current.start.next();
             let next = entries
                 .get(index + 1)
@@ -352,6 +362,7 @@ fn visit_elf_functions<'data>(
             return Some(());
         }
     }
+    // Dynamic symbols are the fallback when the regular table has no functions.
     for entry in object.dynamic_symbols().filter_map(elf_symbol_entry) {
         visit(entry)?;
     }
@@ -466,6 +477,7 @@ impl SymbolizerWrapper {
     }
 
     pub(super) fn expected_build_id(&mut self, image: &ResolvedImage<'_>) -> Option<Rc<[u8]>> {
+        // Process memory is authoritative for a deleted or possibly replaced image.
         if image.process_memory_allowed() {
             self.mapped_build_id(image.path, image.image_base)
                 .map(|build_id| build_id.bytes)
@@ -494,6 +506,7 @@ impl SymbolizerWrapper {
             .map(wholesym::samply_symbols::demangle_any)
     }
 
+    /// Load the image's fallback function table once for the requested scope.
     pub(super) fn ensure_function_symbols_loaded(
         &mut self,
         image: &ResolvedImage,
@@ -516,6 +529,7 @@ impl SymbolizerWrapper {
         let expected_build_id = self.expected_build_id(image);
         let mut symbol_tables = Vec::new();
         let mut build_id_debug_file = None;
+        // Keep this order. `merge` gives an earlier table priority at equal starts.
         if matches!(scope, ElfSymbolScope::All) {
             if let Some(build_id) = &expected_build_id {
                 if let Some(debug_file) =
@@ -591,6 +605,7 @@ impl SymbolizerWrapper {
             .store_option(symbols);
     }
 
+    /// Recover a deleted image's symbol map from target memory at most once.
     pub(super) fn ensure_memory_symbol_map(&mut self, image: &ResolvedImage<'_>) {
         let path = image.path;
         if self.image_states.get(path).is_some_and(|state| {

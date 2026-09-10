@@ -111,6 +111,7 @@ impl AsRef<[u8]> for VmSubData {
     }
 }
 
+/// One target address range and its local Mach remap.
 struct ForeignVmData {
     address_range: Range<u64>,
     mapping: VmMapping,
@@ -131,14 +132,17 @@ impl ForeignVmData {
 }
 
 fn current_task() -> mach_port_t {
+    // SAFETY: this getter takes no pointers and returns the current task port.
     unsafe { mach_task_self() }
 }
 
 fn page_size_u64() -> u64 {
+    // SAFETY: `vm_page_size` is initialized by the Mach runtime before use.
     unsafe { vm_page_size as u64 }
 }
 
 fn trunc_page(address: u64) -> u64 {
+    // SAFETY: this Mach helper only rounds the supplied integer address.
     unsafe { mach_vm_trunc_page(address) }
 }
 
@@ -163,9 +167,12 @@ fn page_end(last_byte: u64) -> Result<u64> {
 }
 
 fn deallocate_pages(data: mach_vm_address_t, size: mach_vm_size_t) {
+    // SAFETY: callers pass a mapping returned in this task by
+    // `mach_vm_remap`. There is no recovery action if deallocation fails.
     let _ = unsafe { mach_vm_deallocate(current_task(), data, size) };
 }
 
+/// Raw local address and protection returned by `mach_vm_remap`.
 struct RemappedPages {
     data: mach_vm_address_t,
     cur_protection: vm_prot_t,
@@ -177,6 +184,8 @@ fn remap_pages(task: mach_port_t, original_address: u64, size: u64) -> Result<Re
     let mut max_protection: vm_prot_t = VM_PROT_NONE;
     let range_end = checked_range_end(original_address, size, "Remote remap range")?;
 
+    // SAFETY: output pointers refer to initialized writable values. The source
+    // range belongs to `task`; Mach validates its address and size.
     let kr = unsafe {
         mach_vm_remap(
             current_task(),
@@ -211,6 +220,8 @@ fn map_remote_range(
     original_address: u64,
     size: u64,
 ) -> Result<(Range<u64>, VmMapping)> {
+    // This lower-level helper accepts only complete target pages. `VmSubData`
+    // performs alignment when callers request an arbitrary subrange.
     let aligned_addr = trunc_page(original_address);
     let page_size = page_size_u64();
     if aligned_addr != original_address {
@@ -295,6 +306,7 @@ fn resolve_subrange(base_range: &Range<u64>, address_range: &Range<u64>) -> Resu
     Ok((offset, len))
 }
 
+/// Locally mapped pages released with `mach_vm_deallocate` on drop.
 struct VmMapping {
     data: NonNull<u8>,
     data_size: usize,
@@ -329,8 +341,8 @@ impl VmMapping {
             ));
         }
 
-        // SAFETY: `VmMapping` owns a readable Mach mapping for `data_size` bytes and
-        // callers only request in-bounds subranges of that mapping.
+        // SAFETY: `VmMapping` keeps this in-bounds local range accessible. This
+        // assumes the target does not modify the shared remap while the slice lives.
         Ok(unsafe { std::slice::from_raw_parts(self.data.as_ptr().add(offset), len) })
     }
 
@@ -338,8 +350,9 @@ impl VmMapping {
         debug_assert!(offset
             .checked_add(len)
             .is_some_and(|end| end <= self.data_size));
-        // SAFETY: VmSubData computes this range from the successfully remapped
-        // page range and keeps the owning mapping alive for the returned slice.
+        // SAFETY: VmSubData computes this range from the remapped pages and keeps
+        // them accessible. This assumes the target does not modify the shared remap
+        // while the slice lives.
         unsafe { std::slice::from_raw_parts(self.data.as_ptr().add(offset), len) }
     }
 }
@@ -353,23 +366,27 @@ impl Drop for VmMapping {
     }
 }
 
-// SAFETY: `VmMapping` owns a Mach mapping that is only exposed as shared byte slices.
-// The pointer remains valid for the lifetime of the mapping and is deallocated on drop.
+// SAFETY: moving `VmMapping` transfers its local mapping. The pointer stays valid
+// until drop, and no slice can outlive the mapping.
 unsafe impl Send for VmMapping {}
 
-// SAFETY: shared access only yields immutable slices into the mapped region.
+// SAFETY: Rust access through `&VmMapping` only creates shared slices. This relies
+// on the target not modifying the shared remap while any such slice lives. The type
+// does not enforce that condition.
 unsafe impl Sync for VmMapping {}
 
 /// Cached read-only access to memory in a foreign process.
 ///
 /// Remapped pages are cached and reused across reads to avoid repeated
 /// `mach_vm_remap` calls for the same address ranges.
+/// Caches sorted, non-overlapping remapped ranges from a foreign process.
 pub(crate) struct ForeignMemory {
     task: mach_port_t,
     epoch: u64,
     data: Vec<CachedForeignVmData>,
 }
 
+/// A cached remap tagged with its most recent capture epoch.
 struct CachedForeignVmData {
     memory: ForeignVmData,
     last_used: u64,
@@ -481,6 +498,7 @@ impl ForeignMemory {
             cached.memory.address_range.start <= first_byte_addr
                 && cached.memory.address_range.end > last_byte_addr
         }) {
+            // A hit keeps the mapping for this capture and the next one.
             self.data[index].last_used = self.epoch;
             return Ok(&self.data[index].memory);
         }
@@ -489,6 +507,8 @@ impl ForeignMemory {
         let end_addr = page_end(last_byte_addr)?;
         let data = ForeignVmData::map_from_task(self.task, start_addr, end_addr - start_addr)?;
 
+        // Preserve sorted, non-overlapping cache ranges. The new page range
+        // replaces every cached range that intersects it.
         let replace_from = self
             .data
             .partition_point(|cached| cached.memory.address_range.end <= start_addr);

@@ -1,3 +1,5 @@
+//! Build-time defaults for Linux debug-file search paths.
+
 fn main() {
     println!("cargo::rerun-if-env-changed=CHRONON_DEFAULT_DEBUG_DIRS");
 

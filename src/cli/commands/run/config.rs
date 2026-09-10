@@ -62,6 +62,7 @@ impl RunOptions {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Invalid combinations of output formats and format-specific options.
 pub(in crate::cli) enum RunFormatOptionError {
     #[error("`--binary-compression` requires `--format binary`, not `--format {format}`")]
     BinaryCompression { format: &'static str },
@@ -226,6 +227,7 @@ pub(crate) enum SampleRate {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Errors returned while parsing a sample rate.
 pub(crate) enum SampleRateParseError {
     #[error("Sample rate cannot be empty")]
     Empty,
@@ -274,7 +276,7 @@ impl FromStr for SampleRate {
             return Ok(Self::Unlimited);
         }
 
-        // Longest suffix first — `khz` must beat `hz` and `k`.
+        // Longest suffix first, `khz` must beat `hz` and `k`.
         const SUFFIXES: &[(&[u8], u64)] = &[
             (b"khz", 1_000),
             (b"hz", 1),

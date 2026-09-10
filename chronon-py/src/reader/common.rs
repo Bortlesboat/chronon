@@ -1,3 +1,5 @@
+//! Shared storage and indexing helpers for Python profile objects.
+
 use crate::error::ProfileError;
 use chronon_formats::collectors::binary_format::ProfileReader;
 use pyo3::exceptions::{PyIndexError, PyOverflowError};
@@ -5,6 +7,7 @@ use pyo3::prelude::*;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
+/// Reader state shared by every Python object derived from one profile.
 pub(super) struct SharedProfileData {
     pub(super) reader: ProfileReader,
     has_opcodes: OnceLock<bool>,
@@ -29,6 +32,7 @@ pub(super) fn basename(path: &str) -> &str {
 }
 
 #[inline]
+/// Normalize a Python index and reject values outside the sequence.
 pub(super) fn normalize_index(index: isize, len: usize) -> PyResult<usize> {
     let len_isize = isize::try_from(len)
         .map_err(|_| PyOverflowError::new_err("sequence length exceeds Python index range"))?;

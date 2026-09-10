@@ -1,3 +1,5 @@
+//! Sampling loops shared by file and streaming output.
+
 use crate::capture::CaptureConfig;
 use crate::error::{SamplingError, SnapshotError};
 use chronon_formats::collectors::binary_format::{
@@ -12,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime, SystemTimeError, UNIX_EPOCH};
 
 const MAX_CONSECUTIVE_SAMPLE_FAILURES: u32 = 100;
 
+/// Request sent to the file writer between samples.
 pub(crate) struct SnapshotRequest {
     path: PathBuf,
     response: SyncSender<Result<(), SnapshotError>>,
@@ -128,14 +131,21 @@ fn build_writer(
     Ok((writer, start_timestamp_us))
 }
 
+/// Boundary events emitted by the common sampling loop.
 enum SamplingEvent<'a> {
+    /// Gives a file writer time to handle control requests before sampling.
     Tick,
+    /// One successful unwinder result with its capture time.
     Sample {
         timestamp_us: u64,
         interpreters: &'a [chronon::InterpreterResult],
     },
 }
 
+/// Sample until cancellation, duration expiry, process exit, or handler stop.
+///
+/// Failed samples do not advance output state. Permission failures stop at once;
+/// other failures stop after a fixed consecutive limit.
 fn run_sampling_loop(
     pid: i32,
     sampler: &mut chronon::Sampler,
@@ -177,6 +187,7 @@ fn run_sampling_loop(
     Ok(())
 }
 
+/// Attached sampler plus the output settings fixed at attach time.
 pub(crate) struct AttachedSampler {
     pid: i32,
     sampler: chronon::Sampler,
@@ -255,6 +266,7 @@ impl AttachedSampler {
             },
         )?;
 
+        // Wake callers whose requests raced with the end of the sampling loop.
         while let Ok(request) = snapshot_rx.try_recv() {
             let _ = request.response.send(Err(SnapshotError::JobEnded));
         }
@@ -265,6 +277,7 @@ impl AttachedSampler {
     }
 }
 
+/// Send successful samples to `emit` until it returns `false` or capture ends.
 pub(crate) fn sample_until_stream(
     pid: i32,
     config: CaptureConfig,

@@ -34,6 +34,7 @@ impl CoreFileProcess {
             return Ok(None);
         };
 
+        // Note order is significant here: return the first matching CORE note.
         for note in notes {
             let note = note.map_err(|source| Error::CoreNoteParse { source })?;
             if note.n_type == note_type && note.name == "CORE" {

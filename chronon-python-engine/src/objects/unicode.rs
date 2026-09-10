@@ -27,6 +27,7 @@ struct UnicodeLayout {
 }
 
 impl UnicodeLayout {
+    /// Derive fields that CPython does not export from the supported layout.
     fn new(offsets: &PyDebugOffsets) -> Self {
         let state_offset = offsets.unicode_object.state.as_usize();
         let length_offset = offsets.unicode_object.length.as_usize();
@@ -55,6 +56,8 @@ impl UnicodeLayout {
     }
 
     fn parse_state(&self, header: &[u8], address: RemoteAddress) -> Result<UnicodeState> {
+        // The runtime selects one state-bit layout. Do not reinterpret an
+        // unsupported kind with the other layout.
         if self.free_threaded_state {
             let ft_raw = get_member_u32(header, self.state_offset)?;
             let ft = parse_free_threaded_unicode_state(ft_raw);
@@ -149,7 +152,8 @@ fn decode_ucs1(bytes: Vec<u8>, ascii: bool) -> String {
         String::from_utf8_lossy(&bytes).to_string()
     } else {
         // Latin-1: every byte 0x00..=0xFF maps to the same-numbered codepoint,
-        // so `char::from(b)` is total — no fallible decode needed.
+        // so `char::from(b)` is total and needs no fallible decode.
+
         bytes.into_iter().map(char::from).collect()
     }
 }
@@ -165,6 +169,7 @@ fn decode_ucs2(raw: Vec<u8>, len: usize) -> String {
 fn decode_ucs4(raw: Vec<u8>, len: usize) -> String {
     // `len` is the codepoint count; UTF-8 needs up to 4 bytes per codepoint,
     // so size the buffer for the worst case to skip mid-decode reallocations.
+
     let mut out = String::with_capacity(len.saturating_mul(4));
     for chunk in raw.as_chunks::<4>().0 {
         let cp = u32::from_ne_bytes(*chunk);

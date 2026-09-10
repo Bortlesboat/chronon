@@ -13,30 +13,46 @@ const PATH_READ_CHUNK: usize = 256;
 const MEMORY_OPEN_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
+/// Cached `/proc/PID/mem` state, including retry and permanent-failure states.
 pub(super) enum MemoryReader {
+    /// No procfs descriptor has been opened yet.
     #[default]
     Unopened,
+    /// The cached procfs descriptor is ready for reads.
     Open(File),
+    /// Do not retry an open or read before this time.
     RetryAt(Instant),
+    /// A permission failure disabled target-memory reads for this inspector.
     Unavailable,
 }
 
+/// Failure to read syscall arguments from the target address space.
+///
+/// Formatting can still return a partial description with this error.
 #[derive(Debug, thiserror::Error)]
 pub enum ArgumentResolutionError {
+    /// `/proc/PID/mem` could not be opened.
     #[error("could not open `/proc/{pid}/mem`: {source}")]
     Open {
+        /// Target process ID.
         pid: i32,
         #[source]
+        /// Procfs open failure.
         source: ProcError,
     },
+    /// A target-memory read failed after the descriptor was opened.
     #[error(
         "could not read {length} bytes at address {address:#x} from `/proc/{pid}/mem`: {source}"
     )]
     Read {
+        /// Target process ID.
         pid: i32,
+        /// Target virtual address of the failed read.
         address: u64,
+        /// Requested byte count.
         length: usize,
         #[source]
+        /// Positional read failure.
         source: std::io::Error,
     },
 }
@@ -50,6 +66,7 @@ impl ArgumentResolutionError {
 }
 
 impl Inspector {
+    /// Read through a cached procfs descriptor, reopening it once after failure.
     fn read_memory_at(
         &self,
         buffer: &mut [u8],
@@ -58,6 +75,7 @@ impl Inspector {
     ) -> Option<usize> {
         // A /proc/PID/mem descriptor refers to the old address space after exec.
         // Drop it on a failed/empty read and reopen once before giving up.
+        // Later transient failures wait until the retry delay expires.
         let mut reopened = false;
         let mut interrupted = false;
         loop {
@@ -151,6 +169,7 @@ impl ArgumentResolver for ThreadResolver<'_> {
             return None;
         }
 
+        // Stop at PATH_MAX so a missing NUL cannot cause an unbounded read.
         let mut bytes = Vec::with_capacity(PATH_READ_CHUNK);
         while bytes.len() < MAX_PATH_BYTES {
             let mut chunk = [0u8; PATH_READ_CHUNK];

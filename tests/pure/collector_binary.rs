@@ -22,11 +22,14 @@ mod binary_collector {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::ffi::OsStrExt;
 
+        // SAFETY: inotify_init1 takes flags only and returns a new descriptor.
         let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
         assert!(fd >= 0, "inotify_init1 failed");
+        // SAFETY: the successful call above returned an owned descriptor.
         let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let path =
             CString::new(directory.as_os_str().as_bytes()).expect("directory path has no NUL");
+        // SAFETY: path is NUL-terminated and both descriptors remain live.
         let watch = unsafe {
             libc::inotify_add_watch(
                 fd.as_raw_fd(),
@@ -39,12 +42,15 @@ mod binary_collector {
         action();
 
         let mut buffer = [0u8; 4096];
+        // SAFETY: buffer is writable for its full length and fd is live.
         let count = unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
         assert!(count >= 0, "inotify read failed");
 
         let mut events = Vec::new();
         let mut offset = 0;
         while offset < count as usize {
+            // SAFETY: inotify returns complete event records. The header can be
+            // unaligned in the byte buffer, so read it with read_unaligned.
             let event = unsafe {
                 std::ptr::read_unaligned(buffer[offset..].as_ptr().cast::<libc::inotify_event>())
             };
@@ -1134,7 +1140,8 @@ mod binary_collector {
             assert_eq!(collector.sample_count(), 0);
             Box::new(collector).finish().expect("Failed to finish");
 
-            // THEN — empty stack must not produce a phantom zero-frame entry
+            // THEN
+            // An empty stack must not produce a phantom zero-frame entry
             // in the spool. Replay would otherwise see meaningless samples.
             let reader = ProfileReader::open(&output_path).expect("Failed to open");
             let mut cursor = reader.samples().expect("open sample stream");

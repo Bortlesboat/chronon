@@ -45,6 +45,8 @@ level1()
     let expected = &["level1", "level2", "level3"];
 
     // WHEN
+    // Prime the frame cache twice, then record its counters before the third
+    // sample takes the cached path under test.
     let frames1 = sample_frames(&mut stream, &mut unwinder, b"sync1", b"ack", expected);
     let frames2 = sample_frames(&mut stream, &mut unwinder, b"sync2", b"ack", expected);
     let (hits_before, frames_from_cache_before) = unwinder
@@ -80,6 +82,8 @@ level1()
         "third sample must reuse the cached tail"
     );
 
+    // Pass the cached frame list through a collector to check that its owned
+    // frame data remains valid outside the unwinder call.
     let output_dir = tempfile::tempdir().expect("create collector output directory");
     let output_path = output_dir.path().join("cached.chronon");
     let output = output_path.to_str().expect("UTF-8 collector output path");

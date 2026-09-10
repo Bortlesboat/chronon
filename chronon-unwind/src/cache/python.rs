@@ -27,6 +27,7 @@ impl PythonCaches {
     }
 
     pub(crate) fn disable_frame_cache(&mut self) {
+        // Predictions depend on the frame-cache validation protocol.
         self.frame = None;
         self.predicted_tstates.clear();
     }
@@ -40,6 +41,7 @@ impl PythonCaches {
     }
 
     pub(crate) fn begin_sample(&mut self) {
+        // One sweep is one eviction epoch for frame-cache recency.
         if let Some(frame) = &mut self.frame {
             frame.begin_sweep();
         }
@@ -70,6 +72,8 @@ impl PythonCaches {
     }
 
     pub(crate) fn prune_tstates(&mut self, seen_interpreters: &FxHashSet<InterpreterStateAddr>) {
+        // Prune only after a full interpreter sweep. Targeted sampling does not
+        // prove that an absent interpreter was removed.
         self.predicted_tstates
             .retain(|addr, _| seen_interpreters.contains(addr));
     }

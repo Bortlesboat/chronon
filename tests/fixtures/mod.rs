@@ -16,19 +16,28 @@ fn fixtures_dir() -> PathBuf {
 /// A captured linetable from a real Python function.
 #[derive(Debug, Clone)]
 pub(crate) struct LinetableFixture {
+    /// Captured Python function name.
     pub(crate) function_name: String,
+    /// Function start line reported by the code object.
     pub(crate) firstlineno: i32,
+    /// Raw `co_linetable` bytes.
     pub(crate) linetable: Vec<u8>,
+    /// Complete entries from `co_positions()`.
     pub(crate) positions: Vec<Position>,
 }
 
 /// Full position info from `code.co_positions()`
 #[derive(Debug, Clone)]
 pub(crate) struct Position {
+    /// Bytecode offset associated with this position.
     pub(crate) offset: usize,
+    /// Start source line.
     pub(crate) lineno: i32,
+    /// End source line.
     pub(crate) end_lineno: i32,
+    /// Start source column.
     pub(crate) column: i32,
+    /// End source column.
     pub(crate) end_column: i32,
 }
 
@@ -49,7 +58,10 @@ struct JsonPosition {
     end_column: Option<i32>,
 }
 
-/// Load all linetable fixtures from the fixtures directory.
+/// Load valid linetable fixtures in filesystem iteration order.
+///
+/// Directory-entry, read, and JSON errors are skipped. Read and JSON errors
+/// are printed. A position is dropped if any source coordinate is absent.
 pub(crate) fn load_linetable_fixtures() -> Vec<LinetableFixture> {
     let dir = fixtures_dir().join("linetables");
     let mut fixtures = Vec::new();
@@ -107,7 +119,6 @@ mod tests {
     fn test_load_linetable_fixtures() {
         // GIVEN
         // (no setup needed - relies on fixture files existing on disk)
-
         // WHEN
         let fixtures = load_linetable_fixtures();
 

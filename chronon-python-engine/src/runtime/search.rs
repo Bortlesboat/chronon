@@ -44,13 +44,11 @@ impl PyRuntimeLocation {
     }
 }
 
-/// Dump a comprehensive snapshot of `pid`'s state to debug logs under target
-/// `chronon::runtime::search`: process identity, /proc/PID/status, /proc/PID/maps,
-/// and full ELF inspection of every mapping whose filename contains `substr`
-/// (or the executable itself if none match).
+/// Log process identity, `/proc/PID/status`, `/proc/PID/maps`, and ELF details
+/// under target `chronon::runtime::search`. ELF inspection covers each mapped
+/// filename that contains `substr`, or the executable if none match.
 ///
-/// Safe on a process that has already exited — failed reads emit `<unreadable>`
-/// placeholders instead of panicking. The caller owns when this fires.
+/// Failed reads emit `<unreadable>` placeholders, including after process exit.
 #[cfg(target_os = "linux")]
 pub fn dump_runtime_search_diagnostics(pid: i32, secname: &str, substr: &str) {
     if !tracing::enabled!(target: "chronon::runtime::search", tracing::Level::DEBUG) {
@@ -117,9 +115,8 @@ pub fn dump_runtime_search_diagnostics(pid: i32, secname: &str, substr: &str) {
     }
 }
 
-/// Format a comprehensive ELF inspection (file size, e_type, build ID, every
-/// section, every PT_LOAD/PT_NOTE program header, DT_NEEDED list, and whether
-/// `expected_secname` is present) as a multi-line string for tracing.
+/// Format ELF file size, type, build ID, sections, `PT_LOAD` and `PT_NOTE`
+/// headers, dependencies, and the expected-section result for tracing.
 #[cfg(target_os = "linux")]
 fn dump_elf_diagnostics(path: &Path, expected_secname: &str) -> String {
     use goblin::elf::program_header::{PT_LOAD, PT_NOTE};
@@ -138,8 +135,8 @@ fn dump_elf_diagnostics(path: &Path, expected_secname: &str) -> String {
         file.metadata().map(|m| m.len()).unwrap_or(0)
     );
 
-    // SAFETY: read-only mmap of a regular file we just opened — same pattern
-    // as map_file_readonly above.
+    // SAFETY: `file` is valid for the mapping call. This assumes that the
+    // executable is not modified in place while the read-only map is alive.
     let mmap = match unsafe { Mmap::map(&file) } {
         Ok(m) => m,
         Err(e) => return out + &format!("  mmap failed: {e}\n"),
@@ -214,10 +211,8 @@ fn map_file_readonly(path: &Path, file_kind: &str) -> Result<Mmap> {
             .with_context(format!("cannot open {file_kind} '{}'", path.display()))
     })?;
 
-    // SAFETY: Memory-mapping a file is safe when:
-    // - The file handle is valid (checked by File::open above)
-    // - We treat the mapped memory as read-only (Mmap default)
-    // - The file is not modified while mapped by this process
+    // SAFETY: `file` is valid for the mapping call. This assumes that the
+    // mapped file is not modified in place while the read-only map is alive.
     unsafe { Mmap::map(&file) }.map_err(|e| {
         Error::from(chronon_process::Error::Io(e)).with_context(format!(
             "cannot memory map {file_kind} '{}'",
@@ -344,6 +339,10 @@ fn resolve_core_python_load_bias(
 }
 
 #[cfg(target_os = "linux")]
+/// Find `_PyRuntime` in a core file and return its virtual address.
+///
+/// Shared `libpython` is checked before the executable. Each file offset is
+/// translated through the matching `PT_LOAD` segment.
 pub fn get_py_runtime_address_from_core(
     core: &chronon_process::process::corefile::CoreFileProcess,
 ) -> Result<usize> {
@@ -410,6 +409,7 @@ fn map_proc_maps_read_error(pid: i32, maps_file_path: &str, err: std::io::Error)
 }
 
 #[cfg(target_os = "linux")]
+/// Test each plausible mapped image until a live `_PyRuntime` is found.
 fn search_process_maps(pid: i32, process: &chronon_process::LinuxProcess) -> Result<usize> {
     use crate::offsets::{probe_debug_offsets, DebugOffsetsError};
     use chronon_process::RemoteAddress;
@@ -723,6 +723,7 @@ fn macos_permission_denied(detail: impl std::fmt::Display) -> Error {
 }
 
 #[cfg(target_os = "macos")]
+/// Test mapped Mach-O images until a live `_PyRuntime` is found.
 fn search_process_maps_macos(
     pid: i32,
     process: &chronon_process::Process,
@@ -757,8 +758,11 @@ fn search_process_maps_macos(
         // branch island/stub pages associated with a library that are NOT the
         // __TEXT segment. Using a stub address as the ASLR base corrupts the
         // slide computation and produces wrong section addresses.
+
         let mut magic_bytes = [0u8; 4];
         let mut read_size: mach_vm_size_t = 0;
+        // SAFETY: `magic_bytes` is writable for four bytes. `read_size` is a
+        // valid output pointer, and `task` came from the inspected process.
         let kr = unsafe {
             mach_vm_read_overwrite(
                 task.raw(),
@@ -932,6 +936,7 @@ fn find_section_in_macho(secname: &str, base: usize, macho: &goblin::mach::MachO
 #[cfg(target_os = "linux")]
 mod tests {
     use super::*;
+
     /// Pack a `PY_VERSION_HEX` with just major/minor. Mirrors the decoders in
     /// `PyDebugOffsetsHeader::{major,minor}_version` which read bits 24..32
     /// and 16..24 respectively.

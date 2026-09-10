@@ -1,3 +1,5 @@
+//! Synchronous live sampling exposed to Python.
+
 use crate::capture::{validate_pid, SamplingMode};
 use crate::convert::{snapshot_threads_from, StreamInterners, ThreadSnapshot};
 use crate::error::SamplingError;

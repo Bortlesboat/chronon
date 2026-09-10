@@ -13,10 +13,13 @@ use chronon_unwind::{Initialized, RemoteUnwinder};
 
 /// Trait for initialized unwinders that can perform stack trace collection.
 pub(crate) trait InitUnwinder {
+    /// Collect owned interpreter results for a point-in-time dump.
     fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>>;
+    /// Visit each thread sample while its borrowed frame storage remains valid.
     fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
     where
         F: FnMut(ThreadSample<'_>) -> Result<()>;
+    /// Native-only unwinders return `0.0.0`.
     fn python_version(&self) -> std::result::Result<PythonVersion, chronon::Error>;
     /// Get the target process ID.
     fn pid(&self) -> i32;
@@ -75,6 +78,7 @@ impl InitializedAnyUnwinder {
         }
     }
 
+    /// Capture reusable raw native inputs for processing on another thread.
     pub(crate) fn capture_deferred_batch(
         &mut self,
         state: &mut chronon_unwind::DeferredCaptureState,
@@ -93,6 +97,7 @@ impl InitializedAnyUnwinder {
         }
     }
 
+    /// Merge worker-side native processing counters into unwinder statistics.
     pub(crate) fn record_deferred_symbolization(
         &mut self,
         stats: chronon_unwind::NativeProcessorStats,
@@ -109,6 +114,7 @@ impl InitializedAnyUnwinder {
         matches!(self, InitializedAnyUnwinder::NativeOnly(_))
     }
 
+    /// Reset native-only state after the target changes executable image.
     pub(crate) fn handle_exec_transition(&mut self) -> Result<()> {
         if let InitializedAnyUnwinder::NativeOnly(unwinder) = self {
             unwinder.handle_exec_transition()?;

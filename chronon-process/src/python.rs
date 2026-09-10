@@ -40,6 +40,7 @@ fn is_python_version_with_optional_abi_suffix(value: &str) -> bool {
 }
 
 /// Check if a basename matches `python[<version>][<abi>]`.
+/// Match `python[<version>][<abi>]`, with a one-digit or dotted version.
 #[inline]
 #[must_use]
 pub fn is_python_executable_name(basename: &str) -> bool {
@@ -50,6 +51,7 @@ pub fn is_python_executable_name(basename: &str) -> bool {
 }
 
 /// Check if a module basename identifies the Python runtime.
+/// Match a supported Python executable or runtime-library basename.
 #[inline]
 #[must_use]
 pub fn is_python_module(name: &str) -> bool {

@@ -819,6 +819,7 @@ impl DeletedMapping {
     /// `None` when the test binary is statically linked and cannot `dlopen`.
     fn new(module: &Path) -> Option<Self> {
         let module_c = std::ffi::CString::new(module.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: module_c is NUL-terminated and remains alive for the call.
         let handle = unsafe { libc::dlopen(module_c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if handle.is_null() {
             if !cfg!(target_env = "musl") {
@@ -856,6 +857,7 @@ impl DeletedMapping {
 #[cfg(target_os = "linux")]
 impl Drop for DeletedMapping {
     fn drop(&mut self) {
+        // SAFETY: the fixture owns the non-null handle returned by dlopen.
         unsafe {
             libc::dlclose(self.handle);
         }
@@ -2223,6 +2225,7 @@ fn mapped_build_id_is_cached_and_evicted_with_image_state() {
     let root = tempfile::tempdir().unwrap();
     let (_, module) = compile_symbol_fixture(root.path(), &["-Wl,--build-id"]);
     let file = std::fs::File::open(&module).unwrap();
+    // SAFETY: the test does not modify the fixture file while the mapping exists.
     let mapping = unsafe { memmap2::MmapOptions::new().map(&file) }.unwrap();
     let image_base = ModuleImageBase::new(mapping.as_ptr() as u64, 0);
     let mut symbolizer =
@@ -2288,6 +2291,7 @@ fn mapped_names_validate_bounds_and_utf8() {
     let path = root.path().join("names.bin");
     std::fs::write(&path, [b'f', b'n', 0xff, 0xfe]).unwrap();
     let file = std::fs::File::open(&path).unwrap();
+    // SAFETY: the test does not modify the name file while the mapping exists.
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.unwrap();
     let names = SymbolNames::Mapped(mmap);
     assert_eq!(names.get(&(0..2)), Some("fn"));

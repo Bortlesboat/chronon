@@ -4,7 +4,7 @@
 //! gets a synthetic companion frame (e.g. `opcode:LOAD_FAST`) inserted
 //! adjacent to it.  The [`OpcodeLabels`] struct pre-allocates the 256 label
 //! strings so the per-sample cost is just an extra branch per frame in the
-//! iterator — zero heap allocation.
+//! iterator. This uses zero heap allocation.
 
 use std::rc::Rc;
 

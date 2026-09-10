@@ -1,14 +1,21 @@
+//! Reconstructs weighted samples while Linux completes delayed thread stops.
+
 use std::collections::HashMap;
 
 use chronon_formats::collectors::{blocked_syscall_frame, Collector, SampleRun};
 use chronon_unwind::{FrameInfo, ThreadSample, ThreadStopState};
 
+/// One pending stop and the sampling ticks that elapsed while it was pending.
 struct DeferredSample {
     stop_id: u64,
     run: SampleRun,
     syscall_frame: Option<FrameInfo>,
 }
 
+/// Pending sample run keyed by native thread ID.
+///
+/// A run is emitted only when a later sample completes the same stop ID. A new
+/// stop ID replaces stale state left by a stop that will never complete.
 pub(crate) struct DeferredSamples {
     process_id: i32,
     by_thread: HashMap<chronon::NativeThreadId, DeferredSample>,
@@ -40,6 +47,8 @@ impl DeferredSamples {
         if let Some(mut pending) = self.by_thread.remove(&sample.thread_id) {
             let completed = sample.stop_state == ThreadStopState::Completed(pending.stop_id);
             if completed {
+                // Count the completion tick before emitting the run. Prefer the
+                // syscall read at completion, then the earlier pending read.
                 extend(&mut pending, timestamp_us, self.interval_us);
                 if sample.frames.is_empty() {
                     return Ok(());
@@ -88,6 +97,8 @@ impl DeferredSamples {
             std::collections::hash_map::Entry::Occupied(mut entry)
                 if entry.get().stop_id != stop_id =>
             {
+                // The prior asynchronous stop did not complete before a new
+                // one started. It cannot be paired with a future completion.
                 entry.insert(deferred_sample(&sample, stop_id, timestamp_us));
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -119,6 +130,8 @@ fn deferred_sample(sample: &ThreadSample<'_>, stop_id: u64, timestamp_us: u64) -
 }
 
 fn extend(sample: &mut DeferredSample, timestamp_us: u64, interval_us: Option<u64>) {
+    // Recover missed ticks from elapsed profile time. Saturation keeps cleanup
+    // deterministic when timestamps regress or the count reaches its limit.
     let count = interval_us
         .filter(|interval| *interval > 0)
         .map_or(1, |interval| {

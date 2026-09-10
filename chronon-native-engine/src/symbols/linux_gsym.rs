@@ -1,3 +1,5 @@
+//! GSYM sidecar discovery, validation, and address lookup.
+
 use super::linux_backend::build_id_relative_path;
 use super::{
     build_native_symbol, with_path_suffix, GsymBuildRequest, GsymCacheSession, ImageKey,
@@ -17,6 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+/// Identifies bytes owned by the `MappedGsym` that backs one frame cache.
 struct BorrowedString(usize, usize);
 
 impl BorrowedString {
@@ -53,6 +56,7 @@ impl GsymMap {
     }
 
     pub(super) fn invalidate(&self) {
+        // Drop keys that point into the map before callers stop using the map.
         self.usable.set(false);
         *self.frames.borrow_mut() = GsymFrameCache::default();
     }
@@ -101,6 +105,7 @@ fn visit_gsym_candidate_paths(
     debug_dirs: &[PathBuf],
     mut visit: impl FnMut(&Path) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
+    // Prefer files beside the image, then files below each configured debug root.
     let adjacent = if let Some(image) = image {
         let adjacent = with_path_suffix(image, ".gsym");
         visit(&adjacent)?;
@@ -158,6 +163,7 @@ pub(super) fn gsym_candidate_paths(
 }
 
 fn build_id_matches(actual: &[u8], expected: Option<&[u8]>) -> bool {
+    // A sidecar without a build ID cannot disprove the expected identity.
     match (expected, actual) {
         (Some(expected), actual) if !actual.is_empty() => actual == expected,
         _ => true,
@@ -186,7 +192,9 @@ fn map_cached_gsym(
 }
 
 impl SymbolizerWrapper {
+    /// Load or request the GSYM map for an image once per cache generation.
     pub(super) fn ensure_gsym_map_loaded(&mut self, image: &ResolvedImage<'_>) -> bool {
+        // Each image state gets one load attempt until a cache publication resets it.
         let path = image.path;
         if let Some(state) = self.image_states.get(path) {
             if let Some(map) = state.gsym_map.get() {
@@ -254,6 +262,7 @@ impl SymbolizerWrapper {
         );
 
         if loaded_map.is_none() {
+            // The shared in-process map avoids another mmap for the same build ID.
             if let (Some(session), Some(build_id)) = (&cache_session, &cache_build_id) {
                 loaded_map =
                     shared_symbol_maps.and_then(|maps| maps.take_cached_gsym_by_build_id(build_id));
@@ -281,6 +290,7 @@ impl SymbolizerWrapper {
         let state = self.image_state_mut(path);
         state.gsym_map.store_option(loaded_map);
         if !loaded {
+            // A missing sidecar can become available after the background build finishes.
             self.schedule_gsym_build(path, allow_logical_path, backing);
         }
         loaded
@@ -342,6 +352,7 @@ impl SymbolizerWrapper {
         match found {
             Ok(_) => Some(symbols.finish()),
             Err(error) => {
+                // A bad lookup makes the full mapped file suspect.
                 map.invalidate();
                 self.image_state_mut(image.path).gsym_map.store_failure();
                 tracing::debug!(

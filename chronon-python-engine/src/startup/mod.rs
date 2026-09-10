@@ -4,6 +4,7 @@
 //! classify target executables as Python/native/unknown and recognize the
 //! canonical `python` / `libpython` image names used during runtime discovery.
 //!
+
 #[cfg(target_os = "linux")]
 pub mod linux;
 
@@ -50,11 +51,12 @@ pub enum ExecutableKind {
     PythonBinary,
     /// A parseable native executable that is definitively not Python.
     NativeBinary,
-    /// The target could not be classified (script, missing file, parse failure, etc.).
+    /// A script or object format that this platform does not recognize.
     Unknown,
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while reading or parsing an executable image.
 pub enum ExecutableClassificationError {
     #[error("failed to read executable path for process {pid}")]
     #[cfg(target_os = "linux")]

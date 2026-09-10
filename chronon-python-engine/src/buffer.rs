@@ -63,6 +63,8 @@ impl RemoteStructReadSize {
 
 #[inline]
 fn read_member<T: Pod>(obj: &[u8], offset: usize) -> Result<T> {
+    // Remote structures can place fields at unaligned offsets. Check the full
+    // field range before using bytemuck's unaligned native-endian read.
     let size = std::mem::size_of::<T>();
     let end = offset
         .checked_add(size)
@@ -104,6 +106,9 @@ pub(crate) fn get_member_i64(obj: &[u8], offset: usize) -> Result<i64> {
 }
 
 #[inline]
+/// Read a native-width unsigned value from `obj`.
+///
+/// The read fails when `offset + size_of::<usize>()` exceeds the buffer.
 pub fn get_member_usize(obj: &[u8], offset: usize) -> Result<usize> {
     read_member::<usize>(obj, offset)
 }
@@ -126,26 +131,19 @@ mod tests {
     fn test_get_member_functions() -> Result<()> {
         // GIVEN
         let data = 0x1234_5678_9ABC_DEF0_u64.to_ne_bytes();
-
         // WHEN / THEN
         assert_eq!(get_member_u64(&data, 0)?, 0x1234_5678_9ABC_DEF0);
-
         // GIVEN
         let data = 0xDEAD_BEEF_u32.to_ne_bytes();
-
         // WHEN / THEN
         assert_eq!(get_member_u32(&data, 0)?, 0xDEAD_BEEF);
-
         // GIVEN
         let data = (-12345i32).to_ne_bytes();
-
         // WHEN / THEN
         assert_eq!(get_member_i32(&data, 0)?, -12345);
-
         // GIVEN
         // Bounds checking
         let small_data = [0u8; 4];
-
         // WHEN / THEN
         assert!(get_member_u64(&small_data, 0).is_err());
         assert!(get_member_u64(&small_data, usize::MAX).is_err());

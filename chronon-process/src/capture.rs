@@ -22,8 +22,11 @@ pub enum CapturedThreadIdentity {
 }
 
 /// Trait for reading thread state for native unwinding.
+/// Captures registers and stack access while the identified thread is stopped.
 pub trait ThreadCapture: Send {
     /// Capture thread state for a stopped thread.
+    /// Captures state from one stop. Registers, syscall data, and stack bytes
+    /// must all describe that same stop.
     fn capture_inner(&self, identity: CapturedThreadIdentity) -> crate::Result<CapturedState>;
 
     /// Recycle captured state after consumers are done with it.
@@ -55,6 +58,7 @@ pub struct CapturedState {
     #[cfg(target_os = "linux")]
     pub syscall: crate::syscall::SyscallCapture,
     /// How to read stack memory during unwinding
+    /// Stack-memory access tied to the same stop as `regs`.
     pub stack: StackAccess,
 }
 
@@ -93,6 +97,7 @@ fn read_u64_from_buffer(data: &[u8], base: u64, addr: u64) -> Option<u64> {
 
 impl StackAccess {
     /// Read a u64 from the stack at the given address.
+    /// Reads one native-endian word, with no partial-read result.
     pub fn read_u64(&mut self, addr: u64) -> Option<u64> {
         match self {
             StackAccess::BoundedBuffer {

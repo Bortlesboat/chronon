@@ -7,6 +7,7 @@ fn first_nonempty_env(names: &[&str]) -> Option<String> {
 }
 
 #[must_use]
+/// Return the system host name, then `$HOSTNAME`, then `"unknown"`.
 pub fn current_host() -> String {
     hostname::get()
         .ok()
@@ -18,6 +19,7 @@ pub fn current_host() -> String {
 
 #[must_use]
 #[cfg(feature = "pyroscope")]
+/// Return the first nonempty user environment value, or `"unknown"`.
 pub(crate) fn current_user() -> String {
     first_nonempty_env(&["USER", "LOGNAME", "USERNAME"]).unwrap_or_else(|| "unknown".to_string())
 }

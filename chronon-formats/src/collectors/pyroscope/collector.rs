@@ -25,6 +25,12 @@ use super::window::{
     sample_span_start, WindowAccumulator, WindowSnapshot, MAX_SAMPLE_GAP_INTERVALS,
 };
 
+/// A remote-only collector with bounded background uploads.
+///
+/// Empty and fully filtered stacks are ignored. Thread status and capture
+/// metadata are not stored. `snapshot` is unsupported, and prepared replay has
+/// no local sample count. Dropping the collector aborts queued uploads; call
+/// `finish` to drain them for up to three seconds.
 pub struct PyroscopeCollector {
     uploads: Uploader,
     interner: FrameInterner,
@@ -49,6 +55,11 @@ pub struct PyroscopeCollector {
 pub(in crate::collectors) struct PreparedPyroscopeStack(Box<[FrameId]>);
 
 impl PyroscopeCollector {
+    /// Start a collector and its uploader thread.
+    ///
+    /// `sample_interval_us` controls sample weight and gap bridging. Filters and
+    /// filename policy are fixed in the frame interner. Network requests happen
+    /// only on the uploader thread.
     pub fn new(
         config: PyroscopeConfig,
         sample_interval_us: NonZeroU64,
@@ -121,6 +132,7 @@ impl PyroscopeCollector {
     ) {
         self.flush_late_correction();
         if self.flushed_through != Micros::ZERO && timestamp <= self.flushed_through {
+            // A normal late sample cannot reopen an uploaded time range.
             return;
         }
         let thread_key = ThreadKey::new(process_id, thread_id);
@@ -153,7 +165,7 @@ impl PyroscopeCollector {
         if end <= start {
             return;
         }
-        // Never resurrect a window that has already been flushed and uploaded.
+        // Never reopen a window that has already been queued for upload.
         let mut cursor = start.max(self.flushed_through);
         if cursor >= end {
             return;
@@ -356,6 +368,8 @@ impl Collector for PyroscopeCollector {
         run: SampleRun,
         frame_list: &FrameList,
     ) -> io::Result<()> {
+        // Aggregated runs can describe time that predates flushed windows. Send
+        // that weight as one protected correction instead of reopening windows.
         self.with_interned_stack(frame_list, |collector, stack| {
             collector.record_late_correction(run, stack);
             let timestamp = Micros(run.last_timestamp_us);

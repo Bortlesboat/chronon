@@ -156,6 +156,11 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     }
 
     /// Merge native frames into a Python stack without cloning its owned frames.
+    ///
+    /// A native read failure returns Python-only frames. Fatal truncation and
+    /// alignment failure also fall back for core files, but fail a live sample.
+    /// Entry markers are cleared on every Python-only fallback. Truncated
+    /// alignment failures are not counted as ordinary merge errors.
     pub(super) fn merge_raw_native_stack(
         &mut self,
         frame_list: FrameList,

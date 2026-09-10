@@ -1,3 +1,5 @@
+//! Moves native unwind and symbol work off the time-sensitive capture thread.
+
 use std::io;
 #[cfg(target_os = "linux")]
 use std::num::NonZeroU64;
@@ -24,6 +26,7 @@ use crate::profiler::unwinder::InitializedAnyUnwinder;
 const QUEUE_CAPACITY: usize = 4_096;
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Ordered work sent to the native processor thread.
 enum WorkerMessage {
     Iteration {
         timestamp_us: u64,
@@ -40,6 +43,7 @@ enum WorkerMessage {
 }
 
 #[derive(Default)]
+/// Atomic counters shared by the capture and processor threads.
 struct PipelineCounters {
     sample_count: AtomicU64,
     processed_iterations: AtomicU64,
@@ -48,12 +52,17 @@ struct PipelineCounters {
 }
 
 #[derive(Clone, Copy, Default)]
+/// Counters visible without stopping the native processor thread.
 pub(crate) struct NativePipelineProgress {
+    /// Submitted iterations that are queued or still being processed.
     pub(crate) pending_iterations: u64,
+    /// Deferred processing failures after successful capture.
     pub(crate) failed_iterations: u64,
+    /// Current cumulative native/Python merge error count.
     pub(crate) merge_errors: u64,
 }
 
+/// Final processor counters returned after all submitted work is consumed.
 pub(crate) struct NativePipelineStats {
     processor: chronon_unwind::NativeProcessorStats,
     processing_time: Duration,
@@ -76,6 +85,7 @@ impl NativePipelineStats {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Startup, channel, or output failure in deferred native processing.
 pub(crate) enum NativePipelineError {
     #[error("output collector startup failed: {0}")]
     CollectorStartup(#[source] io::Error),
@@ -91,6 +101,11 @@ pub(crate) enum NativePipelineError {
     Output(#[from] io::Error),
 }
 
+/// Bounded capture-to-processing pipeline for native samples.
+///
+/// The sampling thread captures registers and stack bytes. The worker owns the
+/// native processor and collector. A full queue drops an iteration instead of
+/// delaying the next target stop.
 pub(crate) struct NativePipeline {
     filled: Sender<WorkerMessage>,
     free: Receiver<CapturedSampleBatch>,
@@ -134,6 +149,8 @@ impl NativePipeline {
             })
             .map_err(NativePipelineError::ThreadStartup)?;
 
+        // Wait until collector and processor setup completes. If the channel
+        // closes, join the worker to keep its concrete startup error.
         let (supports_snapshot, warning) = match ready_rx.recv() {
             Ok(ready) => ready,
             Err(_) => {
@@ -164,6 +181,9 @@ impl NativePipeline {
         timestamp_us: u64,
     ) -> SampleCollection {
         if self.filled.is_full() {
+            // Do not capture work that cannot be queued. Linux may have an
+            // asynchronous stop in flight, so release it before reporting the
+            // dropped iteration.
             #[cfg(target_os = "linux")]
             let release_result = unwinder.release_outstanding_stops();
             #[cfg(target_os = "macos")]
@@ -231,11 +251,14 @@ impl NativePipeline {
         self.clear_deferred_on_next_iteration = true;
     }
 
+    /// Wait for every earlier iteration and return a consistent stats snapshot.
     pub(crate) fn drain(
         &mut self,
         mut on_wait: impl FnMut(),
     ) -> Result<NativePipelineStats, NativePipelineError> {
         let (reply, response) = crossbeam_channel::bounded(1);
+        // The channel is FIFO. A barrier reply means every message submitted
+        // before it has finished processing.
         send_while_waiting(&self.filled, WorkerMessage::Barrier(reply), &mut on_wait)
             .map_err(|_| self.worker_stopped_error())?;
         recv_while_waiting(&response, on_wait).ok_or_else(|| self.worker_stopped_error())
@@ -331,6 +354,8 @@ fn join_worker(
 impl Drop for NativePipeline {
     fn drop(&mut self) {
         if let Some(join) = self.join.take() {
+            // Drop is the abort path. Cancellation has priority in the worker,
+            // so queued samples need not be written before the join returns.
             let _ = self.cancel.try_send(());
             let _ = join.join();
         }
@@ -338,6 +363,7 @@ impl Drop for NativePipeline {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Own the deferred collector and process capture batches until finish or cancel.
 fn run_worker(
     filled: Receiver<WorkerMessage>,
     free: Sender<CapturedSampleBatch>,
@@ -372,6 +398,8 @@ fn run_worker(
     }
 
     loop {
+        // Cancellation wins over queued work. Normal completion uses the
+        // ordered Finish message and therefore finalizes the collector.
         let message = crossbeam_channel::select_biased! {
             recv(cancel) -> _ => return Ok(()),
             recv(filled) -> message => match message {
@@ -417,6 +445,8 @@ fn run_worker(
                 counters
                     .processed_iterations
                     .fetch_add(1, Ordering::Relaxed);
+                // Count processing failures only when capture itself worked.
+                // The sampling loop already accounts for capture failures.
                 if failed && capture_succeeded {
                     counters.failed_iterations.fetch_add(1, Ordering::Relaxed);
                 }

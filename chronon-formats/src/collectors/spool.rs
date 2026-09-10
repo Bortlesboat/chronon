@@ -1,13 +1,12 @@
 //! Bounded-memory per-thread record spooling for structured collectors.
 //!
-//! This module owns spool directory lifecycle, buffered record I/O, and one
-//! pending record per thread. Record encoding and collector-specific
-//! coalescing policy remain with each collector.
+//! Spool directories own buffered record I/O and one pending record per
+//! thread. Each collector defines its record encoding and coalescing policy.
 //!
-//! Records stream directly to disk during collection so memory stays bounded
-//! to interned frames and one pending record per thread. Finalization
-//! deliberately rereads the spool: the extra I/O avoids memory cliffs on long
-//! profiles.
+//! Records stream to disk during collection. Memory use stays bounded by
+//! interned frames, one pending record per thread, and at most 64 buffered file
+//! writers. Finalization rereads the spool instead of building sample history
+//! in memory.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -30,6 +29,8 @@ pub(super) fn read_u64_opt(
     reader: &mut impl Read,
     truncated_msg: &'static str,
 ) -> io::Result<Option<u64>> {
+    // EOF before the field is a clean end of records. EOF inside the field is
+    // a corrupt record.
     let mut bytes = [0u8; 8];
     let mut read = 0usize;
     while read < bytes.len() {
@@ -118,6 +119,8 @@ impl Drop for SpoolDir {
 }
 
 #[derive(Default)]
+/// Keeps the first spool write failure so later operations cannot resume after
+/// an unknown amount of data reached disk.
 struct WriterPool {
     writers: HashMap<PathBuf, BufWriter<File>>,
     failure: Option<Arc<io::Error>>,
@@ -190,11 +193,14 @@ impl WriterPool {
 }
 
 /// A record that can be appended to and read from a thread spool.
+///
+/// `read_from` returns `Ok(false)` only for clean EOF before a record starts.
 pub(super) trait SpoolRecord: Default {
     const MAGIC: &'static [u8];
     const INVALID_MAGIC: &'static str;
 
     fn write_to<W: Write>(&self, writer: &mut W) -> io::Result<()>;
+    /// Replace `record` with the next value, or report clean end of stream.
     fn read_from<R: Read>(reader: &mut R, record: &mut Self) -> io::Result<bool>;
 }
 
@@ -214,6 +220,9 @@ impl std::error::Error for StickyIoError {
 }
 
 /// Disk-backed records for one thread, with one pending record for coalescing.
+///
+/// Replacing a pending record writes the old one first. Callers must flush
+/// before reading. The record buffer passed to `for_each_record` is reused.
 pub(super) struct ThreadSpool<R: SpoolRecord> {
     path: PathBuf,
     writers: Rc<RefCell<WriterPool>>,

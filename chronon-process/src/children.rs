@@ -204,6 +204,7 @@ fn build_process_tree(
     let mut visited = HashSet::from([root]);
     let mut pending = vec![(root, root_children)];
     while let Some((parent, mut children)) = pending.pop() {
+        // Mark a PID on first sight to make malformed cycles and duplicates harmless.
         sort_dedup_children(&mut children);
         children.retain(|pid| visited.insert(*pid));
         for &child in children.iter().rev() {
@@ -229,6 +230,7 @@ pub fn discover_all_descendants(root: Pid) -> crate::Result<Vec<Pid>> {
 fn flatten_process_tree(mut tree: ProcessTree) -> Vec<Pid> {
     let mut descendants = Vec::new();
     let mut pending = tree.children.remove(&tree.root).unwrap_or_default();
+    // Reverse each sorted child list so the stack emits a stable depth-first order.
     pending.reverse();
 
     while let Some(pid) = pending.pop() {
@@ -255,6 +257,7 @@ fn list_child_pids(ppid: i32) -> crate::Result<Vec<i32>> {
         return Err(crate::Error::ProcessNotFound { pid: ppid });
     }
 
+    // SAFETY: a null buffer with size zero asks libproc for the required capacity.
     let count = unsafe { proc_listchildpids(ppid, std::ptr::null_mut(), 0) };
     if count < 0 {
         return Err(std::io::Error::last_os_error().into());
@@ -274,6 +277,7 @@ fn list_child_pids(ppid: i32) -> crate::Result<Vec<i32>> {
         .checked_mul(bytes_per_pid)
         .and_then(|size| libc::c_int::try_from(size).ok())
         .ok_or(crate::Error::ChildProcessBufferOverflow { count })?;
+    // SAFETY: `buffer` is writable for `buf_size` bytes.
     let n = unsafe { proc_listchildpids(ppid, buffer.as_mut_ptr(), buf_size) };
 
     if n < 0 {
@@ -294,6 +298,7 @@ fn pid_exists(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
+    // SAFETY: signal zero checks the PID without delivering a signal.
     let rc = unsafe { libc::kill(pid, 0) };
     if rc == 0 {
         return true;
@@ -325,10 +330,12 @@ pub fn subprocess_output_path(base_output: &str, pid: Pid) -> String {
 /// Tracks new child processes of a root PID via periodic polling.
 ///
 /// Each [`poll`](Self::poll) returns only newly discovered PIDs.  Does not
-/// own a thread — callers drive the polling cadence.
+/// own a thread. Callers drive the polling cadence.
 ///
 /// Seen PIDs use `Vec` (linear scan): bounded by `MAX_CHILD_PROFILERS`
 /// (100), where hashing overhead exceeds the scan cost.
+///
+/// Exited PIDs leave the seen set and can be reported again after PID reuse.
 pub struct ChildProcessMonitor {
     root_pid: Pid,
     seen_pids: Vec<Pid>,
@@ -399,7 +406,8 @@ mod tests {
             ("profile", 1234, "profile.1234"),
         ];
 
-        // WHEN/THEN
+        // WHEN
+        // THEN
         for (input, pid, expected) in cases {
             assert_eq!(subprocess_output_path(input, Pid::from_raw(pid)), expected);
         }
@@ -426,7 +434,8 @@ mod tests {
             monitor.seen_pids.push(self_pid);
         }
 
-        // WHEN/THEN
+        // WHEN
+        // THEN
         assert!(monitor.at_capacity());
         assert!(monitor.poll()?.is_empty());
         Ok(())

@@ -23,6 +23,7 @@ use chronon_formats::opcodes;
 const NUMERIC_OPCODE_NAMES: OpcodeNameTable = [None; 256];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum, Default)]
+/// Output formats accepted by live capture and replay.
 pub(crate) enum OutputFormat {
     /// Flamegraph SVG output
     #[default]
@@ -41,6 +42,7 @@ pub(crate) enum OutputFormat {
     Pyroscope,
 }
 
+/// Collector settings that do not depend on one output path.
 pub(crate) struct RunCollectorOptions {
     pub(crate) collector: CollectorOptions,
     pub(crate) pyroscope: crate::pyroscope::PyroscopeOptions,
@@ -48,6 +50,7 @@ pub(crate) struct RunCollectorOptions {
     pub(crate) native_only: bool,
 }
 
+/// Owned request that can build collectors on a worker thread.
 pub(crate) struct OwnedRunCollectorRequest {
     pub(crate) pid: i32,
     pub(crate) output: String,
@@ -99,6 +102,7 @@ pub(crate) fn pyroscope_fallback_service_name(pid: i32) -> String {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure to resolve a Pyroscope label from the target environment.
 enum PyroscopeLabelError {
     #[error("Failed to read target environment variables from process {pid}: {source}")]
     ReadTarget {
@@ -188,6 +192,7 @@ pub(crate) fn build_pyroscope_collector(
     .map_err(io::Error::other)
 }
 
+/// Target and timing metadata passed to a file collector.
 pub(crate) struct CollectorContext<'a> {
     pub(crate) pid: i32,
     pub(crate) output: &'a str,
@@ -197,6 +202,7 @@ pub(crate) struct CollectorContext<'a> {
 }
 
 #[derive(Default)]
+/// Output behavior shared by live capture and replay.
 pub(crate) struct CollectorOptions {
     pub(crate) filters: FrameFilters,
     pub(crate) gecko_skip_idle: bool,
@@ -204,6 +210,7 @@ pub(crate) struct CollectorOptions {
     pub(crate) binary_compression: bool,
 }
 
+/// Opcode names selected for an output format, plus an optional fallback warning.
 pub(crate) struct OpcodeLabelPlan {
     pub(crate) labels: Option<OpcodeLabels>,
     pub(crate) warning: Option<String>,
@@ -236,6 +243,7 @@ pub(crate) fn plan_opcode_labels(
     }
 }
 
+/// Concrete file collector before it is erased behind a collector trait object.
 pub(super) enum FileCollector {
     StackCount(StackCountCollector),
     Binary(BinaryCollector),
@@ -365,6 +373,8 @@ where
         1 => collectors.pop().ok_or_else(|| {
             io::Error::other("collector list became empty after its length was checked")
         }),
+        // Multiplex preserves one sampling pass while feeding every requested
+        // output format in the same order.
         _ => Ok(Box::new(MultiplexCollector::new(collectors))),
     }
 }

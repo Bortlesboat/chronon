@@ -1,5 +1,9 @@
-//! See <https://github.com/google/perfetto/tree/main/protos/perfetto/trace>.
+//! Perfetto packet encoding for Chrometrace output.
+//!
+//! The output is a protobuf `Trace` stream. Each packet is encoded as repeated
+//! field 1 instead of buffering an outer `Trace` message.
 
+//! See <https://github.com/google/perfetto/tree/main/protos/perfetto/trace>.
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::num::NonZeroUsize;
@@ -130,6 +134,8 @@ impl ThreadTrack {
     }
 
     pub(super) fn sample_end_timestamp(&self, timestamp_us: u64, sample_interval_us: u64) -> u64 {
+        // Do not end an open slice before its last sample or more than one
+        // interval after it.
         self.last_sample_us.map_or(timestamp_us, |previous| {
             timestamp_us
                 .max(previous)
@@ -206,6 +212,8 @@ impl TraceWriter {
         thread_id: u64,
         process_name: Option<&str>,
     ) -> io::Result<ThreadTrack> {
+        // Perfetto thread descriptors require a signed 32-bit TID. Process
+        // tracks use the high UUID bit so they cannot collide with thread UUIDs.
         let tid = i32::try_from(thread_id).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -275,6 +283,8 @@ impl TraceWriter {
         stack: &[u32],
         status: ThreadStatus,
     ) -> io::Result<()> {
+        // Clamp regressions to the prior timestamp. A gap longer than one
+        // interval closes the old stack before the new sample begins.
         let timestamp_us = track
             .last_sample_us
             .map_or(timestamp_us, |previous| timestamp_us.max(previous));
@@ -322,6 +332,8 @@ impl TraceWriter {
     }
 
     pub(super) fn reset_incremental_state(&mut self) -> io::Result<()> {
+        // Move the frame IID base forward before clearing first-use state so a
+        // new interner cannot reuse identifiers from the prior epoch.
         self.frame_iid_base = self
             .frame_iid_base
             .checked_add(self.emitted_frames.len() as u64)
@@ -366,6 +378,8 @@ impl TraceWriter {
         next_stack: &[u32],
         status: ThreadStatus,
     ) -> io::Result<()> {
+        // Stacks are root first. Close the old tail and open the new tail after
+        // their longest common root prefix.
         let shared_depth = track
             .stack
             .iter()
@@ -402,6 +416,8 @@ impl TraceWriter {
         let global_frame_index = self.frame_iid_base + u64::from(frame_index);
         let name_iid = global_frame_index + 1;
         let frame_position = frame_index as usize;
+        // Perfetto requires interned names and strings on their first use in an
+        // incremental-state epoch.
         let first_use = self
             .emitted_frames
             .get(frame_position)

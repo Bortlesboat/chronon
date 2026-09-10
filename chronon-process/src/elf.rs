@@ -15,8 +15,10 @@ use std::sync::OnceLock;
 pub struct RDebug {
     r_version: i32,
     _pad: i32,
+    /// Address of the first `link_map` entry in the target address space.
     pub r_map: u64,
     r_brk: u64,
+    /// Dynamic-linker update state. Zero means the link map is consistent.
     pub r_state: i32,
     _pad2: i32,
     r_ldbase: u64,
@@ -28,9 +30,12 @@ pub struct RDebug {
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LinkMap {
+    /// Load bias to add to static virtual addresses in this image.
     pub l_addr: u64,
+    /// Target address of the NUL-terminated image path.
     pub l_name: u64,
     l_ld: u64,
+    /// Target address of the next entry, or zero at the end of the list.
     pub l_next: u64,
     l_prev: u64,
 }
@@ -70,6 +75,7 @@ impl LoadSegment {
             return false;
         }
 
+        // A page-rounded edge belongs here only if an adjacent segment does not share it.
         self.contains_unshared_page_rounded_head(mapping, prev_seg, page_size)
             || self.contains_unshared_page_rounded_tail(mapping, next_seg, page_size)
     }
@@ -213,6 +219,10 @@ pub fn collect_load_segments(elf: &Elf) -> Vec<LoadSegment> {
 /// - the segment fully containing the mapping's file range, allowing the
 ///   mapping to end at the page-rounded segment file end, or
 /// - the mapping's file range fully containing the segment's file range.
+///
+/// `segments` must be in file-offset order. Mutual containment covers partial
+/// mappings. A page-rounded head or tail is accepted only when it does not
+/// cross into the adjacent segment's file contribution.
 pub fn find_load_contribution_for_file_range(
     segments: &[LoadSegment],
     file_off: u64,
@@ -271,6 +281,7 @@ const DEFAULT_PAGE_SIZE: u64 = 0x1000;
 pub(crate) fn system_page_size() -> u64 {
     static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
+        // SAFETY: sysconf reads process configuration and has no pointer arguments.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if page_size > 0 {
             page_size as u64

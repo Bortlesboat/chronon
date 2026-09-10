@@ -31,6 +31,7 @@ pub(crate) fn environment_variables_from_nul_separated(
         let Some(separator) = entry.iter().position(|byte| *byte == b'=') else {
             continue;
         };
+        // The first entry for a name wins and fills every duplicate request.
         let Some(indices) = unresolved.remove(&entry[..separator]) else {
             continue;
         };
@@ -103,15 +104,15 @@ pub trait ProcessMemory {
         read_each(self, reads)
     }
 
-    /// Read as much as is mapped at `addr`, returning how many bytes landed.
+    /// Read as much as the backend can report as a successful prefix.
     ///
-    /// Unlike [`Self::read`], a short read is success. Callers that walk a
-    /// stack rely on this: they ask for the whole stack knowing the tail may
-    /// be unmapped, and take whatever comes back. Backends that cannot report
-    /// a partial length treat a successful read as the full buffer.
+    /// Native partial-read backends return a short count when a later page is
+    /// unreadable. The default implementation uses the exact [`Self::read`]
+    /// contract and therefore returns only the full length or an error.
     ///
     /// # Errors
-    /// Returns an error only if nothing could be read at all.
+    /// The exact-read fallback propagates its error even if the backend changed
+    /// part of `buf` before it failed.
     fn read_partial(&self, addr: RemoteAddress, buf: &mut [u8]) -> Result<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -175,13 +176,17 @@ pub trait ProcessMemory {
 }
 
 /// Platform-agnostic process handle.
+/// A live process or Linux core file behind one memory interface.
 #[derive(Clone)]
 pub enum Process {
     #[cfg(target_os = "linux")]
+    /// A live Linux process.
     Linux(linux::LinuxProcess),
     #[cfg(target_os = "linux")]
+    /// A Linux ELF core file with optional mapped image files.
     CoreFile(corefile::CoreFileProcess),
     #[cfg(target_os = "macos")]
+    /// A live macOS process.
     MacOS(macos::MacOSProcess),
 }
 
@@ -315,6 +320,7 @@ pub fn environment_variables(pid: i32, names: &[&str]) -> Result<Vec<Result<Opti
 
 /// Read the command line of a live process, or `None` if it is gone, has an
 /// empty command line, or the platform is unsupported.
+/// Other read errors also return `None`.
 #[must_use]
 pub fn command_line(pid: i32) -> Option<String> {
     #[cfg(target_os = "linux")]
@@ -342,6 +348,9 @@ pub fn executable_path(pid: i32) -> Result<Option<std::path::PathBuf>> {
     }
 }
 
+/// Returns the executable basename, without a Linux ` (deleted)` suffix.
+///
+/// A non-UTF-8 path uses a lossy display name. Read errors return `None`.
 pub fn process_name(pid: i32) -> Option<String> {
     let executable = executable_path(pid).ok().flatten()?;
     let executable = executable.to_string_lossy();

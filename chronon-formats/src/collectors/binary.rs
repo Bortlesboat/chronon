@@ -2,7 +2,7 @@
 //!
 //! `--hide-importlib` and runtime filtering are applied at write time. The
 //! binary frame record does not carry `is_python_runtime`, so the runtime filter
-//! can't be reapplied on replay — applying it here keeps capture and replay
+//! cannot be reapplied on replay. Applying it here keeps capture and replay
 //! in agreement.
 
 use std::fs::File;

@@ -9,7 +9,7 @@
 //!
 //! This is a pure display concern: the engine reports *how much* a value dropped
 //! as an [`Omitted`], and this module turns that structured count into the
-//! rendered token. It emits markers but never parses them back — the omission
+//! rendered token. It emits markers but never parses them back. The omission
 //! count travels as data ([`Omitted`]), not as text to be re-lexed.
 
 use chronon_python_engine::preview::Omitted;
@@ -57,6 +57,7 @@ fn format_count(n: usize) -> String {
 // ("999.9k" = 6 chars, "1.0M" = 4), so the widest output in [0, chars] sits at
 // either chars itself or at 999_999 = "999.9k". Beyond 10^9 the M form only
 // grows, so no further pivot is needed.
+
 #[must_use]
 fn max_format_len_up_to(chars: usize) -> usize {
     let mut max = chars_count(&format_count(chars));

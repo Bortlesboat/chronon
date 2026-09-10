@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[inline]
 #[must_use]
+/// Append `.` and `suffix` to the complete path, without replacing extensions.
 pub fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut base = path.as_os_str().to_os_string();
     base.push(".");
@@ -21,6 +22,8 @@ pub(super) fn create_unique_sidecar<T>(
     suffix: &str,
     mut create: impl FnMut(&Path) -> io::Result<T>,
 ) -> io::Result<(PathBuf, T)> {
+    // The caller must use create-new semantics in `create`. A collision only
+    // advances the process-local sequence and never replaces an existing path.
     loop {
         let id = NEXT_TEMPORARY_ID.fetch_add(1, Ordering::Relaxed);
         let unique_suffix = format!("{suffix}.{}.{id}", std::process::id());

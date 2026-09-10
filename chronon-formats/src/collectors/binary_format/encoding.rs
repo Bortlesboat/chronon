@@ -51,7 +51,9 @@ impl RecordPrefix {
 pub struct DecodedSample {
     pub thread_id: NativeThreadId,
     pub process_id: ProfileProcessId,
+    /// Absolute timestamp in microseconds.
     pub timestamp_us: u64,
+    /// Known status bits from the low wire byte.
     pub status: ThreadStatus,
 }
 
@@ -219,7 +221,7 @@ fn decode_repeat(
 
     // Parse all (delta, status) pairs and accumulate the timestamp locally.
     // Only commit to state.prev_timestamp after the entire loop succeeds.
-    // Frame indices stay in current_stack (unchanged for REPEAT) — callers
+    // Frame indices stay in current_stack (unchanged for REPEAT). Callers
     // borrow them via the lending cursor, so no Arc allocation needed.
     let mut ts = state.prev_timestamp;
     for _ in 0..count {
@@ -403,8 +405,7 @@ enum EncodingChoice {
     PopPush { pop: usize, shared: usize },
 }
 
-/// Compare two stacks and determine the best encoding.
-///
+/// Choose an encoding from stack shape, without computing exact encoded sizes.
 #[inline]
 #[must_use]
 fn choose_encoding_choice(prev: &[u32], curr: &[u32]) -> EncodingChoice {
@@ -445,6 +446,7 @@ fn choose_encoding_choice(prev: &[u32], curr: &[u32]) -> EncodingChoice {
         return EncodingChoice::Suffix { shared };
     }
 
+    // This shape heuristic avoids an encoded-size pass.
     // Only worth it if we save bytes (shared > overhead)
     // Heuristic: use POP_PUSH if shared >= 50% of smaller stack
     if shared * 2 >= min_len {
@@ -534,6 +536,8 @@ pub(super) fn encode_sample(
         }
     }
 
+    // Update the previous stack and timestamp only after the non-repeat record
+    // is encoded.
     state.prev_stack.clear();
     state.prev_stack.extend_from_slice(frames);
     state.prev_timestamp = next_timestamp;

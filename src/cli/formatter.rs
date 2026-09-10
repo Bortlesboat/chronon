@@ -21,7 +21,7 @@ impl DisplayFilters {
         Self { runtime, importlib }
     }
 
-    /// Clear filters that only act on Python frames — they're dead weight in
+    /// Clear filters that only act on Python frames, they're dead weight in
     /// native-only mode and would silently drift if new ones get added.
     #[must_use]
     pub(super) fn for_native_only(mut self) -> Self {
@@ -69,6 +69,7 @@ fn frame_label(index: usize) -> String {
     format!("Frame {index}").bright_black().bold().to_string()
 }
 
+/// Rendered frame plus whether source context was appended.
 pub(super) struct FormattedFrame {
     text: String,
     has_source: bool,
@@ -88,6 +89,7 @@ impl FormattedFrame {
     }
 }
 
+/// Stateful dump formatter with optional source and opcode context.
 pub(super) struct FrameFormatter<'a> {
     source_provider: Option<&'a mut SourceProvider>,
     /// Python (major, minor) version for opcode name resolution.

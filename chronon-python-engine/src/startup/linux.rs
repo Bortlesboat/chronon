@@ -39,9 +39,10 @@ pub fn process_has_loaded_libpython(pid: i32) -> Result<bool, ExecutableClassifi
     Ok(false)
 }
 
-/// Open a file, memory-map it, parse as ELF, and pass to a callback.
+/// Open a file, memory-map it, parse it as ELF, and pass it to a callback.
 ///
-/// Returns `None` if any step fails (missing file, invalid ELF, etc.).
+/// # Errors
+/// Returns an error if the file cannot be opened, mapped, or parsed.
 fn with_parsed_elf<T>(
     path: &Path,
     f: impl FnOnce(&goblin::elf::Elf<'_>) -> T,
@@ -50,8 +51,8 @@ fn with_parsed_elf<T>(
         path: path.to_owned(),
         source,
     })?;
-    // SAFETY: Memory-mapping a file is safe when the file is opened read-only
-    // and we do not modify the backing storage while the mapping is live.
+    // SAFETY: `file` is valid for the mapping call. This assumes that the
+    // executable is not modified in place while the read-only map is alive.
     let mmap =
         unsafe { Mmap::map(&file) }.map_err(|source| ExecutableClassificationError::Map {
             path: path.to_owned(),

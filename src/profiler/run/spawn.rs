@@ -18,6 +18,7 @@ use super::lifecycle::{
 };
 use super::startup::{run_spawn_startup, StartupError, StartupProbeContext, StartupTarget};
 
+/// Resolved command parts and startup mode for a spawned target.
 pub(crate) struct SpawnRequest<'a> {
     executable: &'a str,
     args: &'a [String],
@@ -74,12 +75,14 @@ impl<'a> SpawnRequest<'a> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// User-visible milestones during spawned-target bootstrap.
 pub(crate) enum SpawnBootstrapEvent {
     Attaching { pid: i32 },
     Following { target_pid: i32, root_pid: i32 },
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure to spawn, discover, attach, or initialize a target.
 pub(crate) enum SpawnBootstrapError {
     #[error("could not start the spawned target")]
     Spawn(#[source] std::io::Error),
@@ -140,6 +143,7 @@ impl SpawnBootstrapError {
     }
 }
 
+/// Initialized target plus the root child that must be reaped at shutdown.
 pub(crate) struct BootstrappedTarget {
     pid: i32,
     unwinder: InitializedAnyUnwinder,
@@ -155,6 +159,7 @@ impl BootstrappedTarget {
         &mut self.unwinder
     }
 
+    /// Detach the unwinder, then stop and reap the root spawn process.
     pub(crate) fn finish_and_reap_child(mut self) -> chronon::Result<Option<ProcessExit>> {
         let detach_result = self.unwinder.detach_and_take_root_process_exit();
         drop(self.unwinder);
@@ -172,6 +177,10 @@ impl BootstrappedTarget {
     }
 }
 
+/// Spawn a command and return the initialized process selected for profiling.
+///
+/// Python startup may follow a child created by a wrapper, so the returned PID
+/// can differ from the root child retained for cleanup.
 pub(crate) fn bootstrap_spawn_target(
     request: &SpawnRequest<'_>,
     unwinder_config: chronon::UnwinderConfig,
@@ -247,6 +256,8 @@ pub(crate) fn bootstrap_spawn_target(
             unwinder
         }
         Err(source) => {
+            // Preserve an exit observed by try_wait. If the child is still
+            // running, cleanup supplies the best available exit information.
             let wait_result = child.try_wait();
             let shutdown_exit = shutdown_profiled_child(&mut child, target_pid);
             return Err(match wait_result {

@@ -76,11 +76,16 @@ impl ReferenceContribution<'_> {
 }
 
 #[derive(Clone, Copy)]
+/// The image base and permissions inferred for one process mapping.
 pub(super) struct ResolvedElfMapping {
     pub(super) image_base: ModuleImageBase,
     pub(super) is_executable: bool,
 }
 
+/// Correlates mapping file ranges with an ELF image's PT_LOAD segments.
+///
+/// A match produces one image-wide AVMA/SVMA base. Ambiguous page overlap is
+/// rejected. The `.text` section is used only when no PT_LOAD data exists.
 pub(super) struct ElfImageLayout<'a> {
     info: &'a ElfSectionInfo,
 }
@@ -201,10 +206,13 @@ impl<'a> ElfImageLayout<'a> {
     }
 }
 
+/// Map one ELF image and retain the unwind sections used by framehop.
 pub(super) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo> {
     use std::fs::File;
 
     let file = File::open(path)?;
+    // SAFETY: section values retain the read-only map. Callers require the
+    // object file to remain unchanged while its unwind data is in use.
     let mmap = Arc::new(unsafe { Mmap::map(&file) }?);
     let bytes = &mmap[..];
 
@@ -463,6 +471,9 @@ pub(crate) struct MemFuncSyms {
 /// Recover exported function symbols from a deleted object's mapped `.dynsym`,
 /// sizing the table from `DT_GNU_HASH` (or `DT_HASH`). The static `.symtab` is
 /// gone with the file; this is the best we can do for naming native frames.
+///
+/// Hash metadata supplies the symbol count. Reads are capped at 16 MiB of
+/// strings and two million symbols to bound corrupt target data.
 #[cfg(target_os = "linux")]
 pub(crate) fn load_dynamic_symbols_from_memory(
     process: &chronon_process::LinuxProcess,
@@ -618,6 +629,9 @@ pub(crate) struct RecoveredBuildId {
 /// Recover an object's GNU build ID from a still-mapped `PT_NOTE` segment. With
 /// it in hand wholesym fetches the matching debug file (local `.build-id` tree
 /// or debuginfod) exactly as for a present file.
+///
+/// A malformed note ends the scan of that segment and can produce a missing-ID
+/// error even when later bytes contain another note.
 #[cfg(target_os = "linux")]
 pub(crate) fn load_build_id_from_memory(
     process: &chronon_process::LinuxProcess,
@@ -820,6 +834,8 @@ fn resolve_image_base_from_reference(
 ///
 /// This is the shared conversion logic used by both `ModuleManager`
 /// and `CoreModuleLoader`.
+///
+/// Returns `None` until both the image base and section data are available.
 pub(super) fn module_to_framehop(
     module: &ModuleInfo,
 ) -> Option<framehop::Module<FramehopSectionData>> {
@@ -915,6 +931,8 @@ mod tests {
 
         for path in &paths {
             if let Ok(file) = File::open(path) {
+                // SAFETY: the test does not modify or truncate this executable
+                // while the read-only map exists.
                 if let Ok(mmap) = unsafe { Mmap::map(&file) } {
                     if let Ok(elf) = Elf::parse(&mmap) {
                         let base = calculate_base_svma(&elf);
@@ -1002,6 +1020,8 @@ mod tests {
 
         for path in &paths {
             if let Ok(file) = File::open(path) {
+                // SAFETY: the test does not modify or truncate this executable
+                // while the read-only map exists.
                 if let Ok(mmap) = unsafe { Mmap::map(&file) } {
                     if let Ok(elf) = Elf::parse(&mmap) {
                         // .nonexistent_section_xyz should not exist

@@ -74,12 +74,18 @@ pub fn is_self_ptrace_denied(error: &(dyn StdError + 'static)) -> bool {
     })
 }
 
+/// Binary format being parsed when a structured parse error occurs.
 #[derive(Debug)]
 pub enum ObjectFormat {
+    /// ELF core file.
     ElfCore,
+    /// ELF executable or shared object.
     Elf,
+    /// Thin Mach-O file.
     MachO,
+    /// Selected architecture slice within a fat Mach-O file.
     MachOSlice,
+    /// Fat Mach-O container.
     FatMachO,
 }
 
@@ -98,7 +104,9 @@ impl fmt::Display for ObjectFormat {
 /// Which direction a remote memory transfer was going.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryOperation {
+    /// Transfer from the target process.
     Read,
+    /// Transfer to the target process.
     Write,
 }
 
@@ -118,6 +126,7 @@ pub enum PermissionDeniedCause {
     #[error("a process cannot ptrace its own threads")]
     SelfPtrace,
     #[error("the operating system refused access to the target process")]
+    /// The operating system denied access for an unspecified policy reason.
     Denied,
 }
 
@@ -139,17 +148,24 @@ pub enum Error {
     /// Permission denied (corresponds to `PyExc_PermissionError`)
     // Displays `detail` rather than `cause`: `detail` carries the OS text that the
     // user-facing renderers print, while `cause` only classifies the denial.
+    /// Access was denied by an identified policy or by the operating system.
     #[error("Permission denied: {detail}")]
     PermissionDenied {
         #[source]
+        /// Machine-readable denial category.
         cause: PermissionDeniedCause,
+        /// Operating-system detail shown to the user.
         detail: String,
     },
 
+    /// A supported binary format could not be parsed.
     #[error(fmt = fmt_binary_parse)]
     BinaryParse {
+        /// Format being parsed.
         format: ObjectFormat,
+        /// Input path, when the data came from a named file.
         path: Option<PathBuf>,
+        /// Parser failure.
         source: goblin::error::Error,
     },
 
@@ -203,10 +219,14 @@ pub enum Error {
         source: Box<dyn StdError + Send + Sync>,
     },
 
+    /// A native API returned a platform status code.
     #[error(fmt = fmt_native_operation_failed)]
     NativeOperationFailed {
+        /// Operation attempted.
         operation: &'static str,
+        /// Thread, port, or other numeric target, when one applies.
         target: Option<u64>,
+        /// Platform status code. Zero means no failure code was available.
         code: i32,
     },
 
@@ -234,16 +254,22 @@ pub enum Error {
     /// Failed to read memory from remote process
     #[error("failed to read {size} bytes at address 0x{address:x}")]
     MemoryRead {
+        /// Target virtual address.
         address: usize,
+        /// Requested byte count.
         size: usize,
+        /// Operating-system read failure.
         source: io::Error,
     },
 
     /// Failed to write memory to remote process
     #[error("failed to write {size} bytes at address 0x{address:x}")]
     MemoryWrite {
+        /// Target virtual address.
         address: usize,
+        /// Requested byte count.
         size: usize,
+        /// Operating-system write failure.
         source: io::Error,
     },
 
@@ -255,9 +281,13 @@ pub enum Error {
         "{operation} stopped after {transferred} of {size} bytes at address 0x{address:x} (unmapped memory)"
     )]
     MemoryUnmapped {
+        /// Direction of the transfer.
         operation: MemoryOperation,
+        /// First target virtual address requested.
         address: usize,
+        /// Requested byte count.
         size: usize,
+        /// Byte count completed before the unmapped range.
         transferred: usize,
     },
 
@@ -266,9 +296,13 @@ pub enum Error {
         "{context}: buffer bounds error (offset={offset}, size={size}, buffer_len={buffer_len})"
     )]
     BufferBoundsError {
+        /// Byte offset of the requested range.
         offset: usize,
+        /// Requested byte count.
         size: usize,
+        /// Total source-buffer length.
         buffer_len: usize,
+        /// Structure or operation that supplied the range.
         context: &'static str,
     },
 
@@ -277,11 +311,14 @@ pub enum Error {
     /// Automatically captures the current span trace for diagnostics.
     #[error("{context}{}", SpanTraceSuffix(span_trace))]
     WithContext {
+        /// Description of the failed operation.
         context: String,
         // Erased rather than `Box<Error>`: thiserror hands `source()` the box itself
         // for a sized inner type, which would defeat the `downcast_ref::<Error>()`
         // done by `find_in_chain` and by the CLI diagnostic renderer.
+        /// Original error with its source chain preserved.
         source: Box<dyn StdError + Send + Sync>,
+        /// Span trace captured when context was added.
         span_trace: SpanTrace,
     },
 }
@@ -337,6 +374,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 ///
 /// This provides a convenient way to add context when propagating errors,
 /// using `.context("message")` or `.with_context(|| format!(...))`.
+/// Adds an operation description while preserving the original source chain.
 pub trait ErrorContext<T> {
     /// Add context to an error, explaining what operation was being attempted.
     ///

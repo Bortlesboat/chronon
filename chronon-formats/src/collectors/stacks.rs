@@ -175,6 +175,7 @@ struct StackSlot {
 }
 
 #[derive(Clone, Copy)]
+/// Index of a prepared stack in its owning [`StackCounts`].
 pub(crate) struct StackCountHandle(usize);
 
 impl FrameData {
@@ -218,6 +219,7 @@ impl FrameData {
     }
 }
 
+/// Content-addressed stack counts used by collapsed output collectors.
 pub(crate) struct StackCounts {
     stack_index: HashTable<usize>,
     stack_slots: Vec<StackSlot>,
@@ -330,6 +332,11 @@ impl StackCounts {
         self.record_prepared_count(handle, count);
     }
 
+    /// Intern a filtered root-first stack without incrementing its count.
+    ///
+    /// The returned handle is valid while this `StackCounts` exists. Visible
+    /// filenames, line numbers, synthetic state, and unresolved native identity
+    /// all contribute to stack identity.
     pub(crate) fn prepare_frame_list(
         &mut self,
         frame_list: &FrameList,
@@ -384,6 +391,7 @@ impl StackCounts {
         self.sample_count == 0
     }
 
+    /// Render interned stacks and merge any labels that become equal as text.
     pub(crate) fn to_collapsed_counts(&self) -> FxHashMap<String, u64> {
         let mut result = FxHashMap::with_capacity_and_hasher(self.stack_slots.len(), FxBuildHasher);
         let mut buf = String::with_capacity(4096);

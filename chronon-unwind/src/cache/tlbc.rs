@@ -51,10 +51,15 @@ impl TLBCCacheEntry {
 }
 
 #[derive(Default)]
+/// Lookup and invalidation counters for the per-thread bytecode cache.
 pub struct TLBCCacheStats {
+    /// Lookups served by a current entry.
     pub hits: u64,
+    /// Lookups with no entry.
     pub misses: u64,
+    /// Full-cache generation changes.
     pub invalidations: u64,
+    /// Entries removed because their own generation was stale.
     pub stale_removals: u64,
 }
 

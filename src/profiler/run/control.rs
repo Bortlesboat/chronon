@@ -1,4 +1,7 @@
+//! Mutable pause and snapshot state for one profiling session.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Command accepted by the live session control channel.
 pub(crate) enum SessionCommand {
     Resume,
     Pause,
@@ -6,6 +9,7 @@ pub(crate) enum SessionCommand {
     Stop,
 }
 
+/// Tracks collection state and allocates snapshot sequence numbers.
 pub(crate) struct SessionControl {
     collection_enabled: bool,
     snapshot_sequence: u32,
@@ -26,14 +30,17 @@ impl SessionControl {
         self.collection_enabled
     }
 
+    /// Enable collection and report whether the state changed.
     pub(crate) fn resume(&mut self) -> bool {
         !std::mem::replace(&mut self.collection_enabled, true)
     }
 
+    /// Disable collection and report whether the state changed.
     pub(crate) fn pause(&mut self) -> bool {
         std::mem::replace(&mut self.collection_enabled, false)
     }
 
+    /// Reserve the next sequence number, or return `None` at `u32::MAX`.
     pub(crate) fn reserve_snapshot_checked(&mut self) -> Option<u32> {
         self.snapshot_sequence = self.snapshot_sequence.checked_add(1)?;
         Some(self.snapshot_sequence)
@@ -44,6 +51,7 @@ impl SessionControl {
         self.snapshot_sequence
     }
 
+    /// Reuse the latest sequence number after snapshot preparation fails.
     pub(crate) fn rollback_snapshot(&mut self, sequence: u32) {
         if self.snapshot_sequence == sequence {
             self.snapshot_sequence -= 1;

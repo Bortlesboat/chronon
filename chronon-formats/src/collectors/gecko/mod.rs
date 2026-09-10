@@ -154,7 +154,12 @@ fn write_categories(writer: &mut impl Write) -> std::io::Result<()> {
 
 #[derive(Default)]
 pub struct GeckoOptions {
+    /// Drop samples that have neither `HAS_GIL` nor `ON_CPU`.
+    ///
+    /// Thread-state markers still observe these samples before the stack is
+    /// dropped.
     pub skip_idle: bool,
+    /// Keep complete source and module paths instead of basenames.
     pub full_filenames: bool,
 }
 
@@ -191,6 +196,12 @@ pub struct GeckoCollector {
 }
 
 impl GeckoCollector {
+    /// Create a Gecko collector and its spool directory.
+    ///
+    /// Timestamps and the optional interval are in microseconds. Output times
+    /// use milliseconds relative to `start_timestamp_us`. A missing interval
+    /// uses 1,000 microseconds.
+    ///
     /// # Errors
     /// Returns an I/O error if the spool output file cannot be created.
     pub fn with_options(
@@ -425,15 +436,11 @@ impl GeckoCollector {
         )
     }
 
-    /// Determine whether the given thread is the main thread for its process.
+    /// Choose one main thread for each process.
     ///
-    /// Two-tier heuristic:
-    /// - On Linux, the main thread's TID equals the PID.  If we see
-    ///   `tid == pid` (as unsigned 32-bit), that is authoritative and we
-    ///   update the side-map, demoting any previously-tentative main thread
-    ///   for this process in O(1).
-    /// - Otherwise, the first thread seen for a process is tentatively
-    ///   marked as main (recorded in `main_thread_keys`).
+    /// A thread whose ID equals the process ID replaces an earlier tentative
+    /// choice. Otherwise, the first observed thread remains the tentative main
+    /// thread. This uses the Linux ID convention on every supported platform.
     fn resolve_main_thread(&mut self, process_id: i32, tid: u64, thread_key: ThreadKey) -> bool {
         let is_linux_main_thread = tid == u64::from(process_id as u32);
 
@@ -457,13 +464,14 @@ impl GeckoCollector {
 
         // First thread seen for this process: tentatively mark as main.
         // We know main_thread_keys has no entry for this process (checked above),
-        // so no thread has been designated main yet — mark this one.
+        // so no thread has been designated main yet. Mark this one.
         self.main_thread_keys.insert(process_id, thread_key);
         true
     }
 
     fn finalize_markers(&mut self) -> io::Result<()> {
         let mut thread_keys: Vec<_> = self.threads.keys().copied().collect();
+        // Hash-map iteration order must not affect marker rows or string IDs.
         thread_keys.sort_unstable();
         let mut markers = std::mem::take(&mut self.marker_buf);
         let mut finalized = Vec::with_capacity(thread_keys.len());
@@ -485,6 +493,8 @@ impl GeckoCollector {
             }
             finalized.push((*thread_key, std::mem::take(&mut markers)));
         }
+        // Intern final-state names in their fixed schema order before marker
+        // rows receive those string IDs.
         for (name, present) in FINAL_MARKER_NAMES.into_iter().zip(present) {
             if present {
                 self.strings.intern_str(name)?;

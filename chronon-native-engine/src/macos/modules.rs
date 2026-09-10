@@ -56,7 +56,9 @@ struct TaskDyldInfo {
 ///   padding: [u8; 6]
 ///   dyldImageLoadAddress: ptr
 ///   ... more fields ...
-///   infoArrayChangeTimestamp: u64 (at offset ~0x48 on 64-bit)
+///   infoArrayChangeTimestamp: u64 (at offset 0x78 on 64-bit)
+/// Prefix of the 64-bit `dyld_all_image_infos` layout through the v14
+/// change timestamp. Its field order must stay in sync with `dyld_images.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct DyldAllImageInfos {
@@ -146,22 +148,21 @@ struct RemoteSection64 {
 type MachoCacheKey = (PathBuf, u64);
 
 /// Information about a loaded module/DSO in the target process.
+///
+/// Discovery starts with a 4 KiB placeholder range. Loading `__TEXT` replaces
+/// it with the complete text-segment range for this load address.
 pub struct ModuleInfo {
     /// Module name (e.g., "libpython3.12.dylib")
     pub name: String,
-
     /// Full path to the module file
     pub path: PathBuf,
-
     /// Address range in process memory (AVMA - Actual Virtual Memory Address)
+    /// Half-open range in the target address space.
     pub avma_range: Range<u64>,
-
     /// Base address where the module is loaded
     pub base_avma: u64,
-
     /// Whether this is the Python runtime module
     pub is_python: bool,
-
     /// Mach-O section information for framehop (loaded lazily)
     section_info: Option<MachoSectionInfo>,
 }
@@ -190,40 +191,28 @@ impl ModuleInfoRecord for ModuleInfo {
 struct MachoSectionInfo {
     /// Base stated virtual address (from Mach-O headers, typically 0 for dylibs)
     base_svma: u64,
-
     /// __TEXT segment range (SVMA)
     text_segment_svma: Option<Range<u64>>,
-
     /// __text section range (SVMA)
     text_svma: Option<Range<u64>>,
-
     /// __stubs section range (SVMA)
     stubs_svma: Option<Range<u64>>,
-
     /// __`stub_helper` section range (SVMA)
     stub_helper_svma: Option<Range<u64>>,
-
     /// __got section range (SVMA)
     got_svma: Option<Range<u64>>,
-
     /// __`unwind_info` section data (Arc-wrapped for zero-copy sharing across modules)
     unwind_info: Option<SectionBytes>,
-
     /// __`eh_frame` section address (SVMA) - DWARF CFI
     eh_frame_svma: Option<u64>,
-
     /// __`eh_frame` section data (Arc-wrapped for zero-copy sharing across modules)
     eh_frame: Option<SectionBytes>,
-
     /// __`eh_frame_hdr` section range (SVMA)
     eh_frame_hdr_svma: Option<Range<u64>>,
-
     /// __`eh_frame_hdr` section data (Arc-wrapped for zero-copy sharing across modules)
     eh_frame_hdr: Option<SectionBytes>,
-
     /// __`debug_frame` section data (Arc-wrapped for zero-copy sharing across modules)
     debug_frame: Option<SectionBytes>,
-
     /// __TEXT segment data (Arc-wrapped for zero-copy sharing across modules)
     text_segment: Option<SectionBytes>,
 }
@@ -235,10 +224,10 @@ struct MachoSectionInfo {
 ///
 /// Supports polling-based change detection via `check_for_changes()` which
 /// monitors the `infoArrayChangeTimestamp` field for library load/unload events.
+/// Unwind data is loaded separately for each `(path, load address)` pair.
 pub struct DyldModuleManager {
     /// Mach task port for the target process
     task: mach_port_t,
-
     /// Target process ID
     pid: i32,
 
@@ -247,13 +236,10 @@ pub struct DyldModuleManager {
 
     /// Loaded modules
     modules: Vec<ModuleInfo>,
-
     /// Cached module data by `(path, base_avma)`
     macho_cache: HashMap<MachoCacheKey, MachoSectionInfo>,
-
     /// `dyld_all_image_infos` address (cached)
     all_image_info_addr: Option<u64>,
-
     /// Last observed `infoArrayChangeTimestamp` for change detection
     last_change_timestamp: u64,
 }
@@ -315,6 +301,7 @@ impl DyldModuleManager {
     /// Returns `false` if no change is detected or the dyld snapshot is
     /// temporarily unreadable. Transient read failures are retried later.
     ///
+    /// An unreadable snapshot returns `false` and is retried on a later poll.
     pub fn check_for_changes(&mut self) -> bool {
         let infos = match self.read_current_image_infos() {
             Ok((_, infos)) => infos,
@@ -382,6 +369,8 @@ impl DyldModuleManager {
         let mut dyld_info = TaskDyldInfo::default();
         let mut count = TASK_DYLD_INFO_COUNT;
 
+        // SAFETY: the flavor matches `dyld_info`, and `count` gives the
+        // writable buffer size in 32-bit words.
         let kr = unsafe {
             task_info(
                 self.task,
@@ -439,6 +428,7 @@ impl DyldModuleManager {
                 Err(e) => {
                     if i == 0 {
                         // Main executable - use proc_pidpath fallback
+                        // dyld can omit the main image path during startup.
                         tracing::trace!(
                             name: "Mach-O segment detail",
                             "dyld image 0: path read failed ({}), using proc_pidpath fallback",
@@ -581,6 +571,7 @@ impl DyldModuleManager {
     }
 
     /// Build framehop modules from loaded module information.
+    /// Pending section data is loaded before unusable modules are omitted.
     pub fn build_framehop_modules(&mut self) -> Vec<framehop::Module<FramehopSectionData>> {
         self.ensure_section_info_loaded();
         self.modules.iter().filter_map(module_to_framehop).collect()
@@ -604,6 +595,7 @@ impl ModuleSource for DyldModuleManager {
 /// # Errors
 /// Returns an error if the file cannot be opened or parsed as a Mach-O binary.
 // 64-bit platform: Mach-O u64 offsets/sizes fit in usize
+/// Load the native slice of a thin or universal Mach-O file.
 fn load_macho_sections_from_path(path: &Path) -> Result<MachoSectionInfo> {
     let mmap = map_file_readonly(path)?;
     let data = match FileKind::parse(mmap.as_ref()) {
@@ -634,6 +626,7 @@ fn read_remote_pod<T: Pod>(task: mach_port_t, addr: u64) -> Result<T> {
 }
 
 fn read_remote_path<const N: usize>(task: mach_port_t, addr: u64) -> Result<PathBuf> {
+    // A path without a terminator is accepted as an `N`-byte truncated path.
     let buffer = VmSubData::map_from_task(task, addr, N as u64)?;
     let readable = buffer.as_ref();
     let len = readable
@@ -659,6 +652,7 @@ fn trim_fixed_name(bytes: &[u8; 16]) -> &[u8] {
     }
 }
 
+/// Read mapped Mach-O commands and copy the sections needed for unwinding.
 fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result<MachoSectionInfo> {
     let header_data = VmSubData::map_from_task(
         task,
@@ -695,6 +689,7 @@ fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result
     let mut text_segment_size = 0u64;
     let mut offset = 0usize;
 
+    // Only `LC_SEGMENT_64` for `__TEXT` supplies addresses used by framehop.
     for _ in 0..command_count {
         let command = read_pod_from_bytes::<RemoteLoadCommand>(
             load_commands.get(offset..).ok_or(Error::MachOTruncated {
@@ -991,6 +986,8 @@ fn extract_macho_sections_from_slice(macho: &MachO, data: &[u8]) -> Result<Macho
     let mut info = MachoSectionInfo::default();
 
     // Find __TEXT segment for base SVMA
+    // File offsets select owned bytes. VM addresses remain in SVMA
+    // coordinates until the module load address is applied.
     for seg in &macho.segments {
         let name = seg.name().map_err(|source| Error::MachODataSource {
             context: "segment name",
@@ -1070,6 +1067,9 @@ fn extract_macho_sections_from_slice(macho: &MachO, data: &[u8]) -> Result<Macho
 }
 
 /// Convert a `ModuleInfo` to a framehop Module.
+///
+/// An EH-frame address without bytes gets a one-byte range so framehop still
+/// receives the recorded address.
 fn module_to_framehop(module: &ModuleInfo) -> Option<framehop::Module<FramehopSectionData>> {
     let section_info = module.section_info.as_ref()?;
 
@@ -1147,6 +1147,8 @@ mod tests {
     fn test_parse_system_dylib() {
         let executable = std::env::current_exe().expect("locate current executable");
         let file = File::open(executable).expect("open current executable");
+        // SAFETY: the test keeps the executable open and does not modify it
+        // while the read-only mapping exists.
         let mmap = unsafe { Mmap::map(&file) }.expect("map current executable");
         Mach::parse(&mmap).expect("parse current executable as Mach-O");
     }

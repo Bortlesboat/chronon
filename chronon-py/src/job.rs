@@ -1,3 +1,5 @@
+//! Background file capture jobs and snapshot requests.
+
 use crate::capture::{
     parse_capture_duration, parse_wait_timeout, validate_pid, CaptureConfig, SamplingMode,
 };
@@ -14,11 +16,17 @@ use std::time::{Duration, Instant};
 
 #[pyclass(module = "chronon.types", eq, eq_int, from_py_object)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// State of a background profiling job.
 pub(crate) enum JobState {
+    /// The worker has not finished attaching.
     Pending = 0,
+    /// The worker is sampling the target.
     Running = 1,
+    /// Sampling completed and the final profile was written.
     Done = 2,
+    /// The worker returned an error.
     Failed = 3,
+    /// The caller requested cancellation.
     Cancelled = 4,
 }
 
@@ -56,6 +64,7 @@ impl ProfileRunResult {
 }
 
 #[derive(Clone, Default)]
+/// Internal state plus any terminal result or error.
 enum JobData {
     #[default]
     Pending,
@@ -82,6 +91,7 @@ impl JobData {
 }
 
 #[derive(Default)]
+/// Job state shared by Python callers and the sampling worker.
 struct JobShared {
     data: Mutex<JobData>,
     changed: Condvar,
@@ -152,6 +162,7 @@ impl JobShared {
     }
 }
 
+/// Moves the job to a terminal state even if the worker unwinds.
 struct JobCompletionGuard {
     shared: Arc<JobShared>,
     cancel: Arc<AtomicBool>,
@@ -403,6 +414,8 @@ pub(crate) fn profile_process(
         })
         .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
 
+    // Do not return a job handle until attach has succeeded. Attach errors stay
+    // synchronous Python exceptions instead of becoming later polling errors.
     let startup = startup_rx
         .recv()
         .unwrap_or_else(|_| Err(SamplingError::WorkerPanicked));

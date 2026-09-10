@@ -460,7 +460,8 @@ mod speedscope_collector {
         let frames = vec![make_frame("shared_func", "shared.py", 1)];
         let frame_list = make_frame_list(&frames);
 
-        // WHEN – two different process IDs, same thread ID
+        // WHEN
+        // Use two process IDs with the same thread ID.
         collect_n_samples_with_pid(
             &mut collector,
             3,
@@ -483,7 +484,7 @@ mod speedscope_collector {
         let json = read_json_file(&output_path);
         let profiles = json["profiles"].as_array().expect("profiles array");
 
-        // Two distinct profiles – one per PID
+        // Expect one profile per process ID.
         assert_eq!(profiles.len(), 2, "Should have one profile per process ID");
 
         let names: Vec<&str> = profiles.iter().filter_map(|p| p["name"].as_str()).collect();

@@ -1,3 +1,5 @@
+//! Heatmap and collapsed-stack aggregation for stored profiles.
+
 use super::{
     common::{basename, SharedProfileData},
     CollapsedStack, HeatmapData, LineOpcodeStat, OpcodePosition, ProfileError, RuntimeStats,
@@ -17,6 +19,7 @@ type OpcodeStatsByOpcode = HashMap<u8, OpcodeStat>;
 type LineOpcodeMap = HashMap<i32, OpcodeStatsByOpcode>;
 
 #[derive(Clone, Copy)]
+/// Source path matcher with a basename fallback for notebook and copied files.
 struct SourceFile<'a> {
     path: &'a str,
     basename: &'a str,
@@ -60,6 +63,7 @@ struct HeatmapContext<'a> {
 }
 
 #[derive(Default)]
+/// Aggregates built in one pass over the profile sample stream.
 struct HeatmapState {
     cumulative_by_line: HashMap<i32, u64>,
     self_by_line: HashMap<i32, u64>,
@@ -152,6 +156,7 @@ fn find_anchor_idx(
         .position(|frame| anchor.matches(frame.file_name))
 }
 
+/// Build the anchored stack in collapsed-stack order and remove adjacent repeats.
 fn build_anchor_compact_frames_into<'a>(
     resolved_frames: &[ResolvedFrame<'a>],
     anchor_idx: usize,
@@ -212,6 +217,8 @@ fn finalize_opcode_stats(opcode_rows: LineOpcodeMap) -> Vec<LineOpcodeStat> {
                     count,
                 })
                 .collect();
+            // Put frequent positions first. Source columns give equal counts a
+            // stable order.
             pos_rows.sort_unstable_by(|a, b| {
                 b.count
                     .cmp(&a.count)
@@ -226,6 +233,7 @@ fn finalize_opcode_stats(opcode_rows: LineOpcodeMap) -> Vec<LineOpcodeStat> {
             });
         }
     }
+    // Order rows by source line, then opcode.
     opcode_stats.sort_unstable_by(|a, b| {
         a.line
             .cmp(&b.line)
@@ -297,6 +305,8 @@ pub(super) fn compute_heatmap_payload(
         ..
     } = state;
 
+    // If the requested anchor never appears, return the unfiltered runtime and
+    // stack data instead of an empty comparison view.
     let use_anchor = ctx.anchor.is_some() && runtime_anchor.total_samples > 0;
     let runtime_stats: RuntimeStats = if use_anchor {
         runtime_anchor

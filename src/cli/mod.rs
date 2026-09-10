@@ -34,6 +34,7 @@ use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, thiserror::Error)]
+/// Integer constraints shared by CLI value parsers.
 enum IntegerArgumentError {
     #[error("invalid integer '{value}': {source}")]
     Parse {
@@ -136,12 +137,14 @@ Examples:
   chronon run --native-only -- ./my_app   Native-only profiling
   chronon dump --pid 1234               One-shot stack dump with source
   chronon dump --core core.1234         Analyze a Linux core file")]
+/// Parsed top-level command.
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Commands,
 }
 
 #[derive(Subcommand)]
+/// Commands exposed by the `chronon` executable.
 pub(crate) enum Commands {
     /// Profile a process and generate one of Chronon's output formats
     ///

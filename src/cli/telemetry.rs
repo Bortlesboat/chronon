@@ -18,6 +18,7 @@ static START: OnceLock<Instant> = OnceLock::new();
 static IDENTITY: OnceLock<String> = OnceLock::new();
 static RUN_EFFICIENCY: OnceLock<RunEfficiency> = OnceLock::new();
 
+/// Sampling counters added to a successful run-completion event.
 pub(crate) struct RunEfficiency {
     pub(crate) samples: u64,
     pub(crate) iterations: u64,
@@ -188,6 +189,7 @@ fn argv_summary(command: &[String]) -> String {
         return joined;
     }
     let mut end = ARGV_CAP;
+    // Truncate at a UTF-8 boundary, then prefer the last complete argument.
     while end > 0 && !joined.is_char_boundary(end) {
         end -= 1;
     }

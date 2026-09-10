@@ -6,6 +6,7 @@ fn remove_file_quiet(path: &Path) {
     let _ = std::fs::remove_file(path);
 }
 
+/// Remove a perf map only if no process replaced or changed it after capture.
 pub(super) fn remove_file_if_unchanged(path: &Path, identity: FileIdentity) {
     if FileIdentity::for_path(path) == Some(identity) {
         remove_file_quiet(path);
@@ -88,6 +89,8 @@ impl PerfMapCleanup {
 
 impl Drop for PerfMapCleanup {
     fn drop(&mut self) {
+        // An unfinished recording can still name child processes in its spool.
+        // Read those IDs before checking which perf maps are safe to remove.
         if let Some(spool) = self.spool.take() {
             if let Ok(reader) = Replay::open(spool) {
                 self.track_spool_metadata(&reader);
@@ -95,6 +98,8 @@ impl Drop for PerfMapCleanup {
             self.capture_files();
         }
         for (&process_id, &identity) in &self.files {
+            // A live process can still append to its map. Its eventual owner or
+            // a later cleanup pass must remove that file.
             let pid = chronon_process::Pid::from_raw(process_id);
             if !matches!(
                 chronon_process::state::process_liveness(pid),

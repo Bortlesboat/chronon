@@ -5,6 +5,7 @@
 //! The unwinder reuses its caches and scratch buffers across repeated samples.
 
 mod error;
+/// Clock and deadline helpers shared by sampling loops.
 pub mod timing;
 
 pub use error::Error;
@@ -16,11 +17,16 @@ use crate::{
     PythonUnwinder, UnwinderConfig,
 };
 
+/// Options applied when a [`Sampler`] attaches to a process.
 #[derive(Clone, Copy, Default)]
 pub struct SamplingOptions {
+    /// Select which thread states produce samples.
     pub mode: ProfilingMode,
+    /// Include native frames around Python frames.
     pub native: bool,
+    /// Wait for contended thread stops instead of skipping the sample.
     pub blocking: bool,
+    /// Include the current Python opcode in each Python frame.
     pub opcodes: bool,
 }
 
@@ -32,6 +38,7 @@ impl SamplingOptions {
         config
     }
 
+    /// Apply the sampling fields without replacing unrelated unwinder settings.
     pub fn apply_to(self, config: &mut UnwinderConfig) {
         config.profiling.set_mode(self.mode);
         config.profiling.blocking = self.blocking;
@@ -40,6 +47,7 @@ impl SamplingOptions {
     }
 }
 
+/// Keeps the Python and hybrid implementations behind one stable sampler API.
 enum SamplerUnwinder {
     Python(Box<InitializedPythonUnwinder>),
     Hybrid(Box<InitializedHybridUnwinder>),
@@ -77,6 +85,7 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    /// Attach to `pid` and initialize the selected Python or hybrid unwinder.
     pub fn attach(pid: i32, options: SamplingOptions) -> Result<Self> {
         let unwinder_config = options.unwinder_config();
         let thread_selection = unwinder_config.profiling.mode.into();

@@ -11,6 +11,7 @@ use crate::cli::output::symbols;
 use crate::cli::PythonVersion;
 use crate::profiler::dump::CollectedDump;
 
+/// One thread after frame and source formatting.
 pub(super) struct RenderedThread {
     pub(super) thread_id: NativeThreadId,
     pub(super) status: ThreadStatus,
@@ -19,11 +20,13 @@ pub(super) struct RenderedThread {
     pub(super) incomplete_reason: Option<chronon::IncompleteFrameWalkReason>,
 }
 
+/// Rendered threads grouped under their Python interpreter, when present.
 pub(super) struct RenderedInterpreter {
     pub(super) interpreter_id: Option<i64>,
     pub(super) threads: Vec<RenderedThread>,
 }
 
+/// Complete display model for one process dump.
 pub(super) struct RenderedDump {
     pub(super) interpreters: Vec<RenderedInterpreter>,
 }
@@ -55,6 +58,7 @@ impl RenderedDump {
     }
 }
 
+/// Target identity printed before a rendered dump.
 pub(super) struct DumpHeader<'a> {
     pub(super) source_desc: String,
     pub(super) command_line: Option<String>,

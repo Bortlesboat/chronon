@@ -1,3 +1,5 @@
+//! Tracks frozen importlib calls and emits synthetic import frames.
+
 use crate::cache::FrameWalkBuffer;
 use crate::unwinder::RemoteUnwinder;
 use crate::ProcessMemory;
@@ -21,6 +23,10 @@ pub(super) fn is_in_frozen_importlib_bootstrap(frame: &FrameInfo) -> bool {
 }
 
 /// Tracks one importlib region while a frame chain is walked leaf-to-base.
+///
+/// `_find_and_load_unlocked` supplies the pending name in argument zero. The
+/// marker is emitted when the walk leaves frozen bootstrap code or reaches the
+/// next load. Name reads are bounded and best effort.
 pub(super) struct ImportTracker {
     enabled: bool,
     pub(super) pending_name: Option<String>,

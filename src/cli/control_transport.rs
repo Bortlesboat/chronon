@@ -1,13 +1,12 @@
 //! CLI transport for runtime profiling controls.
 //!
-//! Inspired by Linux `perf record --control`, this module provides a
-//! mechanism for external processes to send commands to a running
-//! profiling session over a Unix socket or named pipe (FIFO).
+//! Inspired by Linux `perf record --control`, this module accepts commands from
+//! a Unix socket or named pipe (FIFO).
 //!
 //! Supported commands:
 //! - `enable`   : resume sample collection
 //! - `disable`  : pause sample collection (profiling keeps running, samples are discarded)
-//! - `snapshot` : flush current data to disk and continue with a fresh collector
+//! - `snapshot` : write the current collector state and continue collection
 //! - `stop`     : stop profiling gracefully (equivalent to Ctrl-C)
 //!
 //! For `unix:` transport, each command receives a one-line response:
@@ -80,6 +79,7 @@ pub(crate) struct ControlChannel {
     response_buf: String,
 }
 
+/// Reader state specific to each endpoint type.
 enum ControlChannelInner {
     UnixSocket {
         listener: UnixListener,
@@ -401,6 +401,7 @@ impl FromStr for ControlCommand {
 
 #[derive(Debug, PartialEq, thiserror::Error)]
 #[error("invalid control command")]
+/// Input line that does not name a supported control command.
 pub(crate) struct ParseControlCommandError;
 
 /// Create a FIFO at the given path.
@@ -455,6 +456,7 @@ fn contextual_io_error(error: io::Error, context: impl fmt::Display) -> io::Erro
 
 #[derive(Debug, thiserror::Error)]
 #[error("{context}: {source}")]
+/// I/O source retained with the control operation that failed.
 struct ContextualIoError {
     context: String,
     #[source]

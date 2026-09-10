@@ -1,3 +1,5 @@
+//! Fixed-width field reads in the byte order selected by the header magic.
+
 use super::error::Result;
 use super::varint::ReadCursor;
 

@@ -8,7 +8,7 @@ use crate::types::address::{CodeObjectAddr, FrameAddr};
 use crate::{Error, ErrorContext, Result};
 use chronon_process::{ProcessMemory, RemoteAddress, StructOffset};
 
-/// Typed wrapper for reading _`PyInterpreterFrame` from remote memory.
+/// Typed wrapper for reading `_PyInterpreterFrame` from remote memory.
 ///
 /// Holds a stack-allocated buffer and provides typed accessors for frame fields.
 /// Uses runtime offsets from `PyDebugOffsets`.
@@ -204,6 +204,8 @@ impl RemoteInterpreterFrame {
         &self,
         debug_offsets: &PyDebugOffsets,
     ) -> Result<Option<LocalsMapping>> {
+        // CPython does not export these namespace offsets. Use the fallback
+        // only after every exported frame field matches the expected layout.
         let Some(namespace) = self.namespace_offsets(debug_offsets) else {
             return Ok(None);
         };

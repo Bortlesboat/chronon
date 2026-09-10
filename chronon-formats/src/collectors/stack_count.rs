@@ -59,6 +59,7 @@ impl StackCountCollector {
 
     #[cfg(feature = "flamegraph")]
     #[must_use]
+    /// Create a collector for an SVG flamegraph titled with `pid`.
     pub fn flamegraph(output: &str, pid: i32) -> Self {
         Self {
             format: StackCountOutput::Flamegraph {

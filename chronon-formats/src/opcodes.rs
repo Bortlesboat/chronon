@@ -745,6 +745,9 @@ const OPCODES_3_15: OpcodeNameTable = {
     t
 };
 
+/// Return the opcode table for a supported CPython version.
+///
+/// Unsupported major or minor versions return `None`.
 pub fn opcode_table(major: u8, minor: u8) -> Option<&'static OpcodeNameTable> {
     match (major, minor) {
         (3, 12) => Some(&OPCODES_3_12),
@@ -755,6 +758,9 @@ pub fn opcode_table(major: u8, minor: u8) -> Option<&'static OpcodeNameTable> {
     }
 }
 
+/// Return an opcode name for a supported CPython version.
+///
+/// An unsupported version or an unassigned opcode returns `None`.
 #[inline]
 pub fn opcode_name(major: u8, minor: u8, opcode: u8) -> Option<&'static str> {
     opcode_table(major, minor).and_then(|t| t[opcode as usize])

@@ -10,12 +10,15 @@ use chronon_python_engine::objects::locals::LocalsReader;
 use chronon_python_engine::objects::remote::RemoteInterpreterFrame;
 use chronon_python_engine::{FrameAddr, LocalRenderMode};
 
+/// Read locals for selected frames without failing the enclosing stack sample.
 pub(crate) fn collect_thread_frame_locals<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     start_frame: FrameAddr,
     expected_python_frames: usize,
     render_mode: LocalRenderMode,
 ) -> Vec<FrameLocals> {
+    // Walk at most 4096 live records. Skipped records do not consume the
+    // requested Python-frame count, so locals stay aligned with sampled frames.
     const MAX_FRAMES: usize = 4096;
 
     let mut out = Vec::with_capacity(expected_python_frames);

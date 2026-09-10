@@ -9,6 +9,7 @@ use super::collector::{
 };
 use super::PythonVersion;
 
+/// Output settings captured before the perf subprocess starts.
 pub(crate) struct PerfCollectorRequest<'a> {
     pub(crate) output: &'a str,
     pub(crate) local_format: Option<OutputFormat>,
@@ -18,6 +19,7 @@ pub(crate) struct PerfCollectorRequest<'a> {
     pub(crate) streams_pyroscope: bool,
 }
 
+/// Build the closure that turns perf replay context into configured outputs.
 pub(crate) fn collector_factory(
     mut request: PerfCollectorRequest<'_>,
     pid: i32,
@@ -42,6 +44,8 @@ fn build_collector(
         sample_interval_us: NonZeroU64::new(context.sample_interval_us),
     };
     let output_error = |error| PerfOutputError::new(request.output, Box::new(error));
+    // Perf decodes each stack once, then the multiplexed replay sends it to
+    // the local file and remote stream selected by the caller.
     let mut replays = Vec::with_capacity(2);
     if let Some(format) = request.local_format {
         let mut collector =

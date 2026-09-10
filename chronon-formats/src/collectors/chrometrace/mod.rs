@@ -93,6 +93,8 @@ impl StackInterner {
             None
         };
 
+        // State priority is HAS_GIL, GIL_REQUESTED, then NO_GIL. A blocked
+        // syscall frame stays at the leaf after this synthetic state frame.
         let (state_slot, state_name) = if status.contains(ThreadStatus::HAS_GIL) {
             (&mut self.has_gil_frame, "<HAS GIL>")
         } else if status.contains(ThreadStatus::GIL_REQUESTED) {
@@ -131,6 +133,12 @@ impl StackInterner {
 /// Packets stream to a temporary sidecar for the whole run; [`finish`](Collector::finish)
 /// renames it onto the destination, so a failed or dropped run never leaves a
 /// truncated trace at the destination name.
+///
+/// Thread and process-name caches each retain 1,024 entries. Evicting a thread
+/// closes its open stack. After the frame table grows past 4,096 entries, all
+/// open tracks are closed and Perfetto incremental interning state is reset.
+/// Empty or fully filtered stacks close an existing track but do not create a
+/// new one. An empty snapshot or finish leaves its destination unchanged.
 pub struct ChrometraceCollector {
     sample_interval_us: u64,
     sample_count: u64,
@@ -222,6 +230,7 @@ impl ChrometraceCollector {
         }
     }
 
+    /// Emit one filtered sample and update its thread-state intervals.
     fn record_processed_sample(
         &mut self,
         process_id: i32,
@@ -236,6 +245,8 @@ impl ChrometraceCollector {
 
         let key = ThreadKey::new(process_id, thread_id);
         if self.stacks.sample.is_empty() {
+            // A filtered sample still ends the visible stack. This keeps the
+            // gap from being charged to the previous stack.
             if let Some(track) = self.threads.get_mut(&key) {
                 if track.has_open_stack() {
                     self.trace.record_stack(
@@ -268,6 +279,7 @@ impl ChrometraceCollector {
             let Some((_, track)) = self.threads.pop_lru() else {
                 return Err(io::Error::other("full thread cache is empty"));
             };
+            // Emit the end events before the LRU track is discarded.
             self.trace.close_track(&track, self.sample_interval_us)?;
         }
         let mut track = self.trace.describe_thread(
@@ -385,6 +397,8 @@ impl Collector for ChrometraceCollector {
             .threads
             .get_mut(&ThreadKey::new(process_id, thread_id))
             .ok_or_else(|| io::Error::other("Chrome Trace run has no thread"))?;
+        // A compact run advances by the configured interval. Its last input
+        // timestamp is not used because TrackEvent stores sample durations.
         track.advance_samples(self.sample_interval_us, run.count - 1);
         self.sample_count = self.sample_count.saturating_add(run.count - 1);
         Ok(())
@@ -395,6 +409,8 @@ impl Collector for ChrometraceCollector {
             return Ok(());
         }
 
+        // Add synthetic end events to the copy only. The live track stacks stay
+        // open so later samples can continue them.
         self.trace.flush()?;
         write_atomic(
             Path::new(output),

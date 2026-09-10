@@ -1,7 +1,7 @@
 use super::support::*;
 
 // Literals that exercise 1-, 2-, and 3-digit PyLong storage. The 3-digit case
-// (2**60) is load-bearing: tp_basicsize only covers the first inline digit,
+// (2**60) is important: tp_basicsize only covers the first inline digit,
 // so anything past that must come from a second remote read.
 const INT_LITS: [&str; 3] = ["1234", "1234567890123456", "1152921504606846976"];
 

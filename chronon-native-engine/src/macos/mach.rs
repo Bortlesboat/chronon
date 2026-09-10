@@ -32,6 +32,8 @@ pub(crate) fn capture_stopped_thread(
     memory: &mut ForeignMemory,
     stack_buffer: Vec<u8>,
 ) -> Result<(CapturedRegs, Vec<u8>)> {
+    // Registers and stack bytes must describe the same stop. The caller owns
+    // suspension and must keep the thread stopped until capture returns.
     let regs = get_registers(thread_act)?;
     let sp = regs.sp();
     let stack_data = memory
@@ -117,6 +119,8 @@ fn get_registers(thread_act: thread_act_t) -> Result<CapturedRegs> {
 }
 
 /// Find the Mach thread port matching the given thread ID.
+/// Ports for which `thread_info` fails are skipped. The first matching
+/// system-wide thread ID wins.
 #[must_use]
 pub fn find_thread_act(thread_acts: &[thread_act_t], tid: NativeThreadId) -> Option<thread_act_t> {
     thread_acts.iter().copied().find(|&thread_act| {
@@ -128,6 +132,7 @@ pub fn find_thread_act(thread_acts: &[thread_act_t], tid: NativeThreadId) -> Opt
 ///
 /// This retrieves the thread ID (tid) that can be matched against
 /// Python's `native_thread_id`.
+/// Identifiers used to match one Mach thread across OS interfaces.
 pub struct ThreadIdentifierInfo {
     /// System-wide unique thread identifier.
     pub thread_id: NativeThreadId,

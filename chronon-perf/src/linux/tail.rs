@@ -1,3 +1,5 @@
+//! Coordination between perf capture and live spool replay.
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -14,6 +16,10 @@ pub(super) struct LiveTailContext<'a> {
     pub(super) running: &'a AtomicBool,
 }
 
+/// Run capture and live replay together, then combine their results.
+///
+/// A replay failure asks the capture loop to stop. The replay error wins when
+/// capture stopped for that reason, so callers see the original output error.
 pub(super) fn record_with_live_tail<F, T>(
     mut recorder: PerfRecorder,
     reader: LiveReader,
@@ -42,12 +48,16 @@ where
         });
         let recording_result = record(&mut recorder, &worker_error);
         capture_failed.store(recording_result.is_err(), Ordering::SeqCst);
+        // Finish the writer before marking capture complete. The reader must
+        // see the spool trailer before it decides that replay is done.
         let finish_result = recorder.finish();
         capture_complete.store(true, Ordering::SeqCst);
         let tail_result: Result<PerfReplaySummary> = worker
             .join()
             .map_err(|_| io::Error::other("perf output worker panicked").into())
             .and_then(|result| result);
+        // OutputWorkerFailed is only a signal from the capture loop. Preserve
+        // the worker's specific collector or replay error when it is available.
         if recording_result
             .as_ref()
             .is_err_and(|error| error.is::<OutputWorkerFailed>())
@@ -85,6 +95,8 @@ where
     .unwrap_or_else(|_| Err(io::Error::other("perf output worker panicked").into()));
     if result.is_err() {
         worker_error.store(true, Ordering::SeqCst);
+        // Perf-map cleanup still needs every process record, even after replay
+        // fails. Drain metadata without trying to publish more samples.
         collect_processes_until_complete(&mut reader, processes);
     }
     result
@@ -156,6 +168,8 @@ where
         local_output_samples: local_output_samples.unwrap_or(0),
         filtered_stack_samples: engine.filtered_stack_samples(),
     };
+    // Drop the session's borrows before finalizing the collector. Do not publish
+    // output until capture has ended successfully and replay was not canceled.
     drop(session);
     if capture_failed.load(Ordering::SeqCst) {
         return Err(io::Error::other("perf recording aborted").into());

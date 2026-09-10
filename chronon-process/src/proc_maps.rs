@@ -32,8 +32,11 @@ impl ProcMapPermissions {
 
 /// A parsed `/proc/<pid>/maps` entry.
 pub struct ProcMapEntry {
+    /// Half-open runtime address range.
     pub address_range: Range<usize>,
+    /// Read, write, and execute bits from the mapping record.
     pub permissions: ProcMapPermissions,
+    /// Offset of the mapping start in its backing file.
     pub file_offset: u64,
     path: String,
     deleted: bool,
@@ -71,12 +74,14 @@ impl ProcMapEntry {
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid /proc maps line {line}: {source}")]
+/// Parse error with a one-based input line number.
 pub struct ProcMapsParseError {
     line: usize,
     #[source]
     source: ProcMapLineParseError,
 }
 
+/// Reason one `/proc/PID/maps` line could not be parsed.
 #[derive(Debug, thiserror::Error)]
 pub enum ProcMapLineParseError {
     #[error("missing {0}")]
@@ -103,10 +108,12 @@ pub enum ProcMapLineParseError {
     InvalidDevice(String),
 }
 
+/// Parses every line and fails if any line is invalid.
 pub fn proc_maps_entries(content: &str) -> Result<Vec<ProcMapEntry>, ProcMapsParseError> {
     proc_maps_entries_iter(content).collect()
 }
 
+/// Returns one parse result per input line, with one-based line numbers in errors.
 pub fn proc_maps_entries_iter(
     content: &str,
 ) -> impl Iterator<Item = Result<ProcMapEntry, ProcMapsParseError>> + '_ {
@@ -119,6 +126,7 @@ pub fn proc_maps_entries_iter(
 }
 
 /// Parse one `/proc/<pid>/maps` line.
+/// Parses one mapping while preserving spaces in its optional path.
 pub fn parse_proc_maps_line(line: &str) -> Result<ProcMapEntry, ProcMapLineParseError> {
     let mut rest = line;
     let address_range = take_field(&mut rest, "address range")?;

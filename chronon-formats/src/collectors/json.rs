@@ -17,6 +17,10 @@ impl Separator {
 }
 
 #[inline]
+/// Write JSON string contents without the surrounding quote characters.
+///
+/// Quotes, backslashes, common whitespace controls, and every other byte below
+/// U+0020 are escaped. Other UTF-8 bytes are copied as supplied.
 pub(super) fn write_escaped_json(writer: &mut impl Write, s: &str) -> io::Result<()> {
     let bytes = s.as_bytes();
     let mut start = 0usize;

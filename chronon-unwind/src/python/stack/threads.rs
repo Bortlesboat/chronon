@@ -170,6 +170,7 @@ fn find_python_312_main_thread<P: ProcessMemory>(
 }
 
 #[cfg(target_os = "linux")]
+/// Read live scheduler state for the Python thread's native TID.
 pub(crate) fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &RemoteUnwinder<P, C, S>,
     tid: NativeThreadId,
@@ -179,6 +180,7 @@ pub(crate) fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
 }
 
 #[cfg(target_os = "linux")]
+/// Read scheduler state directly for a native TID.
 pub(crate) fn get_native_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &RemoteUnwinder<P, C, S>,
     tid: NativeThreadId,
@@ -197,6 +199,7 @@ pub(crate) fn get_native_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
 }
 
 #[cfg(target_os = "macos")]
+/// Match the Python thread ID to libproc state from the current task snapshot.
 pub(crate) fn get_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     _tid: NativeThreadId,
@@ -267,8 +270,11 @@ pub(crate) fn get_native_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
 }
 
 #[derive(Debug)]
+/// Python or hybrid stack data for one native thread.
 pub struct ThreadInfo {
+    /// Native OS thread ID.
     pub thread_id: NativeThreadId,
+    /// Status flags computed for the active profiling mode.
     pub status: ThreadStatus,
     /// Stack frames (Python-only or hybrid Python+Native depending on config)
     pub stack: crate::types::FrameList,
@@ -277,6 +283,7 @@ pub struct ThreadInfo {
     /// Python-frame locals in stack order (one entry per non-synthetic Python frame).
     pub python_frame_locals: Option<Vec<crate::python::FrameLocals>>,
     #[cfg(target_os = "linux")]
+    /// Syscall captured while the thread was stopped, when requested.
     pub syscall: Option<chronon_process::syscall::SampledSyscall>,
 }
 
@@ -368,11 +375,13 @@ fn detect_thread_status<P: ProcessMemory, C: ThreadCapture, S>(
     Ok(status)
 }
 
+/// Thread state and an optional frame read validated against its top pointer.
 struct ThreadStateRead {
     state: RemoteThreadState,
     frame_snapshot: Option<FrameSnapshot>,
 }
 
+/// Use a matching speculative snapshot or read the thread state directly.
 fn read_thread_state_for_sample<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     current_tstate: ThreadStateAddr,
@@ -522,6 +531,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
 
     // Decide whether this thread belongs in the sample before touching its
     // frame chain.
+    // Filtered threads must not trigger frame-memory reads.
     let status = detect_thread_status(unwinder, &ts, &ctx, tid, cpu_state_override)?;
 
     debug_log!(

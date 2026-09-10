@@ -6,7 +6,7 @@
 //! On Linux, registers are captured via ptrace. On macOS, they are captured
 //! via Mach `thread_get_state`.
 
-/// `x86_64` registers captured via `PTRACE_GETREGS`
+/// Captured `x86_64` unwind registers.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct X86_64Regs {
@@ -46,7 +46,7 @@ pub struct X86_64Regs {
     pub r15: u64,
 }
 
-/// aarch64 registers captured via `PTRACE_GETREGS`
+/// Captured aarch64 unwind registers.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct Aarch64Regs {

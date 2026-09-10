@@ -1,4 +1,5 @@
 //! Reaping of previously ptraced processes.
+//! Reaping of processes that remain waitable after ptrace cleanup.
 
 use std::time::{Duration, Instant};
 
@@ -16,9 +17,11 @@ use crate::{Error, ProcessExit, Result};
 /// where latency is less critical.
 const PROCESS_REAP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Reap a previously-ptraced process using an exact-TID `__WALL` wait.
+/// Result of an exact-TID `__WALL` wait for a traced process.
 pub enum ReapProcessOutcome {
+    /// The process returned a terminal wait status.
     Reaped,
+    /// No terminal status arrived before the deadline.
     TimedOut,
 }
 
@@ -32,6 +35,10 @@ fn detach_reaped_stop(pid: Pid, signal: Option<Signal>) -> Result<()> {
     }
 }
 
+/// Wait up to `timeout` for the traced process to reach a terminal state.
+///
+/// Exact-TID `__WALL` waits avoid consuming events for other controllers in
+/// the same tracer process.
 pub fn reap_process(pid: i32, timeout: Duration) -> Result<ReapProcessOutcome> {
     let pid = Pid::from_raw(pid);
     let deadline = Instant::now() + timeout;

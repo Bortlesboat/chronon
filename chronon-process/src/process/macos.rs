@@ -107,6 +107,7 @@ pub(crate) fn process_is_alive(pid: i32) -> bool {
 /// `buf` must be a valid writable buffer; `proc_pidpath` writes at most
 /// `buf.len()` bytes.
 fn raw_proc_pidpath(pid: i32, buf: &mut [u8]) -> i32 {
+    // SAFETY: `buf` is writable for the supplied size.
     unsafe {
         proc_pidpath(
             pid as c_int,
@@ -290,6 +291,7 @@ pub struct OwnedMachPort(mach_port_t);
 impl Drop for OwnedMachPort {
     fn drop(&mut self) {
         if self.0 != MACH_PORT_NULL {
+            // SAFETY: this wrapper owns one send-right reference to the port.
             unsafe {
                 mach2::mach_port::mach_port_deallocate(mach_task_self(), self.0);
             }
@@ -318,6 +320,7 @@ pub fn get_task_for_pid(pid: i32) -> Result<OwnedMachPort> {
     }
 
     let mut task: task_t = MACH_PORT_NULL;
+    // SAFETY: `task` is writable and receives one send right on success.
     let result = unsafe { task_for_pid(mach_task_self(), pid as c_int, &raw mut task) };
     if result != KERN_SUCCESS || task == MACH_PORT_NULL {
         return Err(match classify_pid_access(pid) {
@@ -366,7 +369,7 @@ impl MappedRegion<'_> {
 ///
 /// Returns [`Error::PermissionDenied`] when `mach_vm_region` fails with
 /// anything other than `KERN_INVALID_ADDRESS` (the normal end-of-walk
-/// sentinel) — typical of restricted task ports on hardened-runtime
+/// sentinel). This is typical of restricted task ports on hardened-runtime
 /// processes without the debugger entitlement.
 pub fn for_each_mapped_region<T>(
     pid: i32,
@@ -387,6 +390,7 @@ pub fn for_each_mapped_region<T>(
         let mut region_info: vm_region_basic_info_data_64_t = unsafe { std::mem::zeroed() };
         let mut object_name: u32 = 0;
 
+        // SAFETY: the task port is live and every output points to writable storage.
         let kr = unsafe {
             mach_vm_region(
                 task.raw(),
@@ -400,7 +404,7 @@ pub fn for_each_mapped_region<T>(
         };
 
         if kr == KERN_INVALID_ADDRESS {
-            // Walked past the last region — normal termination.
+            // Walking past the last region is normal termination.
             break;
         }
         if kr != KERN_SUCCESS {
@@ -412,6 +416,7 @@ pub fn for_each_mapped_region<T>(
             break;
         }
 
+        // SAFETY: `path_buf` is writable for the supplied maximum length.
         let path_len = unsafe {
             libc::proc_regionfilename(
                 pid,
@@ -443,6 +448,7 @@ pub fn for_each_mapped_region<T>(
 }
 
 /// A handle to a macOS process for memory reading.
+/// A cloneable handle that shares one owned Mach task port.
 #[derive(Debug, Clone)]
 pub struct MacOSProcess {
     /// Target process ID.
@@ -476,6 +482,7 @@ impl MacOSProcess {
 
     /// Write memory directly using `mach_vm_write`.
     fn write_direct(&self, addr: usize, data: &[u8]) -> Result<()> {
+        // SAFETY: the task port is live and `data` is readable for the supplied count.
         let kr = unsafe {
             mach_vm_write(
                 self.task.raw(),
@@ -503,6 +510,7 @@ impl ProcessMemory for MacOSProcess {
         let addr_usize = addr.as_usize();
         let mut size: mach_vm_size_t = 0;
 
+        // SAFETY: `buf` is writable for its length and `size` receives the byte count.
         let kr = unsafe {
             mach_vm_read_overwrite(
                 self.task.raw(),
@@ -555,7 +563,6 @@ mod tests {
 
     // Note: Most tests require running as root or with entitlements
     // on macOS, so we limit the tests we can run in CI.
-
     #[test]
     fn test_macos_process_self() {
         // On macOS, we may not have permission to attach to ourselves
@@ -598,6 +605,8 @@ mod tests {
         // Observe the child's exit without reaping it. Darwin reports this
         // state as ESRCH through libproc even though kill(pid, 0) still says
         // that the PID exists.
+        // SAFETY: siginfo_t is plain C data, and waitid initializes it before
+        // the test reads any field.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let wait_result = loop {
             // SAFETY: `info` is a valid writable siginfo_t, `pid` names our

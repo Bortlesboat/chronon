@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// Converts resolved StackPulse samples into collector-specific stack IDs.
+///
+/// Stack IDs belong to the collector's current stack table. When that table
+/// reaches its limit, the engine clears both its collector state and the
+/// StackPulse cache before it prepares another stack.
 pub(super) struct ReplayEngine {
     collector: PreparedReplay,
     frame_cache: FxHashMap<FrameKey, HybridFrame>,
@@ -32,6 +37,8 @@ impl ReplayEngine {
             StackEntry::Vacant(entry)
                 if self.prepared_stack_count >= LIVE_REPLAY_STACK_CACHE_LIMIT =>
             {
+                // CachedPreparedStack contains collector-owned IDs. Clear both
+                // caches together so no old ID can reach the new stack table.
                 let stack = entry.into_stack();
                 self.reset_stack_cache(batch)?;
                 batch.entry(stack)?
@@ -57,6 +64,8 @@ impl ReplayEngine {
             }
             StackEntry::Vacant(entry) => {
                 if self.frame_cache.len() >= LIVE_CONVERTED_FRAME_CACHE_LIMIT {
+                    // Converted frames are independent of collector stack IDs,
+                    // so this cache can reset on its own.
                     self.frame_cache.clear();
                 }
                 let resolved = entry.resolve()?;
@@ -144,9 +153,13 @@ pub(super) fn remove_stale_output(output: &str) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Replay result stored with a resolved StackPulse stack.
 pub(super) enum CachedPreparedStack {
+    /// The resolved stack had no usable frames.
     Rejected,
+    /// The output collector chose not to prepare the stack.
     Filtered,
+    /// Collector stack ID valid until the next stack-table reset.
     Prepared(PreparedStackId),
 }
 
@@ -158,6 +171,8 @@ fn resolve_frame_list(
     let mut frames = Vec::with_capacity(resolved.len());
     let mut has_usable_frame = false;
     for (frame_id, frame) in resolved.iter() {
+        // A truncation marker may be kept for output, but it cannot make an
+        // otherwise empty stack valid by itself.
         has_usable_frame |= !matches!(frame, ResolvedFrame::TruncatedStack);
         if include_replay_frame(frame, include_kernel) {
             let frame = if resolved.is_cacheable() {

@@ -18,12 +18,14 @@ use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
 const MICROS_PER_SECOND: u64 = 1_000_000;
 
+/// Sampling clock plus the interval written into profile metadata.
 pub(crate) struct SessionClock {
     pub(crate) sample_clock: chronon::timing::SampleClock,
     pub(crate) sample_interval_us: Option<NonZeroU64>,
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while anchoring a session clock to Unix time.
 pub(crate) enum SessionClockError {
     #[error("the system clock is before the Unix epoch: {0}")]
     BeforeEpoch(#[source] std::time::SystemTimeError),
@@ -51,6 +53,7 @@ impl SessionClock {
     }
 }
 
+/// Maps requested outputs to either final files or merge-bundle spools.
 pub(crate) struct SessionOutputPlan<'a> {
     collector_output: String,
     bundle: Option<&'a BundleConfig>,
@@ -67,6 +70,8 @@ impl<'a> SessionOutputPlan<'a> {
         let merge_root_bundle_dir = bundle
             .filter(|bundle| bundle.is_merge_root())
             .map(BundleConfig::bundle_dir);
+        // The merge root records one binary spool per process. Child sessions
+        // inherit the bundle directory but keep their requested output rules.
         let collector_output = if let Some(bundle_dir) = merge_root_bundle_dir {
             spool_path_for_process(bundle_dir, pid)
                 .to_string_lossy()
@@ -123,11 +128,13 @@ impl<'a> SessionOutputPlan<'a> {
     }
 }
 
+/// Collector setup held until capture metadata and native setup are ready.
 pub(crate) struct PreparedRunCollector {
     clock: SessionClock,
     collector: PreparedCollector,
 }
 
+/// Inline collector or deferred worker inputs that are not yet thread-bound.
 enum PreparedCollector {
     Inline(Box<dyn Collector>),
     Deferred(
@@ -180,6 +187,7 @@ impl PreparedRunCollector {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while preparing the session clock or output collector.
 pub(crate) enum PrepareRunCollectorError {
     #[error(transparent)]
     Clock(#[from] SessionClockError),
@@ -189,6 +197,7 @@ pub(crate) enum PrepareRunCollectorError {
     Collector(#[source] std::io::Error),
 }
 
+/// Prepare output before sampling, deferring thread-bound native setup if needed.
 pub(crate) fn prepare_run_collector(
     pid: i32,
     output: &SessionOutputPlan<'_>,
@@ -269,6 +278,7 @@ fn write_bundle_process_metadata(
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while writing per-process metadata beside a bundle spool.
 pub(crate) enum BundleProcessMetadataError {
     #[error("could not prepare the merge bundle directory: {0}")]
     EnsureBundle(#[source] std::io::Error),
@@ -276,6 +286,7 @@ pub(crate) enum BundleProcessMetadataError {
     WriteMetadata(#[source] std::io::Error),
 }
 
+/// Build and publish the manifest after all process spools are complete.
 pub(crate) fn assemble_merge_bundle(
     bundle_dir: &Path,
     output: &str,
@@ -290,6 +301,7 @@ pub(crate) fn assemble_merge_bundle(
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while building or publishing a merge-bundle manifest.
 pub(crate) enum AssembleMergeBundleError {
     #[error("could not assemble the merge manifest: {0}")]
     BuildManifest(#[source] std::io::Error),

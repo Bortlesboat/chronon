@@ -95,6 +95,8 @@ macro_rules! impl_remote_read {
 /// as a null pointer.
 #[inline]
 fn read_optional_member_ptr(buffer: &[u8], offset: usize) -> Result<RemoteAddress> {
+    // An absent field can be encoded as offset zero or fall outside an older
+    // copied prefix. Treat both forms as a null compatibility value.
     if offset == 0 || !member_fits_in_buffer(offset, std::mem::size_of::<usize>(), buffer.len()) {
         return Ok(RemoteAddress::NULL);
     }

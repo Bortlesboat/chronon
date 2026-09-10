@@ -90,6 +90,7 @@ pub(super) fn direct_child_looks_like_python(
     // runtime is fully initialised and profileable. Use the same
     // authoritative PyRuntime probe as `chronon::is_python_process` so
     // wrapper child discovery does not discard those processes.
+
     chronon::is_python_process_with_options(pid, attach)
         .map_err(|source| StartupError::operation("Python runtime classification", source))
 }
@@ -119,6 +120,7 @@ pub(crate) fn detect_unsupported_python_runtime_from_executable(
 }
 
 #[derive(Debug)]
+/// User-facing explanation for a detected but unsupported Python runtime.
 pub(crate) struct UnsupportedPythonRuntimeMessage {
     pub(crate) summary: String,
     pub(crate) cause: String,

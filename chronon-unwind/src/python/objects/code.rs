@@ -17,6 +17,7 @@ use chronon_python_engine::objects::{read_py_bytes_raw, read_py_unicode_raw};
 use chronon_python_engine::{CodeObjectAddr, FrameInfo, LocationInfo, TLBCIndex};
 
 /// Specific error types for TLBC operations.
+/// Failure while reading a free-threaded code object's TLBC array.
 #[derive(Debug, thiserror::Error)]
 enum TlbcError {
     #[error("failed to read code object")]
@@ -34,6 +35,9 @@ struct TornCodeObject {
 
 /// Get the TLBC bytecode address for a given code object and `tlbc_index`.
 /// Handles the TLBC cache lookup and population for free-threaded builds.
+///
+/// Failure is counted and returns `None`, which makes the caller use the main
+/// adaptive bytecode address.
 fn get_tlbc_bytecode_addr<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     code_addr: CodeObjectAddr,
@@ -123,11 +127,14 @@ fn nul_tainted_field(qualname: &str, filename: &str) -> Option<&'static str> {
     }
 }
 
+/// Read and intern code metadata, using TLBC for the current thread when valid.
 fn code_id_for<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     cache_key: CodeObjectAddr,
     real_address: CodeObjectAddr,
 ) -> Result<CodeId> {
+    // Keep the original tagged address as the cache key. Use the normalized
+    // address only for remote reads.
     if let Some(id) = unwinder.core.caches.code_table_mut().lookup(cache_key) {
         return Ok(id);
     }
@@ -339,6 +346,8 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
 
     // addrq is a bytecode offset (instruction_pointer - code_base) which is non-negative
     // in normal operation, but the subtraction returns isize for safety.
+    // A valid instruction pointer is at or above its bytecode base. A malformed
+    // negative result casts outside the table and produces an unknown location.
     let addrq_usize = addrq as usize;
 
     let location = code_location(unwinder.core.caches.code_table_mut(), code_id, addrq_usize);

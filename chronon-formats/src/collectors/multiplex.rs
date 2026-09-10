@@ -14,6 +14,10 @@ pub struct MultiplexCollector {
 
 impl MultiplexCollector {
     /// Create a collector that forwards to `collectors` in order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `collectors` is empty.
     #[must_use]
     pub fn new(collectors: Vec<Box<dyn Collector>>) -> Self {
         assert!(

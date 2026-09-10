@@ -3,6 +3,7 @@
 use crate::profiler::unwinder::{AnyUnwinder, InitializedAnyUnwinder};
 
 #[derive(Debug, thiserror::Error)]
+/// Failure to create or initialize a native-only unwinder.
 pub(crate) enum NativeAttachError {
     #[error("could not create the native unwinder: {0}")]
     Create(#[source] chronon::Error),
@@ -23,6 +24,7 @@ pub(crate) fn attach_native(
 
 #[derive(Debug, thiserror::Error)]
 #[error("the target runtime does not support exception detection")]
+/// Requested exception profiling is unavailable for the attached runtime.
 pub(crate) struct ExceptionDetectionUnsupported;
 
 pub(crate) fn ensure_exception_detection_supported(

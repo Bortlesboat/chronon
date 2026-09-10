@@ -19,6 +19,10 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const CONTROL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Retry `f` with exponential delay and return the last error.
+///
+/// `max_tries` must be greater than zero. The first delay is 50 milliseconds
+/// and later delays are limited to one second.
 pub(crate) fn retry_with_backoff<T, E, F>(max_tries: usize, mut f: F) -> Result<T, E>
 where
     F: FnMut() -> Result<T, E>,
@@ -54,7 +58,9 @@ pub(crate) fn combined_output(output: &std::process::Output) -> String {
     )
 }
 
+/// Adds bounded waiting to a child process used by integration tests.
 pub(crate) trait ChildWaitTimeout {
+    /// Wait until the child exits or return `None` after `timeout`.
     fn wait_timeout(
         &mut self,
         timeout: Duration,
@@ -132,8 +138,8 @@ pub(crate) fn wait_for_path(path: &std::path::Path, timeout: Duration, context: 
 /// Connect to a Unix domain socket at `path`, retrying past `ECONNREFUSED`
 /// and `ENOENT` until `timeout`. Covers the window between `bind()` creating
 /// the socket file and chronon's main loop calling `listen()`, which
-/// `wait_for_path` alone misses under load. Genuine startup failures still
-/// surface at timeout.
+/// `wait_for_path` alone misses under load. Other connection errors panic
+/// immediately.
 #[cfg(unix)]
 pub(crate) fn connect_unix_with_retry(
     path: &std::path::Path,
@@ -162,6 +168,11 @@ pub(crate) fn connect_unix_with_retry(
     }
 }
 
+/// Return the test interpreter path from `CHRONON_TEST_PYTHON`.
+///
+/// # Panics
+///
+/// Panics when the variable is not set.
 pub(crate) fn python_path() -> String {
     std::env::var("CHRONON_TEST_PYTHON").expect(
         "CHRONON_TEST_PYTHON environment variable must be set to Python 3.12+ interpreter path",
@@ -318,6 +329,10 @@ pub(crate) fn setup_python_with_socket(sleep_secs: u64) -> (PythonFixture, TcpSt
     (fixture, stream)
 }
 
+/// Owns a temporary Python script and its child process.
+///
+/// Drop kills and reaps the child. Captured output is printed when drop runs
+/// during a panic.
 pub(crate) struct PythonFixture {
     child: Child,
     pid: i32,

@@ -74,6 +74,9 @@ def _emit_lines(tables: dict[tuple[int, int], list[str]]) -> Iterator[str]:
         yield "};"
         yield ""
 
+    yield "/// Return the opcode table for a supported CPython version."
+    yield "///"
+    yield "/// Unsupported major or minor versions return `None`."
     yield "pub fn opcode_table(major: u8, minor: u8) -> Option<&'static OpcodeNameTable> {"
     yield "    match (major, minor) {"
     for major, minor in versions:
@@ -82,6 +85,9 @@ def _emit_lines(tables: dict[tuple[int, int], list[str]]) -> Iterator[str]:
     yield "    }"
     yield "}"
     yield ""
+    yield "/// Return an opcode name for a supported CPython version."
+    yield "///"
+    yield "/// An unsupported version or an unassigned opcode returns `None`."
     yield "#[inline]"
     yield "pub fn opcode_name(major: u8, minor: u8, opcode: u8) -> Option<&'static str> {"
     yield "    opcode_table(major, minor).and_then(|t| t[opcode as usize])"

@@ -26,13 +26,23 @@ extern "C" {
     fn mach_port_deallocate(task: mach_port_t, name: mach_port_t) -> i32;
 }
 
+/// Whether this controller owns a Mach suspension for a tracked thread.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ThreadState {
+    /// The controller does not own a suspension.
     Running,
-    Stopped { generation: u64 },
+    /// The controller owns a suspension for one stop generation.
+    Stopped {
+        /// Rejects resume tokens from an earlier stop.
+        generation: u64,
+    },
 }
 
 #[must_use]
+/// Owns the Mach send rights used to suspend a process's threads.
+///
+/// Drop resumes stopped threads and releases all thread rights still held by
+/// the controller.
 pub struct ProcessController {
     controller_id: u64,
     next_stop_generation: u64,
@@ -42,6 +52,7 @@ pub struct ProcessController {
 }
 
 impl ProcessController {
+    /// Create a controller for a process and an existing Mach task port.
     pub fn new(pid: i32, task: mach_port_t) -> Self {
         Self {
             controller_id: next_controller_id(),
@@ -65,6 +76,10 @@ impl ProcessController {
     pub fn enumerate_threads(&self) -> Result<Vec<u32>> {
         Ok(self.threads.keys().copied().collect())
     }
+    /// Add every current task thread to this controller.
+    ///
+    /// The controller takes ownership of one send right per new thread and
+    /// releases duplicate rights returned by later scans.
     pub fn seize_all_threads(&mut self) -> Result<()> {
         let threads = get_task_threads(self.task)?;
 
@@ -74,12 +89,14 @@ impl ProcessController {
                 e.insert(ThreadState::Running);
             } else {
                 // Already tracked, release the duplicate send right
+                // SAFETY: task_threads returned a separate owned send right.
                 unsafe { mach_port_deallocate(mach_task_self(), thread_port) };
             }
         }
 
         Ok(())
     }
+    /// Suspend a tracked Mach thread and return a token for that exact stop.
     pub fn stop_thread(&mut self, tid: u32) -> Result<ThreadStopped> {
         let Some(state) = self.threads.get_mut(&tid) else {
             return Err(Error::ThreadNotFound {
@@ -98,6 +115,7 @@ impl ProcessController {
             .ok_or(Error::IntegerOverflow("thread stop generation"))?;
 
         trace!(target: "chronon::mach::thread", tid, "suspending thread");
+        // SAFETY: the controller owns a send right for this tracked thread port.
         let kr = unsafe { thread_suspend(tid) };
         if kr != KERN_SUCCESS {
             return Err(Error::NativeOperationFailed {
@@ -110,11 +128,14 @@ impl ProcessController {
         *state = ThreadState::Stopped { generation };
         Ok(ThreadStopped::new(tid, generation, self.controller_id))
     }
+    /// Resume the thread named by a current stop token.
     pub fn continue_thread(
         &mut self,
         stopped: ThreadStopped,
         _signal: Option<nix::sys::signal::Signal>,
     ) -> Result<()> {
+        // SAFETY: continue_thread_with checks that the token names the current
+        // stop for a thread port whose send right the controller owns.
         self.continue_thread_with(stopped, |port| unsafe { thread_resume(port) })
     }
 
@@ -150,6 +171,7 @@ impl ProcessController {
             }),
         }
     }
+    /// Refresh the tracked task-thread list.
     pub fn drain_events(&mut self) -> Result<()> {
         self.refresh_thread_list()
     }
@@ -162,6 +184,7 @@ impl ProcessController {
             let is_current = current_threads.binary_search(tid).is_ok();
             if !is_current {
                 debug!(target: "chronon::mach::thread", tid = *tid, "thread exited, removing from tracking");
+                // SAFETY: removing the entry transfers its owned send right here.
                 unsafe { mach_port_deallocate(mach_task_self(), *tid) };
             }
             is_current
@@ -175,6 +198,7 @@ impl ProcessController {
                 entry.insert(ThreadState::Running);
             } else {
                 // Already tracked, release the duplicate send right
+                // SAFETY: deallocation consumes only that duplicate send right.
                 unsafe { mach_port_deallocate(mach_task_self(), thread_port) };
             }
         }
@@ -183,6 +207,8 @@ impl ProcessController {
     }
 
     fn detach_all(&mut self) -> Result<()> {
+        // SAFETY: both closures receive ports from the controller's owned map.
+        // A port is resumed only while its state says stopped, then released once.
         self.detach_all_with(
             |port| unsafe { thread_resume(port) },
             |port| unsafe { mach_port_deallocate(mach_task_self(), port) },
@@ -236,6 +262,7 @@ impl ProcessController {
     }
 
     fn release_remaining_thread_rights(&mut self) {
+        // SAFETY: mem::take below gives the closure each remaining owned right once.
         self.release_remaining_thread_rights_with(|port| unsafe {
             mach_port_deallocate(mach_task_self(), port)
         });
@@ -258,6 +285,10 @@ impl ProcessController {
         }
     }
 
+    /// Resume and release all tracked threads.
+    ///
+    /// Mach thread control does not expose the root process's exit status, so a
+    /// successful call always returns `None`.
     pub fn detach_and_take_root_process_exit(&mut self) -> Result<Option<crate::ProcessExit>> {
         self.detach_all()?;
         Ok(None)
@@ -283,6 +314,8 @@ fn get_task_threads(task: mach_port_t) -> Result<Vec<u32>> {
     let mut thread_list: *mut thread_act_t = std::ptr::null_mut();
     let mut thread_count: u32 = 0;
 
+    // SAFETY: both output pointers are writable. On success task_threads returns
+    // an array allocated in this task and one owned send right per entry.
     let kr = unsafe { task_threads(task, &raw mut thread_list, &raw mut thread_count) };
 
     if kr != KERN_SUCCESS {
@@ -306,12 +339,16 @@ fn get_task_threads(task: mach_port_t) -> Result<Vec<u32>> {
     let threads = if thread_count == 0 {
         Vec::new()
     } else {
+        // SAFETY: a successful task_threads call initialized thread_count entries,
+        // and the nonzero case above rejects a null array.
         unsafe { std::slice::from_raw_parts(thread_list, thread_count) }.to_vec()
     };
 
     let mut cleanup_error = None;
 
     if array_size != 0 {
+        // SAFETY: thread_list and array_size describe the VM allocation returned
+        // by task_threads. The copied send rights remain valid after this call.
         let code = unsafe {
             mach_vm_deallocate(
                 mach_task_self(),
@@ -334,6 +371,7 @@ fn get_task_threads(task: mach_port_t) -> Result<Vec<u32>> {
 
     if let Some(error) = cleanup_error {
         for &thread in &threads {
+            // SAFETY: task_threads gave the caller one owned send right per entry.
             let code = unsafe { mach_port_deallocate(mach_task_self(), thread) };
             if code != KERN_SUCCESS {
                 tracing::warn!(
@@ -356,6 +394,7 @@ mod tests {
 
     #[test]
     fn test_process_controller_enumerate_threads() {
+        // SAFETY: mach_task_self takes no pointers and returns this task's port name.
         let task = unsafe { mach_task_self() };
         let pid = std::process::id() as i32;
         let mut controller = ProcessController::new(pid, task);

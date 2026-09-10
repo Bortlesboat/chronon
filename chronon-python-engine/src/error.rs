@@ -3,6 +3,7 @@ use std::fmt;
 use tracing_error::SpanTrace;
 
 #[derive(Debug)]
+/// CPython object kind used in remote-read diagnostics.
 pub enum RemoteObjectKind {
     Unicode,
     Bytes,
@@ -20,6 +21,7 @@ impl fmt::Display for RemoteObjectKind {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Stage at which a remote `PyLong` stopped fitting in an `i64`.
 pub enum PyLongOverflowCause {
     #[error("shift overflow at digit {digit}")]
     ShiftAmount { digit: usize },
@@ -32,6 +34,7 @@ pub enum PyLongOverflowCause {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Invalid data found while decoding a remote CPython object.
 pub enum RemoteObjectErrorCause {
     #[error("negative length {length}")]
     NegativeLength { length: isize },
@@ -55,6 +58,7 @@ pub enum RemoteObjectErrorCause {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure to discover or read CPython state.
 pub enum Error {
     #[error("{0}")]
     Process(#[from] chronon_process::Error),
@@ -99,8 +103,11 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Add diagnostic context without hiding the typed source error.
 pub trait ErrorContext<T> {
+    /// Wrap an error with an eager context string.
     fn context<C: Into<String>>(self, context: C) -> Result<T>;
+    /// Wrap an error with context that is built only on failure.
     fn with_context<C: Into<String>, F: FnOnce() -> C>(self, f: F) -> Result<T>;
 }
 
@@ -118,6 +125,7 @@ where
 }
 
 impl Error {
+    /// Wrap this error without discarding its concrete type from the source chain.
     #[must_use]
     pub fn with_context(self, context: impl Into<String>) -> Self {
         Self::WithContext {
@@ -127,6 +135,7 @@ impl Error {
         }
     }
 
+    /// Return true when any source reports that the target is not Python.
     #[must_use]
     pub fn is_not_python(&self) -> bool {
         chronon_process::error_chain(self).any(|error| {
@@ -136,16 +145,19 @@ impl Error {
         })
     }
 
+    /// Return true when any source reports an access-denied OS error.
     #[must_use]
     pub fn is_permission_denied(&self) -> bool {
         chronon_process::is_permission_denied(self)
     }
 
+    /// Return true when any source reports that the target process has exited.
     #[must_use]
     pub fn is_process_gone(&self) -> bool {
         chronon_process::is_process_gone(self)
     }
 
+    /// Return the first OS error code in the source chain.
     pub fn os_error_code(&self) -> Option<i32> {
         chronon_process::os_error_code(self)
     }

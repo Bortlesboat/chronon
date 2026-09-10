@@ -1,3 +1,5 @@
+//! Shared GSYM cache sessions and their background build protocol.
+
 use gsym_cache::{BuildId, Cache};
 use rustc_hash::FxHashSet;
 use std::collections::{HashSet, VecDeque};
@@ -13,17 +15,20 @@ const PUBLICATION_CAPACITY: usize = 1024;
 static INSTALLED_SESSION: OnceLock<GsymCacheSession> = OnceLock::new();
 
 #[derive(Clone)]
+/// Shares a GSYM cache and, when configured, a bounded build request queue.
 pub struct GsymCacheSession {
     shared: Arc<SessionShared>,
     requests: Option<RequestSender>,
 }
 
 #[derive(Clone)]
+/// Bounded sender used to report queue saturation accurately.
 struct RequestSender {
     sender: SyncSender<GsymCacheRequest>,
     capacity: usize,
 }
 
+/// Cache state shared by request producers and the single consumer.
 struct SessionShared {
     cache: Cache,
     generation: AtomicU64,
@@ -31,6 +36,7 @@ struct SessionShared {
 }
 
 #[derive(Default)]
+/// Deduplication and bounded publication history guarded by the session lock.
 struct SessionState {
     pending: HashSet<Arc<BuildId>>,
     pending_access: HashSet<Arc<BuildId>>,
@@ -38,11 +44,17 @@ struct SessionState {
     published: VecDeque<Publication>,
 }
 
+/// One completed build in generation order.
 struct Publication {
     generation: u64,
     build_id: Arc<BuildId>,
 }
 
+/// The single consumer for a writable GSYM cache session.
+///
+/// Each received [`GsymCacheRequest::Build`] stays pending until the consumer
+/// passes it to [`Self::finish`]. Dropping a request without finishing it stops
+/// that build ID from being queued again in the same session.
 pub struct GsymBuildQueue {
     receiver: Receiver<GsymCacheRequest>,
     shared: Arc<SessionShared>,
@@ -50,8 +62,11 @@ pub struct GsymBuildQueue {
 
 #[derive(Debug)]
 #[must_use]
+/// Work that the owner of a build queue must process.
 pub enum GsymCacheRequest {
+    /// Build and verify one image, then report the outcome with `finish`.
     Build(GsymBuildRequest),
+    /// Flush all access records currently coalesced by the session.
     RecordAccess,
 }
 
@@ -64,6 +79,10 @@ pub enum GsymBuildOutcome {
     Failed,
 }
 
+/// Inputs for one deduplicated GSYM build.
+///
+/// The build ID is the cache key. The image path is the file from which the
+/// consumer must build the entry.
 #[derive(Debug)]
 pub struct GsymBuildRequest {
     build_id: Arc<BuildId>,
@@ -71,11 +90,13 @@ pub struct GsymBuildRequest {
 }
 
 #[derive(Debug)]
+/// Failure to enqueue a build, retaining the request when the queue is full.
 pub(super) enum BuildRequestError {
     Full(GsymBuildRequest),
     Disconnected,
 }
 
+/// Publication changes since a caller's last observed generation.
 pub(super) enum PublishedBuilds {
     Incremental(FxHashSet<Arc<BuildId>>),
     RecheckCache,
@@ -98,6 +119,10 @@ impl SessionShared {
 }
 
 impl GsymCacheSession {
+    /// Creates a writable session and its single consumer queue.
+    ///
+    /// The consumer must call [`GsymBuildQueue::finish`] once for every build
+    /// request that it receives.
     #[must_use]
     pub fn new(cache: Cache, queue_capacity: NonZeroUsize) -> (Self, GsymBuildQueue) {
         let (sender, receiver) = std::sync::mpsc::sync_channel(queue_capacity.get());
@@ -114,6 +139,7 @@ impl GsymCacheSession {
     }
 
     #[must_use]
+    /// Creates a session that can read entries but cannot request builds.
     pub fn read_only(cache: Cache) -> Self {
         Self {
             shared: Arc::new(SessionShared::new(cache)),
@@ -144,12 +170,14 @@ impl GsymCacheSession {
             return Err(BuildRequestError::Disconnected);
         };
         let mut state = self.shared.state();
+        // Keep at most one queued or active build for each build ID.
         if !state.pending.insert(Arc::clone(&request.build_id)) {
             return Ok(());
         }
         match requests.sender.try_send(GsymCacheRequest::Build(request)) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(GsymCacheRequest::Build(request))) => {
+                // A rejected request must be eligible for a later retry.
                 state.pending.remove(request.build_id.as_ref());
                 Err(BuildRequestError::Full(request))
             }
@@ -175,6 +203,7 @@ impl GsymCacheSession {
             return;
         }
         if !state.access_wake_pending {
+            // One queue item wakes the consumer for all coalesced access updates.
             state.access_wake_pending = requests
                 .sender
                 .try_send(GsymCacheRequest::RecordAccess)
@@ -188,6 +217,7 @@ impl GsymCacheSession {
 
     pub(super) fn published_after(&self, generation: u64) -> PublishedBuilds {
         let state = self.shared.state();
+        // The fixed-size log cannot answer an older incremental query safely.
         if state
             .published
             .front()
@@ -218,16 +248,19 @@ impl fmt::Debug for GsymCacheSession {
 }
 
 impl GsymBuildQueue {
+    /// Waits for the next build or access request.
     pub fn recv(&self) -> Result<GsymCacheRequest, std::sync::mpsc::RecvError> {
         self.receiver.recv()
     }
 
+    /// Releases the build ID and publishes it only after a usable entry exists.
     pub fn finish(&self, request: GsymBuildRequest, outcome: GsymBuildOutcome) {
         let mut state = self.shared.state();
         state.pending.remove(request.build_id.as_ref());
         match outcome {
             GsymBuildOutcome::Failed => {}
             GsymBuildOutcome::Published => {
+                // Store the publication before the release write exposes its generation.
                 let generation = self
                     .shared
                     .generation
@@ -245,6 +278,7 @@ impl GsymBuildQueue {
         }
     }
 
+    /// Takes all access updates represented by the current wake request.
     pub fn take_pending_access(&self) -> Vec<Arc<BuildId>> {
         let mut state = self.shared.state();
         state.access_wake_pending = false;
@@ -252,6 +286,7 @@ impl GsymBuildQueue {
     }
 
     #[must_use]
+    /// Return the cache that the consumer must update before `Published`.
     pub fn cache(&self) -> &Cache {
         &self.shared.cache
     }

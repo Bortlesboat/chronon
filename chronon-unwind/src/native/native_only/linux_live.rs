@@ -101,6 +101,7 @@ impl NativeOnlyUnwinder {
         ))
     }
 
+    /// Resume threads whose completed sampling stops have not been released.
     pub fn release_outstanding_stops(&mut self) -> Result<()> {
         Ok(self.controller.release_outstanding_stops()?)
     }
@@ -115,6 +116,7 @@ impl NativeOnlyUnwinder {
         }
     }
 
+    /// Refresh process state, stop selected threads, and emit each usable sample.
     pub(super) fn sample_all_threads_impl<F>(&mut self, callback: &mut F) -> Result<()>
     where
         F: FnMut(crate::CapturedThreadSample<'_>) -> Result<()>,
@@ -141,6 +143,8 @@ impl NativeOnlyUnwinder {
         };
 
         // Phase 1: Capture each thread
+        // Capture and resume every selected thread before raw unwinding. This
+        // keeps symbolization and frame walking outside the stop interval.
         let mut captures = Vec::with_capacity(thread_ids.len());
 
         for tid in thread_ids {

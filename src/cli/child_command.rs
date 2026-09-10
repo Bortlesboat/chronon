@@ -58,6 +58,7 @@ fn label_selector(name: &str, variable: &str) -> String {
     }
 }
 
+/// Copy Pyroscope options to a child command, keeping credentials out of argv.
 fn append_pyroscope_run_flags(opts: &PyroscopeOptions, cmd: &mut Command) {
     cmd.arg("--pyroscope-base-url").arg(&opts.url);
     if let Some(service_name) = &opts.service_name {
@@ -206,6 +207,7 @@ pub(crate) fn build_profiler_command(
     cmd
 }
 
+/// Start an internal profiler with the derived child output path.
 pub(crate) fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> io::Result<Child> {
     let output = config.bundle_dir.as_ref().map_or_else(
         || children::subprocess_output_path(&config.output, Pid::from_raw(child_pid)),

@@ -12,13 +12,15 @@ const DEFAULT_NATIVE_STACK_SIZE: usize = 128 * 1024;
 const MAX_NATIVE_STACK_SIZE: usize = 16 * 1024 * 1024;
 
 /// Specifies which threads to profile during stack unwinding.
+/// Select the starting point for CPython thread traversal.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ThreadSelection {
     /// Profile all threads in the process.
     AllThreads,
     /// Profile only the main thread.
+    /// Profile the first interpreter's main thread.
     MainThread,
-    /// Profile only the currently active thread.
+    /// Profile each locked interpreter's current GIL holder.
     OnlyActive,
 }
 
@@ -39,15 +41,11 @@ impl From<ProfilingMode> for ThreadSelection {
 pub struct ProfilingConfig {
     /// Profiling mode (Wall, Cpu, Gil, Exception, All).
     pub mode: ProfilingMode,
-    /// Enable blocking mode: suspend all threads during sampling.
+    /// Stop each selected thread while its state is read.
     ///
-    /// When enabled, the process is suspended before each sample to prevent
-    /// "torn stacks" - inconsistent stack traces caused by threads moving
-    /// while being sampled.
-    ///
-    /// Platform behavior:
-    /// - macOS: Uses `task_suspend()` for atomic all-thread suspension
-    /// - Linux: Uses batched ptrace SEIZE+INTERRUPT for all threads
+    /// This reduces inconsistent stacks caused by a sampled thread moving
+    /// during the read. Threads are stopped one at a time with ptrace on Linux
+    /// or `thread_suspend` on macOS.
     pub blocking: bool,
     /// Capture syscall registers while a Linux thread is stopped.
     pub capture_syscalls: bool,
@@ -56,6 +54,7 @@ pub struct ProfilingConfig {
 }
 
 impl ProfilingConfig {
+    /// Set the mode and its default thread-filtering policy.
     pub fn set_mode(&mut self, mode: ProfilingMode) {
         self.mode = mode;
         self.skip_non_matching_threads = !matches!(mode, ProfilingMode::Wall | ProfilingMode::All);
@@ -73,6 +72,7 @@ pub struct NativeUnwindConfig {
     /// read window, with later reads falling back to task memory. Core-file
     /// unwinding does not use it. Must be at most 16 MiB.
     pub stack_size: NativeStackSize,
+    /// Options passed to the native unwind engine.
     pub engine: NativeConfig,
     /// Include pure native threads (not registered with Python) in sampling.
     ///
@@ -83,9 +83,11 @@ pub struct NativeUnwindConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+/// Validated native stack capture size for live targets.
 pub struct NativeStackSize(NonZeroUsize);
 
 #[derive(Debug, thiserror::Error)]
+/// Invalid native stack capture size.
 pub enum NativeStackSizeError {
     #[error("native stack size must be greater than zero")]
     Zero,
@@ -162,6 +164,7 @@ pub struct UnwinderConfig {
 }
 
 #[derive(Default)]
+/// Cumulative time spent in non-overlapping sampling phases.
 pub struct PhaseTimingStats {
     /// Time spent issuing stop/resume control operations.
     pub suspend_control: Duration,
@@ -234,7 +237,9 @@ macro_rules! time_phase {
 pub struct UnwinderStats {
     /// Total number of sampling attempts.
     pub total_samples: u64,
+    /// Remote memory-read operations.
     pub memory_reads: u64,
+    /// Bytes requested by remote memory reads.
     pub memory_bytes_read: u64,
     /// Cumulative time target threads spent stopped during sampling.
     ///

@@ -280,6 +280,7 @@
 //!     Err(e) => eprintln!("Unexpected error: {e}"),
 //! }
 //! ```
+
 mod api;
 
 pub use api::timing;

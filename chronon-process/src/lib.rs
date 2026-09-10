@@ -95,6 +95,7 @@
 //!         let regs = self.registers;
 //!         Ok(CapturedState {
 //!             regs: CapturedRegs::X86_64(regs),
+//!             #[cfg(target_os = "linux")]
 //!             syscall: chronon_process::syscall::SyscallCapture::Unavailable,
 //!             stack: StackAccess::Reader(Box::new(move |address| {
 //!                 let offset = usize::try_from(address.checked_sub(stack_base)?).ok()?;
@@ -109,6 +110,7 @@
 mod auxv;
 pub mod capture;
 pub mod children;
+/// Executable lookup and validation.
 pub mod command;
 pub mod elf;
 mod error;
@@ -171,6 +173,7 @@ pub use process::linux::{resolve_reader, LinuxMemoryReader, LinuxProcess, Unknow
 pub use process::corefile::{CoreFileProcess, LibDiscoveryMethod};
 
 #[macro_export]
+/// Emits a named trace event without changing the caller's target.
 macro_rules! debug_log {
     ($name:literal, $fmt:literal) => {
         tracing::event!(name: $name, tracing::Level::TRACE, $fmt)

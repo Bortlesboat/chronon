@@ -35,5 +35,7 @@ fn check_kern_return(kr: i32, msg: &str) -> Result<()> {
 
 pub(crate) fn map_file_readonly(path: &Path) -> Result<Mmap> {
     let file = File::open(path)?;
+    // SAFETY: callers must keep the file unchanged while bytes from this map
+    // are borrowed.
     Ok(unsafe { Mmap::map(&file) }?)
 }

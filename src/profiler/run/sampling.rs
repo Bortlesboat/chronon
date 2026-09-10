@@ -1,3 +1,5 @@
+//! Shared sampling-loop data and collector coordination.
+
 use std::io;
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use super::native_pipeline::{
     NativePipeline, NativePipelineError, NativePipelineProgress, NativePipelineStats,
 };
 
+/// Wall clock, optional duration, and cadence used by a sampling loop.
 pub(crate) struct SampleTiming {
     pub(crate) clock: chronon::timing::SampleClock,
     pub(crate) end_duration: Option<Duration>,
@@ -22,12 +25,18 @@ pub(crate) struct SampleTiming {
 }
 
 #[derive(Clone, Copy, Default)]
+/// Counters and termination state returned by a completed sampling loop.
 pub(crate) struct SampleLoopResult {
+    /// Sampling errors plus deferred processing failures after finalization.
     pub(crate) error_count: u64,
+    /// Scheduled collection attempts, including queue-backpressure drops.
     pub(crate) total_attempts: u64,
+    /// Successful captures. Finalization subtracts deferred processing failures.
     pub(crate) successful_attempts: u64,
+    /// Capture work plus deferred processing time, in seconds.
     pub(crate) total_work_time_secs: f64,
     pub(crate) stop_via_control: bool,
+    /// Attempts skipped because the deferred processor queue was full.
     pub(crate) dropped_iterations: u64,
 }
 
@@ -43,6 +52,7 @@ impl SampleLoopResult {
 }
 
 #[derive(Clone, Copy)]
+/// Point-in-time values sent to a sampling progress frontend.
 pub(crate) struct SamplingProgress {
     pub(crate) elapsed_secs: f64,
     pub(crate) sample_count: u64,
@@ -56,6 +66,7 @@ pub(crate) struct SamplingProgress {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Fatal failure in sampling-loop coordination.
 pub(crate) enum SamplingError {
     #[error("profiling control failed: {0}")]
     Control(#[source] io::Error),
@@ -74,6 +85,7 @@ pub(crate) enum SamplingError {
     ReleaseStop(#[source] chronon::Error),
 }
 
+/// Collector running on the sampling thread or on a native processor thread.
 pub(crate) enum SamplingCollector {
     Inline {
         collector: Box<dyn Collector>,
@@ -84,6 +96,7 @@ pub(crate) enum SamplingCollector {
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while finalizing either collector mode.
 pub(crate) enum SamplingFinishError {
     #[error(transparent)]
     Inline(#[from] io::Error),
@@ -91,8 +104,11 @@ pub(crate) enum SamplingFinishError {
     Deferred(#[from] super::native_pipeline::NativePipelineError),
 }
 
+/// Result of one capture attempt, including queue-backpressure drops.
 pub(crate) enum SampleCollection {
+    /// Capture result and the number of target threads observed.
     Captured(chronon::Result<()>, u32),
+    /// Queue drop. The result reports whether pending target stops were released.
     Dropped(chronon::Result<()>),
 }
 
@@ -114,12 +130,15 @@ impl SamplingCollector {
         }
     }
 
+    /// Release state that cannot be retained across a collector snapshot.
     pub(crate) fn prepare_snapshot(
         &mut self,
         _unwinder: &mut InitializedAnyUnwinder,
     ) -> Result<(), SamplingError> {
         #[cfg(target_os = "linux")]
         {
+            // A pending stop cannot be matched after snapshot work delays the
+            // loop. Release it and discard its accumulated sample run together.
             self.clear_deferred();
             _unwinder
                 .release_outstanding_stops()
@@ -213,6 +232,7 @@ impl SamplingCollector {
         }
     }
 
+    /// Surface a stopped worker and release any target threads it left stopped.
     pub(crate) fn check_health(
         &mut self,
         _unwinder: &mut InitializedAnyUnwinder,
@@ -296,6 +316,7 @@ fn collect_sample_iteration(
     (result, thread_count)
 }
 
+/// Return elapsed profile time added to the session's epoch timestamp.
 pub(crate) fn current_profile_timestamp(timing: &SampleTiming) -> Result<u64, SamplingError> {
     timing.clock.timestamp().map_err(|error| match error {
         chronon::timing::TimestampOverflow::Elapsed => SamplingError::ElapsedTimeOverflow,

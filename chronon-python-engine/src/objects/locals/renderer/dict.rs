@@ -21,6 +21,7 @@
 //! or in `ma_values` (split case). Null keys are unused slots, and null values
 //! in either mode are treated as deleted entries and skipped.
 //!
+
 use super::nonnegative_size;
 use crate::buffer::{get_member_i8, get_member_isize, get_member_usize};
 use crate::objects::graph::{ChildCursor, CursorItem};
@@ -148,6 +149,8 @@ fn read_dict_keys_header<P: ProcessMemory>(
 
     let log2_index_bytes = u8::try_from(get_member_i8(&keys_buf, keys_layout.dk_log2_index_bytes)?)
         .map_err(|_| crate::Error::InvalidData("negative dict index size exponent".to_string()))?;
+    // An exponent that does not fit usize comes from corrupt remote data. Use
+    // zero to avoid a shift panic; later remote reads can still return an error.
     let indices_bytes = if log2_index_bytes >= usize::BITS as u8 {
         0usize
     } else {
@@ -184,6 +187,8 @@ impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
                 crate::types::checked_remote_add(self.entries_base, i * self.entry_size)?;
             let entry_buf = match handle.read_memory(entry_addr, self.entry_size) {
                 Ok(buf) => buf,
+                // An unreadable entry ends this cursor without failing the
+                // complete locals read.
                 Err(_) => return Ok(None),
             };
 

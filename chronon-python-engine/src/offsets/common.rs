@@ -1,5 +1,6 @@
 //! Common offset structures shared across Python versions.
 
+/// Cookie at the start of a valid CPython debug-offset table.
 pub const PY_DEBUG_COOKIE: &[u8; 8] = b"xdebugpy";
 
 // CPython _PyInterpreterFrame.owner values (enum _frameowner in pycore_interpframe_structs.h).
@@ -7,9 +8,13 @@ pub const PY_DEBUG_COOKIE: &[u8; 8] = b"xdebugpy";
 // FRAME_OBJECT frames are stale (kept alive by sys._getframe() or similar).
 // INTERPRETER frames are internal scaffolding: the entry shim pushed by
 // _PyEval_EvalFrameDefault and the base sentinel in each PyThreadState.
+/// `_PyInterpreterFrame.owner` value for a thread-owned frame.
 pub const FRAME_OWNED_BY_THREAD: u8 = 0;
+/// `_PyInterpreterFrame.owner` value for a suspended generator frame.
 pub const FRAME_OWNED_BY_GENERATOR: u8 = 1;
+/// `_PyInterpreterFrame.owner` value for a frame kept by a `PyFrameObject`.
 pub const FRAME_OWNED_BY_FRAME_OBJECT: u8 = 2;
+/// `_PyInterpreterFrame.owner` value for CPython's internal entry frames.
 pub const FRAME_OWNED_BY_INTERPRETER: u8 = 3;
 
 pub(crate) const PY_TPFLAGS_INLINE_VALUES: u64 = 1 << 2;
@@ -29,14 +34,14 @@ pub(crate) const PYLONG_BITS_IN_DIGIT: u32 = 30;
 pub(crate) const PYLONG_BITS_IN_DIGIT: u32 = 15;
 
 /// Width of a single PyLong `digit` in bytes: uint32_t on 64-bit builds,
-/// uint16_t on 32-bit builds — matches the cfg split of `PYLONG_BITS_IN_DIGIT`.
+/// uint16_t on 32-bit builds, matches the cfg split of `PYLONG_BITS_IN_DIGIT`.
 #[cfg(target_pointer_width = "64")]
 pub(crate) const PYLONG_DIGIT_BYTES: usize = 4;
 #[cfg(target_pointer_width = "32")]
 pub(crate) const PYLONG_DIGIT_BYTES: usize = 2;
 
 // Fail to compile if a future edit nudges DIGIT_BYTES out of step with
-// BITS_IN_DIGIT — both come from CPython's `Include/cpython/longintrepr.h`
+// BITS_IN_DIGIT, both come from CPython's `Include/cpython/longintrepr.h`
 // and must move together.
 const _: () = assert!(PYLONG_DIGIT_BYTES * 8 >= PYLONG_BITS_IN_DIGIT as usize);
 
@@ -55,9 +60,13 @@ pub(crate) const PY_CODE_LOCATION_INFO_NO_COLUMNS: u8 = 13;
 pub(crate) const PY_CODE_LOCATION_INFO_LONG: u8 = 14;
 pub(crate) const PY_CODE_LOCATION_INFO_NONE: u8 = 15;
 
+/// Maximum data payload expected in one CPython stack chunk.
 pub const PY_DATA_STACK_CHUNK_SIZE: usize = 16 * 1024;
+/// Byte offset of the previous-chunk pointer.
 pub const STACK_CHUNK_PREVIOUS_OFFSET: usize = 0;
+/// Byte offset of the chunk-size field.
 pub const STACK_CHUNK_SIZE_OFFSET: usize = std::mem::size_of::<usize>();
+/// Byte offset where interpreter-frame storage starts.
 pub const STACK_CHUNK_DATA_OFFSET: usize = std::mem::size_of::<usize>() * 3;
 
 wire_offset_group!(pub(super) struct WireRuntimeStateOffsets { size, finalizing, interpreters_head });

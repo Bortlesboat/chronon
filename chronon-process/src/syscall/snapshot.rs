@@ -104,6 +104,9 @@ impl PreStopObservation {
         stopped: SyscallCapture,
         is_interrupt_stop: bool,
     ) -> SyscallCapture {
+        // Procfs describes the pre-stop instant. Stopped registers are useful
+        // only for a profiler interrupt, because another stop can change the
+        // syscall state for reasons unrelated to sampling.
         if self.is_kernel_blocked() || !is_interrupt_stop {
             return self.without_ptrace();
         }
@@ -211,6 +214,10 @@ impl SyscallSnapshot {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    /// Classify stopped x86-64 registers after confirming the thread ABI.
+    ///
+    /// x32 and non-x86-64 syscall ABIs return `Unavailable` because their
+    /// argument layouts differ from this snapshot type.
     pub fn from_ptrace_regs(
         tid: i32,
         regs: &libc::user_regs_struct,
@@ -244,6 +251,7 @@ impl SyscallSnapshot {
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    /// Classify stopped aarch64 registers and read the kernel syscall-number regset.
     pub fn from_ptrace_regs(
         tid: i32,
         regs: &libc::user_regs_struct,
@@ -385,17 +393,24 @@ fn read_procfs(pid: Pid, thread_id: NativeThreadId) -> Option<SyscallCapture> {
     snapshot.ok()
 }
 
+/// Failure to read or parse Linux's `/proc/TID/syscall` record.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
+    /// The procfs file could not be read as text.
     #[error("could not read the snapshot: {0}")]
     Read(#[source] std::io::Error),
+    /// The record ended before a required field.
     #[error("the snapshot ended before the {0}")]
     Incomplete(&'static str),
+    /// A named decimal or hexadecimal field was invalid.
     #[error("invalid {field} value `{value}`: {source}")]
     Invalid {
+        /// Name of the invalid field.
         field: &'static str,
+        /// Text read from procfs.
         value: String,
         #[source]
+        /// Integer parse failure.
         source: std::num::ParseIntError,
     },
 }
@@ -412,6 +427,8 @@ impl SyscallCapture {
     }
 
     pub(super) fn from_read(mut reader: impl Read) -> Result<Self, SnapshotError> {
+        // `restart_syscall` does not identify the original call. Reconciliation
+        // can recover it only when a separate pre-stop snapshot is available.
         let snapshot = Self::from_read_raw(&mut reader)?;
         Ok(match snapshot {
             Self::Blocked(syscall) if syscall.number == libc::SYS_restart_syscall => {

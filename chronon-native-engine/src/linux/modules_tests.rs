@@ -68,7 +68,6 @@ fn test_parse_maps_line_strips_deleted_suffix() {
 fn test_parse_maps_multiple_segments() {
     // Test parsing multiple segments from the same library
     // This simulates a typical shared library with multiple mappings
-
     // Real-world example: libpython3.13.so.1.0 segments
     // Parsing should keep tight mapping ranges and leave image-base
     // resolution for the ELF correlation step.
@@ -196,7 +195,6 @@ fn test_parse_maps_with_gap() {
     // Test segments with a gap between them (non-contiguous mappings)
     // This validates the per-mapping approach: each mapping should produce
     // its own Module with a tight avma_range, and no range should span the gap.
-
     // Simulated library with a gap between segments
     let lines = [
         "7f0000000000-7f0000010000 r--p 00000000 08:01 12345 /lib/libtest.so",

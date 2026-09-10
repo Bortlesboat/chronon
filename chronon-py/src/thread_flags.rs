@@ -1,3 +1,5 @@
+//! Shared Python getters for sampled thread-state flags.
+
 use chronon::ThreadStatus;
 
 #[inline]

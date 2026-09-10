@@ -9,6 +9,7 @@ use chronon_process::StructOffset;
 pub(crate) const PY_TAG_BITS: usize = 0b11;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+/// Nonzero byte size reported for a remote CPython structure.
 pub struct RemoteStructSize(NonZeroUsize);
 
 impl RemoteStructSize {
@@ -58,6 +59,7 @@ macro_rules! canonical_offsets {
 }
 
 #[derive(Debug, Clone, Copy)]
+/// Offsets used to find the interpreter list in `_PyRuntimeState`.
 pub struct RuntimeStateOffsets {
     pub interpreters_head: StructOffset,
 }
@@ -110,11 +112,13 @@ canonical_offsets!(UnicodeObjectOffsets {
 canonical_offsets!(GenObjectOffsets { size });
 
 #[derive(Debug, Clone, Copy)]
+/// Offsets used to read one `PyInterpreterState`.
 pub struct InterpreterStateOffsets {
     pub(crate) size: RemoteStructSize,
     pub(crate) id: StructOffset,
     pub(crate) next: StructOffset,
     pub(crate) threads_head: StructOffset,
+    /// Offset of the main thread-state pointer, when CPython exports it.
     pub threads_main: Option<StructOffset>,
     pub(crate) gc: StructOffset,
     pub(crate) gil_runtime_state_locked: StructOffset,
@@ -124,18 +128,23 @@ pub struct InterpreterStateOffsets {
 }
 
 #[derive(Debug, Clone, Copy)]
+/// Offsets used to read one `PyThreadState`.
 pub struct ThreadStateOffsets {
+    /// Number of bytes required for the available fields.
     pub size: RemoteStructSize,
     pub(crate) next: StructOffset,
     pub(crate) interp: StructOffset,
     pub current_frame: StructOffset,
     pub(crate) base_frame: Option<StructOffset>,
+    /// Offset of the last frame used by nonblocking sampling, when available.
     pub last_profiled_frame: Option<StructOffset>,
+    /// Offset of the sequence paired with `last_profiled_frame`, when available.
     pub last_profiled_frame_seq: Option<StructOffset>,
     pub(crate) thread_id: StructOffset,
     pub(crate) native_thread_id: StructOffset,
     pub datastack_chunk: StructOffset,
     pub(crate) status: Option<StructOffset>,
+    /// Offset of the GIL ownership flag, when available.
     pub holds_gil: Option<StructOffset>,
     pub(crate) gil_requested: Option<StructOffset>,
     pub(crate) gc_frame: Option<StructOffset>,
@@ -210,6 +219,7 @@ pub(crate) struct CanonicalHeapTypeObjectOffsets {
 /// layout does not provide them.
 #[derive(Debug, Clone, Copy)]
 pub struct PyDebugOffsets {
+    /// Cookie that identifies the CPython debug-offset table.
     pub cookie: [u8; 8],
     pub(crate) version: u64,
     pub(crate) free_threaded: u64,

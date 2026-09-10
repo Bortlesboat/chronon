@@ -13,6 +13,11 @@
 //! lpstr  := varint byte_len ; byte_len × u8   (UTF-8)
 //! optstr := u8 present (0|1) ; if 1 { lpstr }
 //! ```
+//!
+//! Optional strings preserve the difference between `None` and an empty
+//! string. Process order is preserved. Labels are written in `BTreeMap` order;
+//! duplicate decoded keys keep the last value. The decoder is bounded by its
+//! `Take` limit and ignores unused bytes at the end of that section.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Take};

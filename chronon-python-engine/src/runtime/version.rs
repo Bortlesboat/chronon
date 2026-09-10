@@ -6,17 +6,15 @@ use crate::types::address::{CodeObjectAddr, ThreadStateAddr};
 use crate::types::tlbc::TLBCIndex;
 use crate::Result;
 
-/// Python runtime variant - detected ONCE at initialization.
+/// Python runtime variant detected once at initialization.
 ///
 /// This enum encodes the behavioral differences between Python versions.
 /// Exhaustiveness checking ensures all versions are handled when adding new
-/// versions of Python.
-///
-/// The variant is determined when the remote unwinder is created and never changes,
-/// allowing the branch predictor to optimize all subsequent dispatch.
+/// versions of Python. The variant is stored when the remote unwinder is created
+/// and does not change.
 #[derive(Clone, Copy)]
 pub enum PythonRuntime {
-    /// Standard GIL-based Python 3.13
+    /// Patched 3.12 and GIL-based 3.13.
     Gil313,
     /// Free-threaded Python 3.13 (experimental nogil)
     FreeThreaded313,
@@ -55,8 +53,6 @@ impl PythonRuntime {
     ///
     /// In free-threaded Python, code object pointers have low bits set as an
     /// immortal flag. This must be cleared to get the actual address.
-    ///
-    /// Hot path - but branch is 99.99% predicted after initialization warmup.
     #[inline]
     #[must_use]
     pub fn normalize_code_addr(self, addr: CodeObjectAddr) -> CodeObjectAddr {

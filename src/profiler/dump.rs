@@ -12,29 +12,40 @@ use crate::profiler::{PythonVersion, StackMode};
 pub(crate) const MAX_ITERATIONS: u32 = 1024;
 pub(crate) const MAX_LINEAGE_RELATIONSHIPS: usize = 4;
 
+/// Stack payload returned by a process or core-file dump.
 pub(crate) enum DumpStacks<N> {
+    /// Interpreter and thread results from a Python-aware unwinder.
     Python(Vec<chronon::InterpreterResult>),
+    /// Collector-defined output from a native-only unwinder.
     Native(N),
 }
 
+/// Dump payload plus the stability and optional syscall metadata around it.
 pub(crate) struct DumpReport<N> {
     pub(crate) stacks: DumpStacks<N>,
     pub(crate) python_version: Option<PythonVersion>,
     pub(crate) syscalls: Option<HashMap<chronon::NativeThreadId, String>>,
+    /// Collection attempts made before the returned value was produced.
     pub(crate) attempts: u32,
+    /// False when the retry limit returned a usable but incomplete collection.
     pub(crate) complete: bool,
 }
 
 #[derive(Clone, Copy)]
+/// Milestones emitted while a dump attaches and collects stacks.
 pub(crate) enum DumpLifecycleEvent {
+    /// The unwinder is initialized and stack collection is about to start.
     ReadyToCollect,
+    /// Python version found before the first collection attempt.
     PythonVersion(PythonVersion),
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure after a dump unwinder has been initialized.
 pub(crate) enum DumpCollectionError {
     #[error("could not determine the target Python version: {0}")]
     PythonVersion(#[source] chronon::Error),
+    /// The final attempt failed before any attempt produced a complete dump.
     #[error("could not collect a stable stack trace: {0}")]
     Stack(#[source] chronon::Error),
 }
@@ -61,12 +72,19 @@ pub(crate) enum LiveDumpError {
     Collect(#[from] DumpCollectionError),
 }
 
+/// Collects the concrete native-only payload used by a dump frontend.
 pub(crate) trait NativeDumpCollector {
+    /// Native-only payload stored in the final dump report.
     type Output: CollectedDump;
 
+    /// Collect one native-only stack snapshot.
     fn collect<U: InitUnwinder>(&mut self, unwinder: &mut U) -> chronon::Result<Self::Output>;
 }
 
+/// Attach the unwinder required by `stack_mode` and collect a live dump.
+///
+/// Hybrid mode falls back to a native-only unwinder when no Python runtime is
+/// present. Python mode reports the missing runtime as an error.
 pub(crate) fn dump_live_process<C: NativeDumpCollector>(
     pid: i32,
     stack_mode: StackMode,
@@ -155,6 +173,11 @@ pub(crate) enum CoreDumpError {
     clippy::too_many_arguments,
     reason = "callbacks must run at exact lifecycle points"
 )]
+/// Open a core file with the unwinder selected by `stack_mode` and collect a dump.
+///
+/// Native-only mode first tries the Python-aware core unwinder. If opening or
+/// initialization fails, it retries with the pure-native reader. Failures other
+/// than a missing Python runtime are passed to `on_native_fallback` first.
 pub(crate) fn dump_core_file<C: NativeDumpCollector>(
     path: &std::path::Path,
     lib_method: chronon::LibDiscoveryMethod,
@@ -237,6 +260,7 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
 }
 
 #[derive(Debug)]
+/// Nonfatal problem encountered while adding syscall descriptions to a dump.
 pub(crate) enum SyscallIssue {
     #[cfg(target_os = "linux")]
     Initialize(chronon_process::syscall::InspectorInitError),
@@ -251,15 +275,21 @@ pub(crate) const ACCESS_FAILURE_LIMIT: u8 = 3;
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq)]
+/// Policy applied after one syscall inspection failure.
 pub(crate) enum ReadErrorAction {
+    /// Ignore a transient failure and keep inspection enabled.
     Ignore,
+    /// Report one unexpected failure, then disable on repetition.
     Report,
+    /// Delay the first permission warning and disable after the access limit.
     AccessDenied,
+    /// Report the failure and disable inspection at once.
     Disable,
 }
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Error suppression and disable state for one syscall inspection pass.
 pub(crate) struct InspectionState {
     pub(crate) last_error: Option<ReadErrorAction>,
     pub(crate) consecutive_errors: u8,
@@ -284,6 +314,8 @@ impl InspectionState {
         if self.disabled || action == ReadErrorAction::Ignore {
             return (self, false);
         }
+        // Only repeated actions extend one failure run. Each warning is sent
+        // once, and each action has its own disable threshold.
         self.consecutive_errors = if self.last_error == Some(action) {
             self.consecutive_errors.saturating_add(1)
         } else {
@@ -314,8 +346,11 @@ impl InspectionState {
     }
 }
 
+/// Stack collections that expose completion and per-thread status.
 pub(crate) trait CollectedDump {
+    /// Return whether the collection contains at least one frame.
     fn has_frames(&self) -> bool;
+    /// Iterate thread IDs and scheduler states used for syscall inspection.
     fn thread_states(
         &self,
     ) -> impl Iterator<Item = (chronon::NativeThreadId, chronon::ThreadStatus)> + '_;
@@ -425,6 +460,9 @@ fn capture_syscalls(
     let mut seen = HashSet::new();
     let mut state = InspectionState::default();
     for (thread_id, status) in thread_states {
+        // A native thread can appear in several interpreter results. Running
+        // threads are not blocked in a syscall. After inspection is disabled,
+        // skip later reads to avoid repeated failures.
         if !seen.insert(thread_id)
             || status.contains(chronon::ThreadStatus::ON_CPU)
             || state.disabled
@@ -470,6 +508,10 @@ fn capture_syscalls(
     HashMap::new()
 }
 
+/// Retry an unstable dump and return the final attempt, or the first complete value.
+///
+/// A complete value stops the loop. An incomplete success is retained only
+/// until the next attempt, and the final error wins if no later attempt works.
 fn run_with_retries<T, E>(
     mut attempt_dump: impl FnMut() -> Result<T, E>,
     is_complete: impl Fn(&T) -> bool,
@@ -511,12 +553,14 @@ where
 }
 
 #[derive(Debug, Eq, PartialEq)]
+/// Descendant process selected for a dump, with its formatted ancestry.
 pub(crate) struct DescendantDump {
     pub(crate) pid: i32,
     pub(crate) lineage: String,
 }
 
 #[derive(Debug, thiserror::Error)]
+/// Failure while discovering descendants for a multi-process dump.
 pub(crate) enum DescendantDiscoveryError {
     #[error("could not inspect the target process tree: {0}")]
     ProcessTree(#[source] chronon_process::Error),
@@ -525,6 +569,7 @@ pub(crate) enum DescendantDiscoveryError {
 }
 
 #[derive(Clone, Copy)]
+/// One child-to-parent step used to format process ancestry.
 pub(crate) struct SiblingRelation {
     pub(crate) index: usize,
     pub(crate) count: usize,
@@ -589,6 +634,8 @@ pub(crate) fn plan_descendant_dumps_with<'a>(
         next_child: usize,
     }
 
+    // Re-push each parent before its child. This preserves sibling order and
+    // avoids recursion on deep process trees.
     let mut dumps = Vec::new();
     let mut lineage = Vec::new();
     let root = Pid::from_raw(root);

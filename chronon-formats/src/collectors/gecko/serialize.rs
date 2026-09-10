@@ -70,6 +70,7 @@ impl GeckoCollector {
 
     fn write_threads(&self, writer: &mut impl Write) -> std::io::Result<()> {
         write!(writer, r#""threads":["#)?;
+        // Keep process groups stable, with the main thread first in each group.
         let mut threads: Vec<_> = self.threads.values().collect();
         threads.sort_unstable_by_key(|thread| {
             (thread.data.pid, !thread.data.is_main, thread.data.tid)
@@ -157,12 +158,15 @@ impl GeckoCollector {
         Ok(())
     }
 
+    /// Stream one thread's columnar sample table from its spool.
     fn write_samples_table(
         writer: &mut impl Write,
         sample_len: usize,
         spool: Option<&ThreadSpool<SampleRecord>>,
         has_non_default_weight: bool,
     ) -> std::io::Result<()> {
+        // Gecko uses parallel columns. Stream stacks once while staging the
+        // time and optional weight columns, then copy those columns in order.
         write!(writer, r#""samples":{{"stack":["#)?;
         let mut stack_sep = Separator::default();
         let delta_sidecar = spool.map(|spool| sidecar_path(spool.path(), "time_deltas.json"));
@@ -242,6 +246,8 @@ impl GeckoCollector {
     }
 
     #[inline]
+    /// Write an exact microsecond value as milliseconds with at most three
+    /// fractional digits.
     fn write_millis_from_us(writer: &mut impl Write, micros: u64) -> io::Result<()> {
         let whole = micros / 1000;
         let frac = micros % 1000;

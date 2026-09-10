@@ -12,7 +12,7 @@ use super::graph::NodeKind;
 /// How much source data a preview left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Omitted {
-    /// Nothing was dropped — the value is complete.
+    /// Nothing was dropped, so the value is complete.
     None,
 
     /// Some amount was dropped, but we can't report a count.
@@ -92,7 +92,7 @@ pub enum Preview {
 
     /// A container (list/tuple/dict/set) or attribute-bearing object.
     /// `type_name` is the already-resolved display name (e.g. `frozenset`, or a
-    /// generic object's class name). `omitted` is *planner* omission only —
+    /// generic object's class name). `omitted` is *planner* omission only,
     /// children the engine chose not to read.
     Composite {
         kind: NodeKind,
@@ -116,7 +116,7 @@ pub enum ScalarPreview {
     /// floats.
     Atom { text: String, kind: AtomKind },
 
-    /// A repr of the form `TypeName('inner')` — e.g. pathlib paths.
+    /// A repr of the form `TypeName('inner')`, e.g. pathlib paths.
     ReprCall {
         type_name: String,
         inner: Bounded<String>,

@@ -36,6 +36,7 @@ fn permission_denied_message(error: &chronon::Error) -> String {
     }
 }
 
+/// Failures returned by live and background sampling.
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum SamplingError {
     #[error("{message}")]

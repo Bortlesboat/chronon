@@ -8,6 +8,7 @@ pub(crate) const SUBPROCESS_EXIT_TARGET_GONE: i32 = 40;
 pub(crate) const SUBPROCESS_EXIT_ATTACH_FAILED: i32 = 42;
 
 #[derive(Default)]
+/// Final counts from recursive subprocess profiling.
 pub(crate) struct SubprocessSummary {
     pub(crate) discovered: usize,
     pub(crate) exited_before_attach: usize,
@@ -24,18 +25,21 @@ impl SubprocessSummary {
 }
 
 #[derive(Default)]
+/// Processes removed from the Python-readiness queue during one poll.
 pub(crate) struct PendingPythonPollOutcome {
     pub(crate) ready: Vec<i32>,
     pub(crate) disappeared: Vec<i32>,
     pub(crate) timed_out: Vec<i32>,
 }
 
+/// Direct child waiting to expose a Python runtime.
 struct PendingPythonSubprocess {
     pid: i32,
     first_seen_at: Instant,
 }
 
 #[derive(Default)]
+/// Deduplicated direct children still inside their Python readiness window.
 pub(crate) struct PendingPythonSubprocesses {
     subprocesses: Vec<PendingPythonSubprocess>,
 }
@@ -51,6 +55,9 @@ impl PendingPythonSubprocesses {
         });
     }
 
+    /// Remove and classify ready, gone, and expired children.
+    ///
+    /// Probe failures leave a child pending until its grace period expires.
     pub(crate) fn take_ready(
         &mut self,
         now: Instant,
@@ -127,6 +134,7 @@ impl PendingPythonSubprocesses {
     }
 }
 
+/// Give a new child three startup timeouts, with a 1.5 second minimum.
 pub(crate) fn python_readiness_grace_window(startup_timeout: Duration) -> Duration {
     startup_timeout
         .saturating_mul(PYTHON_GRACE_WINDOW_MULTIPLIER)

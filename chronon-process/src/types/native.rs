@@ -9,50 +9,74 @@ pub use crate::types::unwind_diagnostics::NativeUnwindFallbackKind;
 /// Reasons framehop aborted a native unwind.
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 pub enum NativeFramehopErrorKind {
+    /// The stack-memory reader could not supply a required word.
     #[error("could not read the stack")]
     CouldNotReadStack,
+    /// A frame-pointer fallback produced a lower frame address.
     #[error("frame pointer unwinding moved backwards")]
     FramepointerUnwindingMovedBackwards,
+    /// The next unwind state was identical to the current state.
     #[error("unwinding did not advance")]
     DidNotAdvance,
+    /// Address arithmetic exceeded its integer range.
     #[error("integer overflow during unwinding")]
     IntegerOverflow,
+    /// The recovered return address was zero.
     #[error("return address is null")]
     ReturnAddressIsNull,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// A native frame and its best available resolution.
 pub struct NativeFrame {
+    /// Program counter in the target address space.
     pub pc: u64,
+    /// Best resolution produced by symbolization.
     pub resolution: NativeFrameResolution,
+    /// Whether this activation belongs to the Python runtime image.
     pub is_python_runtime: bool,
+    /// User-space or kernel origin.
     pub kind: NativeFrameKind,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+/// Symbolization can stop at the module level without finding a symbol.
 pub enum NativeFrameResolution {
+    /// No reliable module or symbol was found.
     #[default]
     Unknown,
+    /// The module is known but no symbol was found.
     Module(NativeModuleRef),
+    /// Symbol and optional source data were found.
     Symbol(NativeSymbolRef),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Whether a frame came from user space or the kernel.
 pub enum NativeFrameKind {
+    /// A user-space native frame.
     #[default]
     Native,
+    /// A kernel frame.
     Kernel,
 }
 
+/// Shared ownership of a resolved native symbol.
 pub type NativeSymbolRef = Rc<NativeSymbol>;
+/// Shared ownership of module metadata.
 pub type NativeModuleRef = Rc<NativeModule>;
 
 /// Bundles source-location fields to reduce function argument counts.
 pub struct SourceLocation<P = Rc<str>> {
+    /// Source file path, when debug data provides one.
     pub file: Option<P>,
+    /// Source line reported for the instruction.
     pub line: Option<u32>,
+    /// Source column reported for the instruction.
     pub column: Option<u32>,
+    /// Line where the containing function starts.
     pub function_start_line: Option<u32>,
+    /// Column where the containing function starts.
     pub function_start_column: Option<u32>,
 }
 
@@ -137,6 +161,7 @@ fn pack_basename_start(value: usize) -> u32 {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
+/// A module path with a cached basename offset.
 #[doc(hidden)]
 pub struct NativeSymbolPath {
     path: Rc<str>,
@@ -156,6 +181,7 @@ impl NativeSymbolPath {
 
     #[inline]
     fn basename_start(&self) -> usize {
+        // Paths longer than u32::MAX use the sentinel and are scanned on access.
         if self.basename_start == u32::MAX {
             basename_start(&self.path)
         } else {
@@ -169,6 +195,7 @@ impl NativeSymbolPath {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
+/// Module identity and the base used for address conversion.
 pub struct NativeModule {
     path: Rc<NativeSymbolPath>,
     identity: Rc<str>,
@@ -177,18 +204,28 @@ pub struct NativeModule {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[doc(hidden)]
+/// Image bases support normal offsets. Mapping bases are fallback-only.
 pub enum NativeModuleBase {
     Image(u64),
     Mapping(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A stable unresolved-frame key when module metadata is available.
 pub enum UnresolvedFrameIdentity<M> {
+    /// Raw program counter when module metadata cannot provide a stable key.
     Address(u64),
-    ModuleOffset { module: M, offset: u64 },
+    /// Module identity plus an offset from its image or mapping base.
+    ModuleOffset {
+        /// Stable module identity.
+        module: M,
+        /// Byte offset from the selected base.
+        offset: u64,
+    },
 }
 
 /// Return the basename stored in an unresolved module identity.
+/// Decode the display name from a path or an internal NUL-separated identity.
 #[must_use]
 pub fn unresolved_module_display_name(identity: &str) -> &str {
     identity.strip_prefix('\0').map_or_else(
@@ -250,6 +287,9 @@ impl NativeModule {
 
     #[must_use]
     #[inline]
+    /// Return a module-relative byte offset only when the image base is known.
+    ///
+    /// A mapping-start fallback is not precise enough for this public offset.
     pub fn offset(&self, pc: u64) -> Option<u64> {
         match self.base {
             NativeModuleBase::Image(base) => pc.checked_sub(base),
@@ -333,13 +373,18 @@ fn is_native_bootstrap(func_name: &str, module: &str) -> bool {
 }
 
 #[derive(Clone, PartialEq)]
+/// A resolved native symbol with compact source and path storage.
 pub struct NativeSymbol {
+    /// Function or inline-call name.
     pub name: Rc<str>,
     file: Option<Rc<NativeSymbolPath>>,
     module: Rc<NativeSymbolPath>,
+    /// Byte offset of the sampled address from the module image base.
     pub offset: u64,
     source: PackedSourceLocation,
+    /// Whether the containing image is the Python runtime.
     pub is_python_runtime: bool,
+    /// Whether normal output should omit this symbol until hybrid merging.
     pub hidden_by_default: bool,
     /// Whether this symbol is platform process/thread bootstrap code.
     #[doc(hidden)]
@@ -367,6 +412,7 @@ impl std::fmt::Debug for NativeSymbol {
 }
 
 impl NativeSymbol {
+    /// Create a visible symbol that is not tagged as Python runtime code.
     pub fn new(
         name: impl Into<Rc<str>>,
         source: SourceLocation,
@@ -376,6 +422,7 @@ impl NativeSymbol {
         Self::with_runtime_tag(name, source, module, offset, false)
     }
 
+    /// Create a Python-runtime symbol hidden from normal native output.
     pub fn python_runtime(
         name: impl Into<Rc<str>>,
         source: SourceLocation,
@@ -414,6 +461,7 @@ impl NativeSymbol {
         )
     }
 
+    /// Build a symbol while reusing interned file and module paths.
     pub fn with_shared_paths(
         name: impl Into<Rc<str>>,
         source: SourceLocation<Rc<NativeSymbolPath>>,
@@ -423,6 +471,7 @@ impl NativeSymbol {
     ) -> Self {
         let packed_source = PackedSourceLocation::new(&source);
         let name = name.into();
+        // Runtime activations are hidden until hybrid merging maps them to Python.
         let is_native_bootstrap = is_native_bootstrap(&name, module.as_rc());
         Self {
             name,
@@ -462,12 +511,14 @@ impl NativeSymbol {
 
     #[must_use]
     #[inline]
+    /// Return the source file, or the module name when source data is absent.
     pub fn file_or_module(&self) -> &str {
         self.file().unwrap_or_else(|| self.module())
     }
 
     #[must_use]
     #[inline]
+    /// Return the shared source file, or shared module name when it is absent.
     pub fn file_or_module_rc(&self) -> &Rc<str> {
         self.file_rc().unwrap_or_else(|| self.module_rc())
     }
@@ -514,6 +565,7 @@ impl NativeSymbol {
 impl NativeFrame {
     #[must_use]
     #[inline]
+    /// Return the symbol only for a fully symbolized frame.
     pub fn symbol(&self) -> Option<&NativeSymbol> {
         match &self.resolution {
             NativeFrameResolution::Symbol(symbol) => Some(symbol.as_ref()),
@@ -531,6 +583,10 @@ impl NativeFrame {
 
     #[must_use]
     #[inline]
+    /// Return module-only resolution metadata.
+    ///
+    /// A symbolized frame also names its module, but use [`Self::module_name`]
+    /// or [`Self::module_rc`] to get it.
     pub fn module(&self) -> Option<&NativeModule> {
         match &self.resolution {
             NativeFrameResolution::Module(module) => Some(module.as_ref()),
@@ -540,6 +596,7 @@ impl NativeFrame {
 
     #[must_use]
     #[inline]
+    /// Return the module name from either symbol or module-only resolution.
     pub fn module_name(&self) -> Option<&str> {
         self.symbol()
             .map(NativeSymbol::module)
@@ -548,6 +605,7 @@ impl NativeFrame {
 
     #[must_use]
     #[inline]
+    /// Return the shared module name from either resolution form.
     pub fn module_rc(&self) -> Option<&Rc<str>> {
         self.symbol()
             .map(NativeSymbol::module_rc)
@@ -556,6 +614,7 @@ impl NativeFrame {
 
     #[must_use]
     #[inline]
+    /// Return the module-relative byte offset, when the image base is known.
     pub fn module_offset(&self) -> Option<u64> {
         self.symbol()
             .map(|symbol| symbol.offset)
@@ -579,9 +638,13 @@ impl NativeFrame {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+/// Why native unwinding stopped.
 pub enum NativeUnwindStopReason {
+    /// The unwinder reached the outermost frame.
     Complete,
+    /// The configured frame limit stopped the unwind.
     MaxFrames,
+    /// Framehop could not continue from the captured state.
     FramehopError(NativeFramehopErrorKind),
 }
 
@@ -595,6 +658,7 @@ impl NativeUnwindStopReason {
     }
 
     #[must_use]
+    /// Test whether the stack stopped because of a limit or unwind error.
     pub fn is_truncated(&self) -> bool {
         !matches!(self, Self::Complete)
     }
@@ -602,6 +666,7 @@ impl NativeUnwindStopReason {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[doc(hidden)]
+/// An unsymbolized frame in leaf-to-root order.
 pub struct RawNativeFrame {
     pub pc: u64,
     pub stack_pointer: u64,
@@ -639,6 +704,7 @@ impl RawNativeFrame {
 
 #[derive(Debug)]
 #[doc(hidden)]
+/// A raw leaf-to-root stack and its stop reason.
 pub struct RawNativeStack {
     pub frames: Vec<RawNativeFrame>,
     pub stop_reason: NativeUnwindStopReason,
@@ -682,7 +748,9 @@ impl RawNativeStack {
 /// Frames from innermost (top) to outermost (bottom).
 #[derive(Debug, Clone, PartialEq)]
 pub struct NativeStack {
+    /// Frames in leaf-to-root order.
     pub frames: Vec<NativeFrame>,
+    /// Reason the unwind stopped after the final frame.
     pub stop_reason: NativeUnwindStopReason,
 }
 
@@ -712,6 +780,7 @@ impl NativeStack {
 }
 
 #[derive(Clone, Copy, Default)]
+/// Counters accumulated by the native unwind and symbolization pipeline.
 pub struct NativeUnwinderStats {
     samples_captured: u64,
     frames_unwound: u64,
@@ -729,6 +798,8 @@ impl NativeUnwinderStats {
 
     #[doc(hidden)]
     pub fn record_deferred_symbolization(&mut self, stats: &Self) {
+        // Deferred work already counted frames, module loads, and fallbacks at
+        // capture time. Merge only the counters completed by symbolization.
         self.samples_captured = self.samples_captured.saturating_add(stats.samples_captured);
         self.symbols_resolved = self.symbols_resolved.saturating_add(stats.symbols_resolved);
         self.symbol_failures = self.symbol_failures.saturating_add(stats.symbol_failures);
@@ -803,6 +874,7 @@ impl NativeUnwinderStats {
     }
 
     /// Symbol resolution success rate (0.0 to 1.0).
+    /// Return the resolution rate, or 1.0 when no symbols were attempted.
     #[must_use]
     pub fn symbol_success_rate(&self) -> f64 {
         let total = self.symbols_resolved + self.symbol_failures;
@@ -815,9 +887,13 @@ impl NativeUnwinderStats {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+/// Native unwind and symbolization limits for one capture path.
 pub struct NativeConfig {
+    /// Amount of symbol data to load.
     pub symbolization_mode: NativeSymbolizationMode,
+    /// Include inlined calls when debug data provides them.
     pub inline_frames: bool,
+    /// Hard limit on native frames in one stack.
     pub max_frames: NonZeroUsize,
     /// Drop Python runtime activations before symbolization. Hybrid merging
     /// substitutes mapped activations first.

@@ -109,7 +109,7 @@ pub(super) fn process_image_identity(
     match crate::process::macos::get_task_for_pid(pid) {
         Ok(task) => {
             // Marker is captured via closure side-effect; both the ControlFlow
-            // result and any enumeration failure are non-fatal here — the
+            // result and any enumeration failure are non-fatal here. The
             // executable path alone is enough for exec-transition detection.
             let _ = crate::process::macos::for_each_mapped_region(pid, &task, |region| {
                 if region.is_executable() && region.path == executable_path {

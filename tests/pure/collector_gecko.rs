@@ -405,7 +405,8 @@ mod gecko_collector {
         assert_eq!(collector.sample_count(), 0);
         Box::new(collector).finish().unwrap();
 
-        // THEN — gecko removes the output entirely when sample_count is 0.
+        // THEN
+        // Gecko removes the output when sample_count is zero.
         assert!(
             !std::path::Path::new(&output_path).exists(),
             "output file must be removed when no samples were recorded"

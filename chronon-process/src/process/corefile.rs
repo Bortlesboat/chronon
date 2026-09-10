@@ -48,22 +48,35 @@ use libraries::{nt_file_offset_unit, nt_file_target_page_size, DEFAULT_CORE_PAGE
 /// Method for discovering shared libraries in core files
 #[derive(Debug, Clone, Copy)]
 pub enum LibDiscoveryMethod {
+    /// Try the dynamic-linker rendezvous, then tolerate failure and try `NT_FILE`.
     Auto,
+    /// Require a valid dynamic-linker rendezvous.
     Rendezvous,
+    /// Require a valid `NT_FILE` note.
     NtFile,
 }
 
+/// One file mapping or linker image recorded in a core file.
 #[derive(Debug, Clone)]
 pub enum SharedLibrary {
+    /// One half-open mapping from `NT_FILE` with an exact file offset.
     Mapping {
+        /// File recorded for this mapping.
         path: PathBuf,
+        /// Half-open target virtual-address range.
         avma_range: Range<u64>,
+        /// Byte offset at `avma_range.start` after applying the note's offset unit.
         file_offset: u64,
+        /// Target page size used to correlate this mapping with ELF segments.
         page_size: u64,
     },
+    /// One image from `link_map`, based at its ELF load bias.
     Rendezvous {
+        /// File named by the dynamic linker.
         path: PathBuf,
+        /// ELF load bias in the captured address space.
         load_bias: u64,
+        /// Exclusive image end, or `None` when its ELF file could not be inspected.
         avma_end: Option<u64>,
     },
 }
@@ -88,6 +101,7 @@ impl SharedLibrary {
 }
 
 /// Core file process handle implementing `ProcessMemory`
+/// Reads a native-width, native-endian ELF core and its mapped image files.
 pub struct CoreFileProcess {
     source_path: PathBuf,
     mmap: Arc<Mmap>,
@@ -100,6 +114,7 @@ pub struct CoreFileProcess {
 
 impl Clone for CoreFileProcess {
     fn clone(&self) -> Self {
+        // Mappings are shared, but each clone builds its own mutable ELF cache.
         Self {
             source_path: self.source_path.clone(),
             mmap: Arc::clone(&self.mmap),
@@ -128,6 +143,8 @@ impl CoreFileProcess {
             Error::Io(e).with_context(format!("cannot open core file '{}'", core_path.display()))
         })?;
 
+        // SAFETY: all borrowed bytes are consumed before `mmap` is dropped. The
+        // caller must not modify the backing core file in place while this map lives.
         let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
             Error::Io(e).with_context(format!(
                 "cannot memory map core file '{}'",
@@ -168,6 +185,8 @@ impl CoreFileProcess {
             Error::Io(e).with_context(format!("cannot open core file '{}'", core_path.display()))
         })?;
 
+        // SAFETY: section values retain this read-only map. The caller must not
+        // modify the backing core file in place while the handle exists.
         let mmap = unsafe { Mmap::map(&file) }.map_err(|e| {
             Error::Io(e).with_context(format!(
                 "cannot memory map core file '{}'",

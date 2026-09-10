@@ -35,6 +35,8 @@ enum LinkerState {
 
 impl From<i32> for LinkerState {
     fn from(value: i32) -> Self {
+        // The ABI defines only 0, 1, and 2. Unknown values use `Consistent`;
+        // the bounded link-map walk still validates every address it reads.
         match value {
             1 => LinkerState::Add,
             2 => LinkerState::Delete,
@@ -154,6 +156,8 @@ impl<P: ProcessMemory> RDebugReader<P> {
             current = next;
         }
 
+        // The bounded walk can return an interior entry when a valid link map
+        // contains more than `max_entries` nodes.
         Ok(current)
     }
 
@@ -204,6 +208,8 @@ impl<P: ProcessMemory> RDebugReader<P> {
         );
 
         // Step 3: Find PT_DYNAMIC segment
+        // `e_phentsize` is the target ABI stride. It can be larger than the
+        // header fields decoded by this build.
         let mut dynamic_addr: Option<u64> = None;
         let mut phdr_buf = [0u8; goblin::elf64::program_header::SIZEOF_PHDR];
         let entry_size = u64::try_from(e_phentsize)
@@ -224,6 +230,8 @@ impl<P: ProcessMemory> RDebugReader<P> {
                 .map_err(invalid_elf)?;
 
             if phdr.p_type == PT_DYNAMIC {
+                // PIE program-header addresses are relative to the mapped
+                // image. ET_EXEC addresses are already absolute.
                 dynamic_addr = Some(if is_pie {
                     Self::add_address(main_base, phdr.p_vaddr)?
                 } else {
@@ -254,6 +262,8 @@ impl<P: ProcessMemory> RDebugReader<P> {
     }
 
     /// Find the main executable base address from `/proc/<pid>/maps`.
+    /// Prefer the exact `/proc/<pid>/exe` mapping. If it is absent, use the first
+    /// readable, absolute mapping whose path does not look like a library.
     fn find_main_executable_base(&self) -> Result<u64> {
         let maps_path = format!("/proc/{}/maps", self.pid);
         let maps_content = std::fs::read_to_string(&maps_path).map_err(Error::Io)?;
@@ -292,6 +302,7 @@ impl<P: ProcessMemory> RDebugReader<P> {
     }
 
     /// Find `DT_DEBUG` in the dynamic section.
+    /// Scan at most 4,096 entries and reject a list without `DT_DEBUG`.
     fn find_dt_debug(&self, dynamic_addr: u64, ctx: Ctx) -> Result<u64> {
         const MAX_DYNAMIC_ENTRIES: usize = 4096;
         let dyn_size = Dyn::size(ctx.container);

@@ -483,7 +483,8 @@ mod stackcollapse_collector {
             )
             .unwrap();
 
-        // THEN — sample is dropped, count must not be inflated.
+        // THEN
+        // A dropped sample must not inflate the count.
         assert_eq!(collector.sample_count(), 0);
         Box::new(collector).finish().unwrap();
         let content = std::fs::read_to_string(&output_path).unwrap_or_default();

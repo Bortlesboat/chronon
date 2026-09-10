@@ -1,6 +1,7 @@
 //! Linux process-state inspection via `/proc`.
 //!
 //! All functions read from procfs and never require ptrace attachment.
+//! Linux process and thread state from procfs and pidfds.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -106,6 +107,10 @@ impl ProcessExitWatcher {
 /// `proc_pid_task(5)` and `proc_pid_stat(5)`:
 /// <https://man7.org/linux/man-pages/man5/proc_pid_task.5.html>
 /// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>
+/// Checks liveness through the process's task directory.
+///
+/// Any non-leader task proves the process is alive. A lone leader is checked
+/// for zombie or dead state in its `stat` record.
 pub(super) fn process_liveness(pid: i32) -> crate::Result<ProcessLiveness> {
     let mut tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
         Ok(tasks) => tasks,
@@ -151,6 +156,8 @@ pub(super) fn process_liveness(pid: i32) -> crate::Result<ProcessLiveness> {
         }
     };
 
+    // The parenthesized command name can contain spaces and closing parentheses.
+    // The process state starts after its last closing parenthesis.
     let Some(close_paren) = stat.iter().rposition(|&byte| byte == b')') else {
         return Err(crate::Error::InvalidData(format!(
             "invalid /proc/{pid}/task/{pid}/stat contents"
@@ -200,6 +207,7 @@ pub(super) fn process_image_identity(
 ///
 /// The single-character thread state comes from `proc_pid_stat(5)`:
 /// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>
+/// Reads and caches the procfs `stat` file for one thread.
 pub(super) fn thread_state(pid: i32, tid: NativeThreadId) -> Option<u8> {
     let key = (pid, tid.as_u64());
     THREAD_STAT_FILES.with(|cache| {
@@ -280,6 +288,7 @@ fn parse_executable_base_from_maps_line(line: &str, executable_path: &str) -> Op
 fn current_process_auxv_entry(pid: i32, target_type: u64) -> Option<u64> {
     // `/proc/<pid>/auxv` uses the native ELF word size for the target
     // process; see `proc_pid_auxv(5)` and `getauxval(3)`.
+    // Auxv entries use the target ELF word size, which can differ from the host.
     let auxv = std::fs::read(format!("/proc/{pid}/auxv")).ok()?;
     let word_size = current_process_auxv_word_size(pid).unwrap_or(std::mem::size_of::<usize>());
     find_auxv_entry(&auxv, word_size, target_type)

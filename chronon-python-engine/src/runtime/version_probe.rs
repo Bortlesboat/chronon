@@ -1,8 +1,8 @@
 //! Best-effort Python version detection for unsupported-runtime diagnostics.
 //!
-//! Scans the `.rodata` section of Python binaries on disk for `PY_VERSION`,
-//! a null-terminated C string literal (e.g. `"3.11.15"`). Null-byte boundaries
-//! prevent false positives from embedded strings like `GLIBC_2.28`.
+//! Linux scans `.rodata`. macOS scans bounded initialized sections. Both look
+//! for a null-terminated `PY_VERSION` string such as `"3.11.15"`. Null-byte
+//! boundaries prevent matches inside strings such as `GLIBC_2.28`.
 
 use std::fmt;
 use std::path::Path;
@@ -25,11 +25,17 @@ const MAX_VERSION_SCAN_BYTES_PER_REGION: usize = 1024 * 1024;
 #[cfg(target_os = "macos")]
 const MAX_VERSION_SCAN_REGIONS: usize = 8;
 
+/// Version text recovered from a Python executable image.
 pub struct DetectedPythonVersion {
+    /// Major version component.
     pub major: u32,
+    /// Minor version component.
     pub minor: u32,
+    /// Patch component, when the source string contains one.
     pub patch: Option<u32>,
+    /// Release suffix such as an alpha or release-candidate tag.
     pub release_flags: Option<String>,
+    /// Build metadata appended to the version text.
     pub build_suffix: Option<String>,
 }
 
@@ -62,6 +68,9 @@ impl fmt::Display for DetectedPythonVersion {
 }
 
 #[must_use]
+/// Detect a Python version from executable mappings in a live process.
+///
+/// Returns `None` when no bounded scan yields a valid version string.
 pub fn detect_live_python_version(pid: i32) -> Option<DetectedPythonVersion> {
     #[cfg(target_os = "linux")]
     {
@@ -75,6 +84,9 @@ pub fn detect_live_python_version(pid: i32) -> Option<DetectedPythonVersion> {
 }
 
 #[must_use]
+/// Detect a Python version from a Python executable on disk.
+///
+/// The probe checks bounded binary sections, then falls back to the file name.
 pub fn detect_python_version_from_executable(executable: &str) -> Option<DetectedPythonVersion> {
     let executable = normalize_deleted_path_for_probe(executable);
     let basename = module_basename(executable);
@@ -230,6 +242,8 @@ fn normalize_deleted_path_for_probe(path: &str) -> &str {
 #[cfg(target_os = "linux")]
 fn detect_python_version_from_binary(path: &str) -> Option<DetectedPythonVersion> {
     let file = std::fs::File::open(path).ok()?;
+    // SAFETY: `file` is valid for the mapping call. This assumes that the
+    // executable is not modified in place while the read-only map is alive.
     let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     let elf = Elf::parse(&data).ok()?;
 
@@ -260,11 +274,13 @@ fn detect_python_version_from_binary(path: &str) -> Option<DetectedPythonVersion
 #[cfg(target_os = "macos")]
 fn detect_python_version_from_binary(path: &str) -> Option<DetectedPythonVersion> {
     let file = std::fs::File::open(path).ok()?;
+    // SAFETY: `file` is valid for the mapping call. This assumes that the
+    // executable is not modified in place while the read-only map is alive.
     let data = unsafe { memmap2::Mmap::map(&file) }.ok()?;
     let object = object::File::parse(&*data).ok()?;
 
     // Collect (priority, offset, len) tuples to scan sections in priority order
-    // without copying data — the mmap provides a stable backing buffer.
+    // without copying data, the mmap provides a stable backing buffer.
     let mut sections: Vec<(u8, usize, usize)> = Vec::new();
 
     for section in object.sections() {
@@ -428,9 +444,9 @@ mod tests {
 
     #[test]
     fn rodata_rejects_non_null_terminated_versions() {
-        // GLIBC_2.28 — not null-terminated at the version boundaries
+        // GLIBC_2.28 is not null-terminated at the version boundaries.
         assert!(scan_rodata_version(b"GLIBC_2.28\0").is_none());
-        // protobuf 3.21.12 — embedded in longer string
+        // protobuf 3.21.12 is embedded in a longer string.
         assert!(scan_rodata_version(b"protobuf 3.21.12\0").is_none());
         // Part of a longer version-like string
         assert!(scan_rodata_version(b"\0libfoo-3.2.1-beta\0").is_none());

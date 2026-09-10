@@ -24,10 +24,8 @@ fn push_escaped_byte_with_quote(out: &mut String, b: u8, quote: char) {
     }
 }
 
-/// True if a non-ASCII codepoint would mislead, hide, or corrupt terminal
-/// output. `char::escape_debug` escapes exactly Rust's non-printable set
-/// (Cc/Cf/Cs/Co/Cn/Z*: C1 controls, BiDi overrides, zero-width, separators,
-/// BOM, tag chars) — so a second item past the first means "would escape".
+/// True if `char::escape_debug` writes a non-ASCII code point as an escape.
+/// A verbatim code point produces one item. An escape produces more than one.
 fn is_evil_codepoint(ch: char) -> bool {
     let mut iter = ch.escape_debug();
     iter.next();
@@ -71,7 +69,7 @@ pub(super) fn escaped_char_width(ch: char, quote: char) -> usize {
             _ => 10,
         }
     } else {
-        // A visible non-ASCII codepoint renders verbatim: one column.
+        // Printable non-ASCII characters are one display unit in this renderer.
         1
     }
 }
@@ -114,7 +112,7 @@ mod tests {
     use super::super::marker::chars_count;
     use super::*;
 
-    /// One-char string from a codepoint — keeps the source ASCII-clean.
+    /// One-char string from a codepoint, keeps the source ASCII-clean.
     fn one(cp: u32) -> String {
         char::from_u32(cp).expect("valid codepoint").to_string()
     }

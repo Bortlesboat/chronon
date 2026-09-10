@@ -1,3 +1,5 @@
+//! Python objects backed by an open binary profile.
+
 use super::common::{normalize_index, SharedProfileData};
 use crate::error::ProfileError;
 use crate::thread_flags::{impl_thread_flag_getters, repr_fields};
@@ -36,6 +38,8 @@ impl PartialEq for Frame {
         match (self.resolved(), other.resolved()) {
             (Ok(left), Ok(right)) => left == right,
             (Err(_), Err(_)) => {
+                // Failed lookups compare by reader identity and table index.
+                // Hash uses the same fallback, which preserves the Eq contract.
                 self.frame_idx == other.frame_idx && Arc::ptr_eq(&self.shared, &other.shared)
             }
             _ => false,
@@ -350,8 +354,10 @@ impl RuntimeStats {
 #[derive(Clone, PartialEq, Eq)]
 /// Heatmap-ready aggregates for a source file.
 pub(crate) struct HeatmapData {
+    /// Sampled cumulative time by source line, in microseconds.
     #[pyo3(get)]
     pub(super) cumulative_line_times: HashMap<i32, u64>,
+    /// Sampled self time by top source line, in microseconds.
     #[pyo3(get)]
     pub(super) self_line_times: HashMap<i32, u64>,
     #[pyo3(get)]

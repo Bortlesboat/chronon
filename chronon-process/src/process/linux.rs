@@ -1,4 +1,5 @@
 //! Linux-specific process memory reading implementation.
+//! Linux process memory access through `process_vm_*` or procfs.
 
 use crate::process::{read_each, ProcessMemory, RemoteRead};
 use crate::types::address::RemoteAddress;
@@ -24,6 +25,7 @@ fn map_proc_file_error(pid: i32, e: std::io::Error) -> Error {
 }
 
 /// A handle to a Linux process for memory reading.
+/// A cloneable handle for one Linux process address space.
 #[derive(Clone)]
 pub struct LinuxProcess {
     /// Target process ID.
@@ -232,6 +234,7 @@ impl LinuxMemoryReader {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown memory reader `{value}`, expected one of: {}", accepted())]
 pub struct UnknownMemoryReader {
+    /// Unrecognized command-line or configuration value.
     pub value: String,
 }
 
@@ -347,6 +350,7 @@ impl LinuxProcess {
             Err(error) if error.is_process_gone() => {
                 // Stay off this path during normal reads: scan procfs only if
                 // the current target disappears.
+                // Some kernels need a live thread ID. Scan only after the current ID fails.
                 let stale = self.memory_tid();
                 let replacement = std::fs::read_dir(format!("/proc/{}/task", self.pid))
                     .map_err(|source| map_proc_file_error(self.pid, source))?
@@ -611,11 +615,19 @@ impl LinuxProcess {
 }
 
 fn format_nul_separated_cmdline(bytes: &[u8]) -> Option<String> {
+    // Ignore procfs padding after the final non-NUL byte.
     let end = bytes.iter().rposition(|&b| b != 0)? + 1;
     let command_line = String::from_utf8_lossy(&bytes[..end]).replace('\0', " ");
     (!command_line.is_empty()).then_some(command_line)
 }
 
+/// Read `/proc/PID/cmdline` and join its NUL-separated arguments with spaces.
+///
+/// Returns `None` if the process is gone or if procfs contains no arguments.
+///
+/// # Errors
+///
+/// Returns an error for procfs failures other than a missing process.
 pub fn command_line(pid: i32) -> Result<Option<String>> {
     let bytes = match std::fs::read(format!("/proc/{pid}/cmdline")) {
         Ok(bytes) => bytes,

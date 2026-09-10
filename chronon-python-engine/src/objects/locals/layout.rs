@@ -1,3 +1,8 @@
+//! Derive CPython layouts for fields that the debug table does not export.
+//!
+//! Exported offsets remain authoritative. Fallback `repr(C)` prefixes assume
+//! that the sampler and target have the same pointer width and byte order.
+
 use crate::offsets::PyDebugOffsets;
 use chronon_process::StructOffset;
 
@@ -125,6 +130,7 @@ struct DictEntryUnicode {
 // table is missing a field. Runtime offsets stay authoritative; the repr(C)
 // shapes keep older/partial tables usable, and `pyobject.size` lets the same
 // field payloads work with the larger free-threaded object header.
+
 #[repr(C)]
 struct PyObjectPrefixFallback {
     ob_refcnt: usize,

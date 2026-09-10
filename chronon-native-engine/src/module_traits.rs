@@ -32,6 +32,7 @@ pub(crate) struct SortedModules<T> {
 
 #[cfg(target_os = "linux")]
 impl<T: ModuleInfoRecord> SortedModules<T> {
+    /// Sort modules by address and reject reversed or overlapping ranges.
     pub(crate) fn new(mut modules: Vec<T>) -> Result<Self> {
         modules.sort_unstable_by_key(|module| module.avma_range().start);
 
@@ -59,6 +60,8 @@ impl<T: ModuleInfoRecord> SortedModules<T> {
     }
 
     pub(crate) fn find(&self, addr: u64) -> Option<&T> {
+        // Select the last range that starts at or before the address. The
+        // containment check excludes its half-open end boundary.
         let idx = self.partition_point(|module| module.avma_range().start <= addr);
         let module = self.get(idx.checked_sub(1)?)?;
         module.avma_range().contains(&addr).then_some(module)
@@ -96,9 +99,11 @@ pub trait ModuleSource {
     type Module: ModuleInfoRecord;
 
     /// Get all loaded modules.
+    /// Return loaded modules in the source's stable iteration order.
     fn modules(&self) -> &[Self::Module];
 
     /// Find the module containing the given address.
+    /// Return the first module whose half-open range contains `addr`.
     fn find_module(&self, addr: u64) -> Option<&Self::Module> {
         self.modules()
             .iter()

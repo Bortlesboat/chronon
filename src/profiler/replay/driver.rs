@@ -9,23 +9,28 @@ pub(crate) const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
 const REPLAY_PROGRESS_FLUSH_INTERVAL: u64 = 4_096;
 
 #[derive(Clone, Copy)]
+/// Process and thread identity presented to the output collector.
 pub(crate) struct ReplayIdentity {
     pub(crate) process_id: i32,
     pub(crate) thread_id: u64,
 }
 
+/// Maps source identities and selects samples while a replay is decoded.
 pub(crate) trait ReplayPolicy {
+    /// Map one source process and thread into the output namespace.
     fn map_identity(
         &mut self,
         process_id: ProfileProcessId,
         thread_id: NativeThreadId,
     ) -> Result<ReplayIdentity, ReplayError>;
 
+    /// Return whether a sample requested by the collector should be retained.
     fn retain_prepared_sample(&mut self, _identity: ReplayIdentity) -> bool {
         true
     }
 }
 
+/// Replay policy that preserves recorded process and thread IDs.
 pub(crate) struct IdentityReplayPolicy;
 
 impl ReplayPolicy for IdentityReplayPolicy {
@@ -41,6 +46,7 @@ impl ReplayPolicy for IdentityReplayPolicy {
     }
 }
 
+/// Decodes replay records and feeds bounded batches to one collector.
 pub(crate) struct ReplayDriver<'a, 'p, Progress: FnMut(u64)> {
     collector: &'a mut dyn Collector,
     progress: Option<&'p mut Progress>,
@@ -69,6 +75,7 @@ impl<'a, 'p, Progress: FnMut(u64)> ReplayDriver<'a, 'p, Progress> {
         self.collector
     }
 
+    /// Replay every record from `cursor` under the supplied identity policy.
     pub(crate) fn run<P: ReplayPolicy>(
         &mut self,
         cursor: &mut ReplayCursor,
@@ -95,6 +102,9 @@ impl<'a, 'p, Progress: FnMut(u64)> ReplayDriver<'a, 'p, Progress> {
                     self.advance_progress(1);
                 }
                 ReplayRecordRef::Repeat(run) => {
+                    // A repeat record shares one stack across many timestamps.
+                    // Prepare timestamps in bounded batches and materialize the
+                    // stack once for each batch the collector accepts.
                     let identity = policy.map_identity(run.process_id, run.thread_id)?;
                     self.prepared.clear();
                     for entry in run.entries {
@@ -125,6 +135,7 @@ impl<'a, 'p, Progress: FnMut(u64)> ReplayDriver<'a, 'p, Progress> {
         Ok(())
     }
 
+    /// Publish any progress held below the regular flush threshold.
     pub(crate) fn flush_progress(&mut self) {
         if self.pending_progress == 0 {
             return;
@@ -215,6 +226,8 @@ pub(crate) fn materialize_frame_list(
     // The wire format stores root-to-leaf flamegraph order. FrameList stores
     // leaf-to-root stack order and reverses it for flamegraph iteration.
     for &index in frame_indices.iter().rev() {
+        // A corrupt index becomes a visible marker. Replay can then finish and
+        // other valid stacks remain available to the output collector.
         let frame = frame_table
             .get(index as usize)
             .cloned()

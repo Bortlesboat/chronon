@@ -35,6 +35,7 @@ pub(super) fn from_core_image(
     prpsinfo: Option<&[u8]>,
 ) -> Option<String> {
     let prpsinfo = prpsinfo.and_then(from_prpsinfo);
+    // The fixed 80-byte note is also the hint that rejects false stack matches.
     from_initial_stack(segments, core_bytes, prpsinfo.as_deref()).or(prpsinfo)
 }
 
@@ -65,6 +66,7 @@ fn from_initial_stack(
         .collect();
     stack_segments.sort_by_key(|segment| segment.p_vaddr);
 
+    // Search the highest writable segments first, where the initial stack normally lives.
     for segment in stack_segments.iter().rev().take(MAX_STACK_SEGMENTS) {
         let Some(segment_bytes) = segment_file_bytes(core_bytes, segment) else {
             continue;
@@ -77,6 +79,7 @@ fn from_initial_stack(
         scan_start += (WORD_SIZE - scan_start % WORD_SIZE) % WORD_SIZE;
         let scan_end = (segment_bytes.len() - WORD_SIZE * 3) & !(WORD_SIZE - 1);
 
+        // Scan backward on word boundaries and validate the full argc/argv shape.
         for offset in (scan_start..=scan_end).rev().step_by(WORD_SIZE) {
             if let Some(command_line) =
                 command_line_at_argv(segments, core_bytes, segment_bytes, offset, argv0_hint)
@@ -109,6 +112,7 @@ fn command_line_at_argv(
     let env0_offset = argv_null_offset.checked_add(WORD_SIZE)?;
     let env0_ptr = read_u64_at(segment_bytes, env0_offset)?;
     if env0_ptr != 0 {
+        // An environment assignment after argv makes a random word sequence unlikely.
         let env0 = read_c_string_bytes(segments, core_bytes, env0_ptr)?;
         if !is_env_assignment(env0) {
             return None;

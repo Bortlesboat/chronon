@@ -36,6 +36,9 @@ enum VarintScan {
 }
 
 fn scan_varint_inner(ptr: &mut &[u8]) -> VarintScan {
+    // CPython stores six payload bits per byte. Bit 6 continues the value and
+    // bit 7 is reserved. Keep completed low chunks at EOF because the location
+    // table reader can use a truncated prefix.
     if ptr.is_empty() {
         return VarintScan::Truncated(0);
     }
@@ -83,11 +86,8 @@ fn scan_linetable_varint(ptr: &mut &[u8]) -> Option<u32> {
     }
 }
 
-/// Scan a signed variable-length integer from the line table.
-///
-/// Uses zigzag encoding to map signed integers to unsigned for efficient encoding.
-/// Encoding: 0→0, -1→1, 1→2, -2→3, 2→4, etc. (LSB=sign, remaining bits=magnitude)
-/// This avoids wasting bits on the sign for small negative numbers.
+/// Read CPython's signed varint. The low bit is the sign and the remaining
+/// bits are the magnitude, so this is not standard zigzag encoding.
 #[cfg(test)]
 fn scan_signed_varint(ptr: &mut &[u8]) -> Option<i32> {
     let uval = scan_varint(ptr)?;
@@ -100,7 +100,7 @@ fn scan_linetable_signed_varint(ptr: &mut &[u8]) -> Option<i32> {
 }
 
 fn decode_signed_varint(uval: u32) -> Option<i32> {
-    // Zigzag-decoded values fit in i32 by design of the encoding
+    // Removing the sign bit leaves a magnitude no larger than `i32::MAX`.
     if (uval & 1) != 0 {
         i32::try_from(uval >> 1).ok()?.checked_neg()
     } else {
@@ -121,6 +121,12 @@ fn read_byte_as_i32(ptr: &mut &[u8]) -> i32 {
     }
 }
 
+/// Find the source location for an instruction in a CPython 3.11+ table.
+///
+/// `addrq` is an instruction offset, not a byte offset. Entries cover
+/// half-open ranges. A missing range or arithmetic overflow returns `None`.
+/// Truncated varints keep completed chunks, and missing one-line columns
+/// become `-1`.
 pub fn parse_linetable(addrq: usize, linetable: &[u8], firstlineno: i32) -> Option<LocationInfo> {
     chronon_process::debug_log!(
         "Line table parse start",
@@ -182,8 +188,8 @@ pub fn parse_linetable(addrq: usize, linetable: &[u8], firstlineno: i32) -> Opti
             PY_CODE_LOCATION_INFO_ONE_LINE0
             | PY_CODE_LOCATION_INFO_ONE_LINE1
             | PY_CODE_LOCATION_INFO_ONE_LINE2 => {
-                // One-line forms: code 10/11/12 means line delta of -1/0/+1 respectively
-                let delta = i32::from(code) - ONE_LINE_CODE_BASE; // Always in [-1, 1], safe
+                // Forms 10, 11, and 12 add 0, 1, and 2 to the current line.
+                let delta = i32::from(code) - ONE_LINE_CODE_BASE; // The selected codes keep the subtraction in range.
                 let cl = computed_line.checked_add(delta)?;
                 computed_line = cl;
                 info.lineno = computed_line;
@@ -191,8 +197,9 @@ pub fn parse_linetable(addrq: usize, linetable: &[u8], firstlineno: i32) -> Opti
                 info.column = read_byte_as_i32(&mut ptr);
                 info.end_column = read_byte_as_i32(&mut ptr);
             }
-            // Short forms (codes 0-9): compact encoding for common case of same-line locations
-            // Second byte format: bit 7 must be 0, bits 6-4 = column delta, bits 3-0 = span
+            // Short forms (codes 0-9) encode common same-line locations.
+            // In the second byte, bit 7 must be clear, bits 6-4 supply the low
+            // column bits, and bits 3-0 store the span.
             _ => {
                 if ptr.is_empty() {
                     return None;

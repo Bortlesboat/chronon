@@ -108,6 +108,8 @@ impl CoreModuleLoader {
         let name = path_to_name(path);
         let is_python = is_python_module(&name);
         let layout = elf_loader::ElfImageLayout::new(&section_info);
+        // NT_FILE uses the dumped process's page size. Host page size can be
+        // different when a core is inspected on another machine.
         let resolved = layout.resolve_mapping_with_page_size(
             file_offset,
             avma_range.start,
@@ -117,6 +119,8 @@ impl CoreModuleLoader {
         let (image_base, is_executable) = if let Some(resolved) = resolved {
             (Some(resolved.image_base), resolved.is_executable)
         } else if section_info.load_segments.is_empty() {
+            // Without PT_LOAD metadata, the mapping offset is the only available
+            // basis for the load bias. Existing but ambiguous metadata is rejected.
             let base_avma = avma_range.start.wrapping_sub(file_offset);
             (
                 Some(ModuleImageBase::new(base_avma, section_info.base_svma)),

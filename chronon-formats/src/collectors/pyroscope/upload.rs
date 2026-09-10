@@ -41,6 +41,7 @@ pub(super) struct UploadStats {
     pub(super) last_error: Option<String>,
 }
 
+/// Owns the upload queue and joins its worker during a bounded finish.
 pub(super) struct Uploader {
     queue: Arc<UploadQueue>,
     worker: Option<JoinHandle<UploadStats>>,
@@ -416,6 +417,8 @@ fn upload_snapshot(
                 }
             }
         }
+        // Retry connection failures, timeouts, 408, 429, and 5xx responses.
+        // Both generated delays and server Retry-After values are capped.
         let backoff = retry_after.unwrap_or_else(|| retry_backoff(attempt));
         if !queue.wait_retry(backoff.min(MAX_BACKOFF)) {
             return Err("Pyroscope final upload deadline expired during retry".to_string());

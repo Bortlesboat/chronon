@@ -337,6 +337,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
         // Use a single pre-stop scheduler read here. A second immediate read in
         // this hot path does not improve classification and only adds overhead.
+        // A second read before suspension would still describe an arbitrary
+        // pre-stop instant, so one scheduler read is enough for this sample.
         Some(threads::get_thread_status(self, tid, pthread_id))
     }
 }

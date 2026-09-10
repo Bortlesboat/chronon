@@ -26,6 +26,7 @@ use chronon_process::Pid;
 
 pub(crate) const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CHILD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Internal profiler processes and classification counts from one tracker run.
 pub(crate) struct TrackerRun {
     children: Vec<(i32, Child)>,
     summary: SubprocessSummary,
@@ -118,6 +119,8 @@ fn classify_child_startup_exit(status: ExitStatus) -> Option<i32> {
 }
 
 fn record_profiler_spawn_result(run: &mut TrackerRun, child_pid: i32, config: &SubprocessConfig) {
+    // `spawn_profiler` forwards Pyroscope options to the child. Credentials go
+    // through the environment instead of world-readable argv.
     match spawn_profiler(child_pid, config) {
         Ok(child) => {
             tracing::debug!(
@@ -222,10 +225,7 @@ fn finalize_pending_python(
     }
 }
 
-/// Forwards the Pyroscope options to a spawned child `chronon run`. Credentials go
-/// through the environment rather than argv, which is world-readable via
-/// `/proc/<pid>/cmdline`.
-
+/// Suppresses repeated warnings while subprocess discovery remains broken.
 #[derive(Default)]
 struct SubprocessPollRecovery {
     failing: bool,

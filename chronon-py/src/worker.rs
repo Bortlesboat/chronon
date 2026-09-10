@@ -1,3 +1,5 @@
+//! Cancellation and cleanup for Python background workers.
+
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,6 +7,10 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
+/// Join handle with cooperative cancellation and nonblocking drop.
+///
+/// Explicit `join` waits with the GIL released. Drop uses the process-wide
+/// reaper when it is available, so Python object cleanup does not wait.
 pub(crate) struct BackgroundWorker {
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -39,6 +45,9 @@ impl Drop for BackgroundWorker {
     fn drop(&mut self) {
         self.cancel();
         if let Some(handle) = self.handle.take() {
+            // If the reaper is unavailable or the send fails, dropping the
+            // handle detaches the worker. Drop must not wait while Python can
+            // hold the GIL.
             if let Some(tx) = join_reaper_sender() {
                 let _ = tx.send(handle);
             }

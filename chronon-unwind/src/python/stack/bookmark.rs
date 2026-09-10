@@ -48,6 +48,7 @@ const WORD: usize = std::mem::size_of::<usize>();
 /// the bookmark pair at +88/+96, a 32-byte span), else as three iovecs.
 const WINDOW: usize = 64;
 
+/// Bookmark and top values used together for cache validation, with I/O counts.
 pub(crate) struct BookmarkAndTop {
     pub(crate) bookmark: FrameBookmark,
     pub(crate) top: FrameAddr,

@@ -1,7 +1,8 @@
 //! String and frame table encoding/decoding.
 //!
-//! String table: sequential length-prefixed UTF-8 strings.
-//! Frame table: sequential (`file_idx`, `func_idx`, lineno) tuples as varints.
+//! The string table contains length-prefixed UTF-8 strings. Each frame entry
+//! contains two string indices, four signed position values, one opcode byte,
+//! and one frame-kind byte.
 
 use std::io::{Read, Take};
 
@@ -224,13 +225,17 @@ fn read_frame_table_entries_into<R: Read>(
 /// Write frames to a buffer as a frame table.
 ///
 /// Each frame is stored as:
-/// `[file_idx: varint][func_idx: varint][lineno: zigzag][end_lineno_delta: zigzag][column: zigzag][end_column_delta: zigzag][opcode: u8]`
+/// `[file_idx: varint][func_idx: varint][line: zigzag]`
+/// `[end_line_delta: zigzag][column: zigzag][end_column_delta: zigzag]`
+/// `[opcode: u8][kind: u8]`.
 ///
-/// Delta encoding: stores (`end_lineno` - lineno) and (`end_column` - column) instead of absolute values.
-/// This is more efficient since deltas are typically small (0 for single-line, ~5-20 for column width).
-/// Returns the number of bytes written.
+/// End positions are stored relative to their start. A negative start stores a
+/// zero delta and decodes to the negative sentinel. Opcode 255 means no opcode.
+/// The return value is the number of appended bytes.
 pub(super) fn write_frame_table(frames: &[ProfileFrame], buf: &mut Vec<u8>) -> Result<usize> {
     let start = buf.len();
+    // Validate every delta and reserve the full table before appending. An
+    // error cannot leave a partial frame table in the caller's buffer.
     let additional = frames.iter().try_fold(0usize, |total, frame| {
         let end_lineno_delta = if frame.position.lineno < 0 {
             0

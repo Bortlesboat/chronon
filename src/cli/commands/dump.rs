@@ -37,6 +37,7 @@ pub(crate) struct DumpDisplayOptions {
     pub syscalls: bool,
 }
 
+/// Capture and display settings for one dump command.
 pub(crate) struct DumpOptions {
     pub(crate) display: DumpDisplayOptions,
     pub(crate) capture: crate::cli::CaptureOptions,
@@ -44,6 +45,7 @@ pub(crate) struct DumpOptions {
     pub(crate) subprocesses: bool,
 }
 
+/// Live process or Linux core file selected for a dump.
 pub(crate) enum DumpTarget {
     Pid(i32),
     Core(PathBuf),

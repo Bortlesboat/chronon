@@ -34,6 +34,7 @@ use chronon_python_engine::FrameAddr;
 
 // Bookmark data captured with the thread-state snapshot before frame walking.
 #[derive(Clone, Copy)]
+/// Bookmark fields captured before a cache-assisted frame walk.
 pub(in crate::python::stack) struct FrameReuseInput {
     pub(in crate::python::stack) offsets: BookmarkOffsets,
     pub(in crate::python::stack) bookmark: FrameBookmark,

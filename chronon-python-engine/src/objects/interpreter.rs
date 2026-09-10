@@ -334,6 +334,8 @@ pub fn clear_last_profiled_frames<P: ProcessMemory>(
         {
             let thread = RemoteThreadState::read(process, thread_addr, offsets)?;
             next_thread = thread.next()?;
+            // A changing or corrupt remote list can expose a thread owned by a
+            // different interpreter. Do not write through that stale link.
             if thread.interp()? == interpreter_addr {
                 thread.clear_last_profiled_frame(process, thread_addr)?;
             }

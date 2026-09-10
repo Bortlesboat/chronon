@@ -7,6 +7,7 @@ use super::units::{FrameId, Micros, Nanos};
 /// is treated as the thread having been descheduled and is not bridged.
 pub(super) const MAX_SAMPLE_GAP_INTERVALS: u64 = 4;
 
+/// Mutable stack weights for one aligned upload window.
 pub(super) struct WindowAccumulator {
     pub(super) start: Micros,
     pub(super) stacks: FxHashMap<Vec<FrameId>, Nanos>,
@@ -32,6 +33,7 @@ impl WindowAccumulator {
     }
 }
 
+/// Self-contained data handed to the uploader queue.
 pub(super) struct WindowSnapshot {
     pub(super) start: Micros,
     pub(super) duration: Micros,

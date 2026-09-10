@@ -17,11 +17,16 @@ const PROCESS_METADATA_SUFFIX: &str = "process.meta";
 
 /// How a profiling run participates in subprocess profile merging.
 pub(crate) enum BundleConfig {
+    /// Root process that owns the final merge and optional downsampling.
     MergeRoot {
+        /// Directory containing one spool per profiled process.
         bundle_dir: PathBuf,
+        /// Keep one out of every `stride` samples during the final merge.
         downsample_stride: Option<NonZeroUsize>,
     },
+    /// Child process that writes only its own spool into an existing bundle.
     ChildSpool {
+        /// Bundle directory created by the root profiler.
         bundle_dir: PathBuf,
     },
 }
@@ -84,16 +89,20 @@ pub(crate) fn is_bundle_dir(path: &Path) -> bool {
 }
 
 #[derive(Debug, PartialEq)]
+/// Process identity stored beside one child spool.
 pub(crate) struct ProcessMetadata {
     pub(crate) pid: i32,
+    /// Name shown in merged output when available.
     pub(crate) display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One process entry in a merge manifest.
 pub(crate) struct MergeManifestProcess {
     pub(crate) pid: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) display_name: Option<String>,
+    /// Spool filename relative to the bundle directory.
     pub(crate) spool: String,
 }
 
@@ -108,12 +117,14 @@ impl MergeManifestProcess {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Description of the process spools that form one merged profile.
 pub(crate) struct MergeManifest {
     pub(crate) version: u32,
     created_at_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     final_output: Option<String>,
     #[serde(default)]
+    /// Valid process spool entries.
     pub(crate) processes: Vec<MergeManifestProcess>,
 }
 
@@ -138,8 +149,10 @@ impl MergeManifest {
 }
 
 #[derive(Debug, PartialEq)]
+/// Loaded bundle directory and its sanitized manifest.
 pub(crate) struct MergeBundle {
     pub(crate) dir: PathBuf,
+    /// Stored manifest, or one rebuilt from spool filenames.
     pub(crate) manifest: MergeManifest,
 }
 
@@ -257,6 +270,8 @@ fn bundle_process_spools(bundle_dir: &Path) -> io::Result<Vec<(PathBuf, i32)>> {
 pub(crate) fn reset_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
     ensure_bundle_dir(bundle_dir)?;
 
+    // Remove only files owned by the bundle format. Leave unrelated files and
+    // nested live-snapshot directories in place.
     for entry in std::fs::read_dir(bundle_dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -310,6 +325,7 @@ pub(crate) fn read_process_metadata(spool_path: &Path) -> io::Result<Option<Proc
 
 pub(crate) fn write_manifest(bundle_dir: &Path, manifest: &MergeManifest) -> io::Result<()> {
     let mut writer = BufWriter::new(File::create(manifest_path(bundle_dir))?);
+    // Keep all user-derived strings on one logical line before writing JSON.
     let stored = manifest.sanitized_for_storage();
     serde_json::to_writer_pretty(&mut writer, &stored)
         .map_err(|error| manifest_json_error("could not serialize merge manifest", error))?;
@@ -414,6 +430,8 @@ impl MergeManifest {
 
 #[must_use]
 fn sanitize_manifest(mut manifest: MergeManifest) -> MergeManifest {
+    // A stored spool is always a plain process filename. Ignore path-like or
+    // unrelated entries before callers join them with the bundle directory.
     manifest
         .processes
         .retain(|process| is_bundle_process_spool_name(&process.spool));

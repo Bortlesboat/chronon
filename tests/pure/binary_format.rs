@@ -1649,8 +1649,8 @@ fn test_error_empty_file() {
     // GIVEN An empty file
     let temp_file = NamedTempFile::new().expect("Failed to create temp file");
     let path = temp_file.path().to_string_lossy().to_string();
-    // File is empty by default
 
+    // File is empty by default
     // WHEN: We try to open it
     let result = ProfileReader::open(&path);
 

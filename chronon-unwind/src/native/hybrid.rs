@@ -48,11 +48,13 @@ fn trim_native_bootstrap_suffix(frames: &mut Vec<HybridFrame>) {
     }
 }
 
+/// Native frame indices selected by Python entry addresses.
 struct EntryFrameMapping {
     mapped_frame_indices: Vec<usize>,
     truncated: bool,
 }
 
+/// Python insertion boundaries after mapped native activations are removed.
 struct HybridMergePlan {
     insertion_boundaries: Vec<usize>,
     truncated_tail: bool,
@@ -64,6 +66,8 @@ impl EntryFrameMapping {
         native_frames: &mut Vec<RawNativeFrame>,
         hide_python_runtime: bool,
     ) -> HybridMergePlan {
+        // Removing mapped activations changes later insertion indices. Rewrite
+        // each boundary to the number of native frames retained before it.
         let mut insertion_boundaries = self.mapped_frame_indices;
         let mut mapped_index = 0;
         let mut input_index = 0;
@@ -93,12 +97,17 @@ impl EntryFrameMapping {
     }
 }
 
+/// Result of mapping one Python entry address to a native activation.
 enum EntryFrameSlot {
+    /// The value is the selected native frame index.
     Mapped(usize),
+    /// Native frames ended before this address.
     Exhausted(FrameAddr),
+    /// The address did not fit an increasing native stack-pointer range.
     Unmapped(FrameAddr),
 }
 
+/// Maps ordered entry addresses across ordered native stack-pointer ranges.
 struct EntryFrameSlotIter<'a, I> {
     native_frames: &'a [RawNativeFrame],
     entry_addresses: I,
@@ -141,6 +150,8 @@ impl<I: Iterator<Item = FrameAddr>> Iterator for EntryFrameSlotIter<'_, I> {
             };
             let upper = frame.stack_pointer();
             self.stack_index += 1;
+            // Symbolized inline frames can repeat a stack pointer. A zero value
+            // has no usable activation range. Decreasing values are invalid.
             if upper == 0 {
                 continue;
             }
@@ -222,6 +233,8 @@ fn prepared_merge(
 
 impl HybridMergeSink {
     fn push_groups_at(&mut self, input_index: usize) {
+        // Symbolization can expand one raw frame into several output frames.
+        // Insert by raw input index so expansion does not move the boundary.
         while self.insertion_boundaries.peek() == Some(&input_index) {
             self.insertion_boundaries.next();
             loop {
@@ -276,11 +289,14 @@ impl SymbolizedNativeFrameSink for HybridMergeSink {
     }
 }
 
+/// Map Python groups to native activations and build a streaming merge sink.
 pub(crate) fn prepare_hybrid_merge(
     mut python_frames: Vec<FrameInfo>,
     native_stack: RawNativeStack,
     hide_python_runtime: bool,
 ) -> Result<(Vec<RawNativeFrame>, HybridMergeSink), (MergeAlignmentCause, Vec<FrameInfo>)> {
+    // Native unwinding represents the runtime activation that owns the GC
+    // marker, so the Python-only synthetic marker is not merged.
     python_frames.retain(|frame| !(frame.is_synthetic() && frame.is_func("<GC>")));
 
     if native_stack.is_empty() {

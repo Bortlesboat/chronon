@@ -1,6 +1,7 @@
 //! Profiler-level value types shared by executable workflows.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Capture backend used for one profiling session.
 pub(crate) enum CaptureEngine {
     #[default]
     Direct,
@@ -9,6 +10,7 @@ pub(crate) enum CaptureEngine {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Python-only, mixed Python/native, or native-only stack collection.
 pub(crate) enum StackMode {
     #[default]
     Python,

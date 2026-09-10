@@ -6,6 +6,7 @@ use super::snapshot::SnapshotError;
 
 #[derive(Debug, thiserror::Error)]
 #[error("could not open `/proc/{pid}`: {source}")]
+/// Failure to create a syscall inspector for a process.
 pub struct InspectorInitError {
     pub(crate) pid: i32,
     #[source]
@@ -19,39 +20,58 @@ impl InspectorInitError {
     }
 
     #[must_use]
+    /// Test whether procfs reports that the target is gone.
     pub fn is_target_gone(&self) -> bool {
         matches!(self.source, procfs::ProcError::NotFound(_))
     }
 
     #[must_use]
+    /// Test whether procfs denied access to the target.
     pub fn is_permission_denied(&self) -> bool {
         matches!(self.source, procfs::ProcError::PermissionDenied(_))
     }
 
     #[must_use]
+    /// Test whether procfs reported an internal library error.
     pub fn is_internal(&self) -> bool {
         matches!(self.source, procfs::ProcError::InternalError(_))
     }
 }
 
 #[derive(Debug, PartialEq)]
+/// Recovery category for a syscall read failure.
 pub enum ReadErrorClass {
+    /// The thread or process may have changed during the read.
     Transient,
+    /// Process permissions prevent this inspection.
     PermissionDenied,
+    /// The procfs library reported an internal failure.
     Internal,
+    /// The thread ID cannot be represented as a Linux `pid_t`.
     InvalidThreadId,
+    /// A failure that has no defined recovery policy.
     Unexpected,
 }
 
+/// Stage that failed while reading a syscall.
 pub enum ReadOperation {
+    /// Convert the public thread ID to a Linux `pid_t`.
     ConvertThreadId,
+    /// Open the thread directory below `/proc/PID/task`.
     OpenThread,
+    /// Open the thread's `syscall` file.
     OpenSnapshot,
+    /// Read and parse the `syscall` file.
     ParseSnapshot,
 }
 
+/// Failure to read one thread's syscall state.
+///
+/// Call [`Self::class`] to choose retry and reporting policy. The source error
+/// stays available for diagnostics.
 #[derive(Debug, thiserror::Error)]
 pub enum SyscallReadError {
+    /// The thread ID cannot fit in a Linux `pid_t`.
     #[error("native thread ID {thread_id} does not fit in a Linux pid_t: {source}")]
     InvalidThreadId {
         pid: i32,
@@ -59,6 +79,7 @@ pub enum SyscallReadError {
         #[source]
         source: std::num::TryFromIntError,
     },
+    /// The thread disappeared or its procfs directory could not be opened.
     #[error("could not open `/proc/{pid}/task/{thread_id}`: {source}")]
     OpenThread {
         pid: i32,
@@ -66,6 +87,7 @@ pub enum SyscallReadError {
         #[source]
         source: procfs::ProcError,
     },
+    /// The procfs syscall snapshot could not be opened.
     #[error("could not open `/proc/{pid}/task/{thread_id}/syscall`: {source}")]
     OpenSnapshot {
         pid: i32,
@@ -73,6 +95,7 @@ pub enum SyscallReadError {
         #[source]
         source: Errno,
     },
+    /// The procfs snapshot was incomplete or invalid.
     #[error("could not parse `/proc/{pid}/task/{thread_id}/syscall`: {source}")]
     ParseSnapshot {
         pid: i32,
@@ -114,6 +137,7 @@ impl SyscallReadError {
     }
 
     #[must_use]
+    /// Classify errors for retry and reporting policy without discarding the source.
     pub fn class(&self) -> ReadErrorClass {
         match self {
             Self::InvalidThreadId { .. } => ReadErrorClass::InvalidThreadId,

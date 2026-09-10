@@ -33,6 +33,7 @@ struct ProgramHeaderInfo {
 }
 
 impl CoreFileProcess {
+    /// Combine NT_FILE mappings with dynamic-linker metadata when available.
     pub(super) fn find_shared_libraries(&mut self) -> Result<()> {
         let phdr_info = self.find_phdr_info_from_auxv()?;
         let phdr_size = ProgramHeader::size(self.ctx);
@@ -47,6 +48,7 @@ impl CoreFileProcess {
         let mut pt_phdr_vaddr = 0u64;
         let mut phdr_buf = [0u8; goblin::elf64::program_header::SIZEOF_PHDR];
 
+        // Use the target's AT_PHENT stride. It can exceed the fields parsed here.
         for i in 0..phdr_info.phnum {
             let phdr_offset = i
                 .checked_mul(phdr_info.phent)
@@ -74,6 +76,7 @@ impl CoreFileProcess {
             return Err(Error::InvalidData("No PT_DYNAMIC found in memory".into()));
         }
 
+        // AT_PHDR is an AVMA. PT_PHDR supplies its SVMA when the image is relocated.
         let relocation = if pt_phdr_vaddr != 0 {
             phdr_info
                 .phdr
@@ -139,6 +142,7 @@ impl CoreFileProcess {
             .position(|&b| b == 0)
             .map_or(desc_data.len(), |p| entries_end + p);
 
+        // Linux writes the main executable as the first NT_FILE path.
         let path = &desc_data[entries_end..str_end];
         if !path.is_empty() {
             self.executable_path = Some(PathBuf::from(OsString::from_vec(path.to_vec())));
@@ -159,6 +163,7 @@ impl CoreFileProcess {
         Ok(())
     }
 
+    /// Group NT_FILE mappings by path and infer one load bias per image.
     pub(super) fn parse_shared_libraries_from_nt_file(
         data: &[u8],
         nt_file_offset_unit: u64,
@@ -243,6 +248,7 @@ impl CoreFileProcess {
                 });
             }
 
+            // A missing final NUL keeps the last available path and ends parsing.
             if str_end == data.len() {
                 break;
             }
@@ -267,6 +273,8 @@ impl CoreFileProcess {
     }
 
     pub(super) fn find_auxv_entry_in_descriptor(desc_data: &[u8], target_type: u64) -> Option<u64> {
+        // The last duplicate determines the value, as it does for repeated
+        // entries in the rest of the core reader.
         crate::auxv::AuxvEntries::new(desc_data, 8)?
             .filter_map(|(entry_type, value)| (entry_type == target_type).then_some(value))
             .last()
@@ -326,6 +334,7 @@ impl CoreFileProcess {
         self.read_struct_from_core(addr)
     }
 
+    /// Follow the captured `link_map` list with cycle and size bounds.
     pub(super) fn walk_link_map(&self, mut link_map_ptr: u64) -> Result<Vec<SharedLibrary>> {
         const MAX_LINK_MAP_ENTRIES: usize = 4096;
 
@@ -349,6 +358,7 @@ impl CoreFileProcess {
                 OsString::new()
             };
 
+            // The main executable normally has an empty first link_map name.
             let path = if name.is_empty() && is_first {
                 self.executable_path.clone()
             } else if !name.is_empty() {
@@ -385,6 +395,7 @@ impl CoreFileProcess {
     }
 
     /// Compute a library's end address from its PT_LOAD segments on disk.
+    /// The result is exclusive.
     fn compute_library_extent(&self, path: &Path, base_addr: u64) -> Result<u64> {
         self.with_cached_elf(path, |elf| {
             let mut max_vaddr_end: Option<u64> = None;
@@ -432,6 +443,7 @@ impl CoreFileProcess {
                         .checked_add(read_size as u64)
                         .ok_or_else(|| Error::InvalidData("String address overflow".into()))?;
                 }
+                // Keep a readable prefix if the next core segment is absent.
                 Err(_) if !result.is_empty() => break,
                 Err(e) => return Err(e),
             }
@@ -445,6 +457,7 @@ pub(super) fn nt_file_target_page_size(
     nt_file_offset_unit: u64,
     auxv_page_size: Option<u64>,
 ) -> u64 {
+    // Prefer AT_PAGESZ, then a plausible offset unit, then the Linux default.
     auxv_page_size
         .filter(|page_size| is_plausible_page_size(*page_size))
         .or_else(|| is_plausible_page_size(nt_file_offset_unit).then_some(nt_file_offset_unit))

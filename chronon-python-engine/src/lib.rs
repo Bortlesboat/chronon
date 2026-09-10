@@ -112,6 +112,7 @@
 //! # }
 //! ```
 //!
+
 mod buffer;
 pub mod constants;
 mod error;

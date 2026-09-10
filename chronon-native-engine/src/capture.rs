@@ -32,6 +32,10 @@ mod linux_live {
     }
 
     /// Live Linux process capture via ptrace.
+    /// Captures one stopped Linux thread into reusable owned storage.
+    ///
+    /// Capture calls are sequential. The stack allocation can be returned
+    /// through [`ThreadCapture::recycle`] for the next sample.
     pub struct LinuxLiveCapture {
         stack_size: usize,
         capture_syscalls: bool,
@@ -79,6 +83,8 @@ mod linux_live {
             &self,
             tid: NativeThreadId,
         ) -> chronon_process::Result<CapturedState> {
+            // Read every part of the snapshot during the same stop. Registers
+            // from one stop cannot describe stack bytes from another stop.
             let raw_tid = i32::try_from(tid.as_u64()).map_err(|_| {
                 chronon_process::Error::InvalidNativeThreadId {
                     tid: i128::from(tid.as_u64()),
@@ -102,6 +108,8 @@ mod linux_live {
             #[cfg(target_arch = "aarch64")]
             let regs = match regs {
                 CapturedRegs::Aarch64(aarch64_regs) => {
+                    // Linux reports the bits used for pointer authentication.
+                    // Framehop needs a mask of the address bits to keep.
                     let code_pointer_mask = *self
                         .code_pointer_mask
                         .get_or_init(|| read_code_pointer_mask(nix_tid).unwrap_or(u64::MAX));
@@ -222,6 +230,10 @@ mod macos_live {
     type ForeignMemoryCache = HashMap<ThreadMemoryKey, SharedForeignMemory>;
 
     /// Live macOS process capture via Mach thread state APIs.
+    /// Captures stopped macOS threads and retains their mapped-memory caches.
+    ///
+    /// A cache key includes the Mach port and native thread ID because a Mach
+    /// port can be reused after its thread exits.
     pub struct MacOSLiveCapture {
         task: mach_port_t,
         stack_size: usize,
@@ -437,6 +449,7 @@ mod core_file {
     use chronon_process::{ProcessMemory, RemoteAddress};
 
     /// Core file capture from `NT_PRSTATUS` notes.
+    /// Captures saved thread registers and reads stack words from a core image.
     pub struct CoreFileCapture<P: ProcessMemory + Clone + Send> {
         /// Thread states extracted from `NT_PRSTATUS` notes.
         thread_states: Vec<CoreThreadState>,

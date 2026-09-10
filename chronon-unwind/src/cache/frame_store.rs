@@ -32,8 +32,11 @@ pub(crate) struct FrameBookmark {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Capacity limits for saved Python caller chains.
 pub struct FrameCacheConfig {
+    /// Maximum thread-state slots retained across samples.
     pub max_threads: NonZeroUsize,
+    /// Maximum real and synthetic frames retained in one slot.
     pub max_frames: NonZeroUsize,
 }
 
@@ -109,6 +112,7 @@ impl MissCause {
 }
 
 #[derive(Debug, Default)]
+/// Hit, miss, and capacity counters for Python frame reuse.
 pub struct FrameCacheStats {
     /// Reuse where the bookmark matched before any real cached frame. This is
     /// not necessarily the unchanged-top I/O fast path: new live calls may sit
@@ -119,6 +123,7 @@ pub struct FrameCacheStats {
     /// Total walk (miss) samples; [`Self::cause`] breaks it down. Exactly
     /// one cause is recorded per miss, so the causes sum to `misses`.
     pub misses: u64,
+    /// Frames returned from cached stack tails.
     pub frames_from_cache: u64,
     by_cause: [u64; MissCause::ALL.len()],
     /// Slots replaced to make room for another thread.

@@ -168,6 +168,8 @@ fn process_interpreter_frame<P: ProcessMemory, C: ThreadCapture, S>(
     unwinder: &mut RemoteUnwinder<P, C, S>,
     frame: &RemoteInterpreterFrame,
 ) -> Result<ParsedFrame> {
+    // Read link and import-tracking data before owner validation. Skipped
+    // internal records must still advance the walk.
     let previous_frame = frame.previous()?;
     let code_object = frame.executable()?;
     let localsplus0 = frame.localsplus0()?;

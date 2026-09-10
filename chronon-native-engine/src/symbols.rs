@@ -144,6 +144,7 @@ fn with_path_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 #[derive(Clone, Debug, Default)]
+/// A shared symbol result. More than one entry represents an inline frame chain.
 pub struct SymbolsRc(SymbolsStorage);
 
 #[derive(Clone, Debug, Default)]
@@ -231,6 +232,7 @@ impl SymbolsBuilder {
 }
 
 #[derive(Default)]
+/// Caches resolved, unresolved, and multi-frame results without wrapping the common case.
 struct ResolvedSymbolCache {
     single: HashMap<u64, NativeSymbolRef>,
     non_single: HashMap<u64, Option<Rc<[NativeSymbolRef]>>>,
@@ -434,6 +436,8 @@ where
 }
 
 /// Cloneable handle to symbol maps shared by several `SymbolizerWrapper`s.
+///
+/// The handle uses `Rc` and is not safe to send between threads.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Default)]
 pub struct SharedSymbolMaps(Rc<RefCell<SharedSymbolMapCache>>);
@@ -551,6 +555,7 @@ pub struct SymbolizerWrapper {
 }
 
 #[derive(Default)]
+/// A failed load is sticky until module or cache invalidation resets it.
 enum LoadState<T> {
     #[default]
     Unloaded,
@@ -560,6 +565,7 @@ enum LoadState<T> {
 
 #[cfg(target_os = "linux")]
 #[derive(Default)]
+/// Whether memory-backed symbol recovery has already run for an image.
 enum AttemptState {
     #[default]
     Pending,
@@ -567,6 +573,7 @@ enum AttemptState {
 }
 
 #[cfg(target_os = "linux")]
+/// External debug information selected for a Linux image.
 enum LinuxDebugFile {
     BuildId(PathBuf),
     DebugLink,
@@ -610,6 +617,7 @@ impl<T> LoadState<T> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Default)]
+/// Interns resolved source paths within one image state.
 struct SourcePathCache(HashMap<SourceFilePathHandle, Rc<NativeSymbolPath>>);
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -627,6 +635,7 @@ impl SourcePathCache {
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
+/// Identifies which lookup path owns the cache state for an image path.
 enum ImageStateOwner {
     #[default]
     Ordinary,
@@ -634,6 +643,7 @@ enum ImageStateOwner {
 }
 
 #[derive(Default)]
+/// Lazy symbol data and address-cache entries for one image path.
 struct ImageState {
     owner: ImageStateOwner,
     cached_addresses: Vec<u64>,
@@ -659,11 +669,13 @@ struct ImageState {
     symbol_table: Option<SymbolTable>,
 }
 
+/// Shared path and module identity for one runtime mapping.
 struct ModuleMetadata {
     path: Rc<Path>,
     module: NativeModuleRef,
 }
 
+/// Interned values shared by mappings with the same path.
 struct ModulePathMetadata {
     path: Rc<Path>,
     name: Rc<NativeSymbolPath>,
@@ -674,6 +686,7 @@ fn module_identity(path: &Path) -> Rc<str> {
     let Some(path) = path.to_str() else {
         use std::fmt::Write;
 
+        // Keep the readable basename, then encode the full path after NUL separators.
         let basename = path
             .file_name()
             .unwrap_or(path.as_os_str())
@@ -692,6 +705,7 @@ fn module_identity(path: &Path) -> Rc<str> {
 }
 
 fn build_module_metadata(modules: &[SymModule]) -> Box<[ModuleMetadata]> {
+    // Reuse path strings and module records across mappings of the same image.
     let mut paths: HashMap<&Path, ModulePathMetadata> = HashMap::default();
     let mut locations: HashMap<(&Path, NativeModuleBase), NativeModuleRef> = HashMap::default();
     modules
@@ -740,6 +754,7 @@ fn build_native_symbol(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Convert one wholesym result, including inline frames, to Chronon symbols.
 fn build_native_symbols_from_wholesym(
     addr_info: AddressInfo,
     symbol_map: &WholeSymbolMap,
@@ -792,6 +807,7 @@ fn build_native_symbols_from_wholesym(
         symbols.push(symbol);
     };
 
+    // Wholesym can return no debug frame for a named symbol. Keep one fallback entry.
     let mut frames = frames.into_iter();
     match frames.next() {
         None => push_frame_symbol(FrameDebugInfo::default()),
@@ -808,6 +824,7 @@ fn build_native_symbols_from_wholesym(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Image identity and address translation for one symbol lookup.
 struct ResolvedImage<'a> {
     path: &'a Path,
     source: ResolvedImageSource<'a>,
@@ -825,8 +842,11 @@ struct ResolvedImage<'a> {
 }
 
 #[derive(Clone, Copy)]
+/// Source from which symbol bytes for a resolved image can be read.
 enum ResolvedImageSource<'a> {
+    /// The module path is both its logical identity and its data source.
     LogicalPath,
+    /// Read bytes from this retained file, but report the module's logical path.
     ExactPath(&'a Path),
     #[cfg(target_os = "linux")]
     ProcessMemory,
@@ -865,6 +885,7 @@ impl ResolvedImage<'_> {
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]
+/// Executable backing observed for all mappings that share one path.
 enum LinuxExecutableImage {
     Linked {
         representative_base: Option<ModuleImageBase>,
@@ -879,6 +900,7 @@ enum LinuxExecutableImage {
 }
 
 #[cfg(target_os = "linux")]
+/// Classify executable mappings by path without merging incompatible images.
 fn linux_executable_images(modules: &[SymModule]) -> BTreeMap<PathBuf, LinuxExecutableImage> {
     let mut images = BTreeMap::new();
     for module in modules.iter().filter(|module| module.is_executable) {
@@ -933,10 +955,14 @@ fn linux_executable_images(modules: &[SymModule]) -> BTreeMap<PathBuf, LinuxExec
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Platform rules used by the shared address lookup and cache path.
 trait SymbolizationBackend {
+    /// Ignore non-executable mappings during address lookup.
     const EXECUTABLE_ONLY: bool;
+    /// Cache an unresolved result when a mapping has no image base.
     const CACHE_MISSING_IMAGE_BASE: bool;
 
+    /// Resolve one address after shared lookup has identified its image.
     fn resolve(symbolizer: &mut SymbolizerWrapper, image: &ResolvedImage) -> SymbolsRc;
 }
 
@@ -945,6 +971,7 @@ struct PlatformBackend;
 
 impl SymbolizerWrapper {
     /// Create a new symbolizer for the given process.
+    /// Creates a symbolizer for a Linux process without checking its liveness.
     #[cfg(target_os = "linux")]
     pub fn new(pid: u32) -> crate::Result<Self> {
         let config = crate::NativeConfig::default();
@@ -1021,6 +1048,7 @@ impl SymbolizerWrapper {
     }
 
     /// Create a new symbolizer for the given process.
+    /// The process ID is accepted for API parity and is not used.
     #[cfg(target_os = "macos")]
     pub fn new(_pid: u32) -> crate::Result<Self> {
         let config = crate::NativeConfig::default();
@@ -1098,6 +1126,7 @@ impl SymbolizerWrapper {
     }
 
     /// Sets the GSYM cache used for lookup and background build requests.
+    /// Failed image state is cleared so the new session can try those images again.
     #[cfg(target_os = "linux")]
     pub fn set_gsym_cache_session(&mut self, session: GsymCacheSession) {
         let failed = self
@@ -1113,6 +1142,7 @@ impl SymbolizerWrapper {
     }
 
     /// Enable or disable inline frame expansion
+    /// Changes inline expansion and clears address results built under the old setting.
     pub(crate) fn set_include_inlines(&mut self, include: bool) {
         if self.include_inlines == include {
             return;
@@ -1146,6 +1176,7 @@ impl SymbolizerWrapper {
     }
 
     fn cache_insert(&mut self, addr: u64, path: &Path, value: SymbolsRc) {
+        // The reverse list lets path invalidation remove only its address results.
         self.image_state_mut(path).cached_addresses.push(addr);
         self.resolved_symbols.insert(addr, value);
     }
@@ -1207,6 +1238,8 @@ impl SymbolizerWrapper {
     }
 
     /// Adopt newly available symbols and return a persistent cache generation.
+    ///
+    /// The generation changes only when a failed image becomes ready for retry.
     #[cfg(target_os = "linux")]
     pub fn refresh_symbols(&mut self) -> u64 {
         self.refresh_published_gsym();
@@ -1269,6 +1302,10 @@ impl SymbolizerWrapper {
         self.rebuild_module_index();
     }
 
+    /// Replace modules and discard every per-image and resolved-address cache.
+    ///
+    /// Use this after an exec or another transition where no old image state is
+    /// safe to retain. [`Self::set_modules`] preserves unchanged image state.
     pub fn reset_modules(&mut self, modules: Vec<SymModule>) {
         self.image_states.clear();
         self.resolved_symbols.clear();
@@ -1329,6 +1366,7 @@ impl SymbolizerWrapper {
         let mapping = self.find_mapping(addr, true)?;
         let metadata = &self.module_metadata[mapping.0];
         #[cfg(target_os = "linux")]
+        // A path shared by different live images cannot identify a safe fallback module.
         if self.ambiguous_images.contains(metadata.path.as_ref()) {
             return None;
         }
@@ -1336,6 +1374,7 @@ impl SymbolizerWrapper {
     }
 
     /// Resolve a batch of instruction addresses into a caller-owned buffer.
+    /// Clears `results`, then appends one result for each address in input order.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn symbolize_batch_into(&mut self, addrs: &[u64], results: &mut Vec<SymbolsRc>) {
         self.symbolize_batch_with::<PlatformBackend>(addrs, results);

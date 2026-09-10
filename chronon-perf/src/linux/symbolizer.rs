@@ -3,6 +3,12 @@
 use super::*;
 use std::collections::hash_map::Entry;
 
+/// Adapts Chronon's native symbolizer to StackPulse replay batches.
+///
+/// Mapping IDs identify one load of an image. Several mapping IDs can refer to
+/// the same image, so they share an `ExactSymModuleIdentity` until the last
+/// mapping retires. An initialization error is logged and leaves native frames
+/// unresolved; it does not stop replay.
 pub(super) struct ChrononNativeSymbolizer {
     inner: Option<SymbolizerWrapper>,
     modules: FxHashMap<u32, CachedModule>,
@@ -24,6 +30,8 @@ impl ChrononNativeSymbolizer {
         ) {
             Ok(symbolizer) => Some(symbolizer),
             Err(error) => {
+                // Native symbols are optional during perf replay. Keep replay
+                // active and leave these frames unresolved.
                 tracing::warn!(target: "chronon_perf::linux", pid = pid.get(), error = %error, "native symbolizer initialization failed");
                 None
             }
@@ -46,6 +54,8 @@ impl NativeSymbolizer for ChrononNativeSymbolizer {
             return Ok(());
         };
         for request in batch.lookups() {
+            // Give each image one identity even when it has several mappings.
+            // Chronon's exact-module cache uses that identity across requests.
             if let Entry::Vacant(entry) = self.modules.entry(request.mapping_id()) {
                 let identity = *self
                     .image_identities
@@ -74,6 +84,7 @@ impl NativeSymbolizer for ChrononNativeSymbolizer {
             }),
             &mut self.results,
         );
+        // The direct symbolizer returns one result per request in input order.
         let mut resolved = self.results.drain(..);
         for (_, output) in batch.entries() {
             *output = convert_symbols(resolved.next().expect("direct request has a result"));
