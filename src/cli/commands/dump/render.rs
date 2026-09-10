@@ -71,6 +71,7 @@ fn collect_native_only_threads<U: InitUnwinder>(
             syscall: None,
             frames: render_native_only_stack(&mut formatter, sample.frames, filters),
             incomplete_reason: sample.incomplete_reason.copied(),
+            native_stack_omission: None,
         });
         Ok(())
     })?;
@@ -99,8 +100,9 @@ fn render_native_only_stack(
     rendered
 }
 
+/// Format Python-aware stacks. Show native stop issues only in hybrid mode.
 pub(super) fn render_python_results(
-    result: Vec<chronon::InterpreterResult>,
+    result: Vec<chronon_unwind::DumpInterpreterResult>,
     opts: &DumpOptions,
     python_version: Option<PythonVersion>,
 ) -> RenderedDump {
@@ -115,19 +117,28 @@ pub(super) fn render_python_results(
                 .threads
                 .into_iter()
                 .map(|thread| {
+                    let chronon_unwind::DumpThreadResult {
+                        thread_info,
+                        stop_issue,
+                    } = thread;
                     let frames = render_python_stack(
                         &mut formatter,
-                        &thread.stack,
-                        thread.python_frame_locals.as_deref(),
+                        &thread_info.stack,
+                        thread_info.python_frame_locals.as_deref(),
                         filters,
                         opts.capture.locals_mode(),
                     );
                     RenderedThread {
-                        thread_id: thread.thread_id,
-                        status: thread.status,
+                        thread_id: thread_info.thread_id,
+                        status: thread_info.status,
                         syscall: None,
                         frames,
-                        incomplete_reason: thread.incomplete_reason,
+                        incomplete_reason: thread_info.incomplete_reason,
+                        native_stack_omission: if opts.capture.native() {
+                            stop_issue
+                        } else {
+                            None
+                        },
                     }
                 })
                 .collect(),
@@ -236,6 +247,27 @@ pub(super) fn print_results(
                     "      {} {}",
                     symbols::WARNING.yellow(),
                     format!("Warning: incomplete stack trace - {reason}").yellow()
+                )?;
+            }
+
+            if let Some(reason) = thread.native_stack_omission {
+                let detail = match reason {
+                    chronon_unwind::DumpThreadStopIssue::Pending => {
+                        "the thread did not stop before the dump deadline"
+                    }
+                    chronon_unwind::DumpThreadStopIssue::UninterruptibleSleep => {
+                        "the thread was in uninterruptible kernel sleep (D state)"
+                    }
+                };
+                let suffix = if thread.frames.is_empty() {
+                    ""
+                } else {
+                    "; showing Python frames only"
+                };
+                writeln!(
+                    out,
+                    "      {} Native frames unavailable: {detail}{suffix}.",
+                    symbols::WARNING.yellow()
                 )?;
             }
         }

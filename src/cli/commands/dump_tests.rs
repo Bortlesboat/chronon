@@ -5,7 +5,7 @@ use super::{
 use crate::cli::args::{BaseProfileArgs, NativeTuningArgs, PythonAwareArgs};
 use crate::cli::output::unsupported_python_runtime_message;
 use crate::cli::CaptureOptions;
-use chronon::{NativeThreadId, ThreadStatus};
+use chronon::{FrameList, NativeThreadId, ThreadInfo, ThreadStatus};
 use chronon_process::Pid;
 use chronon_python_engine::runtime::DetectedPythonVersion;
 use chronon_test_support::strip_ansi;
@@ -264,6 +264,7 @@ fn syscall_is_attached_to_duplicate_native_thread_ids() {
         syscall: None,
         frames: Vec::new(),
         incomplete_reason: None,
+        native_stack_omission: None,
     };
     let mut rendered = RenderedDump {
         interpreters: vec![
@@ -293,6 +294,74 @@ fn syscall_is_attached_to_duplicate_native_thread_ids() {
     assert_eq!(
         attached,
         [Some("read(/tmp/input)"), Some("read(/tmp/input)")]
+    );
+}
+
+#[test]
+fn d_state_omission_explains_the_python_only_fallback() {
+    // GIVEN
+    let dump = RenderedDump {
+        interpreters: vec![RenderedInterpreter {
+            interpreter_id: Some(0),
+            threads: vec![RenderedThread {
+                thread_id: native_tid(42),
+                status: ThreadStatus::empty(),
+                syscall: None,
+                frames: vec!["      Frame 0  work".to_string()],
+                incomplete_reason: None,
+                native_stack_omission: Some(
+                    chronon_unwind::DumpThreadStopIssue::UninterruptibleSleep,
+                ),
+            }],
+        }],
+    };
+    let header = super::DumpHeader {
+        source_desc: "PID 1".to_string(),
+        command_line: None,
+        lineage: None,
+    };
+    let mut output = Vec::new();
+
+    // WHEN
+    super::render::print_results(&mut output, &dump, &header, None).unwrap();
+    let output = strip_ansi(&String::from_utf8(output).unwrap());
+
+    // THEN
+    assert!(output.contains(
+        "Native frames unavailable: the thread was in uninterruptible kernel sleep (D state); showing Python frames only."
+    ));
+}
+
+#[test]
+fn python_only_render_hides_native_omissions() {
+    // GIVEN
+    let results = vec![chronon_unwind::DumpInterpreterResult {
+        interpreter_id: 0,
+        threads: vec![chronon_unwind::DumpThreadResult {
+            thread_info: ThreadInfo {
+                thread_id: native_tid(42),
+                status: ThreadStatus::empty(),
+                stack: FrameList::default(),
+                incomplete_reason: None,
+                python_frame_locals: None,
+                #[cfg(target_os = "linux")]
+                syscall: None,
+            },
+            stop_issue: Some(chronon_unwind::DumpThreadStopIssue::Pending),
+        }],
+    }];
+
+    // WHEN
+    let rendered = super::render::render_python_results(
+        results,
+        &dump_opts_from_flags(PythonAwareArgs::default()),
+        None,
+    );
+
+    // THEN
+    assert_eq!(
+        rendered.interpreters[0].threads[0].native_stack_omission,
+        None
     );
 }
 

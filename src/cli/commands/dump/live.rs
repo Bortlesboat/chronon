@@ -8,11 +8,11 @@ use colored::Colorize;
 use crate::cli::output::{
     detected_unsupported_python_runtime, error_chain_summary, fatal_with, non_python_summary,
     process_missing_diagnostic, symbols, target_error_diagnostic, target_pid_diagnostic, warn_with,
-    write_summary_line, CliDiagnostic, UnsupportedPythonRuntimeMessage,
+    write_status_line, write_summary_line, CliDiagnostic, UnsupportedPythonRuntimeMessage,
 };
 use crate::profiler::dump::{
     discover_descendant_dumps, dump_live_process, DescendantDiscoveryError, DumpCollectionError,
-    DumpReport, DumpStacks, LiveDumpError, MAX_ITERATIONS,
+    DumpReport, DumpStacks, LiveDump, LiveDumpError,
 };
 use crate::subprocess_tracker::log_subprocess_warning;
 
@@ -117,9 +117,7 @@ fn warn_or_fatal(
 /// Diagnostic for a target whose stack never stabilized across the whole
 /// attempt budget. Shared between live and core dumps.
 fn unstable_trace_diagnostic() -> CliDiagnostic {
-    CliDiagnostic::error(format!(
-        "Chronon could not obtain a stable stack trace after {MAX_ITERATIONS} attempts."
-    ))
+    CliDiagnostic::error("Chronon could not obtain a usable stack trace.")
     .fix("Retry with `--blocking` for more stable snapshots, or target a less transient moment in the process.")
 }
 
@@ -130,6 +128,7 @@ fn warn_if_unstable(
     role: TargetRole<'_>,
     pid: i32,
     capture: crate::cli::CaptureOptions,
+    attempts: u32,
     found_complete: bool,
 ) {
     if found_complete {
@@ -138,16 +137,25 @@ fn warn_if_unstable(
     match role {
         TargetRole::Primary => warn_with(
             CliDiagnostic::warning(format!(
-                "Chronon did not find a fully stable stack trace after {MAX_ITERATIONS} attempts."
+                "Chronon did not complete every stack after {attempts} attempts."
             ))
-            .fix("The dump will still be shown, but `--blocking` may produce more consistent frames."),
+            .fix("The dump is shown below; threads without native frames explain why they were omitted."),
         ),
         TargetRole::Subprocess(_) => log_subprocess_warning(
             pid,
             capture,
-            format!("did not reach a fully stable stack trace after {MAX_ITERATIONS} attempts"),
+            format!("did not complete every stack after {attempts} attempts"),
         ),
     }
+}
+
+fn waiting_for_thread_stops(pid: i32, timeout: std::time::Duration) {
+    write_status_line(format_args!(
+        "{} PID {}: retrying pending thread stops for up to {} ms",
+        symbols::BULLET.cyan(),
+        pid.to_string().yellow().bold(),
+        timeout.as_millis()
+    ));
 }
 
 /// Write Linux runtime-search diagnostics for a failed primary Python dump.
@@ -220,13 +228,18 @@ pub(super) fn dump_live_pid(
                     version,
                 );
             }
+            crate::profiler::dump::DumpLifecycleEvent::WaitingForThreadStops(timeout) => {
+                waiting_for_thread_stops(pid, timeout);
+            }
         },
         &mut warn_dump_issue,
     );
     match result {
-        Ok(report) => {
+        Ok(LiveDump { report, unwinder }) => {
             let header = header.expect("successful dump initialized its header");
-            finish_dump_report(out, pid, report, &header, opts, role)
+            let outcome = finish_dump_report(out, pid, report, &header, opts, role);
+            drop(unwinder);
+            outcome
         }
         Err(LiveDumpError::ProcessGone) => Ok(skip_or_fatal(
             role,
@@ -424,15 +437,15 @@ pub(super) fn finish_dump_report(
 ) -> io::Result<LiveDumpOutcome> {
     let DumpReport {
         stacks,
-        python_version,
         syscalls,
         attempts,
         complete,
     } = report;
     let mut rendered = match stacks {
-        DumpStacks::Python(interpreters) => {
-            render_python_results(interpreters, opts, python_version.filter(|v| v.major > 0))
-        }
+        DumpStacks::Python {
+            interpreters,
+            version,
+        } => render_python_results(interpreters, opts, version),
         DumpStacks::Native(rendered) => rendered,
     };
     if let Some(syscalls) = syscalls.as_ref() {
@@ -453,6 +466,6 @@ pub(super) fn finish_dump_report(
     // follows the dump it describes on a merged stream, not precedes it.
 
     out.flush()?;
-    warn_if_unstable(role, pid, opts.capture, complete);
+    warn_if_unstable(role, pid, opts.capture, attempts, complete);
     Ok(LiveDumpOutcome::Dumped)
 }

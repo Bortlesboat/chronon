@@ -18,6 +18,8 @@ pub(super) struct RenderedThread {
     pub(super) syscall: Option<String>,
     pub(super) frames: Vec<String>,
     pub(super) incomplete_reason: Option<chronon::IncompleteFrameWalkReason>,
+    /// Reason the native stack is missing, or `None` if no reason was recorded.
+    pub(super) native_stack_omission: Option<chronon_unwind::DumpThreadStopIssue>,
 }
 
 /// Rendered threads grouped under their Python interpreter, when present.
@@ -32,7 +34,7 @@ pub(super) struct RenderedDump {
 }
 
 impl CollectedDump for RenderedDump {
-    fn has_frames(&self) -> bool {
+    fn has_usable_frames(&self) -> bool {
         self.interpreters
             .iter()
             .flat_map(|interpreter| &interpreter.threads)

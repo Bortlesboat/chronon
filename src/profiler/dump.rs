@@ -2,6 +2,8 @@ use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::fmt::{Display, Write as _};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use chronon_process::children::ProcessTree;
 use chronon_process::Pid;
@@ -9,13 +11,24 @@ use chronon_process::Pid;
 use crate::profiler::unwinder::{AnyUnwinder, InitUnwinder};
 use crate::profiler::{PythonVersion, StackMode};
 
-pub(crate) const MAX_ITERATIONS: u32 = 1024;
+/// Maximum time for live dump attempts, including retries.
+pub(crate) const DUMP_RETRY_TIMEOUT: Duration = Duration::from_millis(500);
 pub(crate) const MAX_LINEAGE_RELATIONSHIPS: usize = 4;
+
+/// Sleep before the second retry. The first retry yields without sleeping.
+const INITIAL_RETRY_DELAY: Duration = Duration::from_micros(50);
+/// Maximum sleep between retries.
+const MAX_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 /// Stack payload returned by a process or core-file dump.
 pub(crate) enum DumpStacks<N> {
-    /// Interpreter and thread results from a Python-aware unwinder.
-    Python(Vec<chronon::InterpreterResult>),
+    /// Python interpreter stacks and version.
+    Python {
+        /// Thread stacks and stop issues grouped by interpreter.
+        interpreters: Vec<chronon_unwind::DumpInterpreterResult>,
+        /// Python version, or `None` if no Python runtime was found.
+        version: Option<PythonVersion>,
+    },
     /// Collector-defined output from a native-only unwinder.
     Native(N),
 }
@@ -23,12 +36,20 @@ pub(crate) enum DumpStacks<N> {
 /// Dump payload plus the stability and optional syscall metadata around it.
 pub(crate) struct DumpReport<N> {
     pub(crate) stacks: DumpStacks<N>,
-    pub(crate) python_version: Option<PythonVersion>,
     pub(crate) syscalls: Option<HashMap<chronon::NativeThreadId, String>>,
     /// Collection attempts made before the returned value was produced.
     pub(crate) attempts: u32,
-    /// False when the retry limit returned a usable but incomplete collection.
+    /// True if the result has usable frames and no stop needs a retry.
+    /// Threads in Linux `D` state can still have no native stack.
     pub(crate) complete: bool,
+}
+
+/// Dump report with an attached unwinder.
+pub(crate) struct LiveDump<N> {
+    /// Collected stacks and metadata.
+    pub(crate) report: DumpReport<N>,
+    /// Keeps the target attached until the output is rendered and flushed.
+    pub(crate) unwinder: crate::profiler::unwinder::InitializedAnyUnwinder,
 }
 
 #[derive(Clone, Copy)]
@@ -38,6 +59,8 @@ pub(crate) enum DumpLifecycleEvent {
     ReadyToCollect,
     /// Python version found before the first collection attempt.
     PythonVersion(PythonVersion),
+    /// A stop is pending. The duration is the maximum time for retries.
+    WaitingForThreadStops(Duration),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +68,7 @@ pub(crate) enum DumpLifecycleEvent {
 pub(crate) enum DumpCollectionError {
     #[error("could not determine the target Python version: {0}")]
     PythonVersion(#[source] chronon::Error),
-    /// The final attempt failed before any attempt produced a complete dump.
+    /// Every stack collection attempt returned an error.
     #[error("could not collect a stable stack trace: {0}")]
     Stack(#[source] chronon::Error),
 }
@@ -93,7 +116,7 @@ pub(crate) fn dump_live_process<C: NativeDumpCollector>(
     collect_native: &mut C,
     lifecycle: &mut impl FnMut(DumpLifecycleEvent),
     on_syscall_issue: &mut impl FnMut(SyscallIssue),
-) -> Result<DumpReport<C::Output>, LiveDumpError> {
+) -> Result<LiveDump<C::Output>, LiveDumpError> {
     use chronon_process::state::{process_liveness, ProcessLiveness};
 
     match process_liveness(Pid::from_raw(pid)) {
@@ -132,13 +155,15 @@ pub(crate) fn dump_live_process<C: NativeDumpCollector>(
             .map_err(LiveDumpError::NativeInitialize)?;
         let mut unwinder = unwinder;
         lifecycle(DumpLifecycleEvent::ReadyToCollect);
-        return collect_native_dump(
+        let report = collect_native_dump(
             &mut unwinder,
             include_syscalls,
             &mut |unwinder| collect_native.collect(unwinder),
+            DUMP_RETRY_TIMEOUT,
+            lifecycle,
             on_syscall_issue,
-        )
-        .map_err(Into::into);
+        )?;
+        return Ok(LiveDump { report, unwinder });
     }
 
     tracing::debug!(target: "chronon::dump", pid, native = config.native.enabled, "attaching to process for dump");
@@ -149,8 +174,14 @@ pub(crate) fn dump_live_process<C: NativeDumpCollector>(
         .map_err(LiveDumpError::PythonInitialize)?;
     let mut unwinder = unwinder;
     lifecycle(DumpLifecycleEvent::ReadyToCollect);
-    collect_python_dump(&mut unwinder, include_syscalls, lifecycle, on_syscall_issue)
-        .map_err(Into::into)
+    let report = collect_python_dump(
+        &mut unwinder,
+        include_syscalls,
+        DUMP_RETRY_TIMEOUT,
+        lifecycle,
+        on_syscall_issue,
+    )?;
+    Ok(LiveDump { report, unwinder })
 }
 
 #[cfg(target_os = "linux")]
@@ -201,7 +232,13 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
                 .map_err(CoreDumpError::Initialize)?;
             let mut unwinder = unwinder;
             lifecycle(DumpLifecycleEvent::ReadyToCollect);
-            collect_python_dump(&mut unwinder, include_syscalls, lifecycle, on_syscall_issue)?
+            collect_python_dump(
+                &mut unwinder,
+                include_syscalls,
+                Duration::ZERO,
+                lifecycle,
+                on_syscall_issue,
+            )?
         }
         StackMode::Hybrid => {
             let mut config = config;
@@ -211,7 +248,13 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
                 .map_err(CoreDumpError::HybridOpen)?;
             let mut unwinder = unwinder;
             lifecycle(DumpLifecycleEvent::ReadyToCollect);
-            collect_python_dump(&mut unwinder, include_syscalls, lifecycle, on_syscall_issue)?
+            collect_python_dump(
+                &mut unwinder,
+                include_syscalls,
+                Duration::ZERO,
+                lifecycle,
+                on_syscall_issue,
+            )?
         }
         StackMode::NativeOnly => {
             let mut python_aware_config = config;
@@ -230,6 +273,8 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
                         &mut unwinder,
                         include_syscalls,
                         &mut |unwinder| collect_native.collect(unwinder),
+                        Duration::ZERO,
+                        lifecycle,
                         on_syscall_issue,
                     )?
                 }
@@ -250,6 +295,8 @@ pub(crate) fn dump_core_file<C: NativeDumpCollector>(
                         &mut unwinder,
                         include_syscalls,
                         &mut |unwinder| collect_native.collect(unwinder),
+                        Duration::ZERO,
+                        lifecycle,
                         on_syscall_issue,
                     )?
                 }
@@ -346,24 +393,39 @@ impl InspectionState {
     }
 }
 
-/// Stack collections that expose completion and per-thread status.
+/// Queries for frames, pending stops, and thread states in a dump.
 pub(crate) trait CollectedDump {
-    /// Return whether the collection contains at least one frame.
-    fn has_frames(&self) -> bool;
+    /// Return whether the dump has usable frames.
+    /// Python-aware dumps require at least one Python frame.
+    fn has_usable_frames(&self) -> bool;
+    /// Return whether any pending thread stop can be retried.
+    fn has_retryable_stop_issues(&self) -> bool {
+        false
+    }
+
     /// Iterate thread IDs and scheduler states used for syscall inspection.
     fn thread_states(
         &self,
     ) -> impl Iterator<Item = (chronon::NativeThreadId, chronon::ThreadStatus)> + '_;
 }
 
-impl CollectedDump for Vec<chronon::InterpreterResult> {
-    fn has_frames(&self) -> bool {
+impl CollectedDump for Vec<chronon_unwind::DumpInterpreterResult> {
+    fn has_usable_frames(&self) -> bool {
         self.iter().any(|interpreter| {
-            interpreter
-                .threads
-                .iter()
-                .any(|thread| !thread.stack.is_empty())
+            interpreter.threads.iter().any(|thread| {
+                thread
+                    .thread_info
+                    .stack
+                    .iter_all()
+                    .any(|frame| frame.as_python().is_some())
+            })
         })
+    }
+
+    fn has_retryable_stop_issues(&self) -> bool {
+        self.iter()
+            .flat_map(|interpreter| &interpreter.threads)
+            .any(|thread| thread.stop_issue == Some(chronon_unwind::DumpThreadStopIssue::Pending))
     }
 
     fn thread_states(
@@ -371,13 +433,18 @@ impl CollectedDump for Vec<chronon::InterpreterResult> {
     ) -> impl Iterator<Item = (chronon::NativeThreadId, chronon::ThreadStatus)> + '_ {
         self.iter()
             .flat_map(|interpreter| &interpreter.threads)
-            .map(|thread| (thread.thread_id, thread.status))
+            .map(|thread| (thread.thread_info.thread_id, thread.thread_info.status))
     }
 }
 
+/// Collect a Python-aware report within `retry_timeout`.
+///
+/// Retries after errors, results with no Python frames, or stops that can be
+/// retried. A zero timeout makes one attempt.
 pub(crate) fn collect_python_dump<U: InitUnwinder, N>(
     unwinder: &mut U,
     include_syscalls: bool,
+    retry_timeout: Duration,
     lifecycle: &mut impl FnMut(DumpLifecycleEvent),
     on_syscall_issue: &mut impl FnMut(SyscallIssue),
 ) -> Result<DumpReport<N>, DumpCollectionError> {
@@ -391,35 +458,49 @@ pub(crate) fn collect_python_dump<U: InitUnwinder, N>(
     collect_dump(
         unwinder,
         include_syscalls,
-        version,
-        |unwinder| unwinder.get_stack_trace(),
-        DumpStacks::Python,
+        |unwinder| unwinder.get_dump_stack_trace(),
+        |interpreters| DumpStacks::Python {
+            interpreters,
+            version,
+        },
+        retry_timeout,
+        lifecycle,
         on_syscall_issue,
     )
 }
 
+/// Collect a native-only report within `retry_timeout`.
+///
+/// Retries after errors or results with no usable native frames.
+/// A zero timeout makes one attempt.
 pub(crate) fn collect_native_dump<U: InitUnwinder, N: CollectedDump>(
     unwinder: &mut U,
     include_syscalls: bool,
     collect: &mut impl FnMut(&mut U) -> chronon::Result<N>,
+    retry_timeout: Duration,
+    lifecycle: &mut impl FnMut(DumpLifecycleEvent),
     on_syscall_issue: &mut impl FnMut(SyscallIssue),
 ) -> Result<DumpReport<N>, DumpCollectionError> {
     collect_dump(
         unwinder,
         include_syscalls,
-        None,
         collect,
         DumpStacks::Native,
+        retry_timeout,
+        lifecycle,
         on_syscall_issue,
     )
 }
 
+/// Collect stacks with retries, then inspect their threads for syscalls.
+/// Syscall data may reflect a later instant than the stacks.
 fn collect_dump<U, T, N>(
     unwinder: &mut U,
     include_syscalls: bool,
-    python_version: Option<PythonVersion>,
     mut collect: impl FnMut(&mut U) -> chronon::Result<T>,
     into_stacks: impl FnOnce(T) -> DumpStacks<N>,
+    retry_timeout: Duration,
+    lifecycle: &mut impl FnMut(DumpLifecycleEvent),
     on_syscall_issue: &mut impl FnMut(SyscallIssue),
 ) -> Result<DumpReport<N>, DumpCollectionError>
 where
@@ -427,13 +508,12 @@ where
     T: CollectedDump,
 {
     let (collected, attempts, complete) =
-        run_with_retries(|| collect(unwinder), CollectedDump::has_frames)
+        run_with_retries(|| collect(unwinder), retry_timeout, lifecycle)
             .map_err(DumpCollectionError::Stack)?;
     let syscalls = include_syscalls
         .then(|| capture_syscalls(unwinder.pid(), collected.thread_states(), on_syscall_issue));
     Ok(DumpReport {
         stacks: into_stacks(collected),
-        python_version,
         syscalls,
         attempts,
         complete,
@@ -508,47 +588,186 @@ fn capture_syscalls(
     HashMap::new()
 }
 
-/// Retry an unstable dump and return the final attempt, or the first complete value.
+/// Retry until the dump is complete or the deadline expires.
 ///
-/// A complete value stops the loop. An incomplete success is retained only
-/// until the next attempt, and the final error wins if no later attempt works.
+/// Makes at least one attempt, even with a zero timeout. The first retry yields
+/// without sleeping. Later retries sleep for 50 microseconds, then double the
+/// delay up to 5 milliseconds.
+///
+/// Returns the latest result with usable frames. If no result has usable frames,
+/// returns the latest result. Returns the last error only if every attempt fails.
+/// The attempt count includes the first attempt.
+///
+/// Sends `WaitingForThreadStops` once if a result has a stop that can be retried
+/// and the timeout is not zero.
 fn run_with_retries<T, E>(
     mut attempt_dump: impl FnMut() -> Result<T, E>,
-    is_complete: impl Fn(&T) -> bool,
+    timeout: Duration,
+    lifecycle: &mut impl FnMut(DumpLifecycleEvent),
 ) -> Result<(T, u32, bool), E>
 where
+    T: CollectedDump,
     E: Display,
 {
-    let mut last_attempt = attempt_dump();
-    let mut found_complete = false;
-    let mut attempts_taken = 1;
-    for _ in 1..MAX_ITERATIONS {
-        if let Ok(value) = &last_attempt {
-            found_complete = is_complete(value);
-            if found_complete {
-                break;
-            }
+    let deadline = Instant::now() + timeout;
+    let mut attempts = 0;
+    let mut fallback_result = None;
+    let mut fallback_has_usable_frames = false;
+    let mut last_error = None;
+    let mut delay: Option<Duration> = None;
+    let mut announced_wait = false;
+
+    loop {
+        if attempts > 0 && Instant::now() >= deadline {
+            break;
         }
-        attempts_taken += 1;
-        last_attempt = match attempt_dump() {
-            Ok(value) => Ok(value),
+        attempts += 1;
+        match attempt_dump() {
+            Ok(value) => {
+                let has_usable_frames = value.has_usable_frames();
+                let has_retryable_stop_issues = value.has_retryable_stop_issues();
+                if has_usable_frames && !has_retryable_stop_issues {
+                    return Ok((value, attempts, true));
+                }
+                if has_retryable_stop_issues && !announced_wait && !timeout.is_zero() {
+                    lifecycle(DumpLifecycleEvent::WaitingForThreadStops(timeout));
+                    announced_wait = true;
+                }
+                if has_usable_frames || !fallback_has_usable_frames {
+                    fallback_result = Some(value);
+                    fallback_has_usable_frames = has_usable_frames;
+                }
+            }
             Err(error) => {
                 tracing::trace!(
                     target: "chronon::dump",
-                    attempt = attempts_taken,
+                    attempt = attempts,
                     error = %error,
-                    "dump attempt incomplete, retrying"
+                    "dump attempt failed, retrying"
                 );
-                Err(error)
+                last_error = Some(error);
             }
-        };
-    }
-    match last_attempt {
-        Ok(value) => {
-            let complete = found_complete || is_complete(&value);
-            Ok((value, attempts_taken, complete))
         }
-        Err(error) => Err(error),
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if let Some(current) = delay {
+            thread::sleep(current.min(remaining));
+            delay = Some((current * 2).min(MAX_RETRY_DELAY));
+        } else {
+            thread::yield_now();
+            delay = Some(INITIAL_RETRY_DELAY);
+        }
+    }
+
+    fallback_result
+        .map(|value| (value, attempts, false))
+        .ok_or_else(|| last_error.expect("every dump attempt failed without a result"))
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use chronon::{FrameInfo, FrameList, ThreadInfo};
+    use chronon_unwind::{DumpInterpreterResult, DumpThreadResult, DumpThreadStopIssue};
+
+    fn python_dump(stop_issue: Option<DumpThreadStopIssue>) -> Vec<DumpInterpreterResult> {
+        vec![DumpInterpreterResult {
+            interpreter_id: 0,
+            threads: vec![DumpThreadResult {
+                thread_info: ThreadInfo {
+                    thread_id: chronon::NativeThreadId::try_from(1).unwrap(),
+                    status: chronon::ThreadStatus::empty(),
+                    stack: FrameList::owned(vec![FrameInfo::synthetic("python")]),
+                    incomplete_reason: None,
+                    python_frame_locals: None,
+                    #[cfg(target_os = "linux")]
+                    syscall: None,
+                },
+                stop_issue,
+            }],
+        }]
+    }
+
+    #[test]
+    fn native_frames_do_not_complete_a_python_dump() {
+        // GIVEN
+        let native = chronon::NativeFrame {
+            pc: 0x1234,
+            resolution: chronon::NativeFrameResolution::Unknown,
+            is_python_runtime: false,
+            kind: chronon::NativeFrameKind::Native,
+        };
+        let mut dump = python_dump(None);
+        dump[0].threads[0].thread_info.stack = FrameList::from_native(vec![native]);
+
+        // WHEN
+        let has_usable_frames = dump.has_usable_frames();
+
+        // THEN
+        assert!(!has_usable_frames);
+    }
+
+    #[test]
+    fn zero_retry_timeout_still_collects_once() {
+        // GIVEN
+        let mut attempts = 0;
+
+        // WHEN
+        let (_, count, complete) = run_with_retries(
+            || {
+                attempts += 1;
+                Ok::<_, &'static str>(python_dump(Some(DumpThreadStopIssue::Pending)))
+            },
+            Duration::ZERO,
+            &mut |_| unreachable!("zero timeout must not announce a retry"),
+        )
+        .unwrap();
+
+        // THEN
+        assert_eq!((attempts, count, complete), (1, 1, false));
+    }
+
+    #[test]
+    fn retries_pending_stops_but_not_uninterruptible_threads() {
+        // GIVEN
+        let mut attempts = 0;
+        let mut waits = 0;
+
+        // WHEN
+        let (_, count, complete) = run_with_retries(
+            || {
+                attempts += 1;
+                Ok::<_, &'static str>(python_dump(
+                    (attempts == 1).then_some(DumpThreadStopIssue::Pending),
+                ))
+            },
+            DUMP_RETRY_TIMEOUT,
+            &mut |_| waits += 1,
+        )
+        .unwrap();
+
+        // THEN
+        assert_eq!((count, complete, waits), (2, true, 1));
+
+        // GIVEN
+        let mut attempts = 0;
+
+        // WHEN
+        let (_, count, complete) = run_with_retries(
+            || {
+                attempts += 1;
+                Ok::<_, &'static str>(python_dump(Some(DumpThreadStopIssue::UninterruptibleSleep)))
+            },
+            DUMP_RETRY_TIMEOUT,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        // THEN
+        assert_eq!((attempts, count, complete), (1, 1, true));
     }
 }
 

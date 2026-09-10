@@ -2,8 +2,8 @@
 
 use crate::profiler::PythonVersion;
 use chronon::{
-    HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, InterpreterResult,
-    PythonUnwinder, Result, ThreadSample, ThreadSelection, UnwinderConfig, UnwinderStats,
+    HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, PythonUnwinder, Result,
+    ThreadSample, ThreadSelection, UnwinderConfig, UnwinderStats,
 };
 use chronon_process::{Process, ThreadCapture};
 #[cfg(target_os = "linux")]
@@ -13,8 +13,8 @@ use chronon_unwind::{Initialized, RemoteUnwinder};
 
 /// Trait for initialized unwinders that can perform stack trace collection.
 pub(crate) trait InitUnwinder {
-    /// Collect owned interpreter results for a point-in-time dump.
-    fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>>;
+    /// Collect thread stacks and native stop issues for one dump attempt.
+    fn get_dump_stack_trace(&mut self) -> Result<Vec<chronon_unwind::DumpInterpreterResult>>;
     /// Visit each thread sample while its borrowed frame storage remains valid.
     fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
     where
@@ -238,8 +238,8 @@ impl AnyUnwinder {
 }
 
 impl InitUnwinder for InitializedAnyUnwinder {
-    fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
-        dispatch!(self, |u| InitUnwinder::get_stack_trace(u.as_mut()))
+    fn get_dump_stack_trace(&mut self) -> Result<Vec<chronon_unwind::DumpInterpreterResult>> {
+        dispatch!(self, |u| InitUnwinder::get_dump_stack_trace(u.as_mut()))
     }
 
     fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
@@ -259,8 +259,8 @@ impl InitUnwinder for InitializedAnyUnwinder {
 }
 
 impl<C: ThreadCapture> InitUnwinder for RemoteUnwinder<Process, C, Initialized> {
-    fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
-        RemoteUnwinder::get_stack_trace(self)
+    fn get_dump_stack_trace(&mut self) -> Result<Vec<chronon_unwind::DumpInterpreterResult>> {
+        RemoteUnwinder::get_dump_stack_trace(self)
     }
 
     fn for_each_thread_sample<F>(&mut self, callback: F) -> Result<()>
@@ -282,7 +282,9 @@ impl<C: ThreadCapture> InitUnwinder for RemoteUnwinder<Process, C, Initialized> 
 macro_rules! impl_native_only_init_unwinder {
     ($unwinder:ty, $pid:expr) => {
         impl InitUnwinder for $unwinder {
-            fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
+            fn get_dump_stack_trace(
+                &mut self,
+            ) -> Result<Vec<chronon_unwind::DumpInterpreterResult>> {
                 Ok(Vec::new())
             }
 
