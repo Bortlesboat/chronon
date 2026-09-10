@@ -4,6 +4,8 @@ use std::time::Instant;
 
 use chronon_process::capture::{CapturedThreadIdentity, ThreadCapture};
 use chronon_process::state::CpuState;
+#[cfg(target_os = "linux")]
+use chronon_process::ProcessMemory;
 use chronon_process::{NativeThreadId, Process};
 use chronon_python_engine::ThreadStateAddr;
 
@@ -12,6 +14,8 @@ use crate::stats::SampleErrorKind;
 use crate::time_phase;
 use crate::{Error, ProfilingMode, Result};
 
+#[cfg(target_os = "linux")]
+use super::super::ThreadStopObservation;
 use super::super::{
     CapturedNativeState, Initialized, RemoteUnwinder, SamplingThreadStop, StoppedThreadState,
 };
@@ -267,9 +271,12 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Prepare a thread for unwinding by stopping it and capturing native state.
     ///
     /// Returns state that must be passed to `finish_thread_unwind` after unwinding.
+    /// `observe_stop_state` records scheduler state before the stop request.
+    /// Does not wait for a stop event if that state is Linux `D`.
     pub(super) fn prepare_thread_for_unwind(
         &mut self,
         tstate_addr: ThreadStateAddr,
+        observe_stop_state: bool,
     ) -> Result<StoppedThreadState> {
         let Some(tid) = self.get_thread_id_for_tstate(tstate_addr)? else {
             return Ok(StoppedThreadState::default());
@@ -278,22 +285,46 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let syscall = self.observe_syscall(tid);
         Ok(self.prepare_native_thread(
             tid,
+            observe_stop_state,
             #[cfg(target_os = "linux")]
             syscall,
         ))
     }
 
+    /// Stop one native thread. Record its scheduler state if requested.
+    ///
+    /// Uses the scheduler state from the syscall read if available. Otherwise,
+    /// reads procfs if `observe_stop_state` is true. Does not wait for the stop
+    /// event if the state is `D` or `P`. Only `D` is uninterruptible sleep.
     pub(super) fn prepare_native_thread(
         &mut self,
         tid: NativeThreadId,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] observe_stop_state: bool,
         #[cfg(target_os = "linux")] syscall: Option<chronon_process::syscall::SyscallObservation>,
     ) -> StoppedThreadState {
+        #[cfg(target_os = "linux")]
+        let stop_observation = observe_stop_state.then(|| ThreadStopObservation {
+            thread_id: tid,
+            uninterruptible: syscall.as_ref().map_or_else(
+                || {
+                    !self.is_core_file()
+                        && chronon_process::state::thread_is_uninterruptible(
+                            self.core.handle.pid(),
+                            tid,
+                        )
+                },
+                chronon_process::syscall::SyscallObservation::is_uninterruptible,
+            ),
+        });
+        #[cfg(target_os = "linux")]
+        let defer_immediately = syscall
+            .as_ref()
+            .is_some_and(chronon_process::syscall::SyscallObservation::is_kernel_blocked)
+            || stop_observation.is_some_and(|observation| observation.uninterruptible);
         let stop = self.stop_thread(
             tid,
             #[cfg(target_os = "linux")]
-            syscall
-                .as_ref()
-                .is_some_and(chronon_process::syscall::SyscallObservation::is_kernel_blocked),
+            defer_immediately,
         );
         let stopped_at = self.core.collect_stats.then(Instant::now);
         let native_state = if self.native_enabled() {
@@ -311,6 +342,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             stopped_at,
             #[cfg(target_os = "linux")]
             syscall,
+            #[cfg(target_os = "linux")]
+            stop_observation,
         }
     }
 

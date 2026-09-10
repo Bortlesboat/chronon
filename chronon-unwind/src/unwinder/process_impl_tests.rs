@@ -62,7 +62,7 @@ fn successful_sampling_releases_unselected_stops() {
 
     // WHEN
     unwinder
-        .sample_threads(false, &mut |_| Ok(()))
+        .capture_threads(CaptureOptions::default(), &mut |_| Ok(()))
         .expect("sample empty interpreter list");
 
     // THEN
@@ -136,6 +136,7 @@ fn owned_sample(
 ) -> OwnedThreadSample {
     OwnedThreadSample {
         interpreter_id,
+        observed_uninterruptible: None,
         stop_state: crate::ThreadStopState::None,
         raw_native: None,
         thread_info: ThreadInfo {
@@ -249,4 +250,51 @@ fn test_is_fatal_native_truncation() {
         NativeFramehopErrorKind::DidNotAdvance
     )));
     assert!(!is_fatal_native_truncation(None));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn scheduler_observation_requires_matching_thread_identity() {
+    let tid = thread_id();
+    let mut state = StoppedThreadState::default();
+    assert_eq!(state.observed_uninterruptible(tid), None);
+
+    state.stop_observation = Some(ThreadStopObservation {
+        thread_id: tid,
+        uninterruptible: true,
+    });
+    assert_eq!(state.observed_uninterruptible(tid), Some(true));
+    assert_eq!(
+        state.observed_uninterruptible(NativeThreadId::try_from(999).unwrap()),
+        None
+    );
+}
+
+#[test]
+fn dump_omissions_require_both_pending_stop_and_matching_observation() {
+    use crate::{DumpThreadStopIssue, ThreadStopState};
+
+    for (stop_state, observed_uninterruptible, expected) in [
+        (ThreadStopState::Pending(7), None, None),
+        (
+            ThreadStopState::Pending(7),
+            Some(false),
+            Some(DumpThreadStopIssue::Pending),
+        ),
+        (
+            ThreadStopState::Pending(7),
+            Some(true),
+            Some(DumpThreadStopIssue::UninterruptibleSleep),
+        ),
+        (ThreadStopState::Completed(7), Some(true), None),
+        (ThreadStopState::None, Some(true), None),
+    ] {
+        let mut sample = owned_sample(Some(17), None);
+        sample.stop_state = stop_state;
+        sample.observed_uninterruptible = observed_uninterruptible;
+        let result = DumpThreadResult::from(sample);
+        assert_eq!(result.stop_issue, expected);
+        assert_eq!(result.thread_info.thread_id, thread_id());
+        assert_eq!(result.thread_info.stack.len(), 1);
+    }
 }

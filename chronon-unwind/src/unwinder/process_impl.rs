@@ -23,10 +23,10 @@ use crate::stats::{sample_error_for_framehop, SampleErrorKind};
 use crate::types::frame::FrameList;
 use crate::ThreadSelection;
 use crate::{
-    Error, ErrorContext, InterpreterResult, ProcessMemory, Result, ThreadInfo, ThreadSample,
+    DumpInterpreterResult, DumpThreadResult, Error, ErrorContext, InterpreterResult, ProcessMemory,
+    Result, ThreadInfo, ThreadSample,
 };
 use chronon_process::capture::{CapturedState, ThreadCapture};
-#[cfg(any(not(target_os = "macos"), test))]
 use chronon_process::NativeThreadId;
 use chronon_process::{Process, RemoteRead};
 use chronon_python_engine::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
@@ -64,6 +64,35 @@ struct StoppedThreadState {
     stopped_at: Option<Instant>,
     #[cfg(target_os = "linux")]
     syscall: Option<chronon_process::syscall::SyscallObservation>,
+    /// Scheduler state read before the stop request, with its native thread ID.
+    #[cfg(target_os = "linux")]
+    stop_observation: Option<ThreadStopObservation>,
+}
+
+/// A thread ID and its scheduler state before the stop request.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct ThreadStopObservation {
+    /// Native thread ID.
+    thread_id: NativeThreadId,
+    /// Whether procfs reported Linux `D` state before the stop request.
+    uninterruptible: bool,
+}
+
+impl StoppedThreadState {
+    /// Return the recorded D-state flag for this thread.
+    /// Return `None` if no state was recorded or the thread ID does not match.
+    #[cfg(target_os = "linux")]
+    fn observed_uninterruptible(&self, sampled_thread_id: NativeThreadId) -> Option<bool> {
+        self.stop_observation
+            .filter(|observation| observation.thread_id == sampled_thread_id)
+            .map(|observation| observation.uninterruptible)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn observed_uninterruptible(&self, _sampled_thread_id: NativeThreadId) -> Option<bool> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -77,6 +106,38 @@ enum SamplingThreadStop {
     Pending(u64),
     /// The controller owns a completed stop token.
     Stopped(chronon_suspend::ThreadStopped),
+}
+
+/// Options for one stack capture.
+///
+/// Defaults disable locals, Python reads during pending stops, and extra
+/// scheduler-state reads.
+#[derive(Clone, Copy, Default)]
+struct CaptureOptions {
+    /// Read local variables if local-variable capture is configured.
+    collect_locals: bool,
+    /// Read or skip Python frames while the stop is pending.
+    pending_python: PendingPythonRead,
+    /// Read scheduler state before requesting the stop, even without syscall
+    /// capture. Do not wait for the stop event if the thread is in `D` state.
+    observe_stop_state: bool,
+}
+
+/// Whether to read Python frames while a thread stop is pending.
+#[derive(Clone, Copy, Default)]
+enum PendingPythonRead {
+    /// Do not read Python frames.
+    #[default]
+    Skip,
+    /// Read Python frames without waiting for the stop event.
+    Read,
+}
+
+impl PendingPythonRead {
+    /// Return true when Python frames should be skipped for this stop state.
+    fn skip_walk(self, stop_state: crate::ThreadStopState) -> bool {
+        matches!(self, Self::Skip) && matches!(stop_state, crate::ThreadStopState::Pending(_))
+    }
 }
 
 impl SamplingThreadStop {
@@ -141,10 +202,26 @@ struct InterpreterRead {
     code_object_generation: Option<u64>,
 }
 
+/// Python and native stack data from one thread.
+/// Stopped threads have been resumed. The suspension backend tracks pending stops.
+struct ThreadUnwindOutcome {
+    /// Python thread data and the address of the next thread state.
+    python: threads::ThreadUnwindResult,
+    /// Stop state at the time of capture, before the thread was resumed.
+    stop_state: crate::ThreadStopState,
+    /// D-state flag before the stop request, or `None` if no matching state was read.
+    observed_uninterruptible: Option<bool>,
+    /// Native frames to process later. `None` if no native frames were captured
+    /// or they were merged into the Python stack.
+    raw_native: Option<chronon_native_engine::RawNativeStack>,
+}
+
 /// One callback sample with owned storage for deferred delivery.
 struct OwnedThreadSample {
     interpreter_id: Option<i64>,
     thread_info: ThreadInfo,
+    /// D-state flag before the stop request, or `None` if no matching state was read.
+    observed_uninterruptible: Option<bool>,
     stop_state: crate::ThreadStopState,
     raw_native: Option<chronon_native_engine::RawNativeStack>,
 }
@@ -174,6 +251,25 @@ impl OwnedThreadSample {
                 .syscall
                 .as_ref()
                 .and_then(|syscall| syscall.description.as_deref()),
+        }
+    }
+}
+
+/// Set the dump stop issue from the stop state and recorded scheduler state.
+impl From<OwnedThreadSample> for DumpThreadResult {
+    fn from(sample: OwnedThreadSample) -> Self {
+        let stop_issue = match (sample.stop_state, sample.observed_uninterruptible) {
+            (crate::ThreadStopState::Pending(_), Some(true)) => {
+                Some(crate::DumpThreadStopIssue::UninterruptibleSleep)
+            }
+            (crate::ThreadStopState::Pending(_), Some(false)) => {
+                Some(crate::DumpThreadStopIssue::Pending)
+            }
+            _ => None,
+        };
+        Self {
+            thread_info: sample.thread_info,
+            stop_issue,
         }
     }
 }
@@ -377,24 +473,67 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// # Errors
     /// Returns an error if reading interpreter or thread state from remote memory fails.
     pub fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
+        self.collect_stack_trace(
+            CaptureOptions {
+                collect_locals: true,
+                ..CaptureOptions::default()
+            },
+            |interpreter_id| InterpreterResult {
+                interpreter_id,
+                threads: Vec::new(),
+            },
+            |result, sample| result.threads.push(sample.thread_info),
+        )
+    }
+
+    /// Collect thread stacks and stop issues for one dump attempt.
+    ///
+    /// Reads Python frames even if a stop is pending. Resumes stopped threads
+    /// before returning, including on error.
+    ///
+    /// # Errors
+    /// Returns an error if reading interpreter or thread state from remote memory fails.
+    #[doc(hidden)]
+    pub fn get_dump_stack_trace(&mut self) -> Result<Vec<DumpInterpreterResult>> {
+        self.collect_stack_trace(
+            CaptureOptions {
+                collect_locals: true,
+                pending_python: PendingPythonRead::Read,
+                observe_stop_state: true,
+            },
+            |interpreter_id| DumpInterpreterResult {
+                interpreter_id,
+                threads: Vec::new(),
+            },
+            |result, sample| result.threads.push(sample.into()),
+        )
+    }
+
+    /// Collect captured threads into interpreter groups.
+    ///
+    /// Adds native-only threads to the first interpreter group. If there is no
+    /// interpreter, creates a group with ID `-1`.
+    /// Returns an error if a Python thread arrives before an interpreter event.
+    fn collect_stack_trace<T>(
+        &mut self,
+        options: CaptureOptions,
+        mut new_interpreter: impl FnMut(i64) -> T,
+        mut push_thread: impl FnMut(&mut T, OwnedThreadSample),
+    ) -> Result<Vec<T>> {
         let mut results = Vec::new();
-        self.sample_threads(true, &mut |event| {
+        let mut current_interpreter_id = None;
+        self.capture_threads(options, &mut |event| {
             match event {
                 ThreadSampleEvent::BeginInterpreter(interpreter_id) => {
-                    results.push(InterpreterResult {
-                        interpreter_id,
-                        threads: Vec::new(),
-                    });
+                    current_interpreter_id = Some(interpreter_id);
+                    results.push(new_interpreter(interpreter_id));
                 }
                 ThreadSampleEvent::Thread(sample) => match sample.interpreter_id {
                     None => {
                         if results.is_empty() {
-                            results.push(InterpreterResult {
-                                interpreter_id: NATIVE_ONLY_INTERPRETER_ID,
-                                threads: Vec::new(),
-                            });
+                            results.push(new_interpreter(NATIVE_ONLY_INTERPRETER_ID));
                         }
-                        results[0].threads.push(sample.thread_info);
+                        push_thread(&mut results[0], sample);
                     }
                     Some(interpreter_id) => {
                         let result = results.last_mut().ok_or_else(|| {
@@ -402,8 +541,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                                 "thread sample arrived before its interpreter event".to_string(),
                             )
                         })?;
-                        debug_assert_eq!(result.interpreter_id, interpreter_id);
-                        result.threads.push(sample.thread_info);
+                        debug_assert_eq!(current_interpreter_id, Some(interpreter_id));
+                        push_thread(result, sample);
                     }
                 },
             }
@@ -412,10 +551,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         Ok(results)
     }
 
-    /// Run one sampling traversal and transfer each owned thread to `sink`.
+    /// Capture stacks and send interpreter and thread events to `sink`.
     /// Interpreter boundaries are emitted separately so the collected adapter can
     /// retain interpreters whose threads were all filtered out.
-    fn sample_threads<F>(&mut self, collect_locals: bool, sink: &mut F) -> Result<()>
+    fn capture_threads<F>(&mut self, options: CaptureOptions, sink: &mut F) -> Result<()>
     where
         F: FnMut(ThreadSampleEvent) -> Result<()>,
     {
@@ -472,7 +611,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     self.core.seen_interpreters.insert(interpreter_addr);
                 }
                 let (next_interp, should_break) =
-                    self.sample_single_interpreter(interpreter_addr, collect_locals, sink)?;
+                    self.capture_single_interpreter(interpreter_addr, options, sink)?;
 
                 if should_break {
                     break;
@@ -485,7 +624,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             }
 
             if self.native_enabled() && self.core.include_native_threads {
-                self.sample_native_only_threads(sink)?;
+                self.sample_native_only_threads(options.observe_stop_state, sink)?;
             }
 
             Ok(())
@@ -507,10 +646,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         result
     }
 
-    fn sample_single_interpreter<F>(
+    fn capture_single_interpreter<F>(
         &mut self,
         interp_addr: InterpreterStateAddr,
-        collect_locals: bool,
+        options: CaptureOptions,
         sink: &mut F,
     ) -> Result<(InterpreterStateAddr, bool)>
     where
@@ -540,18 +679,20 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             {
                 let thread_snapshot =
                     take_matching_thread_snapshot(&mut thread_snapshot, tstate_addr);
-                let (
-                    threads::ThreadUnwindResult {
-                        thread_info,
-                        traversed_thread_id,
-                        next_tstate,
-                        stop_state,
-                    },
+                let ThreadUnwindOutcome {
+                    python:
+                        threads::ThreadUnwindResult {
+                            thread_info,
+                            traversed_thread_id,
+                            next_tstate,
+                        },
+                    stop_state,
+                    observed_uninterruptible,
                     raw_native,
-                ) = self.unwind_thread_complete(
+                } = self.unwind_thread_complete(
                     thread_sample_context(state, tstate_addr),
                     thread_snapshot,
-                    collect_locals,
+                    options,
                 )?;
 
                 if let Some(thread_id) = traversed_thread_id {
@@ -564,6 +705,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     sink(ThreadSampleEvent::Thread(OwnedThreadSample {
                         interpreter_id: Some(state.interpreter_id),
                         thread_info,
+                        observed_uninterruptible,
                         stop_state,
                         raw_native,
                     }))?;

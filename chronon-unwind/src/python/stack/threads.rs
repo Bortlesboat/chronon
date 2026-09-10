@@ -295,7 +295,6 @@ pub(crate) struct ThreadUnwindResult {
     pub(crate) traversed_thread_id: Option<NativeThreadId>,
     /// Address of the next thread state in the linked list.
     pub(crate) next_tstate: ThreadStateAddr,
-    pub(crate) stop_state: crate::ThreadStopState,
 }
 
 /// Detect thread status (GIL, CPU, exceptions) from thread state.
@@ -524,7 +523,6 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
             thread_info: None,
             traversed_thread_id: None,
             next_tstate,
-            stop_state: crate::ThreadStopState::None,
         });
     };
     debug_log!("Thread ID", "unwind_stack_for_thread: tid = {}", tid);
@@ -561,12 +559,9 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
             thread_info: None,
             traversed_thread_id: Some(tid),
             next_tstate,
-            stop_state: crate::ThreadStopState::None,
         });
     }
 
-    // A pending stop cannot be sampled safely. Return the thread identity and
-    // status without a Python stack.
     if skip_frame_walk {
         return Ok(ThreadUnwindResult {
             thread_info: Some(ThreadInfo {
@@ -580,7 +575,6 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
             }),
             traversed_thread_id: Some(tid),
             next_tstate,
-            stop_state: crate::ThreadStopState::None,
         });
     }
 
@@ -660,7 +654,6 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory, C: ThreadCapture, S>(
         thread_info: Some(thread_info),
         traversed_thread_id: Some(tid),
         next_tstate,
-        stop_state: crate::ThreadStopState::None,
     })
 }
 

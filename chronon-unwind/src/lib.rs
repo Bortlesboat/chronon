@@ -349,6 +349,37 @@ pub struct InterpreterResult {
     pub threads: Vec<ThreadInfo>,
 }
 
+/// Thread stacks and stop issues for one interpreter.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct DumpInterpreterResult {
+    /// CPython interpreter ID, or `-1` for threads with no Python interpreter.
+    pub interpreter_id: i64,
+    /// Threads read by this dump attempt, including threads with no native stack.
+    pub threads: Vec<DumpThreadResult>,
+}
+
+/// Reason a thread could not be stopped for native stack capture.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DumpThreadStopIssue {
+    /// An interrupt was requested, but the stop event has not arrived.
+    Pending,
+    /// The stop is pending and Linux reported `D` state before the request.
+    UninterruptibleSleep,
+}
+
+/// Thread data and the reason its native stack is missing.
+/// Python frames can be present even if the thread did not stop.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct DumpThreadResult {
+    /// Thread ID, status, and frames read by this attempt.
+    pub thread_info: ThreadInfo,
+    /// Stop issue that prevented native capture, or `None` if none was recorded.
+    pub stop_issue: Option<DumpThreadStopIssue>,
+}
+
 /// Why a Python frame walk ended before reaching its expected base frame.
 #[derive(Clone, Copy, Debug, PartialEq, thiserror::Error)]
 #[error(

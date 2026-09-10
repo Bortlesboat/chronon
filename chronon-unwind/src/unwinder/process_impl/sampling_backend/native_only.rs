@@ -22,18 +22,22 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Unwind a native-only thread (no Python frames).
     ///
     /// Report it only when it has frames, deferred raw data, or a stop event.
+    /// `observe_stop_state` records scheduler state before the stop request.
     fn unwind_native_only_thread(
         &mut self,
         tid: NativeThreadId,
         status: threads::ThreadStatus,
+        observe_stop_state: bool,
         #[cfg(target_os = "linux")] syscall: Option<chronon_process::syscall::SyscallObservation>,
     ) -> Result<Option<OwnedThreadSample>> {
         let mut state = self.prepare_native_thread(
             tid,
+            observe_stop_state,
             #[cfg(target_os = "linux")]
             syscall,
         );
         let stop_state = state.stop.state();
+        let observed_uninterruptible = state.observed_uninterruptible(tid);
         #[cfg(target_os = "linux")]
         let syscall = self.capture_syscall(&mut state);
 
@@ -75,6 +79,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         };
         let sample = OwnedThreadSample {
             interpreter_id: None,
+            observed_uninterruptible,
             stop_state,
             raw_native,
             thread_info: ThreadInfo {
@@ -96,8 +101,13 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Sample pure native threads (not registered with Python's interpreter).
     ///
     /// These are threads created via `pthread_create`, `std::thread`, etc. that
-    /// don't have a Python thread state.
-    pub(in super::super) fn sample_native_only_threads<F>(&mut self, callback: &mut F) -> Result<()>
+    /// don't have a Python thread state. `observe_stop_state` records their
+    /// scheduler state before stopping.
+    pub(in super::super) fn sample_native_only_threads<F>(
+        &mut self,
+        observe_stop_state: bool,
+        callback: &mut F,
+    ) -> Result<()>
     where
         F: FnMut(ThreadSampleEvent) -> Result<()>,
     {
@@ -172,9 +182,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 }
 
                 #[cfg(target_os = "linux")]
-                let sample = self.unwind_native_only_thread(tid, status, syscall)?;
+                let sample =
+                    self.unwind_native_only_thread(tid, status, observe_stop_state, syscall)?;
                 #[cfg(target_os = "macos")]
-                let sample = self.unwind_native_only_thread(tid, status)?;
+                let sample = self.unwind_native_only_thread(tid, status, observe_stop_state)?;
                 if let Some(sample) = sample {
                     if !sample.thread_info.stack.is_empty() || sample.raw_native.is_some() {
                         self.core.seen_threads.insert(tid);

@@ -15,67 +15,25 @@ use crate::time_phase;
 use crate::{Error, Result, ThreadSample};
 
 use super::{
-    emit_nonempty_thread_sample, Initialized, RemoteUnwinder, SamplingThreadStop, ThreadSampleEvent,
+    emit_nonempty_thread_sample, CaptureOptions, CapturedNativeState, Initialized, RemoteUnwinder,
+    SamplingThreadStop, ThreadSampleEvent, ThreadUnwindOutcome,
 };
 
 impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Capture one thread and resume it before slower native processing.
+    ///
+    /// `options` controls Python reads during pending stops and scheduler reads
+    /// before stop requests. Resumes stopped threads before returning Python
+    /// errors or processing native frames. The suspension backend tracks stops
+    /// that have not completed.
     pub(super) fn unwind_thread_complete(
         &mut self,
         ctx: threads::ThreadSampleContext,
         thread_snapshot: Option<ThreadStateSnapshot>,
-        collect_locals: bool,
-    ) -> Result<(
-        threads::ThreadUnwindResult,
-        Option<chronon_native_engine::RawNativeStack>,
-    )> {
-        // The nonblocking path reads Python state directly. The suspended path
-        // captures Python and native state, resumes the thread, then returns any
-        // Python error or performs slower native processing.
+        options: CaptureOptions,
+    ) -> Result<ThreadUnwindOutcome> {
         if !self.needs_thread_suspension() {
-            #[cfg(target_os = "linux")]
-            let observation = if self.core.syscall_sampler.is_some() {
-                self.get_thread_id_for_tstate(ctx.tstate_addr)?
-                    .and_then(|tid| self.observe_syscall(tid))
-            } else {
-                None
-            };
-            #[cfg(target_os = "linux")]
-            let cpu_state = observation
-                .as_ref()
-                .map(chronon_process::syscall::SyscallObservation::cpu_state);
-            #[cfg(target_os = "linux")]
-            let syscall = observation.and_then(|observation| {
-                let tid = observation.thread_id();
-                self.core
-                    .syscall_sampler
-                    .as_ref()
-                    .map(|sampler| (tid, sampler.finish(observation, None, false)))
-            });
-            #[cfg(target_os = "macos")]
-            let cpu_state = None;
-            #[cfg_attr(target_os = "macos", allow(unused_mut))]
-            let mut result = time_phase!(
-                self.core.collect_stats,
-                self.core.stats.phase_timing.python_unwind,
-                threads::unwind_stack_for_thread(
-                    self,
-                    ctx,
-                    cpu_state,
-                    thread_snapshot,
-                    collect_locals,
-                    false,
-                )
-            )?;
-            #[cfg(target_os = "linux")]
-            if let Some((tid, syscall)) = syscall {
-                if let Some(thread_info) = &mut result.thread_info {
-                    if thread_info.thread_id == tid {
-                        thread_info.syscall = Some(syscall);
-                    }
-                }
-            }
-            return Ok((result, None));
+            return self.unwind_running_thread(ctx, thread_snapshot, options.collect_locals);
         }
 
         #[cfg(target_os = "linux")]
@@ -84,7 +42,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             .flatten();
         #[cfg(target_os = "macos")]
         let cpu_state = self.precompute_cpu_state(ctx.tstate_addr);
-        let mut state = self.prepare_thread_for_unwind(ctx.tstate_addr)?;
+        let mut state =
+            self.prepare_thread_for_unwind(ctx.tstate_addr, options.observe_stop_state)?;
         let stop_state = state.stop.state();
         #[cfg(target_os = "linux")]
         let cpu_state = state
@@ -103,8 +62,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             });
         }
 
-        // A pending stop has no stable read window. It still produces thread
-        // identity and status, but frame collection is skipped.
+        // The thread may still be running when its stop is pending.
         let unwind_result = time_phase!(
             self.core.collect_stats,
             self.core.stats.phase_timing.python_unwind,
@@ -113,27 +71,112 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 ctx,
                 cpu_state,
                 None,
-                collect_locals,
-                matches!(stop_state, crate::ThreadStopState::Pending(_)),
+                options.collect_locals,
+                options.pending_python.skip_walk(stop_state),
             )
         );
+        // The Python thread-state read may refer to a different native thread.
+        let observed_uninterruptible = unwind_result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.thread_info.as_ref())
+            .and_then(|thread| state.observed_uninterruptible(thread.thread_id));
         #[cfg(target_os = "macos")]
         self.unwind_native_while_stopped(&mut state);
         // Resume before propagating a Python walk error.
         let native_state = self.finish_thread_unwind(state)?;
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
         let mut unwind_result = unwind_result?;
-        unwind_result.stop_state = stop_state;
 
         #[cfg(target_os = "linux")]
         if let Some(thread_info) = &mut unwind_result.thread_info {
             thread_info.syscall = syscall;
         }
 
+        let outcome = ThreadUnwindOutcome {
+            python: unwind_result,
+            stop_state,
+            observed_uninterruptible,
+            raw_native: None,
+        };
+        self.finish_native_unwind(outcome, native_state)
+    }
+
+    /// Read Python state without requesting a thread stop.
+    ///
+    /// Uses the supplied thread snapshot if present. Includes syscall data only
+    /// if its thread ID matches the Python result.
+    fn unwind_running_thread(
+        &mut self,
+        ctx: threads::ThreadSampleContext,
+        thread_snapshot: Option<ThreadStateSnapshot>,
+        collect_locals: bool,
+    ) -> Result<ThreadUnwindOutcome> {
+        #[cfg(target_os = "linux")]
+        let observation = if self.core.syscall_sampler.is_some() {
+            self.get_thread_id_for_tstate(ctx.tstate_addr)?
+                .and_then(|tid| self.observe_syscall(tid))
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        let cpu_state = observation
+            .as_ref()
+            .map(chronon_process::syscall::SyscallObservation::cpu_state);
+        #[cfg(target_os = "linux")]
+        let syscall = observation.and_then(|observation| {
+            let tid = observation.thread_id();
+            self.core
+                .syscall_sampler
+                .as_ref()
+                .map(|sampler| (tid, sampler.finish(observation, None, false)))
+        });
+        #[cfg(target_os = "macos")]
+        let cpu_state = None;
+        #[cfg_attr(target_os = "macos", allow(unused_mut))]
+        let mut result = time_phase!(
+            self.core.collect_stats,
+            self.core.stats.phase_timing.python_unwind,
+            threads::unwind_stack_for_thread(
+                self,
+                ctx,
+                cpu_state,
+                thread_snapshot,
+                collect_locals,
+                false,
+            )
+        )?;
+        #[cfg(target_os = "linux")]
+        if let Some((tid, syscall)) = syscall {
+            if let Some(thread_info) = &mut result.thread_info {
+                if thread_info.thread_id == tid {
+                    thread_info.syscall = Some(syscall);
+                }
+            }
+        }
+        Ok(ThreadUnwindOutcome {
+            python: result,
+            stop_state: crate::ThreadStopState::None,
+            observed_uninterruptible: None,
+            raw_native: None,
+        })
+    }
+
+    /// Process native frames after the captured thread has resumed.
+    ///
+    /// Keeps raw native frames if processing will run later. Otherwise, merges
+    /// them into the Python stack. On macOS, the native stack has already been
+    /// read while the thread was stopped.
+    fn finish_native_unwind(
+        &mut self,
+        mut outcome: ThreadUnwindOutcome,
+        native_state: Option<CapturedNativeState>,
+    ) -> Result<ThreadUnwindOutcome> {
         if let (Some(native_state), Some(thread_info)) =
-            (native_state, &mut unwind_result.thread_info)
+            (native_state, &mut outcome.python.thread_info)
         {
             let Some(native_stack) = self.unwind_native_stack(native_state) else {
-                return Ok((unwind_result, None));
+                return Ok(outcome);
             };
             let native_stack = match native_stack {
                 Ok(raw_stack)
@@ -142,7 +185,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         .is_some_and(|unwinder| unwinder.defers_processing()) =>
                 {
                     self.record_native_unwind_outcome(Ok(raw_stack.stop_reason()));
-                    return Ok((unwind_result, Some(raw_stack)));
+                    outcome.raw_native = Some(raw_stack);
+                    return Ok(outcome);
                 }
                 result => result,
             };
@@ -150,7 +194,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             thread_info.stack = self.merge_raw_native_stack(python_stack, native_stack)?;
         }
 
-        Ok((unwind_result, None))
+        Ok(outcome)
     }
 
     /// Check if thread suspension is needed for unwinding.
@@ -193,7 +237,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     where
         F: FnMut(ThreadSample<'_>) -> Result<()>,
     {
-        self.sample_threads(false, &mut |event| {
+        self.capture_threads(CaptureOptions::default(), &mut |event| {
             let ThreadSampleEvent::Thread(sample) = event else {
                 return Ok(());
             };
@@ -208,7 +252,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         reuse: crate::native::CapturedSampleBatch,
     ) -> (crate::native::CapturedSampleBatch, u32, Result<()>) {
         let mut batch = reuse;
-        let outcome = self.sample_threads(false, &mut |event| {
+        let outcome = self.capture_threads(CaptureOptions::default(), &mut |event| {
             let ThreadSampleEvent::Thread(mut sample) = event else {
                 return Ok(());
             };
