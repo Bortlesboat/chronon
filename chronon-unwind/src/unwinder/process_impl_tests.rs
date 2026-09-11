@@ -2,6 +2,75 @@ use super::*;
 use crate::native::is_fatal_native_truncation;
 use crate::IncompleteFrameWalkReason;
 
+#[cfg(target_os = "linux")]
+/// Child process kept blocked on stdin and killed and reaped on drop.
+struct ChildGuard {
+    child: std::process::Child,
+}
+
+#[cfg(target_os = "linux")]
+impl ChildGuard {
+    /// Spawn the blocked child used to exercise ptrace stop cleanup.
+    fn spawn_blocked() -> Self {
+        let child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn blocked child fixture");
+        Self { child }
+    }
+
+    fn pid(&self) -> i32 {
+        i32::try_from(self.child.id()).expect("child pid should fit in i32")
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn successful_sampling_releases_unselected_stops() {
+    let child = ChildGuard::spawn_blocked();
+    let pid = child.pid();
+    let tid = NativeThreadId::try_from(pid).expect("child pid should be a valid thread id");
+    let mut controller = chronon_suspend::ProcessController::new(pid);
+    if let Err(error) = controller.seize_all_threads() {
+        if error.is_permission_denied() {
+            eprintln!("Skipping test: ptrace not available");
+            return;
+        }
+        panic!("seize child: {error}");
+    }
+    controller.stop_thread(tid).expect("stop child");
+    assert!(controller.has_outstanding_stop(tid));
+
+    let offsets = chronon_python_engine::offsets::test_support::debug_offsets();
+    let process = Process::Linux(chronon_process::LinuxProcess::new(pid).unwrap());
+    let mut unwinder = RemoteUnwinder::new_for_test(process, offsets)
+        .unwrap()
+        .into_initialized();
+    unwinder.core.interpreter_addr = InterpreterStateAddr::NULL;
+    unwinder.core.process_controller = Some(controller);
+
+    unwinder
+        .sample_threads(false, &mut |_| Ok(()))
+        .expect("sample empty interpreter list");
+
+    assert!(!unwinder
+        .core
+        .process_controller
+        .as_ref()
+        .expect("controller should remain attached")
+        .has_outstanding_stop(tid));
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn interpreter_prediction_failure_preserves_fallback_and_scratch() {
