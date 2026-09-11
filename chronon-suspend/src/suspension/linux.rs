@@ -567,6 +567,7 @@ impl ProcessController {
         let release_error = self.release_outstanding_stops().err();
         drain_error.or(release_error).map_or(Ok(()), Err)
     }
+
     /// Resume a thread previously stopped by this controller.
     ///
     /// Pass `None` to re-deliver the signal that caused a
@@ -932,7 +933,10 @@ impl ProcessController {
 
     fn classify_stop(&self, tid: i32, sig: Signal) -> StopReason {
         if sig == Signal::SIGTRAP {
-            return StopReason::Trap;
+            // PTRACE_SEIZE suppresses the legacy exec trap. Interrupts and
+            // other ptrace events are classified separately, so an ordinary
+            // SIGTRAP stop must reach the tracee, including breakpoint traps.
+            return StopReason::Signal(sig);
         }
 
         if is_group_stop(tid, sig) {

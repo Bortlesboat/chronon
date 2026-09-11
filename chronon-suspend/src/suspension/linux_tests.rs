@@ -115,7 +115,7 @@ fn drained_owned_stops_use_the_requested_thread_and_generation() {
         ),
         (
             WaitStatus::Stopped(wait_pid, Signal::SIGTRAP),
-            StopReason::Trap,
+            StopReason::Signal(Signal::SIGTRAP),
         ),
         (
             WaitStatus::Stopped(wait_pid, Signal::SIGUSR1),
@@ -138,6 +138,10 @@ fn drained_owned_stops_use_the_requested_thread_and_generation() {
             (reason, expected_reason),
             (StopReason::Interrupted, StopReason::Interrupted)
                 | (StopReason::Trap, StopReason::Trap)
+                | (
+                    StopReason::Signal(Signal::SIGTRAP),
+                    StopReason::Signal(Signal::SIGTRAP)
+                )
                 | (
                     StopReason::Signal(Signal::SIGUSR1),
                     StopReason::Signal(Signal::SIGUSR1)
