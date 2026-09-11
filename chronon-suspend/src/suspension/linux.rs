@@ -518,6 +518,7 @@ impl ProcessController {
     ///
     /// This never sends a new `PTRACE_INTERRUPT`.
     pub fn release_outstanding_stops(&mut self) -> Result<()> {
+        let mut first_error = None;
         let tids: Vec<_> = self
             .threads
             .iter()
@@ -529,7 +530,6 @@ impl ProcessController {
                 .then_some(tid)
             })
             .collect();
-        let mut first_error = None;
         for tid in tids {
             let native_tid = NativeThreadId::try_from(tid)?;
             match self.stop_thread_deferred(native_tid) {
@@ -545,6 +545,22 @@ impl ProcessController {
             }
         }
         first_error.map_or(Ok(()), Err)
+    }
+
+    /// Poll every tracked TID, then release outstanding stops without waiting.
+    ///
+    /// Use this during paused sampling, error handling and shutdown. Normal
+    /// sample completion should use [`Self::release_outstanding_stops`] to
+    /// avoid polling threads with no known outstanding stop.
+    ///
+    /// Both phases run even if draining fails. Returns the first drain error,
+    /// or the first release error if draining succeeded. This never requests
+    /// a new interrupt. Delayed stops can remain pending after this pass and
+    /// must be handled by later cleanup or detach attempts.
+    pub fn drain_and_release_outstanding_stops(&mut self) -> Result<()> {
+        let drain_error = self.drain_events_internal().err();
+        let release_error = self.release_outstanding_stops().err();
+        drain_error.or(release_error).map_or(Ok(()), Err)
     }
     /// Resume a thread previously stopped by this controller.
     ///
@@ -635,11 +651,14 @@ impl ProcessController {
         // (e.g. parallel tests). Using waitpid(-pgid) can consume ptrace stops
         // belonging to a different controller and resume threads it shouldn't.
         let tids: Vec<i32> = self.threads.keys().copied().collect();
+        let mut first_error = None;
         for tid in tids {
-            self.drain_one_thread(tid)?;
+            if let Err(error) = self.drain_one_thread(tid) {
+                first_error.get_or_insert(error);
+            }
         }
 
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     fn drain_one_thread(&mut self, tid: i32) -> Result<()> {

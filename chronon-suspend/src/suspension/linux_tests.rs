@@ -184,6 +184,26 @@ fn tracer_pid(pid: i32) -> i32 {
         .expect("TracerPid should be numeric")
 }
 
+fn wait_for_task_state(pid: i32, expected: u8) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        let state = std::fs::read(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let command_end = stat.iter().rposition(|byte| *byte == b')')?;
+                stat.get(command_end + 2).copied()
+            });
+        if state == Some(expected) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!(
+        "child {pid} did not enter task state {}",
+        char::from(expected)
+    );
+}
+
 fn assert_stop_timeout(err: Error, tid: i32) {
     match err {
         Error::OperationTimedOut { operation, target } => {
@@ -374,6 +394,51 @@ fn release_outstanding_stops_resumes_a_late_stop() {
     assert!(matches!(
         controller.threads.get(&pid),
         Some(ThreadState::Running { generation: 1 })
+    ));
+}
+
+#[test]
+fn paused_cleanup_drains_an_unsolicited_signal_stop() {
+    let _serial = test_serial_guard();
+    if !can_ptrace() {
+        eprintln!("Skipping test: ptrace not available (check ptrace_scope)");
+        return;
+    }
+
+    let fixture = ChildGuard::spawn_sleep();
+    let pid = fixture.pid();
+    let mut controller = ProcessController::new(pid);
+    controller.seize_all_threads().expect("seize child");
+
+    // SAFETY: pid names the live child fixture and SIGWINCH is a valid signal.
+    let signal_result = unsafe { libc::kill(pid, libc::SIGWINCH) };
+    assert_eq!(
+        signal_result,
+        0,
+        "signal child: {}",
+        std::io::Error::last_os_error()
+    );
+    wait_for_task_state(pid, b't');
+
+    controller
+        .release_outstanding_stops()
+        .expect("check requested stops only");
+    assert!(matches!(
+        controller.threads.get(&pid),
+        Some(ThreadState::Running { .. })
+    ));
+    wait_for_task_state(pid, b't');
+
+    controller
+        .drain_and_release_outstanding_stops()
+        .expect("drain and resume signal stop");
+
+    // Running was already the controller's state before cleanup. Check that
+    // the kernel let the child return to sleep after the ignored SIGWINCH.
+    wait_for_task_state(pid, b'S');
+    assert!(matches!(
+        controller.threads.get(&pid),
+        Some(ThreadState::Running { .. })
     ));
 }
 

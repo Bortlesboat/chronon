@@ -457,13 +457,22 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         Ok(())
     }
 
+    /// Drain every tracked TID and resume any stop owned by this unwinder.
+    #[cfg(target_os = "linux")]
+    pub fn drain_and_release_outstanding_stops(&mut self) -> Result<()> {
+        if let Some(controller) = self.core.process_controller.as_mut() {
+            controller.drain_and_release_outstanding_stops()?;
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     fn release_outstanding_stops_after_error(&mut self) {
-        if let Err(error) = self.release_outstanding_stops() {
+        if let Err(error) = self.drain_and_release_outstanding_stops() {
             tracing::warn!(
                 target: "chronon::ptrace::thread",
                 %error,
-                "failed to release a completed sampling stop after an unwind error"
+                "failed to drain and release sampling stops after an unwind error"
             );
         }
     }

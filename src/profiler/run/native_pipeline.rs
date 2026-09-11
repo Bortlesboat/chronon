@@ -327,7 +327,7 @@ fn recv_while_waiting<T>(response: &Receiver<T>, mut on_wait: impl FnMut()) -> O
 
 fn processor_gone(_unwinder: &mut InitializedAnyUnwinder, thread_count: u32) -> SampleCollection {
     #[cfg(target_os = "linux")]
-    if let Err(error) = _unwinder.release_outstanding_stops() {
+    if let Err(error) = _unwinder.drain_and_release_outstanding_stops() {
         return SampleCollection::Captured(Err(error), thread_count);
     }
     SampleCollection::Captured(

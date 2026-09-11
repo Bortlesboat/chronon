@@ -106,12 +106,17 @@ impl NativeOnlyUnwinder {
         Ok(self.controller.release_outstanding_stops()?)
     }
 
+    /// Drain every tracked TID and resume any stop owned by this unwinder.
+    pub fn drain_and_release_outstanding_stops(&mut self) -> Result<()> {
+        Ok(self.controller.drain_and_release_outstanding_stops()?)
+    }
+
     fn release_outstanding_stops_after_error(&mut self) {
-        if let Err(error) = self.release_outstanding_stops() {
+        if let Err(error) = self.drain_and_release_outstanding_stops() {
             tracing::warn!(
                 target: "chronon::ptrace::thread",
                 %error,
-                "failed to release a completed sampling stop after an unwind error"
+                "failed to drain and release sampling stops after an unwind error"
             );
         }
     }

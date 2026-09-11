@@ -300,7 +300,7 @@ fn run_profiling_loop(
     let mut release_error = None;
     let mut release_stops = || {
         #[cfg(target_os = "linux")]
-        if let Err(error) = unwinder.release_outstanding_stops() {
+        if let Err(error) = unwinder.drain_and_release_outstanding_stops() {
             release_error.get_or_insert(error);
         }
     };

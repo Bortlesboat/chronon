@@ -138,6 +138,11 @@ impl InitializedAnyUnwinder {
         dispatch!(self, |u| u.release_outstanding_stops())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn drain_and_release_outstanding_stops(&mut self) -> Result<()> {
+        dispatch!(self, |u| u.drain_and_release_outstanding_stops())
+    }
+
     /// Code-table statistics, when Python unwinding is active.
     pub(crate) fn code_table_stats(&self) -> Option<&chronon::CodeTableStats> {
         match self {

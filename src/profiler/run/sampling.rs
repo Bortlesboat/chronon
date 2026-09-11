@@ -141,7 +141,7 @@ impl SamplingCollector {
             // loop. Release it and discard its accumulated sample run together.
             self.clear_deferred();
             _unwinder
-                .release_outstanding_stops()
+                .drain_and_release_outstanding_stops()
                 .map_err(SamplingError::ReleaseStop)?;
         }
         Ok(())
@@ -173,7 +173,7 @@ impl SamplingCollector {
     ) -> Result<(), SamplingError> {
         #[cfg(target_os = "linux")]
         _unwinder
-            .release_outstanding_stops()
+            .drain_and_release_outstanding_stops()
             .map_err(SamplingError::ReleaseStop)?;
         Ok(())
     }
@@ -246,7 +246,7 @@ impl SamplingCollector {
         };
         #[cfg(target_os = "linux")]
         _unwinder
-            .release_outstanding_stops()
+            .drain_and_release_outstanding_stops()
             .map_err(SamplingError::ReleaseStop)?;
         Err(SamplingError::NativeProcessor(error))
     }
