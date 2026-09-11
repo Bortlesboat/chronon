@@ -493,7 +493,9 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         self.core.interpreter_walk = interpreter_walk;
 
         // A completed deferred stop can belong to a thread omitted from the
-        // Python walk. Resume every stop the controller still owns.
+        // Python walk. Resume every stop the controller still owns before
+        // reporting success. A resume failure turns the sample into an error,
+        // then the error cleanup below makes one more best-effort release.
         #[cfg(target_os = "linux")]
         let result = result.and_then(|()| self.release_outstanding_stops());
 
