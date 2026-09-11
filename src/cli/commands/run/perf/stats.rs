@@ -1,4 +1,8 @@
 //! Perf completion summaries and statistics rendering.
+//!
+//! Recording counters describe events accepted from the perf ring buffer.
+//! Native unwind issue counters describe problems encountered after an event
+//! was decoded, and multiple issue kinds can be attributed to one sample.
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -70,6 +74,11 @@ pub(super) const fn unwind_fallback_description(
     }
 }
 
+/// Return the perf report label for one post-decode unwind issue.
+///
+/// The frame-pointer direction failure is a terminal condition that can leave
+/// a useful partial stack. Its generic description sounds like a sample decode
+/// failure, so perf reports use wording that describes the actual aftermath.
 fn native_unwind_error_description(kind: chronon_perf::SampleErrorKind) -> &'static str {
     match kind {
         chronon_perf::SampleErrorKind::NativeFramehopMovedBackwards => {
@@ -299,6 +308,12 @@ fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
     }
 }
 
+/// Render native unwind issue counts against their two distinct domains.
+///
+/// The overview success rate uses all recorded perf events. Per-kind sample
+/// percentages use decoded samples because unwind issues are observed only
+/// after decoding. Issue counts are occurrences, so their sum is not a count
+/// of failed samples and need not match the recording-failure count.
 fn format_perf_error_stats(
     stats: &chronon_perf::SampleErrorStats,
     perf_events: u64,
@@ -366,6 +381,8 @@ fn format_perf_error_stats(
         .expect("writing to a String cannot fail");
     }
     if stats.count(chronon_perf::SampleErrorKind::NativeFramehopMovedBackwards) != 0 {
+        // Framehop exposes the terminal direction error but not the successful
+        // fallback step that preceded it, so these two reports cannot be paired.
         writeln!(
             output,
             "\n  Framehop does not pair terminal frame-pointer errors with fallback reasons."
