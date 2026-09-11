@@ -33,6 +33,8 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tracing::{debug, trace};
 
@@ -113,6 +115,16 @@ enum ResumeAfterEsrch {
 ///
 /// The controller keeps threads seized between samples. Drop tries to resume
 /// and detach every thread that it still owns.
+///
+/// A controller cannot move to another thread because Linux associates ptrace
+/// wait ownership with the tracer thread.
+///
+/// ```compile_fail
+/// use chronon_suspend::ProcessController;
+///
+/// let controller = ProcessController::new(1234);
+/// std::thread::spawn(move || drop(controller));
+/// ```
 pub struct ProcessController {
     controller_id: u64,
     next_stop_generation: u64,
@@ -129,6 +141,7 @@ pub struct ProcessController {
     test_continue_calls: Vec<(i32, Option<Signal>)>,
     #[cfg(test)]
     test_stop_delay: BTreeMap<i32, Instant>,
+    _not_send: PhantomData<Rc<()>>,
 }
 
 impl ProcessController {
@@ -150,6 +163,7 @@ impl ProcessController {
             test_continue_calls: Vec::new(),
             #[cfg(test)]
             test_stop_delay: BTreeMap::new(),
+            _not_send: PhantomData,
         }
     }
 
