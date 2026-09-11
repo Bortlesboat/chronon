@@ -14,11 +14,6 @@ mod detach;
 mod ptrace_wait;
 mod reap;
 
-#[cfg(test)]
-use detach::DETACH_FINAL_RETRY_TIMEOUT;
-#[cfg(test)]
-use ptrace_wait::DETACH_WAIT_TIMEOUT;
-
 pub use reap::{reap_process, ReapProcessOutcome};
 
 use ptrace_wait::{
@@ -113,8 +108,11 @@ enum ResumeAfterEsrch {
 #[must_use]
 /// Owns ptrace state for every seized thread in one Linux process.
 ///
-/// The controller keeps threads seized between samples. Drop tries to resume
-/// and detach every thread that it still owns.
+/// The controller keeps threads seized between samples. Drop retries until
+/// every tracked thread is detached or gone, so an accepted interrupt cannot
+/// arrive after its owner has been discarded. Unlike [`Self::detach`], Drop
+/// has no deadline. It can block indefinitely if a target cannot be detached,
+/// for example because it remains in an uninterruptible kernel wait.
 ///
 /// A controller cannot move to another thread because Linux associates ptrace
 /// wait ownership with the tracer thread.
@@ -131,7 +129,6 @@ pub struct ProcessController {
     pid: i32,
     threads: BTreeMap<i32, ThreadState>,
     next_thread_discovery: Option<Instant>,
-    detach_timed_out: bool,
     root_process_exit: Option<ProcessExit>,
     #[cfg(test)]
     test_detach_errno: BTreeMap<i32, nix::errno::Errno>,
@@ -153,7 +150,6 @@ impl ProcessController {
             pid,
             threads: BTreeMap::new(),
             next_thread_discovery: None,
-            detach_timed_out: false,
             root_process_exit: None,
             #[cfg(test)]
             test_detach_errno: BTreeMap::new(),
@@ -187,30 +183,25 @@ impl ProcessController {
 
     /// Resume and detach all tracked threads.
     ///
-    /// Threads that cannot be detached remain tracked so a later call or drop
-    /// can try again.
+    /// Uses a deadline based on the tracked thread count. Threads that cannot
+    /// be detached remain tracked after an error so this call can be retried.
+    /// Dropping the controller continues cleanup without a deadline.
     pub fn detach(&mut self) -> Result<()> {
         self.detach_all()
     }
 
+    #[cfg(not(test))]
     fn waitpid_observed_tid(
         &self,
         tid: i32,
         flags: Option<WaitPidFlag>,
     ) -> nix::Result<WaitStatus> {
-        #[cfg(test)]
-        if let Some(until) = self.test_stop_delay.get(&tid) {
-            if Instant::now() < *until {
-                return Ok(WaitStatus::StillAlive);
-            }
-        }
-
         waitpid_tid_only(Pid::from_raw(tid), flags)
     }
 
-    #[cfg(test)]
-    fn set_pending_stop_delay_for_test(&mut self, tid: i32, delay: Duration) {
-        self.test_stop_delay.insert(tid, Instant::now() + delay);
+    #[cfg(not(test))]
+    fn getsiginfo_observed_tid(&self, tid: i32) -> nix::Result<libc::siginfo_t> {
+        ptrace::getsiginfo(Pid::from_raw(tid))
     }
 
     #[cfg(test)]
@@ -956,7 +947,7 @@ impl ProcessController {
 impl Drop for ProcessController {
     fn drop(&mut self) {
         if !self.threads.is_empty() {
-            self.detach_all_best_effort();
+            self.detach_all_on_drop();
         }
     }
 }

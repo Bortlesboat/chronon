@@ -5,13 +5,6 @@ use super::ptrace_wait::{
 };
 use super::*;
 
-/// Short grace window for the timeout fallback retry loop.
-///
-/// `detach_all()` already spent the full detach convergence budget. The
-/// final pass gets a smaller retry window so it can recover stops that land
-/// just after the main deadline without paying the whole wait again.
-pub(super) const DETACH_FINAL_RETRY_TIMEOUT: Duration = Duration::from_millis(100);
-
 impl ProcessController {
     /// Update tracking after one ptrace detach attempt.
     ///
@@ -45,28 +38,82 @@ impl ProcessController {
 
     /// Detach one tracked thread and report whether tracking changed.
     pub(super) fn detach_single_thread(&mut self, tid: i32) -> bool {
+        let signal = match self.threads.get(&tid) {
+            Some(ThreadState::Stopped {
+                reason: StopReason::Signal(signal),
+                ..
+            }) => *signal as i32,
+            _ => 0,
+        };
+        self.detach_with_signal(tid, signal)
+    }
+
+    /// Pass the kernel signal number through unchanged, including real-time signals.
+    fn detach_with_signal(&mut self, tid: i32, signal: i32) -> bool {
         #[cfg(test)]
         if let Some(errno) = self.test_detach_errno.remove(&tid) {
             return self.handle_detach_result(tid, Err(errno));
         }
 
-        let nix_tid = Pid::from_raw(tid);
-        self.handle_detach_result(tid, ptrace::detach(nix_tid, None))
+        // SAFETY: tid is tracked by this controller. The signal is zero or comes
+        // from a kernel stop; PTRACE_DETACH ignores the address argument.
+        let result = unsafe {
+            libc::ptrace(
+                libc::PTRACE_DETACH,
+                tid,
+                std::ptr::null_mut::<libc::c_void>(),
+                signal as usize as *mut libc::c_void,
+            )
+        };
+        self.handle_detach_result(tid, nix::errno::Errno::result(result).map(|_| ()))
+    }
+
+    /// Detach a stop whose wait notification was consumed outside Chronon.
+    ///
+    /// Python's Popen.wait() can consume a stop while we still record Running.
+    /// nix's waitpid wrapper also consumes real-time stops before failing to
+    /// decode their signal numbers. GETSIGINFO recovers the signal in both cases.
+    /// Detach directly so real-time signals do not need to fit nix's Signal enum.
+    fn detach_unobserved_stop(&mut self, tid: i32) -> Result<bool> {
+        if !matches!(
+            self.threads.get(&tid),
+            Some(ThreadState::Running { .. } | ThreadState::PendingStop { .. })
+        ) {
+            return Ok(false);
+        }
+
+        let signal = match self.getsiginfo_observed_tid(tid) {
+            // Ptrace events have their event number in the high byte of si_code.
+            // They and group-stops do not have a signal to redeliver.
+            Ok(info) if info.si_code >> 8 > 0 => 0,
+            Ok(info) => info.si_signo,
+            Err(nix::errno::Errno::EINVAL) => 0,
+            Err(nix::errno::Errno::ESRCH) => return Ok(false),
+            Err(error) => {
+                return Err(ptrace_error(
+                    format!("read stop info for thread {tid}"),
+                    error,
+                ))
+            }
+        };
+        Ok(self.detach_with_signal(tid, signal))
     }
 
     /// Drain events, request missing stops, and detach threads that are stopped.
-    ///
-    /// With no deadline, pending stops remain for a later best-effort pass.
-    fn detach_convergence_iteration(
-        &mut self,
-        pending_stop_deadline: Option<Instant>,
-    ) -> Result<bool> {
+    fn detach_pass(&mut self, pending_stop_deadline: Instant) -> Result<bool> {
         let before_drain = self.threads.len();
-        self.drain_events_internal()?;
+        let mut first_error = self.drain_events_internal().err();
         let mut made_progress = self.threads.len() != before_drain;
 
         let tids: Vec<i32> = self.threads.keys().copied().collect();
         for tid in tids {
+            match self.detach_unobserved_stop(tid) {
+                Ok(detached) => made_progress |= detached,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+            }
             let Some(state) = self.threads.get(&tid).copied() else {
                 continue;
             };
@@ -86,43 +133,43 @@ impl ProcessController {
                     }
                 },
                 ThreadState::PendingStop { generation } => {
-                    if let Some(deadline) = pending_stop_deadline {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        let per_thread_timeout = remaining.min(DETACH_WAIT_TIMEOUT);
-                        if per_thread_timeout.is_zero() {
-                            continue;
+                    let remaining = pending_stop_deadline.saturating_duration_since(Instant::now());
+                    let per_thread_timeout = remaining.min(DETACH_WAIT_TIMEOUT);
+                    if per_thread_timeout.is_zero() {
+                        continue;
+                    }
+                    match self.wait_for_owned_stop(tid, generation, per_thread_timeout) {
+                        Ok(DeferredThreadStop::Stopped(_)) | Err(Error::ThreadNotFound { .. }) => {
+                            made_progress = true;
                         }
-                        match self.wait_for_owned_stop(tid, generation, per_thread_timeout) {
-                            Ok(DeferredThreadStop::Stopped(_))
-                            | Err(Error::ThreadNotFound { .. }) => {
-                                made_progress = true;
-                            }
-                            Ok(DeferredThreadStop::Pending(_)) => {
-                                // Timeout: thread stays PendingStop, will retry next iteration.
-                            }
-                            Err(e) => {
-                                debug!(
-                                    target: "chronon::ptrace::detach",
-                                    tid,
-                                    error = %e,
-                                    "failed while waiting for pending stop during detach"
-                                );
-                            }
+                        Ok(DeferredThreadStop::Pending(_)) => {
+                            // Timeout: thread stays PendingStop, will retry next iteration.
+                        }
+                        Err(e) => {
+                            debug!(
+                                target: "chronon::ptrace::detach",
+                                tid,
+                                error = %e,
+                                "failed while waiting for pending stop during detach"
+                            );
                         }
                     }
-                    // else: skip PendingStop in best-effort mode
                 }
                 ThreadState::Stopped { .. } => made_progress |= self.detach_single_thread(tid),
             }
         }
 
-        Ok(made_progress)
+        // A wait decoding error can be recovered by GETSIGINFO and detach in
+        // this same pass. Report success if cleanup finished despite that error.
+        if self.threads.is_empty() {
+            return Ok(true);
+        }
+        first_error.map_or(Ok(made_progress), Err)
     }
 
     /// Drive every tracked thread to a detached or terminal state.
     pub(super) fn detach_all(&mut self) -> Result<()> {
         self.next_thread_discovery = None;
-        self.detach_timed_out = false;
         if self.threads.is_empty() {
             return Ok(());
         }
@@ -131,14 +178,13 @@ impl ProcessController {
         let mut idle_iterations: u32 = 0;
 
         loop {
-            let made_progress = self.detach_convergence_iteration(Some(deadline))?;
+            let made_progress = self.detach_pass(deadline)?;
 
             if self.threads.is_empty() {
                 return Ok(());
             }
 
             if Instant::now() >= deadline {
-                self.detach_timed_out = true;
                 return Err(Error::OperationTimedOut {
                     operation: "detach threads",
                     target: format!(
@@ -153,56 +199,30 @@ impl ProcessController {
         }
     }
 
-    /// Retry detach during cleanup without propagating an error.
-    pub(super) fn detach_all_best_effort(&mut self) {
-        if self.detach_timed_out {
-            self.best_effort_final_detach_pass();
-            return;
-        }
-
-        if let Err(error) = self.detach_all() {
-            debug!(
-                target: "chronon::ptrace::detach",
-                pid = self.pid,
-                error = %error,
-                "best-effort detach failed"
-            );
-            self.best_effort_final_detach_pass();
-        }
-    }
-
-    /// Make a short nonblocking pass after normal convergence has failed.
-    fn best_effort_final_detach_pass(&mut self) {
+    /// Keep ownership until every accepted stop is detached or the tracee exits.
+    pub(super) fn detach_all_on_drop(&mut self) {
+        self.next_thread_discovery = None;
         if self.threads.is_empty() {
-            self.detach_timed_out = false;
             return;
         }
 
-        let retry_deadline = Instant::now() + DETACH_FINAL_RETRY_TIMEOUT;
         let mut idle_iterations: u32 = 0;
-
         while !self.threads.is_empty() {
-            let made_progress = match self.detach_convergence_iteration(None) {
+            // Skip timed waits so delayed stops reach the idle backoff.
+            let made_progress = match self.detach_pass(Instant::now()) {
                 Ok(made_progress) => made_progress,
                 Err(error) => {
                     debug!(
                         target: "chronon::ptrace::detach",
                         pid = self.pid,
                         error = %error,
-                        "best-effort final drain failed"
+                        "ptrace cleanup attempt failed"
                     );
                     false
                 }
             };
-
-            if self.threads.is_empty() || Instant::now() >= retry_deadline {
-                break;
-            }
-
             detach_idle_backoff(&mut idle_iterations, made_progress);
         }
-
-        self.detach_timed_out = !self.threads.is_empty();
     }
 
     /// Consume a terminal status that raced with `PTRACE_DETACH`.
@@ -244,7 +264,7 @@ mod tests {
             .insert(tid, ThreadState::PendingStop { generation: 7 });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let result = controller.detach_convergence_iteration(Some(deadline));
+        let result = controller.detach_pass(deadline);
         let completed_before_deadline = Instant::now() < deadline;
         let still_pending = matches!(
             controller.threads.get(&tid),

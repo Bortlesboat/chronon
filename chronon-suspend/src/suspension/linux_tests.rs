@@ -4,6 +4,36 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 static TEST_SERIAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+impl ProcessController {
+    fn set_pending_stop_delay_for_test(&mut self, tid: i32, delay: Duration) {
+        self.test_stop_delay.insert(tid, Instant::now() + delay);
+    }
+
+    fn stop_is_delayed(&self, tid: i32) -> bool {
+        self.test_stop_delay
+            .get(&tid)
+            .is_some_and(|until| Instant::now() < *until)
+    }
+
+    pub(super) fn waitpid_observed_tid(
+        &self,
+        tid: i32,
+        flags: Option<WaitPidFlag>,
+    ) -> nix::Result<WaitStatus> {
+        if self.stop_is_delayed(tid) {
+            return Ok(WaitStatus::StillAlive);
+        }
+        waitpid_tid_only(Pid::from_raw(tid), flags)
+    }
+
+    pub(super) fn getsiginfo_observed_tid(&self, tid: i32) -> nix::Result<libc::siginfo_t> {
+        if self.stop_is_delayed(tid) {
+            return Err(nix::errno::Errno::ESRCH);
+        }
+        ptrace::getsiginfo(Pid::from_raw(tid))
+    }
+}
+
 fn native_tid(raw: i32) -> NativeThreadId {
     let Ok(tid) = NativeThreadId::try_from(raw) else {
         panic!("test native thread id must be positive");
@@ -16,6 +46,20 @@ fn test_serial_guard() -> MutexGuard<'static, ()> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .expect("test serialization lock poisoned")
+}
+
+fn thread_cpu_time() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is writable and the clock measures the calling thread.
+    let result = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    assert_eq!(result, 0, "read thread CPU time");
+    Duration::new(
+        time.tv_sec.try_into().unwrap(),
+        time.tv_nsec.try_into().unwrap(),
+    )
 }
 
 #[test]
@@ -579,7 +623,7 @@ fn detach_all_with_already_stopped_thread() {
 }
 
 #[test]
-fn timed_detach_falls_back_to_final_detach_pass() {
+fn drop_cleanup_backs_off_until_a_late_stop() {
     let _serial = test_serial_guard();
     if !can_ptrace() {
         eprintln!("Skipping test: ptrace not available (check ptrace_scope)");
@@ -592,30 +636,30 @@ fn timed_detach_falls_back_to_final_detach_pass() {
     controller
         .seize_all_threads()
         .expect("failed to seize sleep fixture threads");
-    controller.set_pending_stop_delay_for_test(
-        pid,
-        STOP_WAIT_TIMEOUT + DETACH_WAIT_TIMEOUT + Duration::from_millis(50),
-    );
+    controller.set_pending_stop_delay_for_test(pid, Duration::from_millis(500));
+    assert!(matches!(
+        controller.queue_thread_stop(native_tid(pid)),
+        Ok(DeferredThreadStop::Pending(_))
+    ));
 
-    let err = controller
-        .stop_thread(native_tid(pid))
-        .expect_err("first stop should time out under simulated slow delivery");
-    assert_stop_timeout(err, pid);
-
-    controller.detach_all_best_effort();
+    let cpu_before = thread_cpu_time();
+    let started = Instant::now();
+    controller.detach_all_on_drop();
+    let elapsed = started.elapsed();
+    let cpu = thread_cpu_time() - cpu_before;
     assert_eq!(
         controller.threads.len(),
         0,
-        "final detach pass should keep retrying until the late stop becomes detachable"
+        "drop cleanup should keep retrying until the late stop becomes detachable"
     );
     assert!(
-        !controller.detach_timed_out,
-        "successful final detach retry should clear the timed-out flag"
+        cpu < elapsed / 2,
+        "drop cleanup should sleep between polls: {cpu:?} CPU over {elapsed:?} elapsed"
     );
 }
 
 #[test]
-fn timed_try_detach_does_not_force_second_full_wait() {
+fn drop_cleanup_waits_for_a_pending_stop() {
     let _serial = test_serial_guard();
     if !can_ptrace() {
         eprintln!("Skipping test: ptrace not available (check ptrace_scope)");
@@ -646,37 +690,16 @@ fn timed_try_detach_does_not_force_second_full_wait() {
         }
     ));
 
-    let second_started_at = Instant::now();
-    controller.detach_all_best_effort();
-    assert!(
-        second_started_at.elapsed() < DETACH_FINAL_RETRY_TIMEOUT + Duration::from_millis(75),
-        "best-effort detach should not pay a second full convergence wait"
-    );
+    drop(controller);
     assert_eq!(
-        controller.threads.len(),
-        1,
-        "best-effort detach should keep timed-out threads tracked for a later retry"
-    );
-    assert!(
-        controller.detach_timed_out,
-        "final retry timeout should remain armed while threads are still tracked"
-    );
-
-    std::thread::sleep(Duration::from_millis(450));
-    controller.detach_all_best_effort();
-    assert_eq!(
-        controller.threads.len(),
+        tracer_pid(pid),
         0,
-        "a later final detach retry should recover the delayed stop"
-    );
-    assert!(
-        !controller.detach_timed_out,
-        "successful later retry should clear the timed-out flag"
+        "dropping the controller must wait for the delayed stop and detach it"
     );
 }
 
 #[test]
-fn final_detach_pass_stops_and_detaches_running_threads() {
+fn drop_cleanup_stops_and_detaches_running_threads() {
     let _serial = test_serial_guard();
     if !can_ptrace() {
         eprintln!("Skipping test: ptrace not available (check ptrace_scope)");
@@ -690,17 +713,134 @@ fn final_detach_pass_stops_and_detaches_running_threads() {
         .seize_all_threads()
         .expect("failed to seize sleep fixture threads");
 
-    controller.detach_timed_out = true;
-    controller.detach_all_best_effort();
+    controller.detach_all_on_drop();
 
     assert_eq!(
         controller.threads.len(),
         0,
-        "final detach pass should interrupt and detach running threads instead of dropping them"
+        "drop cleanup should interrupt and detach running threads"
     );
+}
+
+#[test]
+fn detach_preserves_signal_delivery() {
+    let _serial = test_serial_guard();
+    if !can_ptrace() {
+        return;
+    }
+
+    for signal in [libc::SIGTERM, libc::SIGRTMIN()] {
+        for consume_stop in [false, true] {
+            let mut fixture = ChildGuard::spawn_sleep();
+            let pid = fixture.pid();
+            let mut controller = ProcessController::new(pid);
+            controller.seize_all_threads().expect("seize child");
+            // SAFETY: pid names the live child owned by fixture.
+            assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+            wait_for_task_state(pid, b't');
+
+            let consumed = consume_stop.then(|| {
+                let mut status = 0;
+                // SAFETY: status is writable and pid names our child. Use the
+                // raw status because nix cannot decode real-time signals.
+                let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+                (waited, status)
+            });
+            let detached = controller.detach();
+            let released = controller.threads.is_empty();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let exit = loop {
+                let exit = controller.root_process_exit.or_else(|| {
+                    fixture
+                        .child
+                        .try_wait()
+                        .expect("check child exit")
+                        .map(ProcessExit::from_exit_status)
+                });
+                if exit.is_some() || Instant::now() >= deadline {
+                    break exit;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            // Kill and reap before asserting so a regression cannot hang Drop.
+            drop(fixture);
+
+            if let Some((waited, status)) = consumed {
+                assert_eq!(waited, pid);
+                assert!(libc::WIFSTOPPED(status));
+                assert_eq!(libc::WSTOPSIG(status), signal);
+            }
+            detached.expect("detach with pending signal delivery");
+            assert!(released, "detach must release the traced child");
+            assert_eq!(exit, Some(ProcessExit::Signaled(signal)));
+        }
+    }
+}
+
+#[test]
+fn detach_recovers_interrupt_stop_consumed_by_another_waiter() {
+    let _serial = test_serial_guard();
+    if !can_ptrace() {
+        return;
+    }
+
+    let fixture = ChildGuard::spawn_sleep();
+    let pid = fixture.pid();
+    let mut controller = ProcessController::new(pid);
+    controller.seize_all_threads().expect("seize child");
+    controller
+        .request_stop_if_running(pid)
+        .expect("interrupt child");
+
+    let status = waitpid_tid_only(Pid::from_raw(pid), None).expect("consume interrupt stop");
+    let detached = controller.detach();
+    let released = controller.threads.is_empty() && tracer_pid(pid) == 0;
+    drop(fixture);
+
+    assert_eq!(
+        status,
+        WaitStatus::PtraceEvent(Pid::from_raw(pid), Signal::SIGTRAP, PTRACE_EVENT_STOP)
+    );
+    detached.expect("detach after another waiter consumed the interrupt");
+    assert!(released, "detach must release the traced child");
+}
+
+#[test]
+fn detach_preserves_group_stop_consumed_by_another_waiter() {
+    let _serial = test_serial_guard();
+    if !can_ptrace() {
+        return;
+    }
+
+    let fixture = ChildGuard::spawn_sleep();
+    let pid = fixture.pid();
+    let mut controller = ProcessController::new(pid);
+    controller.seize_all_threads().expect("seize child");
+    // SAFETY: pid names the live child owned by fixture.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let signal_stop = waitpid_tid_only(Pid::from_raw(pid), None).expect("consume signal stop");
+    ptrace::cont(Pid::from_raw(pid), Some(Signal::SIGSTOP)).expect("deliver SIGSTOP");
+    let group_stop = waitpid_tid_only(Pid::from_raw(pid), None).expect("consume group stop");
+
+    let detached = controller.detach();
+    let released = controller.threads.is_empty() && tracer_pid(pid) == 0;
+    if released {
+        wait_for_task_state(pid, b'T');
+    }
+    drop(fixture);
+
+    assert_eq!(
+        signal_stop,
+        WaitStatus::Stopped(Pid::from_raw(pid), Signal::SIGSTOP)
+    );
+    assert_eq!(
+        group_stop,
+        WaitStatus::PtraceEvent(Pid::from_raw(pid), Signal::SIGSTOP, PTRACE_EVENT_STOP)
+    );
+    detached.expect("detach after another waiter consumed the group stop");
     assert!(
-        !controller.detach_timed_out,
-        "successful final detach pass should clear the timed-out flag"
+        released,
+        "detach must preserve the job-control stop without keeping ptrace ownership"
     );
 }
 
