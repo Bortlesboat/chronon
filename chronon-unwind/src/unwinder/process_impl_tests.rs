@@ -37,6 +37,7 @@ impl Drop for ChildGuard {
 #[test]
 #[cfg(target_os = "linux")]
 fn successful_sampling_releases_unselected_stops() {
+    // GIVEN
     let child = ChildGuard::spawn_blocked();
     let pid = child.pid();
     let tid = NativeThreadId::try_from(pid).expect("child pid should be a valid thread id");
@@ -59,10 +60,12 @@ fn successful_sampling_releases_unselected_stops() {
     unwinder.core.interpreter_addr = InterpreterStateAddr::NULL;
     unwinder.core.process_controller = Some(controller);
 
+    // WHEN
     unwinder
         .sample_threads(false, &mut |_| Ok(()))
         .expect("sample empty interpreter list");
 
+    // THEN
     assert!(!unwinder
         .core
         .process_controller
