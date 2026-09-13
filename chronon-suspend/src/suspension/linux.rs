@@ -840,15 +840,9 @@ impl ProcessController {
                         if timeout.is_zero() {
                             return Ok(DeferredThreadStop::Pending(generation));
                         }
-                        // A timed wait can expire because the thread exited or
-                        // because the interrupt is slow. Check both lifetimes and
-                        // keep this generation only while the target remains live.
-                        if thread_is_terminal(self.pid, target) {
-                            self.threads.remove(&target);
-                            return Err(Error::ThreadNotFound {
-                                tid: NativeThreadId::try_from(target)?,
-                            });
-                        }
+                        // A zombie may still have an uncollected exit status.
+                        // Keep it tracked until waitpid reports a terminal status
+                        // or ECHILD, so later drains can finish reaping it.
                         if chronon_process::state::process_liveness(nix::unistd::Pid::from_raw(
                             self.pid,
                         ))? == chronon_process::state::ProcessLiveness::Gone

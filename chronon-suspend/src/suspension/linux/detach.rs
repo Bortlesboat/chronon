@@ -8,8 +8,8 @@ use super::*;
 impl ProcessController {
     /// Update tracking after one ptrace detach attempt.
     ///
-    /// ESRCH is final only when a matching wait status or procfs confirms that
-    /// the thread exited. Otherwise a concurrent stop can still arrive.
+    /// ESRCH is final only when a terminal wait or ECHILD confirms that
+    /// ownership ended. A zombie may still need its exit status collected.
     fn handle_detach_result(&mut self, tid: i32, result: nix::Result<()>) -> bool {
         match result {
             Ok(()) | Err(nix::errno::Errno::ECHILD) => {
@@ -17,7 +17,7 @@ impl ProcessController {
                 true
             }
             Err(nix::errno::Errno::ESRCH) => {
-                if self.reap_detach_race(tid) || thread_is_terminal(self.pid, tid) {
+                if self.reap_detach_race(tid) {
                     self.threads.remove(&tid);
                     true
                 } else {
