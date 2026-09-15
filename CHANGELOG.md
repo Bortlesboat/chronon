@@ -9,6 +9,34 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+## 0.14.3 - 2026-09-15
+
+### Changed
+
+- Perf statistics now distinguish native unwind issues from decoded samples and
+  label successful frame-pointer fallback steps more clearly.
+
+### Performance
+
+- Dumping Python locals now batches reads of container entries, reuses type and
+  descriptor metadata across frames, and reduces hashing and allocation work.
+
+### Fixed
+
+- On Linux, Chronon now releases outstanding tracing stops during sampling,
+  pauses, error handling, and shutdown, and keeps track of exiting threads until
+  their exits are collected.
+- On Linux, genuine `SIGTRAP` signals and pending signals recovered during
+  detach are now delivered to the target process.
+- Live stack dumps now retry incomplete collections for up to 500 ms, preserve
+  available Python frames while native stops are pending, and explain missing
+  native frames on the affected thread. Usable partial results are retained if
+  a later attempt fails.
+- On Linux, shutdown now continues tracing cleanup until all tracked threads
+  are detached or their exits are collected. Shutdown can wait indefinitely if
+  a target remains in uninterruptible kernel sleep; stack dump output is flushed
+  before this cleanup begins.
+
 ## 0.14.2 - 2026-09-07
 
 ### Added
