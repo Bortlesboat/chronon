@@ -554,7 +554,7 @@ entry:
 ```
 
 The **kind** byte distinguishes Python frames from native (C/C++/Rust)
-frames so that hybrid profiles can be reconstructed losslessly:
+frames when reconstructing hybrid profiles:
 
 | Code | Kind   | Description |
 |------|--------|-------------|
@@ -565,6 +565,13 @@ The `filename_idx` and `funcname_idx` fields are unsigned varint indices
 into the string table, providing an additional layer of deduplication.
 Many functions share the same filename, so storing a small index rather
 than repeating the full path saves considerable space.
+
+Binary recordings preserve function names and source lines, including generated
+function names after the target exits. They do not store native program counters,
+symbol offsets, or a module name separate from the source filename. Replay uses
+the stored filename as the module and zero for the missing addresses and offsets.
+Current source encoding stores only Python start lines; native columns are
+preserved when available.
 
 Position end values use **delta encoding** relative to the start values:
 

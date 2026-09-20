@@ -575,11 +575,20 @@ the right one. Since a typical shared library has thousands of FDEs, this
 linear scan would be far too slow for a profiler that unwinds hundreds of
 stacks per second.
 
-The unwinder enforces a hard limit of **1024 frames** per thread. If the
-call stack is deeper than this (which is extremely rare in practice), the
-unwind stops and the sample is recorded with a truncation marker. This
-prevents runaway unwinding from consuming unbounded time or memory in
-pathological cases.
+The default native frame limit is 1024 frames per thread. Set
+`--native-max-frames` to change it. Native-only capture retains the recovered
+frames and adds `<stack truncated>` at the missing caller boundary when the
+frame limit or an unwind error stops the walk. Live dumps and binary replay
+preserve this marker even when statistics collection is disabled.
+
+With `--show-stats`, the error counters distinguish a frame limit from a stack
+read failure. On Linux, a stack copy that is too small can cause the latter;
+increase `--native-stack-size` and compare the result. A higher sampling rate
+does not increase the memory available to unwind an individual sample.
+
+Linux kernel workers have no user stack and are skipped by native-only
+capture. Capture failures from ordinary user threads are counted separately
+from failures that occur while unwinding an already captured stack.
 
 Chronon uses the **framehop** crate for DWARF-based unwinding and Compact
 Unwind on macOS. The suspension boundary differs by platform:
@@ -593,6 +602,43 @@ Unwind on macOS. The suspension boundary differs by platform:
 Both paths keep symbol loading and resolution outside the suspension window.
 Linux also moves the entire frame walk outside that window; macOS retains the
 stopped-only raw walk because its fallback reader requires a stable stack.
+
+### Linux JIT code
+
+On 64-bit Linux, the native engine reads the
+[GDB JIT interface](https://sourceware.org/gdb/current/onlinedocs/gdb.html/JIT-Interface.html)
+for generated names, code ranges and live, relocated `.eh_frame` rules. This supports
+`--native`, `--native-only`, `--native-all-threads` and live dumps; `--perf` uses
+Stackpulse's JIT capture. Both backends demangle names, but neither reads JIT
+source locations. Core-file dumps do not discover live registrations.
+
+Runtimes must publish GDB registrations. For Numba, enable debug information
+before compilation, including when starting a target that Chronon attaches to:
+
+```sh
+NUMBA_DEBUGINFO=1 chronon run --native -o profile.svg -- python workload.py
+NUMBA_DEBUGINFO=1 chronon run --perf -o profile.svg -- python workload.py
+```
+
+Native sampling, live dumps and perf recordings share the `stackpulse-jit` registry.
+The native module manager supplies Chronon's process-memory reader and installs
+accepted symbols and unwind rules. Captured batches retain their symbol identities
+when generated code is unregistered or its addresses are reused.
+
+Registrations are polled at most every 100 ms, except after mapping changes.
+Polling can miss short registrations and rapid address reuse. Unreadable unwind
+data can leave generated names available without a complete stack.
+
+Chronon selects software CPU-clock events for `--perf`. Hardware-cycle events
+taken in kernel mode can contain inconsistent saved user registers and stack
+data, which produced incorrect callers in the Linux JIT reproducer. Disabling
+kernel capture also discards those kernel-mode records; `--show-stats` reports
+them as excluded kernel samples.
+
+Perf copies at most 65,528 bytes of user stack per event. A generated frame
+larger than that copy can still lose its caller with CPU-clock sampling.
+Increasing the sampling rate does not increase the stack copy. Use
+`--native-only` with a sufficient `--native-stack-size` for these frames.
 
 !!! tip "DWARF vs. frame pointers in practice"
     Chronon tries DWARF (and Compact Unwind on macOS) first and falls
@@ -718,6 +764,6 @@ flowchart TD
 | Stack memory reading | `process_vm_readv(2)` | `mach_vm_read_overwrite()` |
 | Initial thread discovery | `/proc/<pid>/task/` directory | `task_threads()` |
 | New thread detection | Bounded `/proc/<pid>/task/` polling | Polling `task_threads()` |
-| Library change detection | `r_debug` / `link_map` chain | `dyld_all_image_infos` timestamp polling |
+| Library change detection | `r_debug` / `link_map` chain plus periodic maps reconciliation | `dyld_all_image_infos` timestamp polling |
 | Symbol resolution | wholesym (+ local `.build-id` + debuginfod), ELF symbol tables under `functions`, or `.dynsym` only under `dynsym`; unresolved frames use module+offset | wholesym (Mach-O), with module+offset for unresolved frames |
 | Thread suspension model | Per-thread `PTRACE_INTERRUPT` | Per-thread `thread_suspend()` |
