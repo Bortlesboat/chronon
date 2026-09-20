@@ -252,7 +252,7 @@ pub(super) fn convert_native_frame(frame: &StackpulseNativeFrame) -> ChrononNati
     let resolution = frame
         .symbol
         .as_ref()
-        .map(|symbol| convert_native_symbol(symbol, frame.is_python_runtime()).into())
+        .map(|symbol| convert_native_symbol(symbol, frame).into())
         .or_else(|| {
             (frame.address_space == AddressSpace::Kernel)
                 .then(|| kernel_fallback_symbol(frame.pc).into())
@@ -275,7 +275,7 @@ pub(super) fn convert_native_frame(frame: &StackpulseNativeFrame) -> ChrononNati
 
 fn convert_native_symbol(
     symbol: &StackpulseNativeSymbol,
-    is_python_runtime: bool,
+    frame: &StackpulseNativeFrame,
 ) -> UnwindNativeSymbol {
     let source = UnwindSourceLocation {
         file: symbol.source.file.clone(),
@@ -284,13 +284,14 @@ fn convert_native_symbol(
         function_start_line: symbol.source.function_start_line,
         function_start_column: symbol.source.function_start_column,
     };
-    let mut converted = UnwindNativeSymbol::new(
-        Rc::clone(symbol.name_rc()),
-        source,
-        Rc::clone(&symbol.module),
-        symbol.offset,
-    );
-    converted.is_python_runtime = is_python_runtime;
+    let name = if frame.origin == stackpulse::profile::SymbolOrigin::GdbJit {
+        chronon_native_engine::demangle_symbol(symbol.name()).into()
+    } else {
+        Rc::clone(symbol.name_rc())
+    };
+    let mut converted =
+        UnwindNativeSymbol::new(name, source, Rc::clone(&symbol.module), symbol.offset);
+    converted.is_python_runtime = frame.is_python_runtime();
     converted.hidden_by_default = symbol.is_hidden_by_default();
     converted
 }

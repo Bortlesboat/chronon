@@ -286,6 +286,7 @@ fn recorder_options(frequency: u32, options: &PerfRunOptions) -> Result<Recorder
     let stack_size = resolve_stack_size(options.native_stack_size)?;
     Ok(
         PerfRecorder::builder(stackpulse::SampleRate::hz(frequency)?)
+            .sampling_event(stackpulse::record::SamplingEvent::CpuClock)
             .stack_size(stack_size)
             .include_kernel(options.include_kernel)
             .scope(if options.inherit_child_processes {

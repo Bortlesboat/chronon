@@ -300,6 +300,69 @@ fn native_runtime_and_visibility_survive_conversion_independently() {
 }
 
 #[test]
+fn jit_conversion_demangles_names_without_changing_locations_or_other_origins() {
+    use stackpulse::profile::SymbolOrigin;
+
+    for origin in [
+        SymbolOrigin::GdbJit,
+        SymbolOrigin::Elf,
+        SymbolOrigin::PerfMap,
+        SymbolOrigin::KernelSymbols,
+        SymbolOrigin::AddressOnly,
+    ] {
+        for (name, demangled) in [
+            ("_Z3foov", "foo()"),
+            ("plain_jit", "plain_jit"),
+            ("<0x1234>", "<0x1234>"),
+        ] {
+            let source = StackpulseSourceLocation {
+                file: Some("generated.cpp".into()),
+                line: Some(12),
+                column: Some(8),
+                function_start_line: Some(10),
+                function_start_column: Some(2),
+            };
+            let original = StackpulseNativeSymbol::new(name, "[jit]")
+                .with_source(source)
+                .with_offset(42)
+                .hidden_by_default();
+            let frame = StackpulseNativeFrame {
+                pc: 0x1234,
+                symbol: Some(original.clone()),
+                address_space: if origin == SymbolOrigin::KernelSymbols {
+                    AddressSpace::Kernel
+                } else {
+                    AddressSpace::User
+                },
+                origin,
+                flags: FrameFlags::PYTHON_RUNTIME,
+            };
+            let converted = convert_native_frame(&frame);
+            let symbol = converted.symbol().unwrap();
+            if origin == SymbolOrigin::GdbJit {
+                assert_eq!(&*symbol.name, demangled);
+            } else {
+                assert!(Rc::ptr_eq(&symbol.name, original.name_rc()));
+            }
+            assert_eq!(converted.pc, frame.pc);
+            assert!(converted.is_python_runtime);
+            assert!(symbol.is_python_runtime);
+            assert!(symbol.hidden_by_default);
+            assert!(Rc::ptr_eq(symbol.module_rc(), &original.module));
+            assert!(Rc::ptr_eq(
+                symbol.file_rc().unwrap(),
+                original.source.file.as_ref().unwrap()
+            ));
+            assert_eq!(symbol.line(), Some(12));
+            assert_eq!(symbol.column(), Some(8));
+            assert_eq!(symbol.function_start_line(), Some(10));
+            assert_eq!(symbol.function_start_column(), Some(2));
+            assert_eq!(symbol.offset, 42);
+        }
+    }
+}
+
+#[test]
 fn python_frame_conversion_preserves_positions_and_shares_strings() {
     use stackpulse::profile::{PythonFrame, PythonSourceLocation};
 

@@ -166,6 +166,7 @@ pub(super) fn perf_stats_json_value(outcome: &chronon_perf::PerfRunOutcome) -> s
             "kernel_stacks_enabled": summary.kernel_enabled,
             "recording_drops": {
                 "kernel_lost_events": summary.lost_events,
+                "excluded_kernel_samples": summary.excluded_kernel_samples,
                 "missing_pid_samples": summary.missing_pid_samples,
                 "missing_tid_samples": summary.missing_tid_samples,
                 "idle_tid_samples": summary.idle_tid_samples,
@@ -242,6 +243,7 @@ fn print_perf_stats(outcome: &chronon_perf::PerfRunOutcome) {
 
     write_status_line(format_args!("\n{}", "Recording Drops:".cyan().bold()));
     print_perf_counter("Kernel lost events:", summary.lost_events);
+    print_perf_counter("Excluded kernel samples:", summary.excluded_kernel_samples);
     print_perf_counter("Missing PID samples:", summary.missing_pid_samples);
     print_perf_counter("Missing TID samples:", summary.missing_tid_samples);
     print_perf_counter("Idle TID samples:", summary.idle_tid_samples);
@@ -331,34 +333,30 @@ fn format_perf_error_stats(
         .unwrap_or(MIN_DESCRIPTION_WIDTH)
         .max(MIN_DESCRIPTION_WIDTH);
     let mut output = String::new();
-    writeln!(output, "\nOverview:").expect("writing to a String cannot fail");
-    writeln!(
+    output.push_str("\nOverview:\n");
+    let _ = writeln!(
         output,
         "  Perf events:          {}",
         format_count(perf_events)
-    )
-    .expect("writing to a String cannot fail");
-    writeln!(
+    );
+    let _ = writeln!(
         output,
         "  Decoded samples:      {} ({:.2}%)",
         format_count(decoded_samples),
         percentage(decoded_samples, perf_events)
-    )
-    .expect("writing to a String cannot fail");
-    writeln!(
+    );
+    let _ = writeln!(
         output,
         "  Native unwind issues: {}",
         format_count(total_errors)
-    )
-    .expect("writing to a String cannot fail");
+    );
 
     if total_errors == 0 {
-        writeln!(output, "\n  No native unwind issues recorded")
-            .expect("writing to a String cannot fail");
+        output.push_str("\n  No native unwind issues recorded\n");
         return output;
     }
 
-    writeln!(output, "\nIssue reasons:").expect("writing to a String cannot fail");
+    output.push_str("\nIssue reasons:\n");
     for (kind, count) in entries {
         let error_percentage = percentage(count, total_errors);
         let sample_percentage = percentage(count, decoded_samples);
@@ -368,7 +366,7 @@ fn format_perf_error_stats(
             "█".repeat(filled),
             "░".repeat(BAR_WIDTH.saturating_sub(filled))
         );
-        writeln!(
+        let _ = writeln!(
             output,
             "  {:3} {:<description_width$} {:>8} ({:>5.1}% of issues, {:>5.2}% of samples)  {}",
             "●",
@@ -377,17 +375,15 @@ fn format_perf_error_stats(
             error_percentage,
             sample_percentage,
             bar
-        )
-        .expect("writing to a String cannot fail");
+        );
     }
     if stats.count(chronon_perf::SampleErrorKind::NativeFramehopMovedBackwards) != 0 {
         // Framehop exposes the terminal direction error but not the successful
         // fallback step that preceded it, so these two reports cannot be paired.
-        writeln!(
+        let _ = writeln!(
             output,
             "\n  Framehop does not pair terminal frame-pointer errors with fallback reasons."
-        )
-        .expect("writing to a String cannot fail");
+        );
     }
     output
 }

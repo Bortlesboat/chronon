@@ -211,13 +211,16 @@ fn perf_outcome(
 
 #[test]
 fn perf_stats_json_reports_recording_and_replay_counts() {
-    let value = perf_stats_json_value(&perf_outcome(12, 10, 8, 2));
+    let mut outcome = perf_outcome(12, 10, 8, 2);
+    outcome.summary.excluded_kernel_samples = 1;
+    let value = perf_stats_json_value(&outcome);
     let stats = &value["perf_stats"];
 
     assert_eq!(stats["perf_events"], 12);
     assert_eq!(stats["decoded_samples"], 10);
     assert_eq!(stats["output_samples"], 8);
     assert_eq!(stats["recording_failures"], 2);
+    assert_eq!(stats["recording_drops"]["excluded_kernel_samples"], 1);
     assert_eq!(stats["unwind_quality"]["filtered_stack_samples"], 2);
     let success_rate = stats["success_rate"]
         .as_f64()
