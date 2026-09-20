@@ -139,6 +139,7 @@ impl CoreModuleLoader {
             is_python,
             is_executable,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: Some(section_info),
         });
 
@@ -178,6 +179,7 @@ impl CoreModuleLoader {
                 is_python,
                 is_executable,
                 backing: MappingBacking::Linked,
+                file_identity: None,
                 section_info: Some(Arc::clone(&section_info)),
             });
         }
@@ -391,6 +393,7 @@ mod tests {
                     is_python: false,
                     is_executable: false,
                     backing: MappingBacking::Linked,
+                    file_identity: None,
                     section_info: Some(fake_underflow_section_info()),
                 },
                 ModuleInfo {
@@ -402,6 +405,7 @@ mod tests {
                     is_python: true,
                     is_executable: true,
                     backing: MappingBacking::Linked,
+                    file_identity: None,
                     section_info: Some(fake_exec_section_info()),
                 },
             ])
@@ -426,6 +430,7 @@ mod tests {
                 is_python: false,
                 is_executable: true,
                 backing: MappingBacking::Linked,
+                file_identity: None,
                 section_info: Some(fake_exec_section_info()),
             },
             ModuleInfo {
@@ -437,6 +442,7 @@ mod tests {
                 is_python: true,
                 is_executable: true,
                 backing: MappingBacking::Linked,
+                file_identity: None,
                 section_info: Some(fake_exec_section_info()),
             },
         ];

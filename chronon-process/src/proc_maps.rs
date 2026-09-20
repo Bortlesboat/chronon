@@ -38,6 +38,10 @@ pub struct ProcMapEntry {
     pub permissions: ProcMapPermissions,
     /// Offset of the mapping start in its backing file.
     pub file_offset: u64,
+    /// Device number of the backing file.
+    pub device: u64,
+    /// Inode number of the backing file.
+    pub inode: u64,
     path: String,
     deleted: bool,
 }
@@ -139,15 +143,16 @@ pub fn parse_proc_maps_line(line: &str) -> Result<ProcMapEntry, ProcMapLineParse
             source,
         }
     })?;
-    parse_device(take_field(&mut rest, "device")?)?;
+    let device = parse_device(take_field(&mut rest, "device")?)?;
     let inode_value = take_field(&mut rest, "inode")?;
-    inode_value
-        .parse::<u64>()
-        .map_err(|source| ProcMapLineParseError::InvalidDecimal {
-            field: "inode",
-            value: inode_value.to_owned(),
-            source,
-        })?;
+    let inode =
+        inode_value
+            .parse::<u64>()
+            .map_err(|source| ProcMapLineParseError::InvalidDecimal {
+                field: "inode",
+                value: inode_value.to_owned(),
+                source,
+            })?;
     let path = rest.trim_start();
 
     let (start_value, end_value) = address_range
@@ -182,6 +187,8 @@ pub fn parse_proc_maps_line(line: &str) -> Result<ProcMapEntry, ProcMapLineParse
         address_range: start..end,
         permissions,
         file_offset,
+        device,
+        inode,
         path,
         deleted,
     })
@@ -230,7 +237,7 @@ fn parse_permissions(value: &str) -> Result<ProcMapPermissions, ProcMapLineParse
     })
 }
 
-fn parse_device(value: &str) -> Result<(), ProcMapLineParseError> {
+fn parse_device(value: &str) -> Result<u64, ProcMapLineParseError> {
     let (major_value, minor_value) = value
         .split_once(':')
         .ok_or_else(|| ProcMapLineParseError::InvalidDevice(value.to_owned()))?;
@@ -241,9 +248,10 @@ fn parse_device(value: &str) -> Result<(), ProcMapLineParseError> {
             source,
         })
     };
-    parse("device major", major_value)?;
-    parse("device minor", minor_value)?;
-    Ok(())
+    Ok(libc::makedev(
+        parse("device major", major_value)?,
+        parse("device minor", minor_value)?,
+    ))
 }
 
 #[cfg(test)]
@@ -262,6 +270,8 @@ mod tests {
         assert!(!entry.permissions.is_writable());
         assert!(entry.permissions.is_executable());
         assert_eq!(entry.file_offset, 0x1000);
+        assert_eq!(entry.device, libc::makedev(8, 1));
+        assert_eq!(entry.inode, 12345);
         assert_eq!(entry.path(), Some(Path::new("/tmp/a mapped library.so")));
         assert!(entry.is_deleted());
     }

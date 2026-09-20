@@ -23,6 +23,10 @@ fn test_parse_maps_line() {
         is_python: false,
         is_executable: true,
         backing: MappingBacking::Linked,
+        file_identity: Some(stackpulse_jit::FileIdentity {
+            device: libc::makedev(8, 1),
+            inode: 12345,
+        }),
         section_info: None,
     };
     assert_eq!(module, expected);
@@ -38,6 +42,10 @@ fn test_parse_maps_line() {
         is_python: false,
         is_executable: true,
         backing: MappingBacking::Linked,
+        file_identity: Some(stackpulse_jit::FileIdentity {
+            device: libc::makedev(8, 1),
+            inode: 12345,
+        }),
         section_info: None,
     };
     assert_eq!(module, expected);
@@ -170,6 +178,7 @@ fn runtime_image_base_selects_one_of_two_loads_of_the_same_image() {
         is_python: false,
         is_executable: true,
         backing: MappingBacking::Linked,
+        file_identity: None,
         section_info: None,
     };
     let mut manager = ModuleManager::with_modules(vec![
@@ -253,6 +262,7 @@ fn test_cached_elf_sections_survive_for_live_paths() {
         is_python: false,
         is_executable: true,
         backing: MappingBacking::Linked,
+        file_identity: None,
         section_info: None,
     }];
 
@@ -284,6 +294,7 @@ fn test_lazy_framehop_loads_only_matching_path() {
             is_python: false,
             is_executable: true,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: None,
         },
         ModuleInfo {
@@ -295,6 +306,7 @@ fn test_lazy_framehop_loads_only_matching_path() {
             is_python: false,
             is_executable: true,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: None,
         },
         ModuleInfo {
@@ -306,6 +318,7 @@ fn test_lazy_framehop_loads_only_matching_path() {
             is_python: false,
             is_executable: true,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: None,
         },
         ModuleInfo {
@@ -317,6 +330,7 @@ fn test_lazy_framehop_loads_only_matching_path() {
             is_python: false,
             is_executable: true,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: None,
         },
     ];
@@ -368,6 +382,7 @@ fn test_lazy_framehop_uses_resolved_image_base() {
         is_python: false,
         is_executable: true,
         backing: MappingBacking::Linked,
+        file_identity: None,
         section_info: None,
     }];
     let mut manager = ModuleManager::with_modules(modules).unwrap();
@@ -395,6 +410,7 @@ fn test_lazy_framehop_load_failure_leaves_metadata_unset_and_memoizes_path() {
             is_python: false,
             is_executable: true,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: None,
         },
         ModuleInfo {
@@ -406,6 +422,7 @@ fn test_lazy_framehop_load_failure_leaves_metadata_unset_and_memoizes_path() {
             is_python: false,
             is_executable: true,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: None,
         },
     ];
@@ -463,6 +480,7 @@ fn test_lazy_framehop_address_in_gap_does_not_load() {
             is_python: false,
             is_executable: true,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: None,
         },
         ModuleInfo {
@@ -474,6 +492,7 @@ fn test_lazy_framehop_address_in_gap_does_not_load() {
             is_python: false,
             is_executable: true,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: None,
         },
     ];
@@ -500,6 +519,7 @@ fn test_lazy_framehop_skips_non_executable_mapping() {
         is_python: false,
         is_executable: false,
         backing: MappingBacking::Linked,
+        file_identity: None,
         section_info: Some(fake_exec_section_info()),
     }];
     let mut mgr = ModuleManager::with_modules(modules).unwrap();
@@ -523,6 +543,7 @@ fn test_find_module_uses_sorted_address_lookup() {
             is_python: false,
             is_executable: true,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: None,
         },
         ModuleInfo {
@@ -534,6 +555,7 @@ fn test_find_module_uses_sorted_address_lookup() {
             is_python: true,
             is_executable: true,
             backing: MappingBacking::Linked,
+            file_identity: None,
             section_info: None,
         },
     ];
@@ -897,4 +919,24 @@ fn overdue_maps_refresh_waits_for_a_consistent_linker() {
     assert!(!mgr.check_for_changes_with(&UnreadableConsistencyReader));
     reader.consistent = true;
     assert!(mgr.check_for_changes_with(&reader));
+}
+
+#[test]
+fn replaced_mapping_invalidates_its_path() {
+    let old = ModuleManager::parse_maps("1000-2000 r-xp 0 08:01 42 /tmp/libjit.so").unwrap();
+    assert!(ModuleManager::compute_stale_paths(&old, &old).is_empty());
+    for maps in [
+        "1000-2000 r-xp 0 08:01 43 /tmp/libjit.so",
+        "1000-2000 r-xp 0 08:02 42 /tmp/libjit.so",
+    ] {
+        let new = ModuleManager::parse_maps(maps).unwrap();
+        assert_eq!(
+            ModuleManager::compute_stale_paths(&old, &new),
+            HashSet::from_iter([PathBuf::from("/tmp/libjit.so")])
+        );
+        assert_eq!(
+            stackpulse_jit::Mapping::file_identity(&new[0]),
+            new[0].file_identity
+        );
+    }
 }

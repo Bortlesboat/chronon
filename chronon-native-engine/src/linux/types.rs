@@ -110,6 +110,9 @@ pub struct ModuleInfo {
     /// File offset corresponding to `avma_range.start`.
     pub(crate) file_off_start: u64,
 
+    /// Backing file identity, absent in core dumps.
+    pub(crate) file_identity: Option<stackpulse_jit::FileIdentity>,
+
     /// Whether this is the Python runtime module
     pub is_python: bool,
 

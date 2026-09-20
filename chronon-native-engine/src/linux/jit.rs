@@ -41,6 +41,10 @@ impl Mapping for ModuleInfo {
         self.is_executable
     }
 
+    fn file_identity(&self) -> Option<stackpulse_jit::FileIdentity> {
+        self.file_identity
+    }
+
     fn deleted(&self) -> bool {
         self.backing == MappingBacking::Deleted
     }

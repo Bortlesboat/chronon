@@ -371,6 +371,7 @@ impl ModuleManager {
             u64,
             bool,
             super::MappingBacking,
+            Option<stackpulse_jit::FileIdentity>,
         ) {
             (
                 m.path.as_path(),
@@ -378,6 +379,7 @@ impl ModuleManager {
                 m.file_off_start,
                 m.is_executable,
                 m.backing,
+                m.file_identity,
             )
         }
 
@@ -426,6 +428,10 @@ impl ModuleManager {
         };
         let avma_range = entry.address_range.start as u64..entry.address_range.end as u64;
         let file_off_start = entry.file_offset;
+        let file_identity = Some(stackpulse_jit::FileIdentity {
+            device: entry.device,
+            inode: entry.inode,
+        });
         let path = entry.into_path()?;
         let name = path_to_name(&path);
 
@@ -435,6 +441,7 @@ impl ModuleManager {
             avma_range,
             image_base: None,
             file_off_start,
+            file_identity,
             is_python: false,
             is_executable,
             backing,
