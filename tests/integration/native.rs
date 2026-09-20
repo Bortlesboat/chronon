@@ -81,6 +81,37 @@ def third_func():
 
 first_func()
 "#;
+
+    /// Numba fixture that signals readiness only after compiling the kernel,
+    /// then keeps executing JIT code long enough for repeated live samples.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub(super) const NUMBA_JIT: &str = r#"
+import math
+import os
+import socket
+os.environ["NUMBA_DEBUGINFO"] = "1"
+import numpy as np
+from numba import njit
+
+sock = socket.create_connection(('localhost', {port}))
+
+@njit(nogil=True, fastmath=True)
+def chronon_numba_kernel(values, iterations):
+    total = 0.0
+    for repeat in range(iterations):
+        for value in values:
+            total += math.sin(value + repeat * 1e-9) ** 2
+    return total
+
+def python_caller(values):
+    sock.sendall(b"ready")
+    while True:
+        chronon_numba_kernel(values, 50_000)
+
+values = np.linspace(0.0, 10.0, 2_000)
+chronon_numba_kernel(values, 1)
+python_caller(values)
+"#;
 }
 
 /// Extract Python function names from a thread's frames (excludes native frames)
@@ -141,6 +172,14 @@ fn hybrid_config() -> chronon::UnwinderConfig {
         },
         ..Default::default()
     }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn numba_is_available() -> bool {
+    std::process::Command::new(python_path())
+        .args(["-c", "import numba"])
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -869,6 +908,45 @@ fn test_native_unwinding_single_thread() {
     );
 }
 
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn test_native_unwinding_through_numba_jit() {
+    if !numba_is_available() {
+        eprintln!("Skipping Numba JIT test: numba is not installed");
+        return;
+    }
+
+    // GIVEN
+    let (fixture, _stream) =
+        spawn_ready_python_fixture(native_scripts::NUMBA_JIT, b"ready").expect("Numba fixture");
+    let mut unwinder = chronon::HybridUnwinder::attach_with_config(fixture.pid(), hybrid_config())
+        .unwrap()
+        .init(chronon::ThreadSelection::AllThreads)
+        .unwrap();
+
+    // WHEN
+    let matched_stack = poll_with_backoff(MAX_TRIES, || {
+        unwinder
+            .get_stack_trace()
+            .ok()?
+            .iter()
+            .flat_map(|interpreter| &interpreter.threads)
+            .find(|thread| {
+                let has_caller = thread.stack.iter_all().any(|frame| {
+                    matches!(frame, FrameRef::Python(_)) && frame.func_name() == "python_caller"
+                });
+                let has_kernel = thread.stack.iter_all().any(|frame| {
+                    frame.is_native() && frame.func_name().contains("chronon_numba_kernel")
+                });
+                has_caller && has_kernel
+            })
+            .map(|_| ())
+    });
+
+    // THEN
+    matched_stack.expect("Expected a Numba JIT frame and its Python caller in one stack");
+}
+
 /// Test native unwinding with 3 threads (main + 2 workers).
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1579,4 +1657,75 @@ fn test_native_unwinding_deleted_python_runtime() {
          {libpython_symbols} surfaced. Build-id-driven .dynsym recovery from the \
          deleted runtime regressed. Frames: {native_funcs:?}",
     );
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "cli"))]
+fn test_numba_jit_cli_capture_modes() {
+    if !numba_is_available() {
+        eprintln!("Skipping Numba JIT CLI test: numba is not installed");
+        return;
+    }
+    let (fixture, _stream) =
+        spawn_ready_python_fixture(native_scripts::NUMBA_JIT, b"ready").expect("Numba fixture");
+    let pid = fixture.pid().to_string();
+    for flags in [
+        vec!["--native"],
+        vec!["--native", "--native-all-threads"],
+        vec!["--native-only"],
+    ] {
+        let mut args = vec!["dump", "--pid", &pid, "--no-source"];
+        args.extend_from_slice(&flags);
+        let output = super::common::run_chronon(&args);
+        let text = super::common::combined_output(&output);
+        assert!(output.status.success(), "{flags:?}: {text}");
+        assert!(text.contains("chronon_numba_kernel"), "{flags:?}: {text}");
+        if flags[0] == "--native" {
+            assert!(text.contains("python_caller"), "{flags:?}: {text}");
+        }
+    }
+    for flags in [
+        vec!["--native"],
+        vec!["--native", "--native-all-threads"],
+        vec!["--native-only"],
+        vec!["--perf"],
+    ] {
+        let profile = tempfile::NamedTempFile::new().unwrap();
+        let mut args = vec![
+            "run",
+            "--pid",
+            &pid,
+            "-d",
+            "1",
+            "-f",
+            "stackcollapse",
+            "-o",
+            profile.path().to_str().unwrap(),
+        ];
+        args.extend_from_slice(&flags);
+        let output = super::common::run_chronon(&args);
+        let text = super::common::combined_output(&output);
+        if flags[0] == "--perf"
+            && !output.status.success()
+            && (text.contains("Operation not permitted") || text.contains("Permission denied"))
+        {
+            eprintln!("Skipping perf JIT integration: {text}");
+            continue;
+        }
+        assert!(output.status.success(), "{flags:?}: {text}");
+        let stacks = std::fs::read_to_string(profile.path()).unwrap();
+        assert!(
+            stacks.contains("chronon_numba_kernel"),
+            "{flags:?}: {stacks}"
+        );
+        if flags[0] == "--native" {
+            assert!(
+                stacks
+                    .lines()
+                    .any(|line| line.contains("chronon_numba_kernel")
+                        && line.contains("python_caller")),
+                "{flags:?}: {stacks}"
+            );
+        }
+    }
 }

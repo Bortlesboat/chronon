@@ -450,6 +450,7 @@ struct NativeFixture {
     child: Child,
     pid: i32,
     _temp_dir: TempDir,
+    _stdout: BufReader<std::process::ChildStdout>,
 }
 
 impl NativeFixture {
@@ -480,11 +481,11 @@ impl NativeFixture {
         let pid = child.id() as i32;
 
         let stdout = child.stdout.take().expect("No stdout");
-        let reader = BufReader::new(stdout);
+        let mut reader = BufReader::new(stdout);
         let mut got_ready = false;
-        for line in reader.lines() {
+        for line in (&mut reader).lines() {
             let line = line.expect("Failed to read line from fixture");
-            if line.trim() == "ready" {
+            if line.split_whitespace().next() == Some("ready") {
                 got_ready = true;
                 break;
             }
@@ -495,6 +496,7 @@ impl NativeFixture {
             child,
             pid,
             _temp_dir: temp_dir,
+            _stdout: reader,
         }
     }
 
@@ -1073,3 +1075,300 @@ mod native_only_flag {
         );
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod gdb_jit {
+    use super::*;
+
+    fn registered_fixture(executable_registry: bool) -> NativeFixture {
+        registered_fixture_with_options(executable_registry, &[])
+    }
+
+    fn registered_fixture_with_options(
+        executable_registry: bool,
+        options: &[&str],
+    ) -> NativeFixture {
+        let dir = TempDir::new().unwrap();
+        let source = dir.path().join("registry.c");
+        std::fs::write(&source, stackpulse::bench_support::GDB_JIT_REGISTRY_SOURCE).unwrap();
+        std::fs::write(
+            source.with_file_name("leaf.S"),
+            stackpulse::bench_support::GDB_JIT_LEAF_SOURCE,
+        )
+        .unwrap();
+        let library = dir.path().join("libLLVM_fixture.so");
+        let binary = dir.path().join("jit-fixture");
+        let object = dir.path().join("leaf.so");
+        let output = Command::new("cc")
+            .args(["-shared", "-nostdlib", "-Wl,--no-eh-frame-hdr"])
+            .args(options)
+            .arg(source.with_file_name("leaf.S"))
+            .arg("-o")
+            .arg(&object)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let output = Command::new("cc")
+            .args(["-shared", "-fPIC", "-DREGISTRY_LIBRARY", "-o"])
+            .arg(&library)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = Command::new("cc")
+            .args(["-g", "-O0", "-fno-omit-frame-pointer", "-rdynamic"])
+            .arg(if executable_registry {
+                "-DEXECUTABLE_REGISTRY"
+            } else {
+                "-DNAMED_MAPPING"
+            })
+            .args(options)
+            .arg(format!("-DJIT_OBJECT=\"{}\"", object.display()))
+            .arg(format!("-DJIT_LIBRARY=\"{}\"", library.display()))
+            .arg(&source)
+            .args(["-ldl", "-o"])
+            .arg(&binary)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        NativeFixture::spawn_binary(&binary, dir)
+    }
+
+    fn check_registered_stack(executable_registry: bool) {
+        let fixture = registered_fixture(executable_registry);
+        let text = dump_fixture(&fixture);
+        assert!(text.contains("Frame 0  registered_leaf"), "{text}");
+        assert!(text.contains("Frame 1  jit_caller"), "{text}");
+    }
+
+    #[test]
+    fn named_mapping_uses_registered_unwind_rules() {
+        check_registered_stack(false);
+    }
+
+    #[test]
+    fn executable_registry_is_not_hidden_by_empty_llvm_registry() {
+        check_registered_stack(true);
+    }
+    #[test]
+    fn native_profiling_keeps_registered_caller_chain() {
+        let fixture = registered_fixture(true);
+        let (frames, samples, _) = profile_pid(fixture.pid(), "1");
+        assert_symbols_resolved(&frames, &["registered_leaf", "jit_caller"]);
+        assert!(samples.iter().any(|stack| {
+            stack
+                .iter()
+                .any(|&i| frames[i].name.contains("registered_leaf"))
+                && stack.iter().any(|&i| frames[i].name.contains("jit_caller"))
+        }));
+    }
+
+    #[test]
+    fn perf_profiling_keeps_registered_caller_chain() {
+        let fixture = registered_fixture(true);
+        let profile = NamedTempFile::new().unwrap();
+        let output = run_chronon(&[
+            "run",
+            "--perf",
+            "-p",
+            &fixture.pid().to_string(),
+            "-d",
+            "1",
+            "-f",
+            "speedscope",
+            "-o",
+            profile.path().to_str().unwrap(),
+        ]);
+        let text = common::combined_output(&output);
+        if !output.status.success()
+            && (text.contains("Operation not permitted") || text.contains("Permission denied"))
+        {
+            eprintln!("Skipping perf JIT integration: {text}");
+            return;
+        }
+        assert!(output.status.success(), "{text}");
+        let json = read_json_file(profile.path().to_str().unwrap());
+        let frames = extract_frames(&json);
+        assert_symbols_resolved(&frames, &["registered_leaf", "jit_caller"]);
+        assert!(extract_samples(&json).iter().any(|stack| {
+            stack
+                .iter()
+                .any(|&i| frames[i].name.contains("registered_leaf"))
+                && stack.iter().any(|&i| frames[i].name.contains("jit_caller"))
+        }));
+    }
+
+    fn change_phase(fixture: &mut NativeFixture, signal: i32) {
+        // SAFETY: The fixture owns this live child and installs both signal handlers.
+        assert_eq!(unsafe { libc::kill(fixture.pid(), signal) }, 0);
+        let mut changed = String::new();
+        fixture._stdout.read_line(&mut changed).unwrap();
+        assert_eq!(changed, "changed\n");
+    }
+
+    fn dump_fixture(fixture: &NativeFixture) -> String {
+        let output = run_chronon(&[
+            "dump",
+            "--native-only",
+            "--blocking",
+            "--no-source",
+            "--pid",
+            &fixture.pid().to_string(),
+        ]);
+        let text = common::combined_output(&output);
+        assert!(output.status.success(), "{text}");
+        text
+    }
+
+    #[test]
+    fn unregister_and_reuse_remove_stale_names_and_restore_the_caller() {
+        let mut fixture = registered_fixture_with_options(true, &["-DLIFECYCLE"]);
+        assert!(dump_fixture(&fixture).contains("Frame 1  jit_caller"));
+        change_phase(&mut fixture, libc::SIGUSR1);
+        let removed = dump_fixture(&fixture);
+        assert!(!removed.contains("registered_leaf"), "{removed}");
+        change_phase(&mut fixture, libc::SIGUSR2);
+        let replaced = dump_fixture(&fixture);
+        assert!(replaced.contains("Frame 0  replacement_jit"), "{replaced}");
+        assert!(replaced.contains("Frame 1  jit_caller"), "{replaced}");
+        assert!(!replaced.contains("registered_leaf"), "{replaced}");
+    }
+
+    #[test]
+    fn later_executable_section_uses_shared_cfi() {
+        let fixture = registered_fixture_with_options(true, &["-DMULTI_SECTION"]);
+        let text = dump_fixture(&fixture);
+        assert!(text.contains("Frame 0  registered_leaf"), "{text}");
+        assert!(text.contains("Frame 1  jit_caller"), "{text}");
+    }
+
+    /// Keep one recorder alive across a metadata change, then inspect retained samples.
+    fn profile_registration_change(mode: &str, recover_cfi: bool) {
+        let scenario = if recover_cfi {
+            "-DRECOVER_CFI"
+        } else {
+            "-DLIFECYCLE"
+        };
+        let mut fixture = registered_fixture_with_options(true, &[scenario]);
+        let before = dump_fixture(&fixture);
+        assert!(before.contains("registered_leaf"), "{before}");
+        if recover_cfi {
+            assert!(
+                !before.contains("jit_caller"),
+                "unreadable CFI unexpectedly recovered the caller: {before}"
+            );
+        }
+        let profile = NamedTempFile::new().unwrap();
+        use common::ChildWaitTimeout;
+        let diagnostics = NamedTempFile::new().unwrap();
+        let mut recorder = scopeguard::guard(
+            Command::new(common::chronon_binary_path())
+                .args([
+                    "run",
+                    mode,
+                    "-p",
+                    &fixture.pid().to_string(),
+                    "-d",
+                    "5",
+                    "-f",
+                    "speedscope",
+                    "-o",
+                ])
+                .arg(profile.path())
+                .stdout(diagnostics.as_file().try_clone().unwrap())
+                .stderr(diagnostics.as_file().try_clone().unwrap())
+                .spawn()
+                .unwrap(),
+            |mut child| {
+                let _ = child.kill();
+                let _ = child.wait();
+            },
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        change_phase(&mut fixture, libc::SIGUSR2);
+        let status = recorder
+            .wait_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let text = std::fs::read_to_string(diagnostics.path()).unwrap();
+        let status = status.unwrap_or_else(|| panic!("recorder timed out: {text}"));
+        if mode == "--perf"
+            && !status.success()
+            && (text.contains("Operation not permitted") || text.contains("Permission denied"))
+        {
+            eprintln!("Skipping perf JIT integration: {text}");
+            return;
+        }
+        assert!(status.success(), "{text}");
+        // The exported profile must retain names from both registration phases.
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+        let json = read_json_file(profile.path().to_str().unwrap());
+        let frames = extract_frames(&json);
+        let samples = extract_samples(&json);
+        let contains =
+            |sample: &[usize], name: &str| sample.iter().any(|&i| frames[i].name.contains(name));
+        assert!(
+            samples
+                .iter()
+                .any(|sample| contains(sample, "registered_leaf")),
+            "initial registration lost: {frames:?}"
+        );
+        let final_name = if recover_cfi {
+            "registered_leaf"
+        } else {
+            "replacement_jit"
+        };
+        assert!(
+            samples
+                .iter()
+                .any(|sample| contains(sample, final_name) && contains(sample, "jit_caller")),
+            "updated CFI/caller missing: {frames:?}"
+        );
+        if recover_cfi {
+            assert!(
+                samples
+                    .iter()
+                    .any(|sample| contains(sample, "registered_leaf")
+                        && !contains(sample, "jit_caller")),
+                "recording missed the unreadable-CFI phase"
+            );
+        }
+    }
+
+    #[test]
+    fn native_recording_preserves_names_across_silent_registration_reuse() {
+        profile_registration_change("--native-only", false);
+    }
+
+    #[test]
+    fn perf_recording_preserves_names_across_silent_registration_reuse() {
+        profile_registration_change("--perf", false);
+    }
+
+    #[test]
+    fn native_recording_recovers_late_cfi_without_losing_symbols() {
+        profile_registration_change("--native-only", true);
+    }
+
+    #[test]
+    fn perf_recording_recovers_late_cfi_without_losing_symbols() {
+        profile_registration_change("--perf", true);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[path = "common/native_diagnostics.rs"]
+mod native_diagnostics;

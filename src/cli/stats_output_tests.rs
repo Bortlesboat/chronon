@@ -66,6 +66,22 @@ fn failed_sample_stats_json_reports_overview_and_errors() {
 }
 
 #[test]
+fn failed_capture_attempts_are_counted_without_output_records() {
+    let stats = UnwinderStats::default();
+    stats
+        .error_stats
+        .record(SampleErrorKind::NativeThreadCapture);
+    stats
+        .error_stats
+        .record(SampleErrorKind::NativeThreadCapture);
+    let summary = FailedSampleSummary::new(&stats, 0);
+    let value = failed_sample_stats_json(&summary);
+    assert_eq!(value["overview"]["total_samples"], 2);
+    assert_eq!(value["overview"]["total_errors"], 2);
+    assert_eq!(value["overview"]["successful_samples"], 0);
+}
+
+#[test]
 fn sampling_summary_json_emits_raw_stop_time_and_derived_metrics() {
     // Stop time (8s) exceeds wall time (4s); the JSON reports the raw value.
     let summary = SamplingStatsSummary::profiling_run(
