@@ -545,6 +545,9 @@ impl NativeUnwinder {
         &mut self,
         r_debug_reader: Option<&super::RDebugReader<P>>,
     ) -> Result<bool> {
+        if self.core_module_loader.is_some() {
+            return Ok(false);
+        }
         let refresh = self.module_manager.check_for_changes(r_debug_reader);
         let generation_before = self.module_manager.generation();
         let refresh_result = if refresh {

@@ -1180,6 +1180,9 @@ fn test_core_file_native_unwinding() {
     .unwrap();
     let mut unwinder = unwinder.init(chronon::ThreadSelection::AllThreads).unwrap();
 
+    // Core mappings remain fixed after the live-process refresh interval expires.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
     // WHEN
     let traces = unwinder.get_stack_trace().unwrap();
 
