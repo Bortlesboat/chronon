@@ -111,14 +111,16 @@ fn jit_overlay_preserves_ordinary_rules_and_retry_counts_only_final_attempt() {
         jit_path.clone(),
         vec![overlay_module(None)].into_boxed_slice(),
     );
+    let is_python_runtime = |address| (0x8000..0x8100).contains(&address);
     let initial = core
-        .unwind_with_memory_reader_raw_lazy(&regs, &mut read, |_| None, |_| false)
+        .unwind_with_memory_reader_raw_lazy(&regs, &mut read, |_| None, is_python_runtime)
         .unwrap();
     assert_eq!(
         initial.frames.len(),
         1,
         "missing JIT CFI must not use ordinary CFI"
     );
+    assert!(!initial.frames[0].is_python_runtime);
     assert_eq!(core.jit_refresh_address(), Some(0x8001));
 
     core.add_jit_modules_for_path(
@@ -126,16 +128,18 @@ fn jit_overlay_preserves_ordinary_rules_and_retry_counts_only_final_attempt() {
         vec![overlay_module(Some(48))].into_boxed_slice(),
     );
     let retried = core
-        .retry_with_memory_reader_raw_lazy(&regs, &mut read, |_| None, |_| false)
+        .retry_with_memory_reader_raw_lazy(&regs, &mut read, |_| None, is_python_runtime)
         .unwrap();
+    assert!(!retried.frames[0].is_python_runtime);
     assert_eq!(retried.frames[1].pc, 0xafff);
     assert_eq!(core.stats().frames_unwound(), retried.frames.len() as u64);
     assert_eq!(core.jit_refresh_address(), None);
 
     core.remove_jit_modules_for_paths(&HashSet::from_iter([jit_path]));
     let ordinary = core
-        .unwind_with_memory_reader_raw_lazy(&regs, &mut read, |_| None, |_| false)
+        .unwind_with_memory_reader_raw_lazy(&regs, &mut read, |_| None, is_python_runtime)
         .unwrap();
+    assert!(ordinary.frames[0].is_python_runtime);
     assert_eq!(ordinary.frames[1].pc, 0x9fff);
 }
 
@@ -144,17 +148,27 @@ fn deferred_symbol_snapshots_keep_names_after_address_reuse() {
     let snapshots = ["first", "other"].map(|name| {
         vec![JitSymbol {
             range: 0x8000..0x8100,
-            name: Some(name.to_owned()),
-            module: "[jit-test]".to_owned(),
+            name: Some(name.into()),
+            module: "[jit-test]".into(),
         }]
     });
     let mut symbolizer = crate::symbols::SymbolizerWrapper::new(0).unwrap();
     let mut resolved = Vec::new();
-    for (snapshot, name) in snapshots.into_iter().zip(["first", "other"]) {
-        symbolizer.set_jit_symbols(snapshot);
+    let mut historical = Vec::new();
+    for (snapshot, name) in snapshots.iter().zip(["first", "other"]) {
+        let transferred = snapshot.clone();
+        assert!(Arc::ptr_eq(
+            snapshot[0].name.as_ref().unwrap(),
+            transferred[0].name.as_ref().unwrap(),
+        ));
+        assert!(Arc::ptr_eq(&snapshot[0].module, &transferred[0].module));
+        symbolizer.set_jit_symbols(transferred);
         symbolizer.symbolize_batch_into(&[0x8001], &mut resolved);
         assert_eq!(&*resolved[0][0].name, name);
+        historical.push(resolved[0].clone());
     }
+    assert_eq!(&*historical[0][0].name, "first");
+    assert_eq!(&*historical[1][0].name, "other");
 }
 
 #[test]

@@ -628,20 +628,16 @@ impl NativeUnwinderCore {
             frames.push(RawNativeFrame {
                 pc: addr,
                 stack_pointer: regs.sp(),
-                is_python_runtime: is_python_runtime(addr),
+                is_python_runtime: !is_jit && is_python_runtime(addr),
             });
 
             let shard = framehop_cache_shard(addr);
             let mut read_stack = |address| read_fn(address).map_err(|_| ());
-            let unwinder = if is_jit {
-                &self
-                    .jit
-                    .as_ref()
-                    .expect("known JIT address has state")
-                    .unwinder
-            } else {
-                &self.unwinder
-            };
+            let unwinder = self
+                .jit
+                .as_ref()
+                .filter(|_| is_jit)
+                .map_or(&self.unwinder, |jit| &jit.unwinder);
             match unwinder.unwind_frame_with_details(
                 frame_addr,
                 &mut regs,

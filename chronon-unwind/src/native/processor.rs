@@ -62,8 +62,7 @@ pub struct CapturedSampleBatch {
     threads: Vec<EncodedThread>,
     pub(super) module_transition: Option<ModuleTransition>,
     #[cfg(target_os = "linux")]
-    /// Complete replacement snapshot paired with `module_transition` when GDB
-    /// JIT registrations change.
+    /// Complete replacement snapshot when GDB JIT registrations change.
     pub(super) jit_symbols: Option<Vec<JitSymbol>>,
 }
 
@@ -131,18 +130,12 @@ impl StringInterner {
 pub struct DeferredCaptureState {
     strings: StringInterner,
     pub(super) symbol_revision: u64,
+    #[cfg(target_os = "linux")]
+    pub(super) jit_revision: u64,
     pub(super) image_epoch: u64,
 }
 
 impl DeferredCaptureState {
-    fn new(symbol_revision: u64, image_epoch: u64) -> Self {
-        Self {
-            strings: StringInterner::default(),
-            symbol_revision,
-            image_epoch,
-        }
-    }
-
     pub(crate) fn push(
         &mut self,
         batch: &mut CapturedSampleBatch,
@@ -204,8 +197,15 @@ impl DeferredNativeSetup {
         processor: NativeProcessorSetup,
         symbol_revision: u64,
         image_epoch: u64,
+        #[cfg(target_os = "linux")] jit_revision: u64,
     ) -> Self {
-        let capture = DeferredCaptureState::new(symbol_revision, image_epoch);
+        let capture = DeferredCaptureState {
+            strings: StringInterner::default(),
+            symbol_revision,
+            image_epoch,
+            #[cfg(target_os = "linux")]
+            jit_revision,
+        };
         Self { capture, processor }
     }
 

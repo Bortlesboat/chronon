@@ -308,8 +308,8 @@ fn jit_symbol_lookup_honors_ranges_and_offsets() -> crate::Result<()> {
     let mut symbolizer = SymbolizerWrapper::new(0)?;
     let symbol = |range, name: &str| JitSymbol {
         range,
-        name: Some(name.to_owned()),
-        module: "[jit-0x1]".to_owned(),
+        name: Some(name.into()),
+        module: "[jit-0x1]".into(),
     };
     symbolizer.set_jit_symbols(vec![
         symbol(0x1000..0x1200, "outer"),
@@ -2520,7 +2520,15 @@ fn unnamed_jit_ranges_shadow_ordinary_mappings_but_keep_named_functions() -> cra
     );
     assert!(symbolizer.find_jit_symbol(0x1150).unwrap().is_empty());
     assert!(symbolizer.module_for_address(0x1150).is_none());
+    let cache = &symbolizer.resolved_jit_symbols_by_address;
+    assert!(cache.single.capacity() > 0);
+    assert!(cache.non_single.capacity() > 0);
     symbolizer.set_jit_symbols(Vec::new());
+    let cache = &symbolizer.resolved_jit_symbols_by_address;
+    assert_eq!(
+        (cache.single.capacity(), cache.non_single.capacity()),
+        (0, 0)
+    );
     assert!(symbolizer.find_jit_symbol(0x1150).is_none());
     assert!(symbolizer.module_for_address(0x1150).is_some());
     Ok(())
@@ -2537,7 +2545,7 @@ fn unnamed_jit_tail_lookup_does_not_scan_preceding_functions() -> crate::Result<
         let mut symbols: Vec<_> = (0..function_count)
             .map(|index| JitSymbol {
                 range: start + index * 16..start + index * 16 + 8,
-                name: Some(format!("function_{index}")),
+                name: Some(format!("function_{index}").into()),
                 module: "[jit]".into(),
             })
             .collect();
@@ -2609,7 +2617,7 @@ fn jit_ownership_precedes_cached_ordinary_results_and_restores_them_on_unregiste
     for name in [Some("generated"), None] {
         symbolizer.set_jit_symbols(vec![JitSymbol {
             range: 0x1000..0x1100,
-            name: name.map(str::to_owned),
+            name: name.map(Arc::from),
             module: "[jit]".into(),
         }]);
         symbolizer.symbolize_batch_into(&addresses, &mut results);

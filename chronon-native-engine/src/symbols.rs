@@ -102,9 +102,9 @@ pub struct JitSymbol {
     /// Half-open target address range owned by the function.
     pub(crate) range: Range<u64>,
     /// Demangled function name, or an unnamed executable range.
-    pub(crate) name: Option<String>,
+    pub(crate) name: Option<Arc<str>>,
     /// Synthetic module name derived from the registration identity.
-    pub(crate) module: String,
+    pub(crate) module: Arc<str>,
 }
 
 /// Image source for direct module symbolization.
@@ -534,7 +534,7 @@ pub struct SymbolizerWrapper {
     ///
     /// Replacing the snapshot clears this cache because producers may reuse
     /// code addresses for different registrations.
-    resolved_jit_symbols_by_address: HashMap<u64, SymbolsRc>,
+    resolved_jit_symbols_by_address: ResolvedSymbolCache,
 
     /// Whether to include inlined frames
     include_inlines: bool,
@@ -1047,7 +1047,7 @@ impl SymbolizerWrapper {
             resolved_symbols: ResolvedSymbolCache::default(),
             jit_symbols: OverlapIndex::new([]),
             jit_code_ranges: OverlapIndex::new([]),
-            resolved_jit_symbols_by_address: HashMap::default(),
+            resolved_jit_symbols_by_address: ResolvedSymbolCache::default(),
             include_inlines: true,
             symbolization_mode,
             local_debug_dirs,
@@ -1205,6 +1205,9 @@ impl SymbolizerWrapper {
     /// wins, consistent with ordinary mapping lookup. Replacing the snapshot
     /// invalidates every cached JIT address resolution.
     pub(crate) fn set_jit_symbols(&mut self, mut symbols: Vec<JitSymbol>) {
+        if symbols.is_empty() {
+            self.resolved_jit_symbols_by_address = ResolvedSymbolCache::default();
+        }
         symbols.sort_unstable_by(|a, b| {
             a.range
                 .start
@@ -1231,8 +1234,12 @@ impl SymbolizerWrapper {
             OverlapIndex::from_sorted(code_ranges.into_iter().map(|range| (range, ())));
         self.jit_symbols = OverlapIndex::from_sorted(symbols.into_iter().filter_map(|symbol| {
             let name = symbol.name?;
-            let native_symbol =
-                NativeSymbol::new(name, SourceLocation::default(), symbol.module, 0);
+            let native_symbol = NativeSymbol::new(
+                name.as_ref(),
+                SourceLocation::default(),
+                symbol.module.as_ref(),
+                0,
+            );
             Some((symbol.range, native_symbol))
         }));
         self.resolved_jit_symbols_by_address.clear();
@@ -1245,8 +1252,8 @@ impl SymbolizerWrapper {
     /// range start. JIT symbols take precedence over file-backed mappings at
     /// the same target address.
     fn find_jit_symbol(&mut self, address: u64) -> Option<SymbolsRc> {
-        if let Some(symbols) = self.resolved_jit_symbols_by_address.get(&address) {
-            return Some(symbols.clone());
+        if let Some(symbols) = self.resolved_jit_symbols_by_address.get(address) {
+            return Some(symbols);
         }
 
         let symbols = if let Some((range, symbol)) = self.jit_symbols.find(address, |_| true) {

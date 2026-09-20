@@ -87,9 +87,11 @@ pub struct NativeUnwinder {
     #[cfg(target_os = "linux")]
     /// Latest complete GDB JIT symbol snapshot for deferred transfers.
     ///
-    /// The snapshot is transferred atomically with `symbol_revision`; an empty
+    /// The snapshot is transferred atomically with `jit_revision`; an empty
     /// vector means every previously registered JIT object has been retired.
     jit_symbols: Vec<JitSymbol>,
+    #[cfg(target_os = "linux")]
+    jit_revision: u64,
 
     core: NativeUnwinderCore,
     symbolizer: Option<NativeStackSymbolizer>,
@@ -131,6 +133,7 @@ impl NativeUnwinder {
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
             jit_symbols: Vec::new(),
+            jit_revision: 0,
             core: NativeUnwinderCore::new(config),
             symbolizer,
             symbol_revision: 0,
@@ -190,6 +193,7 @@ impl NativeUnwinder {
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
             jit_symbols: Vec::new(),
+            jit_revision: 0,
             core,
             symbolizer: Some(symbolizer),
             symbol_revision: 0,
@@ -279,7 +283,7 @@ impl NativeUnwinder {
     /// Publish a changed JIT snapshot to immediate and deferred consumers.
     ///
     /// `None` means no registration change. `Some(empty)` removes all JIT
-    /// symbols and still advances `symbol_revision` so deferred processors see
+    /// symbols and still advances `jit_revision` so deferred processors see
     /// the removal before decoding the next batch.
     fn apply_jit_symbol_update(&mut self, symbols: Option<Vec<JitSymbol>>) {
         let Some(symbols) = symbols else {
@@ -289,7 +293,7 @@ impl NativeUnwinder {
             symbolizer.set_jit_symbols(symbols.clone());
         }
         self.jit_symbols = symbols;
-        self.symbol_revision = self.symbol_revision.wrapping_add(1);
+        self.jit_revision = self.jit_revision.wrapping_add(1);
     }
 
     /// Refresh module mappings and rebuild internal unwind/symbol maps if changed.
@@ -369,6 +373,8 @@ impl NativeUnwinder {
             },
             self.symbol_revision,
             self.image_epoch,
+            #[cfg(target_os = "linux")]
+            self.jit_revision,
         )
     }
 
@@ -377,11 +383,8 @@ impl NativeUnwinder {
         state: &mut DeferredCaptureState,
         batch: &mut CapturedSampleBatch,
     ) {
-        // An exec changes the process image identity and requires a hard reset.
-        // A symbol revision within one image needs only a module update. Every
-        // transition also carries the complete JIT snapshot so file and JIT
-        // symbol state take effect before the same batch is decoded.
-        let transition = if state.image_epoch != self.image_epoch {
+        let reset = state.image_epoch != self.image_epoch;
+        let transition = if reset {
             Some(ModuleTransition::HardReset(self.symbol_modules()))
         } else if state.symbol_revision != self.symbol_revision {
             Some(ModuleTransition::Update(self.symbol_modules()))
@@ -391,10 +394,15 @@ impl NativeUnwinder {
         if transition.is_some() {
             state.symbol_revision = self.symbol_revision;
             state.image_epoch = self.image_epoch;
-            #[cfg(target_os = "linux")]
-            {
-                batch.jit_symbols = Some(self.jit_symbols.clone());
-            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            batch.jit_symbols = if reset || state.jit_revision != self.jit_revision {
+                state.jit_revision = self.jit_revision;
+                Some(self.jit_symbols.clone())
+            } else {
+                None
+            };
         }
         batch.module_transition = transition;
     }
@@ -589,6 +597,54 @@ impl NativeUnwinder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deferred_jit_and_module_snapshots_change_independently() {
+        let process = chronon_process::LinuxProcess::new(std::process::id() as i32).unwrap();
+        let mut unwinder = NativeUnwinder::with_process(
+            process,
+            None,
+            NativeConfig::default(),
+            NativeProcessing::Deferred,
+        )
+        .unwrap();
+        let (mut capture, _) = unwinder.deferred_native_setup(false).into_parts();
+        let mut batch = CapturedSampleBatch::default();
+
+        unwinder.update_deferred_batch(&mut capture, &mut batch);
+        assert!(batch.module_transition.is_none());
+        assert!(batch.jit_symbols.is_none());
+
+        unwinder.apply_jit_symbol_update(Some(Vec::new()));
+        unwinder.update_deferred_batch(&mut capture, &mut batch);
+        assert!(batch.module_transition.is_none());
+        assert!(batch.jit_symbols.as_ref().unwrap().is_empty());
+
+        unwinder.sync_symbol_modules();
+        unwinder.update_deferred_batch(&mut capture, &mut batch);
+        assert!(matches!(
+            batch.module_transition,
+            Some(ModuleTransition::Update(_))
+        ));
+        assert!(batch.jit_symbols.is_none());
+
+        unwinder.apply_jit_symbol_update(None);
+        unwinder.update_deferred_batch(&mut capture, &mut batch);
+        assert!(batch.module_transition.is_none());
+        assert!(batch.jit_symbols.is_none());
+
+        unwinder.reset_after_exec().unwrap();
+        unwinder.update_deferred_batch(&mut capture, &mut batch);
+        assert!(matches!(
+            batch.module_transition,
+            Some(ModuleTransition::HardReset(_))
+        ));
+        assert!(batch.jit_symbols.as_ref().unwrap().is_empty());
+        unwinder.update_deferred_batch(&mut capture, &mut batch);
+        assert!(batch.module_transition.is_none());
+        assert!(batch.jit_symbols.is_none());
+    }
 
     #[test]
     fn native_error_wrappers_preserve_os_error_codes() {

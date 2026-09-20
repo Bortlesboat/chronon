@@ -87,14 +87,17 @@ impl JitDebugReader {
                 symbols,
             } => {
                 if let Some(symbols) = symbols {
-                    let module = path.display().to_string();
+                    let module: Arc<str> = path.display().to_string().into();
                     self.symbols.insert(
                         path.clone(),
                         symbols
                             .into_iter()
                             .map(|symbol| JitSymbol {
                                 range: symbol.range,
-                                name: symbol.name.as_deref().map(crate::demangle_symbol),
+                                name: symbol
+                                    .name
+                                    .as_deref()
+                                    .map(|name| crate::demangle_symbol(name).into()),
                                 module: module.clone(),
                             })
                             .collect(),
