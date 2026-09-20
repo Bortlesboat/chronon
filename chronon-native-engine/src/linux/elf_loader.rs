@@ -794,9 +794,13 @@ fn find_section_range_in_file(name: &str, elf: &Elf) -> Option<(u64, Range<usize
     Some((sh.sh_addr, start..start.checked_add(size)?))
 }
 
-/// Find a section by name and return its SVMA range.
-fn find_section_range(name: &str, elf: &Elf) -> Option<Range<u64>> {
-    find_section_header(name, elf).map(|sh| sh.sh_addr..(sh.sh_addr + sh.sh_size))
+/// Return the half-open ELF virtual-address range for `name`.
+///
+/// A section whose address plus size overflows `u64` is rejected.
+pub(super) fn find_section_range(name: &str, elf: &Elf) -> Option<Range<u64>> {
+    let section = find_section_header(name, elf)?;
+    let end = section.sh_addr.checked_add(section.sh_size)?;
+    Some(section.sh_addr..end)
 }
 
 /// Find a section by name and return its file-offset range.

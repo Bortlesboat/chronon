@@ -209,6 +209,38 @@ pub(super) fn process_image_identity(
 /// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>
 /// Reads and caches the procfs `stat` file for one thread.
 pub(super) fn thread_state(pid: i32, tid: NativeThreadId) -> Option<u8> {
+    read_thread_stat(pid, tid, parse_thread_state)
+}
+
+pub(super) fn thread_execution_state(
+    pid: i32,
+    tid: NativeThreadId,
+) -> Option<super::LinuxThreadState> {
+    read_thread_stat(pid, tid, parse_thread_execution_state)
+}
+
+fn parse_thread_execution_state(bytes: &[u8]) -> Option<super::LinuxThreadState> {
+    let state = parse_thread_state(bytes)?;
+    let close = memchr::memrchr(b')', bytes)?;
+    let flags = bytes
+        .get(close + 1..)?
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+        .nth(6)?;
+    let flags: u64 = std::str::from_utf8(flags).ok()?.parse().ok()?;
+    const PF_IO_WORKER: u64 = 0x0000_0010;
+    const PF_KTHREAD: u64 = 0x0020_0000;
+    Some(super::LinuxThreadState {
+        cpu_state: super::cpu_state_from_linux_state(Some(state)),
+        kernel_worker: flags & (PF_IO_WORKER | PF_KTHREAD) != 0,
+    })
+}
+
+fn read_thread_stat<T>(
+    pid: i32,
+    tid: NativeThreadId,
+    parse: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T> {
     let key = (pid, tid.as_u64());
     THREAD_STAT_FILES.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -235,7 +267,7 @@ pub(super) fn thread_state(pid: i32, tid: NativeThreadId) -> Option<u8> {
             return None;
         }
 
-        parse_thread_state(&buffer[..bytes_read])
+        parse(&buffer[..bytes_read])
     })
 }
 
@@ -417,6 +449,20 @@ mod tests {
             ProcessExitWatcher::interpret_revents(99, 0, 0),
             Ok(ProcessExitState::RunningOrUnknown)
         ));
+    }
+
+    #[test]
+    fn kernel_worker_flags_do_not_depend_on_thread_names() {
+        for (name, flags, expected) in [
+            ("iou-wrk-123", 4194304_u64, false),
+            ("ordinary name)", 4210768, true),
+            ("worker", 0x0020_0000, true),
+        ] {
+            let stat = format!("123 ({name}) S 1 2 3 4 5 {flags} 0 0");
+            let state = parse_thread_execution_state(stat.as_bytes()).unwrap();
+            assert_eq!(state.kernel_worker, expected);
+            assert_eq!(state.cpu_state, super::super::CpuState::Idle);
+        }
     }
 
     #[test]

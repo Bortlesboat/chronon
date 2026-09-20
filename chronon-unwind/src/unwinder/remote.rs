@@ -648,7 +648,11 @@ impl HybridUnwinder {
         #[cfg(target_os = "linux")]
         let process = match &builder.handle {
             Process::Linux(process) => process.clone(),
-            _ => unreachable!("live Linux attach returned a non-Linux process"),
+            _ => {
+                return Err(Error::InvalidData(
+                    "native live capture requires a live Linux process".into(),
+                ))
+            }
         };
 
         #[cfg(target_os = "linux")]

@@ -200,6 +200,23 @@ pub fn thread_cpu_state(pid: Pid, tid: NativeThreadId) -> CpuState {
     cpu_state_from_linux_state(linux_thread_state(pid, tid))
 }
 
+/// Scheduler state and kernel-worker classification from one procfs read.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub struct LinuxThreadState {
+    /// Scheduler state at the time of the read.
+    pub cpu_state: CpuState,
+    /// A kernel or io_uring worker with no user call stack.
+    pub kernel_worker: bool,
+}
+
+/// Read thread state and flags; return `None` if procfs cannot be read or parsed.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn thread_execution_state(pid: Pid, tid: NativeThreadId) -> Option<LinuxThreadState> {
+    platform::thread_execution_state(pid.as_raw(), tid)
+}
+
 /// Return true if procfs reports `D` (uninterruptible sleep) for this thread.
 /// Return false for other states or a read error. Does not stop the thread.
 #[cfg(target_os = "linux")]

@@ -4,14 +4,13 @@ use chronon_process::capture::{CapturedState, ThreadCapture};
 use chronon_process::Process;
 
 use crate::native::{is_fatal_native_truncation, NativeFramehopErrorKind};
-use crate::stats::SampleErrorKind;
 use crate::time_phase;
 use crate::types::frame::FrameList;
 use crate::{Error, MergeAlignmentCause, Result};
 
 use super::super::{
-    sample_error_for_stop_reason, CapturedNativeState, Initialized, RawNativeUnwindResult,
-    RemoteUnwinder, SamplingThreadStop, StoppedThreadState,
+    CapturedNativeState, Initialized, RawNativeUnwindResult, RemoteUnwinder, SamplingThreadStop,
+    StoppedThreadState,
 };
 
 impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
@@ -115,44 +114,40 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     pub(super) fn process_native_stack(
         &mut self,
         stack: chronon_native_engine::RawNativeStack,
-    ) -> crate::native::ProcessedNativeStack {
+    ) -> Result<crate::native::ProcessedNativeStack> {
         let mut elapsed = std::time::Duration::ZERO;
         let timing = self.core.collect_stats.then_some(&mut elapsed);
         let unwinder = self
             .native_unwinder_opt_mut()
-            .expect("native stack captured without a native unwinder");
+            .ok_or(Error::NativeUnwinderUnavailable)?;
         let processed = unwinder.process_stack(stack, timing);
         self.core.stats.phase_timing.symbolization += elapsed;
-        processed
+        Ok(processed)
     }
 
     fn process_native_frames_into(
         &mut self,
         frames: Vec<chronon_native_engine::RawNativeFrame>,
         sink: &mut impl chronon_native_engine::SymbolizedNativeFrameSink,
-    ) {
+    ) -> Result<()> {
         let mut elapsed = std::time::Duration::ZERO;
         let timing = self.core.collect_stats.then_some(&mut elapsed);
         self.native_unwinder_opt_mut()
-            .expect("native stack captured without a native unwinder")
-            .process_frames_into(frames, sink, timing);
+            .ok_or(Error::NativeUnwinderUnavailable)?
+            .process_frames_into(frames, sink, timing)?;
         self.core.stats.phase_timing.symbolization += elapsed;
+        Ok(())
     }
 
     pub(super) fn record_native_unwind_outcome(
         &self,
         result: std::result::Result<&crate::native::NativeUnwindStopReason, &Error>,
     ) {
-        match result {
-            Err(_) => self
-                .core
-                .record_sample_error(SampleErrorKind::NativeStackRead),
-            Ok(stop_reason) => {
-                if let Some(kind) = sample_error_for_stop_reason(stop_reason) {
-                    self.core.record_sample_error(kind);
-                }
-            }
-        }
+        crate::stats::record_native_unwind_outcome(
+            &self.core.stats.error_stats,
+            self.core.collect_stats,
+            result,
+        );
     }
 
     /// Merge native frames into a Python stack without cloning its owned frames.
@@ -215,7 +210,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 return Err(Error::native_python_merge_alignment_failed(err));
             }
         };
-        self.process_native_frames_into(native_frames, &mut sink);
+        self.process_native_frames_into(native_frames, &mut sink)?;
         let frames = time_phase!(
             self.core.collect_stats,
             self.core.stats.phase_timing.merge,

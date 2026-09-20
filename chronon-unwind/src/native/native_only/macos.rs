@@ -5,6 +5,7 @@ use super::{
     record_stop_time, split_processed_stack, NativeOnlyUnwinder,
 };
 use crate::native::NativeProcessing;
+use crate::stats::record_native_unwind_outcome;
 use crate::{
     time_phase, MacOSLiveCapture, NativeThreadId, NativeUnwinder, ProfilingMode, Result,
     ThreadStatus, ThreadStopState, UnwinderConfig, UnwinderStats,
@@ -97,6 +98,11 @@ impl NativeOnlyUnwinder {
         &mut self,
         raw_result: crate::Result<chronon_native_engine::RawNativeStack>,
     ) -> Option<crate::native::ProcessedNativeStack> {
+        record_native_unwind_outcome(
+            &self.stats.error_stats,
+            self.collect_stats,
+            raw_result.as_ref().map(|stack| stack.stop_reason()),
+        );
         let raw_stack = match raw_result {
             Ok(stack) => stack,
             Err(e) => {
@@ -202,6 +208,11 @@ impl NativeOnlyUnwinder {
             let raw_result = match raw_result {
                 Ok(raw_result) => raw_result,
                 Err(error) => {
+                    if self.collect_stats {
+                        self.stats
+                            .error_stats
+                            .record(crate::SampleErrorKind::NativeThreadCapture);
+                    }
                     tracing::trace!(
                         target: "chronon::unwinder::native",
                         tid = %tid,

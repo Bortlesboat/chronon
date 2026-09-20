@@ -1,6 +1,7 @@
 //! Linux core-file native-only unwinding.
 
 use super::{get_stats_gated, CoreNativeOnlyUnwinder};
+use crate::stats::record_native_unwind_outcome;
 use crate::{
     time_phase, CoreFileCapture, LibDiscoveryMethod, NativeUnwindConfig, NativeUnwinder, Result,
     ThreadSample, ThreadStatus, ThreadStopState, UnwinderStats,
@@ -65,6 +66,11 @@ impl CoreNativeOnlyUnwinder {
             {
                 Ok(captured) => captured,
                 Err(error) => {
+                    if self.collect_stats {
+                        self.stats
+                            .error_stats
+                            .record(crate::SampleErrorKind::NativeThreadCapture);
+                    }
                     tracing::trace!(
                         target: "chronon::unwinder::native",
                         tid = %tid,
@@ -77,12 +83,18 @@ impl CoreNativeOnlyUnwinder {
 
             let regs = captured.regs;
             let mut read_fn = |address| captured.stack.read_u64(address).ok_or(());
-            let native_stack = match time_phase!(
+            let result = time_phase!(
                 self.collect_stats,
                 self.stats.phase_timing.native_unwind,
                 self.native_unwinder
                     .unwind_with_memory_reader(&regs, &mut read_fn)
-            ) {
+            );
+            record_native_unwind_outcome(
+                &self.stats.error_stats,
+                self.collect_stats,
+                result.as_ref().map(|stack| &stack.stop_reason),
+            );
+            let native_stack = match result {
                 Ok(stack) => stack,
                 Err(e) => {
                     tracing::trace!(
@@ -99,7 +111,7 @@ impl CoreNativeOnlyUnwinder {
                 continue;
             }
 
-            let frame_list = crate::FrameList::from_native(native_stack.into_frames());
+            let frame_list = crate::native::frame_list_from_native_stack(native_stack);
 
             if !frame_list.is_empty() {
                 callback(ThreadSample {

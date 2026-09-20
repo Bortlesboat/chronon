@@ -12,12 +12,12 @@ use super::remote::MacThreadSnapshot;
 use super::remote::{Initialized, RemoteUnwinder, Uninitialized};
 #[cfg(test)]
 use crate::native::NativeFramehopErrorKind;
-use crate::native::NativeUnwindStopReason;
 use crate::python::stack::prefetch::{
     read_frame_then_interp_then_tstate, FrameReadBuffer, InterpreterReadBuffers,
     ThreadStateSnapshot,
 };
 use crate::python::stack::threads;
+#[cfg(test)]
 use crate::stats::{sample_error_for_framehop, SampleErrorKind};
 #[cfg(test)]
 use crate::types::frame::FrameList;
@@ -157,15 +157,6 @@ impl SamplingThreadStop {
             Self::Pending(stop_id) => crate::ThreadStopState::Pending(stop_id),
             Self::Stopped(stopped) => crate::ThreadStopState::Completed(stopped.stop_id()),
         }
-    }
-}
-
-#[inline]
-fn sample_error_for_stop_reason(reason: &NativeUnwindStopReason) -> Option<SampleErrorKind> {
-    match reason {
-        NativeUnwindStopReason::Complete => None,
-        NativeUnwindStopReason::MaxFrames => Some(SampleErrorKind::NativeStackMaxFrames),
-        NativeUnwindStopReason::FramehopError(kind) => Some(sample_error_for_framehop(*kind)),
     }
 }
 

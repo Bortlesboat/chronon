@@ -8,6 +8,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use chronon_native_engine::NativeFramehopErrorKind;
 
+pub(crate) fn record_native_unwind_outcome(
+    stats: &SampleErrorStats,
+    collect_stats: bool,
+    result: std::result::Result<&chronon_native_engine::NativeUnwindStopReason, &crate::Error>,
+) {
+    if !collect_stats {
+        return;
+    }
+    let error = match result {
+        Ok(reason) => sample_error_for_stop_reason(reason),
+        Err(_) => Some(SampleErrorKind::NativeStackRead),
+    };
+    if let Some(error) = error {
+        stats.record(error);
+    }
+}
+
+fn sample_error_for_stop_reason(
+    reason: &chronon_native_engine::NativeUnwindStopReason,
+) -> Option<SampleErrorKind> {
+    use chronon_native_engine::NativeUnwindStopReason;
+    match reason {
+        NativeUnwindStopReason::Complete => None,
+        NativeUnwindStopReason::MaxFrames => Some(SampleErrorKind::NativeStackMaxFrames),
+        NativeUnwindStopReason::FramehopError(kind) => Some(sample_error_for_framehop(*kind)),
+    }
+}
+
 pub(crate) fn sample_error_for_framehop(kind: NativeFramehopErrorKind) -> SampleErrorKind {
     match kind {
         NativeFramehopErrorKind::CouldNotReadStack => SampleErrorKind::NativeStackTruncated,
@@ -123,6 +151,8 @@ sample_error_kinds! {
         NativeFramehopIntegerOverflow = 56 => "Framehop: integer overflow",
         /// Native unwind stopped at the configured frame limit
         NativeStackMaxFrames = 57 => "Frame limit reached (truncated unwind)",
+        /// Failed to capture a stopped native thread's registers or stack.
+        NativeThreadCapture = 58 => "Thread capture failed",
     }
 
     "Stack Merging" {

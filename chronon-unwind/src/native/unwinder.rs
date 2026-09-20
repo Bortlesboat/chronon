@@ -11,6 +11,8 @@ use crate::native::{
     ProcessedNativeStack,
 };
 use crate::{Error, Result};
+#[cfg(target_os = "linux")]
+use chronon_native_engine::JitSymbol;
 use chronon_native_engine::{
     Error as NativeError, ModuleSource, NativeUnwinderCore, RawNativeFrame, RawNativeStack,
     SymModule, SymbolizedNativeFrameSink,
@@ -26,6 +28,11 @@ pub struct NativeProcessorSetup {
     pub(crate) pid: i32,
     pub(crate) config: NativeConfig,
     pub(crate) modules: Vec<SymModule>,
+    #[cfg(target_os = "linux")]
+    /// Complete GDB JIT symbol snapshot at processor creation.
+    ///
+    /// Deferred processing owns this copy and does not read the live registry.
+    pub(crate) jit_symbols: Vec<JitSymbol>,
     pub(crate) collect_stats: bool,
 }
 
@@ -77,6 +84,13 @@ pub struct NativeUnwinder {
     #[cfg(target_os = "linux")]
     lazy_metadata_paths: HashSet<PathBuf>,
 
+    #[cfg(target_os = "linux")]
+    /// Latest complete GDB JIT symbol snapshot for deferred transfers.
+    ///
+    /// The snapshot is transferred atomically with `symbol_revision`; an empty
+    /// vector means every previously registered JIT object has been retired.
+    jit_symbols: Vec<JitSymbol>,
+
     core: NativeUnwinderCore,
     symbolizer: Option<NativeStackSymbolizer>,
 
@@ -116,6 +130,7 @@ impl NativeUnwinder {
             core_module_loader: None,
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
+            jit_symbols: Vec::new(),
             core: NativeUnwinderCore::new(config),
             symbolizer,
             symbol_revision: 0,
@@ -174,6 +189,7 @@ impl NativeUnwinder {
             core_module_loader: Some(core_loader),
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
+            jit_symbols: Vec::new(),
             core,
             symbolizer: Some(symbolizer),
             symbol_revision: 0,
@@ -259,6 +275,23 @@ impl NativeUnwinder {
         self.symbol_revision = self.symbol_revision.wrapping_add(1);
     }
 
+    #[cfg(target_os = "linux")]
+    /// Publish a changed JIT snapshot to immediate and deferred consumers.
+    ///
+    /// `None` means no registration change. `Some(empty)` removes all JIT
+    /// symbols and still advances `symbol_revision` so deferred processors see
+    /// the removal before decoding the next batch.
+    fn apply_jit_symbol_update(&mut self, symbols: Option<Vec<JitSymbol>>) {
+        let Some(symbols) = symbols else {
+            return;
+        };
+        if let Some(symbolizer) = &mut self.symbolizer {
+            symbolizer.set_jit_symbols(symbols.clone());
+        }
+        self.jit_symbols = symbols;
+        self.symbol_revision = self.symbol_revision.wrapping_add(1);
+    }
+
     /// Refresh module mappings and rebuild internal unwind/symbol maps if changed.
     ///
     /// # Errors
@@ -312,7 +345,9 @@ impl NativeUnwinder {
         self.core.replace_framehop_modules(Vec::new());
         if let Some(symbolizer) = &mut self.symbolizer {
             symbolizer.reset_symbol_modules(Vec::new());
+            symbolizer.set_jit_symbols(Vec::new());
         }
+        self.jit_symbols.clear();
         self.python_ranges = Box::default();
         self.lazy_metadata_paths.clear();
         self.refresh_modules()
@@ -328,6 +363,8 @@ impl NativeUnwinder {
                 pid: self.processor_pid,
                 config: *self.core.config(),
                 modules: self.symbol_modules(),
+                #[cfg(target_os = "linux")]
+                jit_symbols: self.jit_symbols.clone(),
                 collect_stats,
             },
             self.symbol_revision,
@@ -341,7 +378,9 @@ impl NativeUnwinder {
         batch: &mut CapturedSampleBatch,
     ) {
         // An exec changes the process image identity and requires a hard reset.
-        // A symbol revision within one image needs only a module update.
+        // A symbol revision within one image needs only a module update. Every
+        // transition also carries the complete JIT snapshot so file and JIT
+        // symbol state take effect before the same batch is decoded.
         let transition = if state.image_epoch != self.image_epoch {
             Some(ModuleTransition::HardReset(self.symbol_modules()))
         } else if state.symbol_revision != self.symbol_revision {
@@ -352,6 +391,10 @@ impl NativeUnwinder {
         if transition.is_some() {
             state.symbol_revision = self.symbol_revision;
             state.image_epoch = self.image_epoch;
+            #[cfg(target_os = "linux")]
+            {
+                batch.jit_symbols = Some(self.jit_symbols.clone());
+            }
         }
         batch.module_transition = transition;
     }
@@ -413,16 +456,17 @@ impl NativeUnwinder {
         frames: Vec<RawNativeFrame>,
         sink: &mut impl SymbolizedNativeFrameSink,
         timing: Option<&mut std::time::Duration>,
-    ) {
+    ) -> Result<()> {
         let started = timing.is_some().then(std::time::Instant::now);
         let symbolizer = self
             .symbolizer
             .as_mut()
-            .expect("deferred native stack reached inline hybrid processing");
+            .ok_or(Error::NativeUnwinderUnavailable)?;
         self.core.process_frames_into(symbolizer, frames, sink);
         if let (Some(timing), Some(started)) = (timing, started) {
             *timing += started.elapsed();
         }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -466,22 +510,18 @@ impl NativeUnwinder {
                 .map_err(map_native_error);
         }
 
+        let symbols = self.module_manager.initialize_jit_modules(&mut self.core);
+        self.apply_jit_symbol_update(symbols);
+
         self.lazy_metadata_paths.clear();
-        let core = &mut self.core;
-        let module_manager = &mut self.module_manager;
-        let metadata_paths = &mut self.lazy_metadata_paths;
         let python_ranges = &self.python_ranges;
-        let raw_result = core
-            .unwind_with_memory_reader_raw_lazy(
+        let raw_result = self
+            .module_manager
+            .unwind(
+                &mut self.core,
                 regs,
                 &mut read_memory,
-                |addr| {
-                    let loaded = module_manager.ensure_unwind_modules_for_address(addr);
-                    if let Some(path) = loaded.metadata_path {
-                        metadata_paths.insert(path);
-                    }
-                    loaded.path_modules
-                },
+                &mut self.lazy_metadata_paths,
                 |addr| python_ranges.iter().any(|range| range.contains(&addr)),
             )
             .map_err(map_native_error);
@@ -497,7 +537,7 @@ impl NativeUnwinder {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    /// Poll the Linux change indicator and refresh modules when it fires.
+    /// Poll the Linux change indicator and periodically reconcile missed mapping changes.
     ///
     /// `true` means that a refresh check ran. The module generation can remain
     /// unchanged.
@@ -505,27 +545,30 @@ impl NativeUnwinder {
         &mut self,
         r_debug_reader: Option<&super::RDebugReader<P>>,
     ) -> Result<bool> {
-        let Some(reader) = r_debug_reader else {
-            return Ok(false);
-        };
-        if !self.module_manager.check_for_changes(Some(reader)) {
-            return Ok(false);
-        }
-
+        let refresh = self.module_manager.check_for_changes(r_debug_reader);
         let generation_before = self.module_manager.generation();
-        self.refresh_modules()?;
-        let generation_after = self.module_manager.generation();
-        let modules_changed = generation_after != generation_before;
-        self.module_manager.update_link_map_tail(Some(reader));
-        tracing::debug!(
-            target: "chronon::unwinder::native",
-            generation_before,
-            generation_after,
-            modules_changed,
-            num_modules = self.module_manager.modules().len(),
-            "Library change detected via r_debug polling"
-        );
-        Ok(true)
+        let refresh_result = if refresh {
+            self.refresh_modules()
+        } else {
+            Ok(())
+        };
+        if refresh && refresh_result.is_ok() {
+            let generation_after = self.module_manager.generation();
+            self.module_manager.update_link_map_tail(r_debug_reader);
+            tracing::debug!(
+                target: "chronon::unwinder::native",
+                generation_before,
+                generation_after,
+                modules_changed = generation_after != generation_before,
+                num_modules = self.module_manager.modules().len(),
+                "Checked native module mappings"
+            );
+        }
+        // Descriptor discovery must see the current mappings before this batch.
+        let symbols = self.module_manager.poll_jit_modules(&mut self.core);
+        self.apply_jit_symbol_update(symbols);
+        refresh_result?;
+        Ok(refresh)
     }
 
     #[cfg(target_os = "macos")]

@@ -2,6 +2,8 @@
 
 mod core_modules;
 pub(crate) mod elf_loader;
+#[cfg(target_pointer_width = "64")]
+mod jit;
 mod modules;
 #[cfg(target_pointer_width = "64")]
 mod r_debug;

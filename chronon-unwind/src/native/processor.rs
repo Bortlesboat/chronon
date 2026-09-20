@@ -4,6 +4,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use chronon_native_engine::JitSymbol;
 use chronon_native_engine::{
     NativeStackSymbolizer, NativeUnwinderStats, RawNativeStack, SymModule,
 };
@@ -18,15 +20,10 @@ use crate::{
 const MAX_POINTER_CACHE_ENTRIES: usize = 4_096;
 const MAX_STRING_DEFINITIONS: usize = 4_096;
 const MAX_STRING_BYTES: usize = 1024 * 1024;
-const MERGE_ERROR_KINDS: [crate::SampleErrorKind; 2] = [
-    crate::SampleErrorKind::MergeMissingEntryFrame,
-    crate::SampleErrorKind::MergeUnmappedEntryFrame,
-];
-
 /// Python frame encoded with batch-local string IDs.
 struct EncodedPythonFrame {
-    file: u32,
-    function: u32,
+    file: usize,
+    function: usize,
     location: LocationInfo,
     opcode: Option<u8>,
     entry_frame: chronon_python_engine::EntryFrameState,
@@ -44,7 +41,7 @@ struct EncodedThread {
     incomplete_reason: Option<IncompleteFrameWalkReason>,
     stop_state: ThreadStopState,
     #[cfg(target_os = "linux")]
-    syscall: Option<u32>,
+    syscall: Option<usize>,
 }
 
 /// Module update for deferred symbolization.
@@ -64,6 +61,10 @@ pub struct CapturedSampleBatch {
     frames: Vec<EncodedPythonFrame>,
     threads: Vec<EncodedThread>,
     pub(super) module_transition: Option<ModuleTransition>,
+    #[cfg(target_os = "linux")]
+    /// Complete replacement snapshot paired with `module_transition` when GDB
+    /// JIT registrations change.
+    pub(super) jit_symbols: Option<Vec<JitSymbol>>,
 }
 
 impl CapturedSampleBatch {
@@ -81,13 +82,13 @@ impl CapturedSampleBatch {
 #[derive(Default)]
 /// Assigns stable IDs to strings shared across deferred batches.
 struct StringInterner {
-    by_pointer: FxHashMap<*const (), (Rc<str>, u32)>,
-    by_value: FxHashMap<Rc<str>, u32>,
+    by_pointer: FxHashMap<*const (), (Rc<str>, usize)>,
+    by_value: FxHashMap<Rc<str>, usize>,
     bytes: usize,
 }
 
 impl StringInterner {
-    fn intern_rc(&mut self, value: &Rc<str>, definitions: &mut Vec<Box<str>>) -> u32 {
+    fn intern_rc(&mut self, value: &Rc<str>, definitions: &mut Vec<Box<str>>) -> usize {
         // Keep the Rc alive in the pointer map. Otherwise an allocator could
         // reuse its address for different text and return the old ID.
         let pointer = Rc::as_ptr(value).cast::<()>();
@@ -102,11 +103,11 @@ impl StringInterner {
         id
     }
 
-    fn intern(&mut self, value: &str, definitions: &mut Vec<Box<str>>) -> u32 {
+    fn intern(&mut self, value: &str, definitions: &mut Vec<Box<str>>) -> usize {
         if let Some(id) = self.by_value.get(value) {
             return *id;
         }
-        let id = u32::try_from(self.by_value.len()).expect("native pipeline string ID overflow");
+        let id = self.by_value.len();
         let value: Rc<str> = Rc::from(value);
         self.bytes = self.bytes.saturating_add(value.len());
         self.by_value.insert(Rc::clone(&value), id);
@@ -221,7 +222,7 @@ pub struct NativeSampleProcessor {
     hide_python_runtime: bool,
     native_stats: NativeUnwinderStats,
     strings: Vec<Rc<str>>,
-    merge_errors: [u64; MERGE_ERROR_KINDS.len()],
+    merge_errors: FxHashMap<crate::SampleErrorKind, u64>,
     collect_stats: bool,
     symbolization_time: Duration,
     merge_time: Duration,
@@ -251,12 +252,14 @@ impl NativeSampleProcessor {
         let mut symbolizer =
             NativeStackSymbolizer::new(setup.pid, setup.config).map_err(map_native_error)?;
         symbolizer.set_symbol_modules(setup.modules);
+        #[cfg(target_os = "linux")]
+        symbolizer.set_jit_symbols(setup.jit_symbols);
         Ok(Self {
             symbolizer,
             hide_python_runtime,
             native_stats: NativeUnwinderStats::default(),
             strings: Vec::new(),
-            merge_errors: [0; MERGE_ERROR_KINDS.len()],
+            merge_errors: FxHashMap::default(),
             collect_stats: setup.collect_stats,
             symbolization_time: Duration::ZERO,
             merge_time: Duration::ZERO,
@@ -278,9 +281,9 @@ impl NativeSampleProcessor {
             let mut python_frames = Vec::with_capacity(thread.frames.len());
             for frame in &batch.frames[thread.frames.clone()] {
                 python_frames.push(FrameInfo {
-                    file_name: Rc::clone(&self.strings[frame.file as usize]),
+                    file_name: Rc::clone(&self.strings[frame.file]),
                     location: frame.location,
-                    func_name: Rc::clone(&self.strings[frame.function as usize]),
+                    func_name: Rc::clone(&self.strings[frame.function]),
                     opcode: frame.opcode,
                     entry_frame: frame.entry_frame,
                     basename_start: frame.basename_start,
@@ -295,9 +298,7 @@ impl NativeSampleProcessor {
                 break;
             };
             #[cfg(target_os = "linux")]
-            let syscall_description = thread
-                .syscall
-                .map(|id| Rc::as_ref(&self.strings[id as usize]));
+            let syscall_description = thread.syscall.map(|id| Rc::as_ref(&self.strings[id]));
             callback(ThreadSample {
                 interpreter_id: thread.interpreter_id,
                 thread_id: thread.thread_id,
@@ -314,14 +315,19 @@ impl NativeSampleProcessor {
     }
 
     fn prepare_batch(&mut self, batch: &mut CapturedSampleBatch) {
-        // Module state and string IDs must match the batch before any thread is
-        // decoded.
+        // File modules, JIT symbols, and string IDs must match the batch before
+        // any thread is decoded. Both symbol snapshots are consumed even when
+        // the batch contains no threads.
         match batch.module_transition.take() {
             Some(ModuleTransition::Update(modules)) => self.symbolizer.set_symbol_modules(modules),
             Some(ModuleTransition::HardReset(modules)) => {
                 self.symbolizer.reset_symbol_modules(modules)
             }
             None => {}
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(symbols) = batch.jit_symbols.take() {
+            self.symbolizer.set_jit_symbols(symbols);
         }
         if std::mem::take(&mut batch.reset_strings) {
             self.strings = Vec::new();
@@ -344,6 +350,7 @@ impl NativeSampleProcessor {
 
         let stop_reason = raw_native.stop_reason();
         let native_truncated = raw_native.is_truncated();
+        let mark_native_truncation = python_frames.is_empty() && native_truncated;
         let fatal_truncation =
             crate::native::is_fatal_native_truncation(stop_reason.framehop_error_kind());
         if fatal_truncation {
@@ -371,11 +378,7 @@ impl NativeSampleProcessor {
                 // consequence. Do not count that as an ordinary merge error.
                 if !native_truncated {
                     let kind = error.error_kind();
-                    let index = MERGE_ERROR_KINDS
-                        .iter()
-                        .position(|candidate| *candidate == kind)
-                        .expect("hybrid merge errors have a deferred counter");
-                    self.merge_errors[index] += 1;
+                    *self.merge_errors.entry(kind).or_default() += 1;
                 }
                 return None;
             }
@@ -386,7 +389,12 @@ impl NativeSampleProcessor {
             self.symbolizer
                 .symbolize_frames_into(native_frames, &mut sink, &mut self.native_stats,)
         );
-        let frames = crate::time_phase!(self.collect_stats, self.merge_time, sink.finish());
+        let mut frames = crate::time_phase!(self.collect_stats, self.merge_time, sink.finish());
+        if mark_native_truncation {
+            frames.push(super::HybridFrame::Python(FrameInfo::synthetic(
+                super::TRUNCATED_STACK,
+            )));
+        }
         Some(FrameList::from_hybrid(frames))
     }
 
@@ -394,7 +402,7 @@ impl NativeSampleProcessor {
     pub fn stats(&self) -> NativeProcessorStats {
         NativeProcessorStats {
             native: self.native_stats,
-            merge_errors: self.merge_errors,
+            merge_errors: self.merge_errors.clone(),
             symbolization_time: self.symbolization_time,
             merge_time: self.merge_time,
         }
@@ -405,7 +413,7 @@ impl NativeSampleProcessor {
 /// Deferred native-processing results that are merged into `UnwinderStats`.
 pub struct NativeProcessorStats {
     pub(super) native: NativeUnwinderStats,
-    merge_errors: [u64; MERGE_ERROR_KINDS.len()],
+    merge_errors: FxHashMap<crate::SampleErrorKind, u64>,
     symbolization_time: Duration,
     merge_time: Duration,
 }
@@ -413,11 +421,11 @@ pub struct NativeProcessorStats {
 impl NativeProcessorStats {
     #[doc(hidden)]
     pub fn merge_error_count(&self) -> u64 {
-        self.merge_errors.iter().sum()
+        self.merge_errors.values().sum()
     }
 
     pub(crate) fn record_processing_stats(&self, stats: &mut crate::UnwinderStats) {
-        for (kind, count) in MERGE_ERROR_KINDS.into_iter().zip(self.merge_errors) {
+        for (&kind, &count) in &self.merge_errors {
             if count != 0 {
                 stats.error_stats.record_count(kind, count);
             }

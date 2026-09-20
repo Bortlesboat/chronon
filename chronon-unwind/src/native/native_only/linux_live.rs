@@ -5,9 +5,10 @@ use super::{
     record_stop_time, split_processed_stack, CapturedNativeSample, NativeOnlyUnwinder,
 };
 use crate::native::NativeProcessing;
+use crate::stats::record_native_unwind_outcome;
 use crate::{
     time_phase, FrameList, LinuxLiveCapture, NativeThreadId, NativeUnwinder, ProfilingMode, Result,
-    ThreadStatus, ThreadStopState, UnwinderConfig, UnwinderStats,
+    ThreadStopState, UnwinderConfig, UnwinderStats,
 };
 use chronon_process::capture::{CapturedThreadIdentity, ThreadCapture};
 use chronon_process::Pid;
@@ -94,13 +95,6 @@ impl NativeOnlyUnwinder {
         Ok(self.controller.enumerate_threads()?)
     }
 
-    fn get_thread_cpu_status(&self, tid: NativeThreadId) -> ThreadStatus {
-        cpu_state_to_thread_status(chronon_process::state::thread_cpu_state(
-            Pid::from_raw(self.pid),
-            tid,
-        ))
-    }
-
     /// Resume threads whose completed sampling stops have not been released.
     pub fn release_outstanding_stops(&mut self) -> Result<()> {
         Ok(self.controller.release_outstanding_stops()?)
@@ -153,14 +147,23 @@ impl NativeOnlyUnwinder {
         let mut captures = Vec::with_capacity(thread_ids.len());
 
         for tid in thread_ids {
+            let execution =
+                chronon_process::state::thread_execution_state(Pid::from_raw(self.pid), tid);
+            if execution.is_some_and(|state| state.kernel_worker)
+                && !self.controller.has_outstanding_stop(tid)
+            {
+                continue;
+            }
             let mut syscall = self
                 .syscall_sampler
                 .as_ref()
                 .map(|sampler| sampler.observe(tid));
-            let cpu_status = syscall.as_ref().map_or_else(
-                || self.get_thread_cpu_status(tid),
-                |observation| cpu_state_to_thread_status(observation.cpu_state()),
-            );
+            let cpu_state = syscall
+                .as_ref()
+                .map(|observation| observation.cpu_state())
+                .or_else(|| execution.map(|state| state.cpu_state))
+                .unwrap_or(chronon_process::state::CpuState::Unknown);
+            let cpu_status = cpu_state_to_thread_status(cpu_state);
             if !self.controller.has_outstanding_stop(tid)
                 && !matches!(self.mode, ProfilingMode::All)
                 && cpu_status.should_skip(self.mode)
@@ -252,6 +255,11 @@ impl NativeOnlyUnwinder {
                     );
                 }
                 (Err(error), Ok(_)) => {
+                    if self.collect_stats {
+                        self.stats
+                            .error_stats
+                            .record(crate::SampleErrorKind::NativeThreadCapture);
+                    }
                     tracing::warn!(
                         target: "chronon::unwinder::native",
                         tid = %tid,
@@ -290,6 +298,11 @@ impl NativeOnlyUnwinder {
                 self.native_unwinder.unwind_captured_raw(&mut captured)
             );
             self.capture.recycle(captured);
+            record_native_unwind_outcome(
+                &self.stats.error_stats,
+                self.collect_stats,
+                raw_result.as_ref().map(|stack| stack.stop_reason()),
+            );
             let (frame_list, raw_native) = match raw_result {
                 Ok(raw_stack) => split_processed_stack(
                     self.native_unwinder.process_stack(

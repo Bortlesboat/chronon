@@ -28,6 +28,23 @@ pub(crate) fn is_fatal_native_truncation(kind: Option<NativeFramehopErrorKind>) 
     matches!(kind, Some(NativeFramehopErrorKind::CouldNotReadStack))
 }
 
+const TRUNCATED_STACK: &str = "<stack truncated>";
+
+pub(crate) fn frame_list_from_native_stack(stack: NativeStack) -> crate::FrameList {
+    if !stack.stop_reason.is_truncated() {
+        return crate::FrameList::from_native(stack.into_frames());
+    }
+    let frames = stack
+        .into_frames()
+        .into_iter()
+        .map(HybridFrame::Native)
+        .chain(std::iter::once(HybridFrame::Python(
+            crate::FrameInfo::synthetic(TRUNCATED_STACK),
+        )))
+        .collect();
+    crate::FrameList::from_hybrid(frames)
+}
+
 pub(crate) use chronon_native_engine::NativeStackSymbolizer;
 pub use chronon_native_engine::{
     unresolved_module_display_name, NativeFrame, NativeFrameKind, NativeFrameResolution,

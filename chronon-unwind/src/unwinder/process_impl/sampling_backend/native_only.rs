@@ -58,7 +58,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 self.record_native_unwind_outcome(Ok(raw_stack.stop_reason()));
                 (FrameList::default(), None)
             }
-            Some(Ok(raw_stack)) => match self.process_native_stack(raw_stack) {
+            Some(Ok(raw_stack)) => match self.process_native_stack(raw_stack)? {
                 crate::native::ProcessedNativeStack::Deferred(raw_stack) => {
                     self.record_native_unwind_outcome(Ok(raw_stack.stop_reason()));
                     (FrameList::default(), Some(raw_stack))
@@ -66,7 +66,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 crate::native::ProcessedNativeStack::Inline(native_stack) => {
                     self.record_native_unwind_outcome(Ok(&native_stack.stop_reason));
                     (
-                        crate::FrameList::from_native(native_stack.into_frames()),
+                        crate::native::frame_list_from_native_stack(native_stack),
                         None,
                     )
                 }

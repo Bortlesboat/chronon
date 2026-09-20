@@ -92,7 +92,9 @@ fn render_native_only_stack(
     let mut rendered = Vec::with_capacity(stack.len());
     for frame in stack
         .iter_all()
-        .filter(|frame| frame.is_native())
+        .filter(|frame| {
+            frame.is_native() || frame.as_python().is_some_and(|frame| frame.is_synthetic())
+        })
         .filter(|frame| !FrameFormatter::should_skip_frame_ref_with_filter(frame, filters))
     {
         rendered.push(formatter.format_frame_ref(rendered.len(), &frame));

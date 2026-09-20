@@ -38,7 +38,7 @@ fn split_processed_stack(
 ) -> (FrameList, Option<crate::RawNativeStack>) {
     match stack {
         crate::native::ProcessedNativeStack::Inline(stack) => {
-            (FrameList::from_native(stack.into_frames()), None)
+            (super::frame_list_from_native_stack(stack), None)
         }
         crate::native::ProcessedNativeStack::Deferred(stack) => (FrameList::default(), Some(stack)),
     }

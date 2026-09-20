@@ -3,25 +3,32 @@
 //! This module parses `/proc/[pid]/maps` to discover loaded libraries and
 //! extracts DWARF unwind information (.`eh_frame`, .`eh_frame_hdr`) for framehop.
 
+#[cfg(target_pointer_width = "64")]
+use super::jit::JitDebugReader;
 use super::types::{ElfSectionInfo, ModuleInfo};
 use super::RDebugReader;
 use crate::error::{Error, Result};
 use crate::module_traits::SortedModules;
 use crate::FramehopSectionData;
-use crate::{path_to_name, ModuleImageBase, ModuleSource};
+use crate::{
+    path_to_name, JitSymbol, ModuleImageBase, ModuleSource, NativeUnwinderCore, RawNativeStack,
+};
 #[cfg(test)]
 use chronon_process::proc_maps::parse_proc_maps_line;
-use chronon_process::proc_maps::{proc_maps_entries, ProcMapEntry};
-use chronon_process::ProcessMemory;
+use chronon_process::proc_maps::{proc_maps_entries_iter, ProcMapEntry};
+use chronon_process::{CapturedRegs, ProcessMemory};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use smallvec::SmallVec;
+use std::hash::BuildHasher;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Capacity of the recently-attempted framehop range ring. Native stacks bounce
 /// among a few modules, so a handful of remembered ranges absorbs the repeated
 /// lookups; the oldest is dropped on overflow.
 const FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP: usize = 8;
+const MAPS_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ElfSectionSource {
@@ -47,6 +54,9 @@ pub struct ModuleManager {
     elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
     framehop_attempted_paths: HashSet<PathBuf>,
     framehop_attempted_ranges: SmallVec<[std::ops::Range<u64>; FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP]>,
+    #[cfg(target_pointer_width = "64")]
+    /// GDB JIT state sharing this process's configured memory reader.
+    jit_reader: JitDebugReader,
 
     /// Address of the last `link_map` entry (the one with `l_next == NULL`).
     /// When a new library is loaded, glibc appends it after this entry,
@@ -56,24 +66,22 @@ pub struct ModuleManager {
     /// Whether we've detected a change that still needs a successful
     /// `/proc/<pid>/maps` refresh before we can safely clear the signal.
     refresh_pending: bool,
+    /// Periodic maps checks cover unlinking and reusing the saved link-map node.
+    last_maps_refresh: Instant,
+    /// Skip parsing a periodic read whose complete contents were already accepted.
+    last_maps_fingerprint: Option<u64>,
+    /// Bound retries after a failed maps read or link-map baseline update.
+    refresh_failed: bool,
 }
 
 /// Changes produced while ensuring unwind data for one address.
+#[derive(Default)]
 pub struct EnsureUnwindModulesResult {
     /// `(owning_path, framehop_modules)` for the address, if any modules loaded.
     /// Newly built modules for the image that contains the requested address.
     pub path_modules: Option<(PathBuf, Box<[framehop::Module<FramehopSectionData>]>)>,
     /// Image metadata that changed and must reach the symbolizer first.
     pub metadata_path: Option<PathBuf>,
-}
-
-impl EnsureUnwindModulesResult {
-    fn empty() -> Self {
-        Self {
-            path_modules: None,
-            metadata_path: None,
-        }
-    }
 }
 
 /// Minimal reader interface for Linux linker map polling.
@@ -92,6 +100,8 @@ impl ModuleManager {
         process: chronon_process::LinuxProcess,
         python_runtime_address: Option<u64>,
     ) -> Self {
+        #[cfg(target_pointer_width = "64")]
+        let jit_reader = JitDebugReader::new(process.clone());
         Self {
             process,
             python_runtime_address,
@@ -100,8 +110,13 @@ impl ModuleManager {
             elf_cache: HashMap::default(),
             framehop_attempted_paths: HashSet::default(),
             framehop_attempted_ranges: SmallVec::new(),
+            #[cfg(target_pointer_width = "64")]
+            jit_reader,
             last_link_map_tail: 0,
             refresh_pending: false,
+            last_maps_refresh: Instant::now(),
+            last_maps_fingerprint: None,
+            refresh_failed: false,
         }
     }
 
@@ -124,15 +139,23 @@ impl ModuleManager {
         self.elf_cache.clear();
         self.framehop_attempted_paths.clear();
         self.framehop_attempted_ranges.clear();
+        #[cfg(target_pointer_width = "64")]
+        {
+            self.jit_reader = JitDebugReader::new(self.process.clone());
+        }
         self.last_link_map_tail = 0;
         self.refresh_pending = false;
+        self.last_maps_refresh = Instant::now();
+        self.last_maps_fingerprint = None;
+        self.refresh_failed = false;
     }
 
-    /// Check if libraries may have changed by checking the tail of the `link_map` chain.
+    /// Check the linker signal and periodically reconcile mappings it can miss.
     ///
     /// We store the address of the last entry in the chain (whose `l_next` is NULL).
     /// When glibc loads a new library, it appends after this entry, making its
-    /// `l_next` non-NULL. This is a single read to detect changes.
+    /// `l_next` non-NULL. Reusing or removing that node can leave it NULL, so a
+    /// maps refresh is also due once per second, including without a linker reader.
     ///
     /// Returns `true` if a refresh is needed (libraries may have changed).
     /// Returns `false` if no change is detected or the linker state cannot be
@@ -145,7 +168,14 @@ impl ModuleManager {
         &mut self,
         r_debug_reader: Option<&RDebugReader<P>>,
     ) -> bool {
-        r_debug_reader.is_some_and(|reader| self.check_for_changes_with(reader))
+        match r_debug_reader {
+            Some(reader) => self.check_for_changes_with(reader),
+            None => self.maps_revalidation_due(),
+        }
+    }
+
+    fn maps_revalidation_due(&self) -> bool {
+        self.last_maps_refresh.elapsed() >= MAPS_REVALIDATION_INTERVAL
     }
 
     fn check_for_changes_with<R: LinkMapReader>(&mut self, reader: &R) -> bool {
@@ -169,7 +199,11 @@ impl ModuleManager {
             return false;
         }
 
-        if self.refresh_pending {
+        let revalidation_due = self.maps_revalidation_due();
+        if self.refresh_failed && !revalidation_due {
+            return false;
+        }
+        if self.refresh_pending || revalidation_due {
             return true;
         }
 
@@ -222,10 +256,14 @@ impl ModuleManager {
     }
 
     fn update_link_map_tail_with<R: LinkMapReader>(&mut self, reader: &R) {
+        if self.last_link_map_tail != 0 && !self.refresh_pending {
+            return;
+        }
         match reader.link_map_tail() {
             Ok(tail) => {
                 self.last_link_map_tail = tail;
                 self.refresh_pending = false;
+                self.refresh_failed = false;
             }
             Err(error) => {
                 tracing::trace!(
@@ -233,6 +271,8 @@ impl ModuleManager {
                     error = %crate::error::ErrorChain(&error),
                     "link-map tail unreadable after refresh; keeping refresh pending"
                 );
+                self.refresh_pending = true;
+                self.refresh_failed = true;
             }
         }
     }
@@ -254,8 +294,15 @@ impl ModuleManager {
     pub fn refresh(&mut self) -> Result<HashSet<PathBuf>> {
         use chronon_process::ProcessMemory;
 
+        self.last_maps_refresh = Instant::now();
+        self.refresh_failed = true;
         let maps_path = format!("/proc/{}/maps", self.process.pid());
         let content = std::fs::read_to_string(&maps_path)?;
+        let fingerprint = rustc_hash::FxBuildHasher.hash_one(content.as_bytes());
+        if self.last_maps_fingerprint == Some(fingerprint) {
+            self.refresh_failed = false;
+            return Ok(HashSet::default());
+        }
 
         let mut new_modules = Self::parse_maps(&content)?;
         let stale_paths = Self::compute_stale_paths(&self.modules, &new_modules);
@@ -270,11 +317,14 @@ impl ModuleManager {
             self.modules = new_modules;
             self.identify_python_runtime()?;
             self.generation += 1;
+            self.last_link_map_tail = 0;
             self.framehop_attempted_paths
                 .retain(|path| !stale_paths.contains(path));
             self.framehop_attempted_ranges.clear();
         }
 
+        self.refresh_failed = false;
+        self.last_maps_fingerprint = Some(fingerprint);
         Ok(stale_paths)
     }
 
@@ -345,11 +395,14 @@ impl ModuleManager {
     /// mappings because non-contiguous mappings (common with PIE executables)
     /// would create incorrect address ranges that overlap with other libraries.
     fn parse_maps(content: &str) -> Result<Vec<ModuleInfo>> {
-        Ok(proc_maps_entries(content)
-            .map_err(|source| crate::Error::ProcMapsParse { source })?
-            .into_iter()
-            .filter_map(Self::module_from_map)
-            .collect())
+        let mut modules = Vec::new();
+        for entry in proc_maps_entries_iter(content) {
+            let entry = entry.map_err(|source| crate::Error::ProcMapsParse { source })?;
+            if let Some(module) = Self::module_from_map(entry) {
+                modules.push(module);
+            }
+        }
+        Ok(modules)
     }
 
     /// Parse a single line from /proc/[pid]/maps.
@@ -570,7 +623,7 @@ impl ModuleManager {
     /// current address.
     pub fn ensure_unwind_modules_for_address(&mut self, addr: u64) -> EnsureUnwindModulesResult {
         if self.has_attempted_framehop_for_address(addr) {
-            return EnsureUnwindModulesResult::empty();
+            return EnsureUnwindModulesResult::default();
         }
 
         let (path, range) = {
@@ -579,7 +632,7 @@ impl ModuleManager {
                 .find(addr)
                 .filter(|module| module.is_executable)
             else {
-                return EnsureUnwindModulesResult::empty();
+                return EnsureUnwindModulesResult::default();
             };
 
             if self
@@ -588,7 +641,7 @@ impl ModuleManager {
             {
                 let range = module.avma_range.clone();
                 self.remember_framehop_attempted_range(range);
-                return EnsureUnwindModulesResult::empty();
+                return EnsureUnwindModulesResult::default();
             }
 
             (module.path.clone(), module.avma_range.clone())
@@ -605,7 +658,7 @@ impl ModuleManager {
                 );
                 self.framehop_attempted_paths.insert(path);
                 self.remember_framehop_attempted_range(range);
-                return EnsureUnwindModulesResult::empty();
+                return EnsureUnwindModulesResult::default();
             }
         };
 
@@ -628,6 +681,102 @@ impl ModuleManager {
             path_modules,
             metadata_path,
         }
+    }
+    /// Unwind a live capture, loading ordinary metadata and retrying changed JIT CFI once.
+    /// Discovered metadata paths remain available even if unwinding fails.
+    pub fn unwind<R, E, F>(
+        &mut self,
+        core: &mut NativeUnwinderCore,
+        regs: &CapturedRegs,
+        read_memory: &mut R,
+        metadata_paths: &mut HashSet<PathBuf>,
+        mut is_python_runtime: F,
+    ) -> Result<RawNativeStack>
+    where
+        R: FnMut(u64) -> std::result::Result<u64, E>,
+        F: FnMut(u64) -> bool,
+    {
+        let load_modules = |manager: &mut Self, paths: &mut HashSet<PathBuf>, addr| {
+            let loaded = manager.ensure_unwind_modules_for_address(addr);
+            if let Some(path) = loaded.metadata_path {
+                paths.insert(path);
+            }
+            loaded.path_modules
+        };
+        let mut result = core.unwind_with_memory_reader_raw_lazy(
+            regs,
+            read_memory,
+            |addr| load_modules(self, metadata_paths, addr),
+            &mut is_python_runtime,
+        );
+        if let Some(address) = core.jit_refresh_address() {
+            if self.refresh_jit_for_address(address, core) {
+                result = core.retry_with_memory_reader_raw_lazy(
+                    regs,
+                    read_memory,
+                    |addr| load_modules(self, metadata_paths, addr),
+                    &mut is_python_runtime,
+                );
+            }
+        }
+        result
+    }
+
+    /// Initialize JIT state for a direct unwind without refreshing symbols mid-batch.
+    pub fn initialize_jit_modules(
+        &mut self,
+        core: &mut NativeUnwinderCore,
+    ) -> Option<Vec<JitSymbol>> {
+        #[cfg(target_pointer_width = "64")]
+        self.jit_reader
+            .registry
+            .initialize(self.generation, &self.modules);
+        self.apply_jit_updates(core)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    /// Poll registrations and publish removals before taking a native sample.
+    ///
+    /// Returns the complete symbol snapshot when registrations change, after
+    /// retiring old unwind modules.
+    pub fn poll_jit_modules(&mut self, core: &mut NativeUnwinderCore) -> Option<Vec<JitSymbol>> {
+        self.jit_reader
+            .registry
+            .refresh(self.generation, &self.modules);
+        self.apply_jit_updates(core)
+    }
+
+    /// Reload changed live CFI for a known JIT frame before retrying its capture.
+    fn refresh_jit_for_address(&mut self, address: u64, core: &mut NativeUnwinderCore) -> bool {
+        #[cfg(target_pointer_width = "64")]
+        if self.jit_reader.registry.refresh_for_address(address) {
+            // This refresh changes only unwind rules, preserving symbol identities.
+            self.jit_reader.apply_updates(core);
+            return true;
+        }
+        let _ = (address, core);
+        false
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    /// Publish staged JIT registration changes.
+    ///
+    /// Return a complete symbol snapshot only when registrations changed.
+    /// This does not poll the target; it drains updates from the last refresh.
+    fn apply_jit_updates(&mut self, core: &mut NativeUnwinderCore) -> Option<Vec<JitSymbol>> {
+        self.jit_reader.apply_updates(core)
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    /// Return no JIT updates on unsupported pointer widths.
+    pub fn poll_jit_modules(&mut self, _core: &mut NativeUnwinderCore) -> Option<Vec<JitSymbol>> {
+        None
+    }
+
+    #[cfg(not(target_pointer_width = "64"))]
+    /// Return no lazy JIT updates on unsupported pointer widths.
+    fn apply_jit_updates(&mut self, _core: &mut NativeUnwinderCore) -> Option<Vec<JitSymbol>> {
+        None
     }
 }
 

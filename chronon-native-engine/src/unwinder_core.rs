@@ -135,6 +135,7 @@ type FramehopUnwindRegs = <FramehopUnwinder as Unwinder>::UnwindRegs;
 pub struct NativeUnwinderCore {
     unwinder: FramehopUnwinder,
     caches: Box<[FramehopCache]>,
+    jit: Option<Box<JitUnwindState>>,
 
     config: NativeConfig,
     stats: NativeUnwinderStats,
@@ -142,6 +143,14 @@ pub struct NativeUnwinderCore {
     /// `None` is used by callers that always full-replace (macOS, core)
     /// and never need selective removal by path.
     tracked_modules: Vec<(Option<Arc<PathBuf>>, u64)>,
+}
+
+struct JitUnwindState {
+    unwinder: FramehopUnwinder,
+    modules: std::collections::BTreeMap<u64, (u64, PathBuf)>,
+    #[cfg(target_os = "linux")]
+    stats_before_attempt: NativeUnwinderStats,
+    refresh_address: Option<u64>,
 }
 
 #[doc(hidden)]
@@ -212,6 +221,16 @@ impl NativeStackSymbolizer {
 
     pub fn update_symbol_modules_for_path(&mut self, path: &Path, sym_modules: Box<[SymModule]>) {
         self.symbolizer.update_modules_for_path(path, sym_modules);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    /// Replace the complete GDB JIT symbol snapshot.
+    ///
+    /// An empty vector removes all JIT symbols. Replacement also invalidates
+    /// address-level JIT resolutions because code addresses may be reused.
+    pub fn set_jit_symbols(&mut self, symbols: Vec<crate::JitSymbol>) {
+        self.symbolizer.set_jit_symbols(symbols);
     }
 
     /// Discard all cached symbolization state for the supplied module paths.
@@ -308,6 +327,7 @@ impl NativeUnwinderCore {
     pub fn new(config: NativeConfig) -> Self {
         Self {
             unwinder: FramehopUnwinder::new(),
+            jit: None,
             caches: make_framehop_caches(),
             config,
             stats: NativeUnwinderStats::default(),
@@ -399,7 +419,68 @@ impl NativeUnwinderCore {
         }
     }
 
+    /// Install registered code independently of overlapping ordinary mappings.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn add_jit_modules_for_path(
+        &mut self,
+        path: PathBuf,
+        modules: Box<[framehop::Module<FramehopSectionData>]>,
+    ) {
+        if modules.is_empty() {
+            return;
+        }
+        let jit = self.jit.get_or_insert_with(|| {
+            Box::new(JitUnwindState {
+                unwinder: FramehopUnwinder::new(),
+                modules: std::collections::BTreeMap::new(),
+                stats_before_attempt: NativeUnwinderStats::default(),
+                refresh_address: None,
+            })
+        });
+        for module in modules {
+            let range = module.avma_range();
+            jit.modules.insert(range.start, (range.end, path.clone()));
+            jit.unwinder.remove_module(range.start);
+            jit.unwinder.add_module(module);
+        }
+    }
+
+    /// Retire generated code without removing the ordinary mapping beneath it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn remove_jit_modules_for_paths(&mut self, paths: &HashSet<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(jit) = &mut self.jit else {
+            return;
+        };
+        jit.modules.retain(|&start, (_, path)| {
+            if paths.contains(path) {
+                jit.unwinder.remove_module(start);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn is_jit_address(&self, address: u64) -> bool {
+        self.jit.as_ref().is_some_and(|jit| {
+            jit.modules
+                .range(..=address)
+                .next_back()
+                .is_some_and(|(_, (end, _))| address < *end)
+        })
+    }
+
+    fn request_jit_refresh(&mut self, address: u64) {
+        if let Some(jit) = &mut self.jit {
+            jit.refresh_address.get_or_insert(address);
+        }
+    }
+
     fn clear_framehop_modules(&mut self) {
+        self.jit = None;
         for (_, start) in self.tracked_modules.drain(..) {
             self.unwinder.remove_module(start);
         }
@@ -467,6 +548,13 @@ impl NativeUnwinderCore {
         M: FnMut(u64) -> Option<InjectedModules>,
         F: FnMut(u64) -> bool,
     {
+        if let Some(jit) = &mut self.jit {
+            jit.refresh_address = None;
+            #[cfg(target_os = "linux")]
+            if !jit.modules.is_empty() {
+                jit.stats_before_attempt = self.stats;
+            }
+        }
         let (pc, regs) = Self::convert_regs(regs)?;
         Ok(self.unwind_with_reader_raw_lazy(
             pc,
@@ -475,6 +563,33 @@ impl NativeUnwinderCore {
             &mut inject_modules,
             &mut is_python_runtime,
         ))
+    }
+
+    /// The first known JIT frame that failed or needed frame-pointer fallback.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn jit_refresh_address(&self) -> Option<u64> {
+        self.jit.as_ref().and_then(|jit| jit.refresh_address)
+    }
+
+    /// Retry the preceding capture after its JIT rules changed.
+    /// Replace the first attempt's diagnostics with those of the retry.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn retry_with_memory_reader_raw_lazy<R, E, M, F>(
+        &mut self,
+        regs: &CapturedRegs,
+        read_fn: &mut R,
+        inject_modules: M,
+        is_python_runtime: F,
+    ) -> crate::Result<RawNativeStack>
+    where
+        R: FnMut(u64) -> std::result::Result<u64, E>,
+        M: FnMut(u64) -> Option<InjectedModules>,
+        F: FnMut(u64) -> bool,
+    {
+        if let Some(jit) = &self.jit {
+            self.stats = jit.stats_before_attempt;
+        }
+        self.unwind_with_memory_reader_raw_lazy(regs, read_fn, inject_modules, is_python_runtime)
     }
 
     /// Manual unwind loop (not `iter_frames`) so callers can register framehop
@@ -504,9 +619,11 @@ impl NativeUnwinderCore {
             }
 
             let addr = frame_addr.address_for_lookup();
-            // Load unwind data before recording and unwinding this address.
-            if let Some((path, modules)) = inject_modules(addr) {
-                self.add_framehop_modules_for_path(path, modules);
+            let is_jit = self.is_jit_address(addr);
+            if !is_jit {
+                if let Some((path, modules)) = inject_modules(addr) {
+                    self.add_framehop_modules_for_path(path, modules);
+                }
             }
             frames.push(RawNativeFrame {
                 pc: addr,
@@ -516,13 +633,25 @@ impl NativeUnwinderCore {
 
             let shard = framehop_cache_shard(addr);
             let mut read_stack = |address| read_fn(address).map_err(|_| ());
-            match self.unwinder.unwind_frame_with_details(
+            let unwinder = if is_jit {
+                &self
+                    .jit
+                    .as_ref()
+                    .expect("known JIT address has state")
+                    .unwinder
+            } else {
+                &self.unwinder
+            };
+            match unwinder.unwind_frame_with_details(
                 frame_addr,
                 &mut regs,
                 &mut self.caches[shard],
                 &mut read_stack,
             ) {
                 Ok(outcome) => {
+                    if is_jit && outcome.fallback_reason().is_some() {
+                        self.request_jit_refresh(addr);
+                    }
                     let Some(return_address) = outcome.return_address() else {
                         // No return address is the normal end of a complete stack.
                         break;
@@ -537,6 +666,9 @@ impl NativeUnwinderCore {
                             frame_addr = next;
                         }
                         None => {
+                            if is_jit {
+                                self.request_jit_refresh(addr);
+                            }
                             stop_reason = NativeUnwindStopReason::FramehopError(
                                 crate::NativeFramehopErrorKind::ReturnAddressIsNull,
                             );
@@ -545,6 +677,9 @@ impl NativeUnwinderCore {
                     }
                 }
                 Err(error) => {
+                    if is_jit {
+                        self.request_jit_refresh(addr);
+                    }
                     tracing::debug!(name: "Framehop unwind error", "framehop error after {} frames: {:?}", frames.len(), error);
                     stop_reason =
                         NativeUnwindStopReason::FramehopError(classify_framehop_error(error));
@@ -666,6 +801,98 @@ fn make_framehop_caches() -> Box<[FramehopCache]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn jit_state_is_lazy_and_empty_state_skips_retry_checkpoints() {
+        let mut core = NativeUnwinderCore::new(NativeConfig::default());
+        let regs = CapturedRegs::X86_64(chronon_process::X86_64Regs {
+            rip: 0x1001,
+            rsp: 0x3000,
+            rbp: 0,
+            rax: 0,
+            rbx: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+        });
+        let mut read = |_| Err::<u64, ()>(());
+        core.unwind_with_memory_reader_raw_lazy(&regs, &mut read, |_| None, |_| false)
+            .unwrap();
+        assert!(core.jit.is_none());
+
+        let path = PathBuf::from("[jit-test]");
+        core.add_jit_modules_for_path(path.clone(), Box::default());
+        assert!(core.jit.is_none());
+        let module = framehop::Module::new(
+            "jit-test".into(),
+            0x1000..0x2000,
+            0x1000,
+            framehop::ExplicitModuleSectionInfo {
+                base_svma: 0x1000,
+                text_svma: Some(0x1000..0x2000),
+                text: None,
+                stubs_svma: None,
+                stub_helper_svma: None,
+                got_svma: None,
+                unwind_info: None,
+                eh_frame_svma: None,
+                eh_frame: None,
+                eh_frame_hdr_svma: None,
+                eh_frame_hdr: None,
+                debug_frame: None,
+                text_segment_svma: None,
+                text_segment: None,
+            },
+        );
+        core.add_jit_modules_for_path(path.clone(), vec![module.clone()].into_boxed_slice());
+        core.unwind_with_memory_reader_raw_lazy(&regs, &mut read, |_| None, |_| false)
+            .unwrap();
+        assert_eq!(core.jit_refresh_address(), Some(0x1001));
+        let checkpoint_frames = core
+            .jit
+            .as_ref()
+            .unwrap()
+            .stats_before_attempt
+            .frames_unwound();
+        assert_eq!(checkpoint_frames, 1);
+
+        core.remove_jit_modules_for_paths(&HashSet::from_iter([path.clone()]));
+        assert!(core.jit.as_ref().unwrap().modules.is_empty());
+        core.add_jit_modules_for_path(path.clone(), vec![module.clone()].into_boxed_slice());
+        core.retry_with_memory_reader_raw_lazy(&regs, &mut read, |_| None, |_| false)
+            .unwrap();
+        assert_eq!(core.stats.frames_unwound(), 2);
+
+        core.remove_jit_modules_for_paths(&HashSet::from_iter([path.clone()]));
+        core.unwind_with_memory_reader_raw_lazy(&regs, &mut read, |_| None, |_| false)
+            .unwrap();
+        assert_eq!(core.jit_refresh_address(), None);
+        assert_eq!(core.stats.frames_unwound(), 3);
+        assert_eq!(
+            core.jit
+                .as_ref()
+                .unwrap()
+                .stats_before_attempt
+                .frames_unwound(),
+            checkpoint_frames
+        );
+
+        core.add_jit_modules_for_path(path, vec![module].into_boxed_slice());
+        assert!(core.is_jit_address(0x1001));
+        core.replace_framehop_modules(Vec::new());
+        assert!(core.jit.is_none());
+        assert!(!core.is_jit_address(0x1001));
+    }
 
     #[cfg(target_arch = "x86_64")]
     #[test]

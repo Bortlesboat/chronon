@@ -935,6 +935,11 @@ impl FailedSampleSummary {
         // Error entries are recorded per thread, so the denominator must use
         // the per-thread sample count rather than per-iteration total_samples.
         let total_errors = stats.error_stats.total();
+        let sample_count = sample_count.saturating_add(
+            stats
+                .error_stats
+                .get(chronon::SampleErrorKind::NativeThreadCapture),
+        );
         Self {
             sample_count,
             successful: sample_count.saturating_sub(total_errors),
