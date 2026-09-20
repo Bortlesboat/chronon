@@ -237,11 +237,7 @@ impl HybridMergeSink {
         // Insert by raw input index so expansion does not move the boundary.
         while self.insertion_boundaries.peek() == Some(&input_index) {
             self.insertion_boundaries.next();
-            loop {
-                let frame = self
-                    .python_frames
-                    .next()
-                    .expect("validated entry slots have matching Python groups");
+            for frame in self.python_frames.by_ref() {
                 let starts_group = frame.entry_frame.address().is_some();
                 self.frames.push(into_python_frame(frame));
                 if starts_group {
@@ -249,14 +245,10 @@ impl HybridMergeSink {
                 }
             }
             let final_group = !self.truncated_tail && self.insertion_boundaries.peek().is_none();
-            while self.python_frames.peek().is_some_and(|frame| {
+            while let Some(frame) = self.python_frames.next_if(|frame| {
                 frame.entry_frame == EntryFrameState::NONE && (final_group || !frame.is_synthetic())
             }) {
-                self.frames.push(into_python_frame(
-                    self.python_frames
-                        .next()
-                        .expect("peeked Python frame exists"),
-                ));
+                self.frames.push(into_python_frame(frame));
             }
         }
     }

@@ -9,9 +9,20 @@ use std::time::Duration;
 mod chronon_binary_path;
 pub(crate) use chronon_binary_path::chronon_binary_path;
 pub(crate) mod chrometrace {
-    pub(crate) use chronon_test_support::{assert_chrometrace_trace, read_chrometrace_trace};
+    pub(crate) fn read_chrometrace_trace(
+        path: impl AsRef<std::path::Path>,
+    ) -> perfetto_protos::trace::Trace {
+        chronon_test_support::read_chrometrace_trace(path).expect("read Chrometrace artifact")
+    }
+
+    pub(crate) fn assert_chrometrace_trace(path: impl AsRef<std::path::Path>) {
+        chronon_test_support::assert_chrometrace_trace(path)
+            .expect("validate Chrometrace artifact");
+    }
 }
-pub(crate) use chronon_test_support::read_json_file;
+pub(crate) fn read_json_file(path: &str) -> serde_json::Value {
+    chronon_test_support::read_json_file(path).expect("read JSON artifact")
+}
 
 const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);

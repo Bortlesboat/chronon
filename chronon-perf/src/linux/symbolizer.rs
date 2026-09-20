@@ -47,7 +47,7 @@ impl ChrononNativeSymbolizer {
 }
 
 impl NativeSymbolizer for ChrononNativeSymbolizer {
-    type Error = std::convert::Infallible;
+    type Error = std::io::Error;
 
     fn symbolize(&mut self, mut batch: NativeBatch<'_>) -> std::result::Result<(), Self::Error> {
         let Some(inner) = self.inner.as_mut() else {
@@ -57,17 +57,18 @@ impl NativeSymbolizer for ChrononNativeSymbolizer {
             // Give each image one identity even when it has several mappings.
             // Chronon's exact-module cache uses that identity across requests.
             if let Entry::Vacant(entry) = self.modules.entry(request.mapping_id()) {
-                let identity = *self
-                    .image_identities
-                    .entry(request.image_id())
-                    .or_insert_with(|| {
+                let identity = match self.image_identities.entry(request.image_id()) {
+                    Entry::Occupied(identity) => *identity.get(),
+                    Entry::Vacant(entry) => {
+                        let next_identity =
+                            self.next_image_identity.checked_add(1).ok_or_else(|| {
+                                std::io::Error::other("native image identity space exhausted")
+                            })?;
                         let identity = ExactSymModuleIdentity::new(self.next_image_identity);
-                        self.next_image_identity = self
-                            .next_image_identity
-                            .checked_add(1)
-                            .expect("native image identity space exhausted");
-                        identity
-                    });
+                        self.next_image_identity = next_identity;
+                        *entry.insert(identity)
+                    }
+                };
                 entry.insert(CachedModule {
                     module: convert_sym_module(request.mapping(), identity),
                     image_id: request.image_id(),
@@ -84,12 +85,14 @@ impl NativeSymbolizer for ChrononNativeSymbolizer {
             }),
             &mut self.results,
         );
-        // The direct symbolizer returns one result per request in input order.
-        let mut resolved = self.results.drain(..);
-        for (_, output) in batch.entries() {
-            *output = convert_symbols(resolved.next().expect("direct request has a result"));
+        if self.results.len() != batch.lookups().len() {
+            return Err(std::io::Error::other(
+                "native symbolizer returned an incomplete batch",
+            ));
         }
-        debug_assert!(resolved.next().is_none());
+        for ((_, output), resolved) in batch.entries().zip(self.results.drain(..)) {
+            *output = convert_symbols(resolved);
+        }
         Ok(())
     }
 

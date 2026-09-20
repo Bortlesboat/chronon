@@ -21,7 +21,7 @@ rustc-hash.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-stackpulse = { version = "0.11.1", default-features = false }
+stackpulse = { version = "0.12.1", default-features = false }
 thiserror.workspace = true
 tracing = { workspace = true, features = ["release_max_level_debug"] }
 
@@ -31,4 +31,4 @@ compression = []
 debuginfod = ["chronon-native-engine/debuginfod"]
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-stackpulse = { version = "0.11.1", default-features = false, features = ["bench-support"] }
+stackpulse = { version = "0.12.1", default-features = false, features = ["bench-support"] }

@@ -119,14 +119,13 @@ impl<W: Write> TraceStream<W> {
 
 pub(super) struct ThreadTrack {
     uuid: u64,
-    last_sample_us: Option<u64>,
+    last_sample_us: u64,
     stack: Vec<u32>,
 }
 
 impl ThreadTrack {
     pub(super) fn last_sample_us(&self) -> u64 {
         self.last_sample_us
-            .expect("stored thread track has at least one sample")
     }
 
     pub(super) fn has_open_stack(&self) -> bool {
@@ -136,16 +135,14 @@ impl ThreadTrack {
     pub(super) fn sample_end_timestamp(&self, timestamp_us: u64, sample_interval_us: u64) -> u64 {
         // Do not end an open slice before its last sample or more than one
         // interval after it.
-        self.last_sample_us.map_or(timestamp_us, |previous| {
-            timestamp_us
-                .max(previous)
-                .min(previous.saturating_add(sample_interval_us))
-        })
+        timestamp_us
+            .max(self.last_sample_us)
+            .min(self.last_sample_us.saturating_add(sample_interval_us))
     }
 
     pub(super) fn advance_samples(&mut self, sample_interval_us: u64, count: u64) {
         let delta = sample_interval_us.saturating_mul(count);
-        self.last_sample_us = Some(self.last_sample_us().saturating_add(delta));
+        self.last_sample_us = self.last_sample_us.saturating_add(delta);
     }
 }
 
@@ -211,6 +208,7 @@ impl TraceWriter {
         process_id: i32,
         thread_id: u64,
         process_name: Option<&str>,
+        timestamp_us: u64,
     ) -> io::Result<ThreadTrack> {
         // Perfetto thread descriptors require a signed 32-bit TID. Process
         // tracks use the high UUID bit so they cannot collide with thread UUIDs.
@@ -269,7 +267,7 @@ impl TraceWriter {
 
         Ok(ThreadTrack {
             uuid,
-            last_sample_us: None,
+            last_sample_us: timestamp_us,
             stack: Vec::new(),
         })
     }
@@ -285,19 +283,13 @@ impl TraceWriter {
     ) -> io::Result<()> {
         // Clamp regressions to the prior timestamp. A gap longer than one
         // interval closes the old stack before the new sample begins.
-        let timestamp_us = track
-            .last_sample_us
-            .map_or(timestamp_us, |previous| timestamp_us.max(previous));
-        let previous_end_us = track
-            .last_sample_us
-            .map(|previous| previous.saturating_add(sample_interval_us));
-        if let Some(previous_end_us) =
-            previous_end_us.filter(|end| *end < timestamp_us && track.has_open_stack())
-        {
+        let timestamp_us = timestamp_us.max(track.last_sample_us);
+        let previous_end_us = track.last_sample_us.saturating_add(sample_interval_us);
+        if previous_end_us < timestamp_us && track.has_open_stack() {
             self.transition_stack(frames, track, previous_end_us, &[], status)?;
         }
         self.transition_stack(frames, track, timestamp_us, stack, status)?;
-        track.last_sample_us = Some(timestamp_us);
+        track.last_sample_us = timestamp_us;
         Ok(())
     }
 
@@ -327,7 +319,7 @@ impl TraceWriter {
             timestamp_us,
         )?;
         track.stack.clear();
-        track.last_sample_us = Some(timestamp_us);
+        track.last_sample_us = timestamp_us;
         Ok(())
     }
 

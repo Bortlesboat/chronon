@@ -27,7 +27,7 @@ use crate::python::stack::bookmark::{
     clear_bookmark, read_bookmark_and_top, write_bookmark, BookmarkLocation, BookmarkOffsets,
 };
 use crate::types::frame::{EntryFrameState, FrameList};
-use crate::{IncompleteFrameWalkReason, ProcessMemory, Result};
+use crate::{Error, IncompleteFrameWalkReason, ProcessMemory, Result};
 use chronon_process::capture::ThreadCapture;
 use chronon_process::debug_log;
 use chronon_python_engine::FrameAddr;
@@ -56,7 +56,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         let top = self.ctx.initial_frame;
         let tstate = self.owner_tstate;
         let lookup = self
-            .frame_cache()
+            .frame_cache()?
             .lookup_cached_tail(tstate, input.bookmark);
         debug_log!(
             "Frame-cache lookup",
@@ -111,13 +111,13 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         let WalkOutcome::ReachedStop { caller } = outcome else {
             // The walker stops only after adding A. If it skipped A, it has
             // already read the rest of the stack, so there is no tail to attach.
-            return Ok(self.finish_full_walk(
+            return self.finish_full_walk(
                 outcome,
                 site,
                 bookmark,
                 MissCause::StopNotReached,
                 false,
-            ));
+            );
         };
 
         if let Err(cause) = self.validate_cached_tail(
@@ -133,13 +133,12 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             let outcome = self.continue_after_rejected_tail(caller)?;
             let output = self.finish_cache_miss(outcome, cause);
             self.clear_bookmark_or_disable_cache(site);
-            return Ok(output);
+            return output;
         }
         self.ensure_frame_limit(candidate.remaining_walked_frames)?;
-        let frame_cache = self
-            .unwinder
-            .frame_cache_mut()
-            .expect("the frame cache stays enabled during cached collection");
+        let frame_cache = self.unwinder.frame_cache_mut().ok_or_else(|| {
+            Error::InvalidData("frame cache is unavailable during cached collection".into())
+        })?;
         let (frames, _) =
             frame_cache.commit_validated_tail(candidate, bookmark.sequence, &mut self.buffer);
         Ok(CollectedFrames::Complete(frames))
@@ -167,7 +166,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             // not save it.
             self.top_frame_snapshot = None;
             let outcome = self.walk_from_top(None)?;
-            return Ok(self.finish_cache_miss(outcome, MissCause::Unproven));
+            return self.finish_cache_miss(outcome, MissCause::Unproven);
         }
 
         self.top_frame_snapshot = None;
@@ -177,20 +176,14 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             let outcome = self.walk_from_top(None)?;
             let output = self.finish_cache_miss(outcome, cause);
             self.clear_bookmark_or_disable_cache(site);
-            return Ok(output);
+            return output;
         }
 
         let outcome = self.walk_from_top(Some(old_bookmark.frame))?;
         let WalkOutcome::ReachedStop { caller } = outcome else {
             // A was skipped or the live chain ended without reaching it. We
             // cannot attach saved [B, C], so finish this as a full-walk miss.
-            return Ok(self.finish_full_walk(
-                outcome,
-                site,
-                expected,
-                MissCause::StopNotReached,
-                true,
-            ));
+            return self.finish_full_walk(outcome, site, expected, MissCause::StopNotReached, true);
         };
         if let Err(cause) = self.validate_cached_tail(candidate, caller, expected, site, false) {
             // Fresh A did not point to saved B, the bookmark or top changed, or
@@ -199,13 +192,12 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             let outcome = self.continue_after_rejected_tail(caller)?;
             let output = self.finish_cache_miss(outcome, cause);
             self.clear_bookmark_or_disable_cache(site);
-            return Ok(output);
+            return output;
         }
         self.ensure_frame_limit(candidate.remaining_walked_frames)?;
-        let frame_cache = self
-            .unwinder
-            .frame_cache_mut()
-            .expect("the frame cache stays enabled during cached collection");
+        let frame_cache = self.unwinder.frame_cache_mut().ok_or_else(|| {
+            Error::InvalidData("frame cache is unavailable during cached collection".into())
+        })?;
         let (frames, stored) =
             frame_cache.commit_validated_tail(candidate, expected.sequence, &mut self.buffer);
         let output = CollectedFrames::Complete(frames);
@@ -245,7 +237,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             // The walk can still be returned. Without bookmark A, we cannot tell
             // whether A returned while it was being read, so do not save it.
             let outcome = self.walk_from_top(None)?;
-            return Ok(self.finish_cache_miss(outcome, MissCause::Unproven));
+            return self.finish_cache_miss(outcome, MissCause::Unproven);
         }
         if let Err(cause) = self.prepare_reads_and_confirm_top(site, expected, top) {
             // The bookmark or top changed, or the reread failed. Finish without
@@ -255,17 +247,17 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             if bookmark_was_written {
                 self.clear_bookmark_or_disable_cache(site);
             }
-            return Ok(output);
+            return output;
         }
 
         let outcome = self.walk_from_top(None)?;
-        Ok(self.finish_full_walk(outcome, site, expected, cause, bookmark_was_written))
+        self.finish_full_walk(outcome, site, expected, cause, bookmark_was_written)
     }
 
-    fn frame_cache(&mut self) -> &mut FrameCache {
-        self.unwinder
-            .frame_cache_mut()
-            .expect("the frame cache stays enabled during cached collection")
+    fn frame_cache(&mut self) -> Result<&mut FrameCache> {
+        self.unwinder.frame_cache_mut().ok_or_else(|| {
+            Error::InvalidData("frame cache is unavailable during cached collection".into())
+        })
     }
 
     fn clear_bookmark_or_disable_cache(&mut self, site: BookmarkLocation) {
@@ -380,6 +372,7 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         let native_group_completion = if let Some(group_start) = self.current_group_start {
             let address = self
                 .frame_cache()
+                .map_err(|_| MissCause::Unproven)?
                 .cached_entry_for_group(candidate)
                 .ok_or(MissCause::StopNotReached)?;
             Some((group_start, address))
@@ -407,7 +400,11 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
     // Return a full fallback walk and count the miss. If the thread state said
     // the base was C but the walk stopped at B, [A, B] is incomplete, so return
     // no frames instead of pretending it is a shorter stack.
-    fn finish_cache_miss(&mut self, outcome: WalkOutcome, cause: MissCause) -> CollectedFrames {
+    fn finish_cache_miss(
+        &mut self,
+        outcome: WalkOutcome,
+        cause: MissCause,
+    ) -> Result<CollectedFrames> {
         let (cause, output) = match outcome {
             WalkOutcome::MissingExpectedBase { expected_base, got } => {
                 debug_log!(
@@ -432,11 +429,13 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
                 ))),
             ),
             WalkOutcome::ReachedStop { .. } => {
-                unreachable!("complete-walk finalizer received a stopped prefix")
+                return Err(Error::InvalidData(
+                    "cannot finalize a stopped frame prefix as a complete walk".into(),
+                ))
             }
         };
-        self.frame_cache().record_miss(cause);
-        output
+        self.frame_cache()?.record_miss(cause);
+        Ok(output)
     }
 
     // Save [A, B, C] only if the final reread still says bookmark A and top A.
@@ -449,10 +448,12 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
         expected: FrameBookmark,
         initial_cause: MissCause,
         bookmark_was_written: bool,
-    ) -> CollectedFrames {
+    ) -> Result<CollectedFrames> {
         match outcome {
             WalkOutcome::ReachedStop { .. } => {
-                unreachable!("full-walk finalizer received a stopped prefix");
+                return Err(Error::InvalidData(
+                    "cannot cache a stopped frame prefix as a full walk".into(),
+                ));
             }
             WalkOutcome::MissingExpectedBase { .. } => {
                 let output = self.finish_cache_miss(outcome, MissCause::WalkIncomplete);
@@ -477,12 +478,11 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             }
             return output;
         }
-        self.frame_cache().record_miss(initial_cause);
+        self.frame_cache()?.record_miss(initial_cause);
         let tstate = self.owner_tstate;
-        let frame_cache = self
-            .unwinder
-            .frame_cache_mut()
-            .expect("the frame cache stays enabled during cached collection");
+        let frame_cache = self.unwinder.frame_cache_mut().ok_or_else(|| {
+            Error::InvalidData("frame cache is unavailable during cached collection".into())
+        })?;
         let (frames, stored) =
             frame_cache.store_full_walk(tstate, expected.sequence, &mut self.buffer);
         let output = CollectedFrames::Complete(frames);
@@ -491,6 +491,6 @@ impl<'a, P: ProcessMemory, C: ThreadCapture, S> FrameWalker<'a, P, C, S> {
             // bookmark A, so clear it.
             self.clear_bookmark_or_disable_cache(site);
         }
-        output
+        Ok(output)
     }
 }

@@ -222,9 +222,7 @@ pub(super) fn dump_live_pid(
             }
             crate::profiler::dump::DumpLifecycleEvent::PythonVersion(version) => {
                 trace_unwinder_initialized(
-                    header
-                        .as_ref()
-                        .expect("dump header is prepared before version detection"),
+                    header.get_or_insert_with(|| DumpHeader::for_live_pid(pid, role.lineage())),
                     version,
                 );
             }
@@ -236,8 +234,9 @@ pub(super) fn dump_live_pid(
     );
     match result {
         Ok(LiveDump { report, unwinder }) => {
-            let header = header.expect("successful dump initialized its header");
-            let outcome = finish_dump_report(out, pid, report, &header, opts, role);
+            let header =
+                header.get_or_insert_with(|| DumpHeader::for_live_pid(pid, role.lineage()));
+            let outcome = finish_dump_report(out, pid, report, header, opts, role);
             drop(unwinder);
             outcome
         }

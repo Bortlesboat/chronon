@@ -601,7 +601,7 @@ fn capture_syscalls(
 /// Sends `WaitingForThreadStops` once if a result has a stop that can be retried
 /// and the timeout is not zero.
 fn run_with_retries<T, E>(
-    mut attempt_dump: impl FnMut() -> Result<T, E>,
+    attempt_dump: impl FnMut() -> Result<T, E>,
     timeout: Duration,
     lifecycle: &mut impl FnMut(DumpLifecycleEvent),
 ) -> Result<(T, u32, bool), E>
@@ -609,62 +609,85 @@ where
     T: CollectedDump,
     E: Display,
 {
-    let deadline = Instant::now() + timeout;
-    let mut attempts = 0;
-    let mut fallback_result = None;
-    let mut fallback_has_usable_frames = false;
-    let mut last_error = None;
+    run_with_retry_timing(
+        attempt_dump,
+        timeout,
+        lifecycle,
+        Instant::now,
+        |delay| match delay {
+            Some(delay) => thread::sleep(delay),
+            None => thread::yield_now(),
+        },
+    )
+}
+
+fn run_with_retry_timing<T, E>(
+    mut attempt_dump: impl FnMut() -> Result<T, E>,
+    timeout: Duration,
+    lifecycle: &mut impl FnMut(DumpLifecycleEvent),
+    now: impl Fn() -> Instant,
+    mut wait: impl FnMut(Option<Duration>),
+) -> Result<(T, u32, bool), E>
+where
+    T: CollectedDump,
+    E: Display,
+{
+    let deadline = now() + timeout;
+    let mut attempt = |number| {
+        attempt_dump().inspect_err(|error| {
+            tracing::trace!(
+                target: "chronon::dump",
+                attempt = number,
+                error = %error,
+                "dump attempt failed, retrying"
+            );
+        })
+    };
+    let mut attempts = 1;
+    let mut fallback = attempt(attempts);
     let mut delay: Option<Duration> = None;
     let mut announced_wait = false;
 
     loop {
-        if attempts > 0 && Instant::now() >= deadline {
-            break;
-        }
-        attempts += 1;
-        match attempt_dump() {
-            Ok(value) => {
-                let has_usable_frames = value.has_usable_frames();
-                let has_retryable_stop_issues = value.has_retryable_stop_issues();
-                if has_usable_frames && !has_retryable_stop_issues {
-                    return Ok((value, attempts, true));
-                }
-                if has_retryable_stop_issues && !announced_wait && !timeout.is_zero() {
-                    lifecycle(DumpLifecycleEvent::WaitingForThreadStops(timeout));
-                    announced_wait = true;
-                }
-                if has_usable_frames || !fallback_has_usable_frames {
-                    fallback_result = Some(value);
-                    fallback_has_usable_frames = has_usable_frames;
-                }
+        if let Ok(value) = &fallback {
+            let retryable = value.has_retryable_stop_issues();
+            if value.has_usable_frames() && !retryable {
+                return fallback.map(|value| (value, attempts, true));
             }
-            Err(error) => {
-                tracing::trace!(
-                    target: "chronon::dump",
-                    attempt = attempts,
-                    error = %error,
-                    "dump attempt failed, retrying"
-                );
-                last_error = Some(error);
+            if retryable && !announced_wait && !timeout.is_zero() {
+                lifecycle(DumpLifecycleEvent::WaitingForThreadStops(timeout));
+                announced_wait = true;
             }
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(now());
         if remaining.is_zero() {
             break;
         }
         if let Some(current) = delay {
-            thread::sleep(current.min(remaining));
+            wait(Some(current.min(remaining)));
             delay = Some((current * 2).min(MAX_RETRY_DELAY));
         } else {
-            thread::yield_now();
+            wait(None);
             delay = Some(INITIAL_RETRY_DELAY);
+        }
+        if now() >= deadline {
+            break;
+        }
+
+        attempts += 1;
+        let result = attempt(attempts);
+        let keep_fallback = match (&fallback, &result) {
+            (Ok(previous), Ok(value)) => previous.has_usable_frames() && !value.has_usable_frames(),
+            (Ok(_), Err(_)) => true,
+            _ => false,
+        };
+        if !keep_fallback {
+            fallback = result;
         }
     }
 
-    fallback_result
-        .map(|value| (value, attempts, false))
-        .ok_or_else(|| last_error.expect("every dump attempt failed without a result"))
+    fallback.map(|value| (value, attempts, false))
 }
 
 #[cfg(test)]
@@ -672,6 +695,46 @@ mod retry_tests {
     use super::*;
     use chronon::{FrameInfo, FrameList, ThreadInfo};
     use chronon_unwind::{DumpInterpreterResult, DumpThreadResult, DumpThreadStopIssue};
+
+    use std::cell::{Cell, RefCell};
+
+    struct TestClock {
+        now: Cell<Instant>,
+        waits: RefCell<Vec<Option<Duration>>>,
+        wait_overrun: Duration,
+    }
+
+    impl TestClock {
+        fn new() -> Self {
+            Self {
+                now: Cell::new(Instant::now()),
+                waits: RefCell::new(Vec::new()),
+                wait_overrun: Duration::ZERO,
+            }
+        }
+
+        fn advance(&self, elapsed: Duration) {
+            self.now.set(self.now.get() + elapsed);
+        }
+
+        fn run<T: CollectedDump, E: Display>(
+            &self,
+            attempt_dump: impl FnMut() -> Result<T, E>,
+            timeout: Duration,
+            lifecycle: &mut impl FnMut(DumpLifecycleEvent),
+        ) -> Result<(T, u32, bool), E> {
+            run_with_retry_timing(
+                attempt_dump,
+                timeout,
+                lifecycle,
+                || self.now.get(),
+                |delay| {
+                    self.waits.borrow_mut().push(delay);
+                    self.advance(delay.unwrap_or_default() + self.wait_overrun);
+                },
+            )
+        }
+    }
 
     fn python_dump(stop_issue: Option<DumpThreadStopIssue>) -> Vec<DumpInterpreterResult> {
         vec![DumpInterpreterResult {
@@ -689,6 +752,123 @@ mod retry_tests {
                 stop_issue,
             }],
         }]
+    }
+
+    #[test]
+    fn zero_timeout_returns_the_first_error() {
+        let error = run_with_retries::<Vec<DumpInterpreterResult>, _>(
+            || Err("attach failed"),
+            Duration::ZERO,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(error, "attach failed");
+    }
+
+    #[test]
+    fn retries_keep_usable_frames_after_empty_results_and_errors() {
+        let clock = TestClock::new();
+        let mut attempts = 0;
+        let (dump, count, complete) = clock
+            .run(
+                || {
+                    attempts += 1;
+                    match attempts {
+                        1 => Ok(python_dump(Some(DumpThreadStopIssue::Pending))),
+                        2 => Ok(Vec::new()),
+                        _ => Err("read failed"),
+                    }
+                },
+                INITIAL_RETRY_DELAY * 2,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!((attempts, count), (3, 3));
+        assert!(!complete);
+        assert!(dump.has_usable_frames());
+    }
+
+    #[test]
+    fn retries_return_the_last_error_when_no_attempt_succeeds() {
+        let clock = TestClock::new();
+        let mut attempts = 0_u32;
+        let error = clock
+            .run::<Vec<DumpInterpreterResult>, _>(
+                || {
+                    attempts += 1;
+                    Err(attempts)
+                },
+                INITIAL_RETRY_DELAY * 2,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(error, attempts);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn deadline_expiring_during_first_attempt_returns_its_error() {
+        let clock = TestClock::new();
+        let mut attempts = 0;
+        let error = clock
+            .run::<Vec<DumpInterpreterResult>, _>(
+                || {
+                    attempts += 1;
+                    clock.advance(Duration::from_millis(20));
+                    Err("read failed")
+                },
+                Duration::from_millis(10),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(error, "read failed");
+        assert_eq!(attempts, 1);
+        assert!(clock.waits.borrow().is_empty());
+    }
+
+    #[test]
+    fn deadline_expiring_during_yield_does_not_start_another_attempt() {
+        let clock = TestClock {
+            wait_overrun: Duration::from_millis(20),
+            ..TestClock::new()
+        };
+        let mut attempts = 0;
+        let error = clock
+            .run::<Vec<DumpInterpreterResult>, _>(
+                || {
+                    attempts += 1;
+                    Err(attempts)
+                },
+                Duration::from_millis(10),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert_eq!((error, attempts), (1, 1));
+        assert_eq!(*clock.waits.borrow(), [None]);
+    }
+
+    #[test]
+    fn retry_backoff_is_capped_and_waits_only_until_the_deadline() {
+        let clock = TestClock::new();
+        let mut attempts = 0;
+        let error = clock
+            .run::<Vec<DumpInterpreterResult>, _>(
+                || {
+                    attempts += 1;
+                    Err(attempts)
+                },
+                Duration::from_millis(20),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        let expected = std::iter::once(None)
+            .chain(
+                [50, 100, 200, 400, 800, 1600, 3200, 5000, 5000, 3650]
+                    .map(|micros| Some(Duration::from_micros(micros))),
+            )
+            .collect::<Vec<_>>();
+        assert_eq!(*clock.waits.borrow(), expected);
+        assert_eq!((error, attempts), (11, 11));
     }
 
     #[test]
@@ -733,21 +913,23 @@ mod retry_tests {
     #[test]
     fn retries_pending_stops_but_not_uninterruptible_threads() {
         // GIVEN
+        let clock = TestClock::new();
         let mut attempts = 0;
         let mut waits = 0;
 
         // WHEN
-        let (_, count, complete) = run_with_retries(
-            || {
-                attempts += 1;
-                Ok::<_, &'static str>(python_dump(
-                    (attempts == 1).then_some(DumpThreadStopIssue::Pending),
-                ))
-            },
-            DUMP_RETRY_TIMEOUT,
-            &mut |_| waits += 1,
-        )
-        .unwrap();
+        let (_, count, complete) = clock
+            .run(
+                || {
+                    attempts += 1;
+                    Ok::<_, &'static str>(python_dump(
+                        (attempts == 1).then_some(DumpThreadStopIssue::Pending),
+                    ))
+                },
+                DUMP_RETRY_TIMEOUT,
+                &mut |_| waits += 1,
+            )
+            .unwrap();
 
         // THEN
         assert_eq!((count, complete, waits), (2, true, 1));
@@ -756,15 +938,18 @@ mod retry_tests {
         let mut attempts = 0;
 
         // WHEN
-        let (_, count, complete) = run_with_retries(
-            || {
-                attempts += 1;
-                Ok::<_, &'static str>(python_dump(Some(DumpThreadStopIssue::UninterruptibleSleep)))
-            },
-            DUMP_RETRY_TIMEOUT,
-            &mut |_| {},
-        )
-        .unwrap();
+        let (_, count, complete) = clock
+            .run(
+                || {
+                    attempts += 1;
+                    Ok::<_, &'static str>(python_dump(Some(
+                        DumpThreadStopIssue::UninterruptibleSleep,
+                    )))
+                },
+                DUMP_RETRY_TIMEOUT,
+                &mut |_| {},
+            )
+            .unwrap();
 
         // THEN
         assert_eq!((attempts, count, complete), (1, 1, true));
@@ -796,12 +981,11 @@ pub(crate) struct SiblingRelation {
 }
 
 fn write_relation(output: &mut String, relation: SiblingRelation) {
-    write!(
+    let _ = write!(
         output,
         "{}/{} of {}",
         relation.index, relation.count, relation.parent_pid
-    )
-    .expect("writing to a String cannot fail");
+    );
 }
 
 pub(crate) fn format_lineage(lineage: &[SiblingRelation]) -> String {

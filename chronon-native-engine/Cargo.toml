@@ -24,11 +24,12 @@ bytemuck.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+stackpulse-jit = "0.1.0"
 crc32fast = "1"
 gsym-cache = { workspace = true, features = ["lookup"] }
 gsym-rs.workspace = true
 nix = { workspace = true, features = ["ptrace", "uio"] }
-gimli = { version = "0.33", default-features = false, features = ["read-all"] }
+gimli = { version = "0.34", default-features = false, features = ["read-all"] }
 smallvec = "1.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -36,7 +37,7 @@ mach2 = "0.4"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 flate2 = { version = "1", features = ["zlib-rs"] }
-framehop = { package = "framehop-stackpulse", version = "0.16.5" }
+framehop = { package = "framehop-stackpulse", version = "0.17.1" }
 object.workspace = true
 tokio = { version = "1.38", features = ["rt", "io-util", "sync", "time", "net"] }
 wholesym = { git = "https://github.com/mstange/samply", rev = "1920bd32c569de5650d1129eb035f43bd28ace27", features = ["api"] }

@@ -211,9 +211,9 @@ fn code_id_for<P: ProcessMemory, C: ThreadCapture, S>(
     let first_lineno = code_object.firstlineno()?;
     let addr_code_adaptive = code_object.addr_code_adaptive()?;
     let (interner, code_table) = unwinder.core.caches.intern_state_mut();
-    let file_name = interner.intern(&file);
+    let file_name = interner.intern(&file)?;
     let meta = CodeMeta {
-        func_name: interner.intern(&func),
+        func_name: interner.intern(&func)?,
         file_name,
         basename_start: u32::try_from(chronon_process::basename_start(&file)).unwrap_or(u32::MAX),
         first_lineno,
@@ -221,7 +221,7 @@ fn code_id_for<P: ProcessMemory, C: ThreadCapture, S>(
         addr_code_adaptive,
     };
 
-    Ok(code_table.insert(cache_key, meta))
+    Ok(code_table.insert(cache_key, meta)?)
 }
 
 /// Calculate the bytecode address offset for line table lookup.
@@ -263,14 +263,14 @@ fn code_location(
     code_table: &mut CodeTable,
     code_id: CodeId,
     bytecode_offset: usize,
-) -> LocationInfo {
+) -> Result<LocationInfo> {
     if let Some(cached_info) = code_table.get_location(code_id, bytecode_offset) {
-        return *cached_info;
+        return Ok(*cached_info);
     }
 
     let meta = code_table
         .meta(code_id)
-        .expect("code id came from this table");
+        .ok_or_else(|| Error::InvalidData("code metadata handle is no longer valid".into()))?;
     let parsed = parse_linetable(bytecode_offset, &meta.linetable, meta.first_lineno);
     debug_log!(
         "Line table parse result",
@@ -289,7 +289,7 @@ fn code_location(
         end_column: -1,
     });
     code_table.insert_location(code_id, bytecode_offset, info);
-    info
+    Ok(info)
 }
 
 /// Parse a code object from remote memory and extract frame information.
@@ -323,7 +323,7 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
         .caches
         .code_table()
         .meta(code_id)
-        .expect("code id came from this table")
+        .ok_or_else(|| Error::InvalidData("code metadata handle is no longer valid".into()))?
         .addr_code_adaptive;
 
     // Calculate bytecode offset for line table lookup (division by 2 converts byte offset
@@ -350,7 +350,7 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
     // negative result casts outside the table and produces an unknown location.
     let addrq_usize = addrq as usize;
 
-    let location = code_location(unwinder.core.caches.code_table_mut(), code_id, addrq_usize);
+    let location = code_location(unwinder.core.caches.code_table_mut(), code_id, addrq_usize)?;
 
     let opcode_obj = if unwinder.core.python_config.opcodes {
         // Opcode is in low byte, high byte contains inline cache/operand data
@@ -370,15 +370,15 @@ pub(in crate::python) fn parse_code_object<P: ProcessMemory, C: ThreadCapture, S
         .caches
         .code_table()
         .meta(code_id)
-        .expect("code id came from this table");
+        .ok_or_else(|| Error::InvalidData("code metadata handle is no longer valid".into()))?;
     let tuple = FrameInfo {
-        file_name: interner
-            .resolve_rc(meta.file_name)
-            .expect("code metadata symbols came from this interner"),
+        file_name: interner.resolve_rc(meta.file_name).ok_or_else(|| {
+            Error::InvalidData("code metadata string handle is no longer valid".into())
+        })?,
         location,
-        func_name: interner
-            .resolve_rc(meta.func_name)
-            .expect("code metadata symbols came from this interner"),
+        func_name: interner.resolve_rc(meta.func_name).ok_or_else(|| {
+            Error::InvalidData("code metadata string handle is no longer valid".into())
+        })?,
         opcode: opcode_obj,
         entry_frame: Default::default(),
         basename_start: meta.basename_start,

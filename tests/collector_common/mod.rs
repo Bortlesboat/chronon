@@ -8,7 +8,9 @@ use tempfile::{NamedTempFile, TempDir};
 use chronon_formats::collectors::{CaptureMetadata, Collector, ProcessCaptureInfo};
 use chronon_process::{FrameInfo, FrameList, LocationInfo, ThreadStatus};
 
-pub(crate) use chronon_test_support::read_json_file;
+pub(crate) fn read_json_file(path: &str) -> serde_json::Value {
+    chronon_test_support::read_json_file(path).expect("read JSON artifact")
+}
 
 pub(crate) fn make_frame(func: &str, file: &str, lineno: i32) -> FrameInfo {
     FrameInfo {

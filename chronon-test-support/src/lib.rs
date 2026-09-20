@@ -14,40 +14,49 @@ use perfetto_protos::track_event::track_event::Type;
 use protobuf::Message;
 
 /// Read and parse a JSON test artifact with a useful failure preview.
-#[must_use]
-pub fn read_json_file(path: &str) -> serde_json::Value {
-    let content = std::fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("Failed to read file '{path}': {error}"));
-    serde_json::from_str(&content).unwrap_or_else(|error| {
+pub fn read_json_file(path: &str) -> std::io::Result<serde_json::Value> {
+    let content = std::fs::read_to_string(path)?;
+    serde_json::from_str(&content).map_err(|error| {
         let preview: String = content.chars().take(500).collect();
-        panic!("Failed to parse JSON: {error}\nContent preview: {preview}")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Failed to parse {path}: {error}\nContent preview: {preview}"),
+        )
     })
 }
 
 /// Decode a Chrometrace protobuf test artifact.
-#[must_use]
-pub fn read_chrometrace_trace(path: impl AsRef<Path>) -> Trace {
+pub fn read_chrometrace_trace(path: impl AsRef<Path>) -> std::io::Result<Trace> {
     let path = path.as_ref();
-    let mut file = std::fs::File::open(path)
-        .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
-    Trace::parse_from_reader(&mut file).unwrap_or_else(|error| {
-        panic!("decode {} as Chrometrace protobuf: {error}", path.display())
+    let mut file = std::fs::File::open(path)?;
+    Trace::parse_from_reader(&mut file).map_err(|error| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("decode {} as Chrometrace protobuf: {error}", path.display()),
+        )
     })
 }
 
-/// Assert that a Chrometrace artifact contains at least one slice.
-pub fn assert_chrometrace_trace(path: impl AsRef<Path>) {
+/// Check that a Chrometrace artifact contains at least one slice.
+pub fn assert_chrometrace_trace(path: impl AsRef<Path>) -> std::io::Result<()> {
     let path = path.as_ref();
-    let trace = read_chrometrace_trace(path);
-    assert!(
-        trace.packet.iter().any(|packet| matches!(
+    let trace = read_chrometrace_trace(path)?;
+    if trace.packet.iter().any(|packet| {
+        matches!(
             &packet.data,
             Some(trace_packet::Data::TrackEvent(event))
                 if event.type_() == Type::TYPE_SLICE_BEGIN
-        )),
-        "{} contains no slice-begin TrackEvent packets",
-        path.display()
-    );
+        )
+    }) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{} contains no slice-begin TrackEvent packets",
+            path.display()
+        ),
+    ))
 }
 
 /// Remove CSI-style escape sequences that end in an ASCII letter.

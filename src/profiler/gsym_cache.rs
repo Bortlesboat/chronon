@@ -61,7 +61,10 @@ fn start_inner(generate: bool) {
         }
     };
     let session = if generate {
-        let capacity = NonZeroUsize::new(QUEUE_CAPACITY).expect("queue capacity is nonzero");
+        let Some(capacity) = NonZeroUsize::new(QUEUE_CAPACITY) else {
+            tracing::error!("GSYM worker queue capacity must be nonzero");
+            return;
+        };
         let (session, queue) = GsymCacheSession::new(cache, capacity);
         if let Err(error) = std::thread::Builder::new()
             .name("chronon-gsym".into())
@@ -362,8 +365,14 @@ fn record_resource_failure(cache: &Cache, build_id: &BuildId) {
 }
 
 fn prune(cache: &Cache) {
-    let bytes = ByteLimit::new(MAX_CACHE_BYTES).expect("cache byte limit is nonzero");
-    let entries = EntryLimit::new(MAX_CACHE_ENTRIES).expect("cache entry limit is nonzero");
+    let Some(bytes) = ByteLimit::new(MAX_CACHE_BYTES) else {
+        tracing::error!("GSYM cache byte limit must be nonzero");
+        return;
+    };
+    let Some(entries) = EntryLimit::new(MAX_CACHE_ENTRIES) else {
+        tracing::error!("GSYM cache entry limit must be nonzero");
+        return;
+    };
     let policy = PrunePolicy::new(bytes).max_entries(entries);
     if let Err(error) = cache.prune(policy) {
         tracing::debug!(target: "chronon::gsym_cache", %error, "GSYM cache pruning failed");

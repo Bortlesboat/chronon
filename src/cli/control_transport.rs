@@ -357,7 +357,9 @@ fn format_err_response_into(command: ControlCommand, message: impl fmt::Display,
     out.push_str(command.as_str());
     out.push(' ');
     let message_start = out.len();
-    write!(out, "{message}").expect("formatting a control response into a String cannot fail");
+    if write!(out, "{message}").is_err() {
+        out.truncate(message_start);
+    }
     if out.len() == message_start {
         out.push_str("command failed");
     }
@@ -517,6 +519,20 @@ fn request_command(path: &Path, cmd: ControlCommand) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_error_formatting_discards_partial_message() {
+        struct BrokenMessage;
+        impl fmt::Display for BrokenMessage {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("partial")?;
+                Err(fmt::Error)
+            }
+        }
+        let mut output = String::new();
+        format_err_response_into(ControlCommand::Snapshot, BrokenMessage, &mut output);
+        assert_eq!(output, "err snapshot command failed\n");
+    }
 
     #[test]
     fn parse_command_variants() {

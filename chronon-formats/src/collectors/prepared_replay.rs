@@ -20,11 +20,27 @@ static NEXT_REPLAY_ID: AtomicU64 = AtomicU64::new(1);
 struct ReplayId(NonZeroU64);
 
 impl ReplayId {
-    fn fresh() -> Self {
-        let id = NEXT_REPLAY_ID
+    fn fresh(next: &AtomicU64) -> Result<Self, PreparedReplayError> {
+        let id = next
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("prepared replay identity space exhausted");
-        Self(NonZeroU64::new(id).expect("prepared replay identity space exhausted"))
+            .map_err(|_| PreparedReplayError::IdentityExhausted)?;
+        NonZeroU64::new(id)
+            .map(Self)
+            .ok_or(PreparedReplayError::IdentityExhausted)
+    }
+}
+
+#[derive(Default)]
+struct ReplayEpoch(Option<ReplayId>);
+
+impl ReplayEpoch {
+    fn id(&mut self) -> Result<ReplayId, PreparedReplayError> {
+        if let Some(id) = self.0 {
+            return Ok(id);
+        }
+        let id = ReplayId::fresh(&NEXT_REPLAY_ID)?;
+        self.0 = Some(id);
+        Ok(id)
     }
 }
 
@@ -69,6 +85,8 @@ struct PreparedBatchKey {
 #[doc(hidden)]
 #[non_exhaustive]
 pub enum PreparedReplayError {
+    #[error("prepared replay identity space exhausted")]
+    IdentityExhausted,
     #[error("prepared replay stack table exceeds u32::MAX")]
     StackTableOverflow,
     #[error("prepared stack handle belongs to a different replay")]
@@ -133,7 +151,7 @@ pub(super) trait ReplayStrategy: Collector {
 }
 
 struct Adapter<C: ReplayStrategy> {
-    replay_id: ReplayId,
+    replay_id: ReplayEpoch,
     collector: C,
     state: C::State,
     stacks: Vec<C::Stack>,
@@ -144,7 +162,7 @@ struct Adapter<C: ReplayStrategy> {
 impl<C: ReplayStrategy> Adapter<C> {
     fn new(collector: C) -> Self {
         Self {
-            replay_id: ReplayId::fresh(),
+            replay_id: ReplayEpoch::default(),
             collector,
             state: C::State::default(),
             stacks: Vec::new(),
@@ -209,8 +227,11 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
         let accepted =
             self.collector
                 .replay_prepare_sample(process_id, thread_id, timestamp_us, status)?;
-        Ok(accepted.then_some(PreparedSample {
-            replay_id: self.replay_id,
+        if !accepted {
+            return Ok(None);
+        }
+        Ok(Some(PreparedSample {
+            replay_id: self.replay_id.id()?,
             thread: ThreadKey::new(process_id, thread_id),
             info: ReplaySampleInfo {
                 timestamp_us,
@@ -230,7 +251,7 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
         else {
             return Ok(None);
         };
-        let id = PreparedStackId::from_len(self.replay_id, self.stacks.len())?;
+        let id = PreparedStackId::from_len(self.replay_id.id()?, self.stacks.len())?;
         self.stacks.push(stack);
         Ok(Some(id))
     }
@@ -240,10 +261,10 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
         stack: PreparedStackId,
         sample: PreparedSample,
     ) -> Result<(), PreparedReplayError> {
-        if stack.replay_id != self.replay_id {
+        if Some(stack.replay_id) != self.replay_id.0 {
             return Err(PreparedReplayError::ForeignStackHandle);
         }
-        if sample.replay_id != self.replay_id {
+        if Some(sample.replay_id) != self.replay_id.0 {
             return Err(PreparedReplayError::ForeignSample);
         }
         if stack.index() >= self.stacks.len() {
@@ -290,7 +311,7 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
 
     fn reset_stacks(&mut self) -> Result<(), PreparedReplayError> {
         self.flush()?;
-        self.replay_id = ReplayId::fresh();
+        self.replay_id = ReplayEpoch::default();
         self.collector.reset_state(&mut self.state);
         self.stacks.clear();
         Ok(())
@@ -330,7 +351,7 @@ struct MultiplexChild {
 }
 
 struct MultiplexPreparedReplay {
-    replay_id: ReplayId,
+    replay_id: ReplayEpoch,
     children: Vec<MultiplexChild>,
     pending_key: Option<PreparedBatchKey>,
     pending_samples: Vec<ReplaySampleInfo>,
@@ -339,7 +360,7 @@ struct MultiplexPreparedReplay {
 impl MultiplexPreparedReplay {
     fn new(replays: Vec<PreparedReplay>) -> Self {
         Self {
-            replay_id: ReplayId::fresh(),
+            replay_id: ReplayEpoch::default(),
             children: replays
                 .into_iter()
                 .map(|replay| MultiplexChild {
@@ -394,7 +415,7 @@ impl ErasedPreparedReplay for MultiplexPreparedReplay {
         status: ThreadStatus,
     ) -> Result<Option<PreparedSample>, PreparedReplayError> {
         Ok(Some(PreparedSample {
-            replay_id: self.replay_id,
+            replay_id: self.replay_id.id()?,
             thread: ThreadKey::new(process_id, thread_id),
             info: ReplaySampleInfo {
                 timestamp_us,
@@ -408,7 +429,7 @@ impl ErasedPreparedReplay for MultiplexPreparedReplay {
         frame_list: &FrameList,
     ) -> Result<Option<PreparedStackId>, PreparedReplayError> {
         let stack_count = self.children[0].stacks.len();
-        let id = PreparedStackId::from_len(self.replay_id, stack_count)?;
+        let id = PreparedStackId::from_len(self.replay_id.id()?, stack_count)?;
         for index in 0..self.children.len() {
             let stack = self.children[index].replay.prepare_stack(frame_list);
             let stack = match stack {
@@ -431,10 +452,10 @@ impl ErasedPreparedReplay for MultiplexPreparedReplay {
         stack: PreparedStackId,
         sample: PreparedSample,
     ) -> Result<(), PreparedReplayError> {
-        if stack.replay_id != self.replay_id {
+        if Some(stack.replay_id) != self.replay_id.0 {
             return Err(PreparedReplayError::ForeignStackHandle);
         }
-        if sample.replay_id != self.replay_id {
+        if Some(sample.replay_id) != self.replay_id.0 {
             return Err(PreparedReplayError::ForeignSample);
         }
         if stack.index() >= self.children[0].stacks.len() {
@@ -485,7 +506,7 @@ impl ErasedPreparedReplay for MultiplexPreparedReplay {
             child.replay.reset_stacks()?;
             child.stacks.clear();
         }
-        self.replay_id = ReplayId::fresh();
+        self.replay_id = ReplayEpoch::default();
         Ok(())
     }
 
@@ -544,7 +565,7 @@ impl PreparedReplay {
     pub fn multiplex(mut replays: Vec<Self>) -> Self {
         assert!(!replays.is_empty(), "prepared replay set cannot be empty");
         if replays.len() == 1 {
-            return replays.pop().expect("prepared replay length was checked");
+            return replays.remove(0);
         }
         Self(Box::new(MultiplexPreparedReplay::new(replays)))
     }
@@ -767,6 +788,19 @@ mod tests {
         frame.file_name = "worker.py".into();
         frame.location.lineno = 12;
         FrameList::owned(vec![frame])
+    }
+
+    #[test]
+    fn exhausted_replay_ids_never_wrap_or_reuse_an_identity() {
+        let next = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(ReplayId::fresh(&next).unwrap().0.get(), u64::MAX - 1);
+        for _ in 0..2 {
+            assert!(matches!(
+                ReplayId::fresh(&next),
+                Err(PreparedReplayError::IdentityExhausted)
+            ));
+            assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
+        }
     }
 
     #[test]

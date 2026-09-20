@@ -76,16 +76,16 @@ impl MemoryAccessState {
         let mut slot = cell
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            let pid = self.memory_tid.load(Ordering::Relaxed);
-            let file = OpenOptions::new()
-                .read(true)
-                .write(write)
-                .open(format!("/proc/{pid}/mem"))
-                .map_err(|error| map_proc_file_error(pid, error))?;
-            *slot = Some(file);
+        if let Some(file) = slot.as_ref() {
+            return operation(file);
         }
-        operation(slot.as_ref().expect("proc-mem file was initialized"))
+        let pid = self.memory_tid.load(Ordering::Relaxed);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(write)
+            .open(format!("/proc/{pid}/mem"))
+            .map_err(|error| map_proc_file_error(pid, error))?;
+        operation(slot.insert(file))
     }
 
     fn invalidate(&self) {

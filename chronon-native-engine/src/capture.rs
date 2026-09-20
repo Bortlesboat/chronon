@@ -143,7 +143,14 @@ mod linux_live {
                 &mut buffer,
             ) {
                 Ok(bytes) if bytes > 0 => Ok((buffer, bytes.min(self.stack_size))),
-                Ok(_) => unreachable!("nonempty partial reads never return zero bytes"),
+                Ok(_) => Err(chronon_process::Error::memory_read(
+                    sp as usize,
+                    self.stack_size,
+                    std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "no stack bytes were captured",
+                    ),
+                )),
                 Err(source) => Err(source.with_context(format!(
                     "failed to read the stack of thread {tid} at 0x{sp:x}"
                 ))),

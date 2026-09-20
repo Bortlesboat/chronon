@@ -342,6 +342,7 @@ dependencies = [
  "scopeguard",
  "serde",
  "serde_json",
+ "stackpulse",
  "syslog",
  "tempfile",
  "thiserror 2.0.20",
@@ -388,7 +389,7 @@ dependencies = [
  "crc32fast",
  "flate2",
  "framehop-stackpulse",
- "gimli 0.33.0",
+ "gimli 0.34.0",
  "goblin",
  "gsym-cache",
  "gsym-rs",
@@ -400,6 +401,7 @@ dependencies = [
  "rustc-hash",
  "scroll 0.13.0",
  "smallvec",
+ "stackpulse-jit",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
@@ -882,14 +884,14 @@ dependencies = [
 
 [[package]]
 name = "framehop-stackpulse"
-version = "0.16.5"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "de0ce3966435f023422ed6abc18e9cf1bb8bf1b533284759c8648ede069996ba"
+checksum = "f7bc6e2558d160fe96be0ab11380241957d9850c78cfe9e2cf45d8954cf5dbb2"
 dependencies = [
  "arrayvec",
  "cfg-if",
  "fallible-iterator",
- "gimli 0.33.0",
+ "gimli 0.34.0",
  "macho-unwind-info",
  "pe-unwind-info",
 ]
@@ -2914,9 +2916,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stackpulse"
-version = "0.11.1"
+version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b98566dd43b3db88a8ac4e41453bed98430377e7eec06a5e33656b76aef52506"
+checksum = "ae06be9b41ec0f9b8584d2ae1b2bf46995af88101af1b5594a531777cfd5c76c"
 dependencies = [
  "bitflags",
  "framehop-stackpulse",
@@ -2931,6 +2933,23 @@ dependencies = [
  "object 0.40.0",
  "perf-event-open",
  "perf-event-open-sys",
+ "rustc-hash",
+ "stackpulse-jit",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
+name = "stackpulse-jit"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "24834ed76312214339c668660fc2258730242c28479c88e2c6085b9a52beeb25"
+dependencies = [
+ "framehop-stackpulse",
+ "gimli 0.34.0",
+ "goblin",
+ "libc",
+ "memmap2",
  "rustc-hash",
  "thiserror 2.0.20",
  "tracing",

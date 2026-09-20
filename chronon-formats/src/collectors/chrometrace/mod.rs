@@ -286,6 +286,7 @@ impl ChrometraceCollector {
             process_id,
             thread_id,
             self.process_names.get(&process_id).map(String::as_str),
+            timestamp_us,
         )?;
         self.trace.record_stack(
             self.stacks.frames.frames(),
