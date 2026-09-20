@@ -727,6 +727,9 @@ jobs:
     runs-on: ubuntu-24.04
     name: Integration
     timeout-minutes: 30
+    env:
+      PYO3_PYTHON: /usr/bin/python3.13
+      PYTHON_SYS_EXECUTABLE: /usr/bin/python3.13
 
     steps:
       - uses: actions/checkout@v6
@@ -750,11 +753,27 @@ jobs:
       - name: Configure Rust caches
         uses: ./.github/actions/rust-cache
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.26"
+          enable-cache: true
+
+      - name: Install Numba
+        run: |
+          uv venv --python /usr/bin/python3.13 .venv-numba
+          uv pip install --python .venv-numba/bin/python numba==0.66.0
+          .venv-numba/bin/python -c 'import numba; print(numba.__version__)'
+
       - name: Build chronon
         run: cargo build --locked --verbose
+
+      - name: Test Numba JIT unwinding
+        run: >-
+          cargo test --locked --test integration
+          native::test_native_unwinding_through_numba_jit -- --exact
         env:
-          PYO3_PYTHON: /usr/bin/python3.13
-          PYTHON_SYS_EXECUTABLE: /usr/bin/python3.13
+          CHRONON_TEST_PYTHON: .venv-numba/bin/python
 
       - name: Run CLI option surface matrix
         run: bash scripts/ci_cli_smoke.sh direct /usr/bin/python3.13 /usr/bin/python3.15
