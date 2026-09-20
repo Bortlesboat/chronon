@@ -174,6 +174,7 @@ impl GsymCacheSession {
         if !state.pending.insert(Arc::clone(&request.build_id)) {
             return Ok(());
         }
+        let build_id = Arc::clone(&request.build_id);
         match requests.sender.try_send(GsymCacheRequest::Build(request)) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(GsymCacheRequest::Build(request))) => {
@@ -188,7 +189,10 @@ impl GsymCacheSession {
             Err(
                 TrySendError::Full(GsymCacheRequest::RecordAccess)
                 | TrySendError::Disconnected(GsymCacheRequest::RecordAccess),
-            ) => unreachable!(),
+            ) => {
+                state.pending.remove(build_id.as_ref());
+                Err(BuildRequestError::Disconnected)
+            }
         }
     }
 

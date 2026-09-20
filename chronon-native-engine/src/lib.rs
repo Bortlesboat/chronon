@@ -137,6 +137,9 @@ pub use linux::{CoreModuleLoader, ModuleManager, RDebugReader};
 pub use macos::{find_thread_act, get_thread_identifier, DyldModuleManager, ThreadIdentifierInfo};
 pub(crate) use module_base::ModuleImageBase;
 pub use module_traits::{ModuleInfoRecord, ModuleSource};
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use symbols::JitSymbol;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use symbols::SharedSymbolMaps;
 #[cfg(target_os = "linux")]
@@ -164,3 +167,6 @@ pub use unwinder_core::SymbolizedNativeFrameSink;
 #[cfg(target_os = "linux")]
 pub(crate) use utils::is_python_module;
 pub(crate) use utils::path_to_name;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[doc(hidden)]
+pub use wholesym::samply_symbols::demangle_any as demangle_symbol;

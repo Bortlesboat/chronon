@@ -192,7 +192,9 @@ fn lazy_lookup_keeps_memory_backed_recovery() -> crate::Result<()> {
 fn completed_memory_symbol_recovery_is_not_retried() -> crate::Result<()> {
     let path = PathBuf::from("/chronon-test/missing-native-image.so");
     let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full)?;
-    symbolizer.image_state_mut(&path).memory_symbol_map = AttemptState::Complete;
+    symbolizer.update_image_state(&path, |state| {
+        state.memory_symbol_map = AttemptState::Complete;
+    });
     let image = linked_resolved_image(&path, ModuleImageBase::new(0x1000, 0));
 
     symbolizer.ensure_memory_symbol_map(&image);
@@ -297,6 +299,35 @@ fn symbol_entries_use_the_narrowest_lossless_layout() {
     let table = MemSymTable::from_entries(vec![(start, start, "top")]).expect("non-empty table");
     assert!(!table.is_compact());
     assert_eq!(table.lookup(start), Some("top"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn jit_symbol_lookup_honors_ranges_and_offsets() -> crate::Result<()> {
+    // GIVEN
+    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    let symbol = |range, name: &str| JitSymbol {
+        range,
+        name: Some(name.to_owned()),
+        module: "[jit-0x1]".to_owned(),
+    };
+    symbolizer.set_jit_symbols(vec![
+        symbol(0x1000..0x1200, "outer"),
+        symbol(0x1080..0x1100, "inner"),
+    ]);
+
+    // WHEN
+    let symbols = symbolizer.find_jit_symbol(0x10a0).expect("inner hit");
+    let outer = symbolizer.find_jit_symbol(0x1150).expect("outer hit");
+
+    // THEN
+    assert_eq!(symbols.len(), 1);
+    assert_eq!(&*symbols[0].name, "inner");
+    assert_eq!(symbols[0].offset, 0x20);
+    assert_eq!(&*outer[0].name, "outer");
+    assert!(outer.ptr_eq(&symbolizer.find_jit_symbol(0x1150).expect("cached hit")));
+    assert!(symbolizer.find_jit_symbol(0x0fff).is_none());
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1258,6 +1289,17 @@ fn full_symbolization_prefers_adjacent_gsym() {
 #[cfg(target_os = "linux")]
 #[test]
 fn live_symbolizer_adopts_a_published_cache_entry() {
+    check_published_cache_entry(0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn exhausted_symbol_generation_retains_cached_symbols() {
+    check_published_cache_entry(u64::MAX);
+}
+
+#[cfg(target_os = "linux")]
+fn check_published_cache_entry(initial_generation: u64) {
     use gsym_cache::{BuildId, Cache, PopulationOutcome};
     use std::io::Write;
     use std::num::NonZeroUsize;
@@ -1315,12 +1357,19 @@ fn live_symbolizer_adopts_a_published_cache_entry() {
     drop(writer.publish().unwrap().into_entry());
     queue.finish(request, GsymBuildOutcome::Published);
 
+    symbolizer.symbol_generation = initial_generation;
     let generation = symbolizer.refresh_symbols();
     assert!(generation > 0);
     assert_eq!(symbolizer.refresh_symbols(), generation);
     let [after, _] = symbolize_two(&mut symbolizer, [internal, u64::MAX]);
     assert_eq!(symbolizer.refresh_symbols(), generation);
     let after = after.expect("published GSYM symbol");
+    if initial_generation == u64::MAX {
+        assert_eq!(generation, u64::MAX);
+        assert_eq!(after.name.as_ref(), "internal_function");
+        assert!(symbolizer.image_states[&module].gsym_map.is_failed());
+        return;
+    }
     assert_eq!(after.name.as_ref(), "cached_preferred");
     assert_eq!(after.file(), Some("/gsym/source/preferred.c"));
     assert_eq!(after.line(), Some(42));
@@ -2442,5 +2491,147 @@ fn set_modules_preserves_supplied_runtime_identity() -> crate::error::Result<()>
         .map(|module| module.is_python_runtime)
         .collect();
     assert_eq!(runtime_images, [true, false]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unnamed_jit_ranges_shadow_ordinary_mappings_but_keep_named_functions() -> crate::Result<()> {
+    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    symbolizer.set_modules(vec![test_sym_module_with_range(
+        "/ordinary.so",
+        0x1000..0x2000,
+    )]);
+    symbolizer.set_jit_symbols(vec![
+        JitSymbol {
+            range: 0x1000..0x1100,
+            name: Some("generated".into()),
+            module: "[jit]".into(),
+        },
+        JitSymbol {
+            range: 0x1000..0x1200,
+            name: None,
+            module: "[jit]".into(),
+        },
+    ]);
+    assert_eq!(
+        &*symbolizer.find_jit_symbol(0x1001).unwrap()[0].name,
+        "generated"
+    );
+    assert!(symbolizer.find_jit_symbol(0x1150).unwrap().is_empty());
+    assert!(symbolizer.module_for_address(0x1150).is_none());
+    symbolizer.set_jit_symbols(Vec::new());
+    assert!(symbolizer.find_jit_symbol(0x1150).is_none());
+    assert!(symbolizer.module_for_address(0x1150).is_some());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unnamed_jit_tail_lookup_does_not_scan_preceding_functions() -> crate::Result<()> {
+    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    for function_count in [1, 10_000] {
+        let start = 0x1000;
+        let address = start + function_count * 16;
+        let section_end = address + 16;
+        let mut symbols: Vec<_> = (0..function_count)
+            .map(|index| JitSymbol {
+                range: start + index * 16..start + index * 16 + 8,
+                name: Some(format!("function_{index}")),
+                module: "[jit]".into(),
+            })
+            .collect();
+        symbols.push(JitSymbol {
+            range: start..section_end,
+            name: None,
+            module: "[jit]".into(),
+        });
+        symbolizer.set_jit_symbols(symbols);
+
+        assert!(symbolizer.find_jit_symbol(address).unwrap().is_empty());
+        assert_eq!(symbolizer.jit_symbols.examined_entries.get(), 1);
+        assert_eq!(symbolizer.jit_code_ranges.examined_entries.get(), 1);
+        assert!(symbolizer.module_for_address(address).is_none());
+        assert_eq!(symbolizer.jit_code_ranges.examined_entries.get(), 1);
+
+        // Repeated samples of the same unnamed code must use the address cache.
+        symbolizer.jit_symbols.examined_entries.set(0);
+        symbolizer.jit_code_ranges.examined_entries.set(0);
+        assert!(symbolizer.find_jit_symbol(address).unwrap().is_empty());
+        assert_eq!(symbolizer.jit_symbols.examined_entries.get(), 0);
+        assert_eq!(symbolizer.jit_code_ranges.examined_entries.get(), 0);
+        assert!(symbolizer.find_jit_symbol(section_end).is_none());
+
+        // Reusing this address for named code must invalidate the cached miss.
+        symbolizer.set_jit_symbols(vec![JitSymbol {
+            range: address..section_end,
+            name: Some("replacement".into()),
+            module: "[jit]".into(),
+        }]);
+        assert_eq!(
+            &*symbolizer.find_jit_symbol(address).unwrap()[0].name,
+            "replacement"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn jit_ownership_precedes_cached_ordinary_results_and_restores_them_on_unregister(
+) -> crate::Result<()> {
+    let path = Path::new("/ordinary.so");
+    let addresses = [0x1001, 0x1050];
+    let ordinary = [
+        SymbolsRc::from(NativeSymbol::new(
+            "ordinary",
+            SourceLocation::default(),
+            path.display().to_string(),
+            1,
+        )),
+        SymbolsRc::default(),
+    ];
+    let mut symbolizer = SymbolizerWrapper::new(0)?;
+    symbolizer.set_modules(vec![test_sym_module_with_range(
+        "/ordinary.so",
+        0x1000..0x2000,
+    )]);
+    for (&address, symbols) in addresses.iter().zip(&ordinary) {
+        symbolizer.cache_insert(address, path, symbols.clone());
+    }
+    let mut results = Vec::new();
+    symbolizer.symbolize_batch_into(&addresses, &mut results);
+    assert!(results
+        .iter()
+        .zip(&ordinary)
+        .all(|(actual, expected)| actual.ptr_eq(expected)));
+
+    for name in [Some("generated"), None] {
+        symbolizer.set_jit_symbols(vec![JitSymbol {
+            range: 0x1000..0x1100,
+            name: name.map(str::to_owned),
+            module: "[jit]".into(),
+        }]);
+        symbolizer.symbolize_batch_into(&addresses, &mut results);
+        for (&address, symbols) in addresses.iter().zip(&results) {
+            if let Some(name) = name {
+                assert_eq!(symbols.len(), 1);
+                assert_eq!(&*symbols[0].name, name);
+                assert_eq!(symbols[0].offset, address - 0x1000);
+            } else {
+                assert!(
+                    symbols.is_empty(),
+                    "unnamed JIT code inherited an ordinary name"
+                );
+            }
+        }
+    }
+
+    symbolizer.set_jit_symbols(Vec::new());
+    symbolizer.symbolize_batch_into(&addresses, &mut results);
+    assert!(results
+        .iter()
+        .zip(&ordinary)
+        .all(|(actual, expected)| actual.ptr_eq(expected)));
     Ok(())
 }

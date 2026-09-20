@@ -469,9 +469,9 @@ impl SymbolizerWrapper {
                 bytes: build_id.bytes.into(),
                 little_endian: build_id.little_endian,
             });
-            self.image_state_mut(path)
-                .mapped_build_id
-                .store_option(build_id);
+            self.update_image_state(path, |state| {
+                state.mapped_build_id.store_option(build_id);
+            });
         }
         self.image_states.get(path)?.mapped_build_id.get().cloned()
     }
@@ -600,9 +600,9 @@ impl SymbolizerWrapper {
                 "recovered exported symbols from mapped .dynsym"
             );
         }
-        self.image_state_mut(path)
-            .function_symbols
-            .store_option(symbols);
+        self.update_image_state(path, |state| {
+            state.function_symbols.store_option(symbols);
+        });
     }
 
     /// Recover a deleted image's symbol map from target memory at most once.
@@ -655,13 +655,17 @@ impl SymbolizerWrapper {
                 return;
             }
             if loaded {
-                self.image_state_mut(path).symbol_map = LoadState::Unloaded;
+                self.update_image_state(path, |state| {
+                    state.symbol_map = LoadState::Unloaded;
+                });
             }
         }
         if allow_process_memory {
             self.ensure_memory_symbol_map_loaded(path, image_base, allow_logical_path);
         } else {
-            self.image_state_mut(path).memory_symbol_map = AttemptState::Complete;
+            self.update_image_state(path, |state| {
+                state.memory_symbol_map = AttemptState::Complete;
+            });
         }
     }
 
@@ -678,7 +682,9 @@ impl SymbolizerWrapper {
         if !should_attempt {
             return;
         }
-        self.image_state_mut(path).memory_symbol_map = AttemptState::Complete;
+        self.update_image_state(path, |state| {
+            state.memory_symbol_map = AttemptState::Complete;
+        });
         let Some(build_id) = self.mapped_build_id(path, image_base) else {
             self.fail_symbol_map(path);
             return;
@@ -692,7 +698,9 @@ impl SymbolizerWrapper {
                 );
                 // Recovered from this process's memory, so it is not shareable
                 // with symbolizers for other processes.
-                self.image_state_mut(path).symbol_map.store(Rc::new(map));
+                self.update_image_state(path, |state| {
+                    state.symbol_map.store(Rc::new(map));
+                });
             }
             Ok(None) => self.fail_symbol_map(path),
             Err(error) => {
@@ -708,7 +716,9 @@ impl SymbolizerWrapper {
     }
 
     fn fail_symbol_map(&mut self, path: &Path) {
-        self.image_state_mut(path).symbol_map.store_failure();
+        self.update_image_state(path, |state| {
+            state.symbol_map.store_failure();
+        });
     }
 
     /// Recover a module's build ID from memory and ask wholesym for the matching
@@ -733,11 +743,8 @@ impl SymbolizerWrapper {
             .and_then(Path::to_str)
             .map(ToOwned::to_owned);
 
-        self.ensure_symbol_manager();
-        let symbol_manager = self
-            .symbol_manager
-            .as_mut()
-            .expect("symbol manager was initialized");
+        let runtime = Rc::clone(&self.runtime);
+        let symbol_manager = self.ensure_symbol_manager();
         symbol_manager.add_known_library(LibraryInfo {
             debug_name: Some(name.clone()),
             debug_id: Some(debug_id),
@@ -747,8 +754,7 @@ impl SymbolizerWrapper {
             path: path_str,
             arch: None,
         });
-        let symbol_map = self
-            .runtime
+        let symbol_map = runtime
             .block_on(symbol_manager.load_symbol_map(&name, debug_id))
             .map_err(|source| crate::Error::SymbolManager {
                 operation: "load recovered symbol map",

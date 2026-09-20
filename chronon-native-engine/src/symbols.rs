@@ -48,10 +48,7 @@ use macos_backend::SymbolEntry;
 #[cfg(target_os = "macos")]
 use macos_backend::{DyldSharedCacheData, SymbolTable};
 pub use model::SymModule;
-use model::{
-    build_module_address_index, find_mapping, stale_image_paths, MappingId, MappingLayout,
-    ModuleAddressIndexEntry,
-};
+use model::{stale_image_paths, MappingId, MappingLayout, OverlapIndex};
 
 use crate::types::{NativeModuleBase, NativeSymbolPath};
 use crate::{
@@ -96,6 +93,18 @@ pub struct ExactSymModule {
     module: SymModule,
     name: Rc<NativeSymbolPath>,
     identity: ExactSymModuleIdentity,
+}
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+#[doc(hidden)]
+/// Transfer-safe symbol metadata for one GDB JIT registration.
+pub struct JitSymbol {
+    /// Half-open target address range owned by the function.
+    pub(crate) range: Range<u64>,
+    /// Demangled function name, or an unnamed executable range.
+    pub(crate) name: Option<String>,
+    /// Synthetic module name derived from the registration identity.
+    pub(crate) module: String,
 }
 
 /// Image source for direct module symbolization.
@@ -194,15 +203,12 @@ impl SymbolsRc {
 impl From<Vec<NativeSymbol>> for SymbolsRc {
     fn from(symbols: Vec<NativeSymbol>) -> Self {
         let mut symbols = symbols;
-        match symbols.len() {
-            0 => Self::default(),
-            1 => Self(SymbolsStorage::One(Rc::new(
-                symbols.pop().expect("length checked"),
-            ))),
-            _ => Self(SymbolsStorage::Many(
-                symbols.into_iter().map(Rc::new).collect(),
-            )),
+        if symbols.len() <= 1 {
+            return symbols.pop().map_or_else(Self::default, Self::from);
         }
+        Self(SymbolsStorage::Many(
+            symbols.into_iter().map(Rc::new).collect(),
+        ))
     }
 }
 
@@ -223,11 +229,12 @@ impl SymbolsBuilder {
     }
 
     fn finish(mut self) -> SymbolsRc {
-        match self.0.len() {
-            0 => SymbolsRc::default(),
-            1 => SymbolsRc(SymbolsStorage::One(self.0.pop().expect("length checked"))),
-            _ => SymbolsRc(SymbolsStorage::Many(Rc::from(self.0.as_slice()))),
+        if self.0.len() <= 1 {
+            return self.0.pop().map_or_else(SymbolsRc::default, |symbol| {
+                SymbolsRc(SymbolsStorage::One(symbol))
+            });
         }
+        SymbolsRc(SymbolsStorage::Many(Rc::from(self.0.as_slice())))
     }
 }
 
@@ -504,7 +511,7 @@ pub struct SymbolizerWrapper {
     modules: Vec<SymModule>,
 
     /// Sorted by `start`, with prefix maximum ends for overlap-safe lookup.
-    module_address_index: Box<[ModuleAddressIndexEntry]>,
+    module_address_index: OverlapIndex<MappingId>,
 
     module_metadata: Box<[ModuleMetadata]>,
 
@@ -513,6 +520,21 @@ pub struct SymbolizerWrapper {
 
     image_states: HashMap<PathBuf, ImageState>,
     resolved_symbols: ResolvedSymbolCache,
+
+    #[cfg(target_os = "linux")]
+    /// Active GDB JIT functions indexed by half-open target address range.
+    jit_symbols: OverlapIndex<NativeSymbol>,
+
+    #[cfg(target_os = "linux")]
+    /// Disjoint generated-code ranges, including sections without named functions.
+    jit_code_ranges: OverlapIndex<()>,
+
+    #[cfg(target_os = "linux")]
+    /// Per-address JIT resolutions for the current complete snapshot.
+    ///
+    /// Replacing the snapshot clears this cache because producers may reuse
+    /// code addresses for different registrations.
+    resolved_jit_symbols_by_address: HashMap<u64, SymbolsRc>,
 
     /// Whether to include inlined frames
     include_inlines: bool,
@@ -697,7 +719,7 @@ fn module_identity(path: &Path) -> Rc<str> {
         identity.push_str(&basename);
         identity.push('\0');
         for byte in path_bytes {
-            write!(identity, "{byte:02x}").expect("writing to String cannot fail");
+            let _ = write!(identity, "{byte:02x}");
         }
         return identity.into();
     };
@@ -1018,11 +1040,14 @@ impl SymbolizerWrapper {
 
         Self {
             modules: Vec::new(),
-            module_address_index: Box::default(),
+            module_address_index: OverlapIndex::new([]),
             module_metadata: Box::default(),
             ambiguous_images: HashSet::default(),
             image_states: HashMap::default(),
             resolved_symbols: ResolvedSymbolCache::default(),
+            jit_symbols: OverlapIndex::new([]),
+            jit_code_ranges: OverlapIndex::new([]),
+            resolved_jit_symbols_by_address: HashMap::default(),
             include_inlines: true,
             symbolization_mode,
             local_debug_dirs,
@@ -1077,7 +1102,7 @@ impl SymbolizerWrapper {
     ) -> Self {
         Self {
             modules: Vec::new(),
-            module_address_index: Box::default(),
+            module_address_index: OverlapIndex::new([]),
             module_metadata: Box::default(),
             image_states: HashMap::default(),
             resolved_symbols: ResolvedSymbolCache::default(),
@@ -1154,30 +1179,95 @@ impl SymbolizerWrapper {
         }
     }
 
-    fn image_state_mut(&mut self, path: &Path) -> &mut ImageState {
-        if self.image_states.contains_key(path) {
-            return self.image_states.get_mut(path).expect("entry exists");
+    fn update_image_state(&mut self, path: &Path, update: impl FnOnce(&mut ImageState)) {
+        if let Some(state) = self.image_states.get_mut(path) {
+            update(state);
+        } else {
+            update(self.image_states.entry(path.to_path_buf()).or_default());
         }
-        self.image_states.entry(path.to_path_buf()).or_default()
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn ensure_symbol_manager(&mut self) {
-        if self.symbol_manager.is_some() {
-            return;
-        }
+    fn ensure_symbol_manager(&mut self) -> &mut SymbolManager {
         #[cfg(target_os = "linux")]
         let debug_dirs = self.local_debug_dirs.as_ref();
         #[cfg(target_os = "macos")]
         let debug_dirs = &[];
-        self.symbol_manager = Some(SymbolManager::with_config(build_symbol_manager_config(
-            debug_dirs,
-        )));
+        self.symbol_manager.get_or_insert_with(|| {
+            SymbolManager::with_config(build_symbol_manager_config(debug_dirs))
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    /// Replace the complete GDB JIT symbol snapshot.
+    ///
+    /// Input ranges are half-open and may overlap. The latest-starting match
+    /// wins, consistent with ordinary mapping lookup. Replacing the snapshot
+    /// invalidates every cached JIT address resolution.
+    pub(crate) fn set_jit_symbols(&mut self, mut symbols: Vec<JitSymbol>) {
+        symbols.sort_unstable_by(|a, b| {
+            a.range
+                .start
+                .cmp(&b.range.start)
+                .then_with(|| a.range.end.cmp(&b.range.end))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        // Ownership must not inflate the named index's prefix maxima: a whole
+        // section would otherwise force unnamed lookups through every function.
+        let mut code_ranges: Vec<Range<u64>> = Vec::new();
+        for symbol in &symbols {
+            if symbol.range.is_empty() {
+                continue;
+            }
+            if let Some(last) = code_ranges.last_mut() {
+                if symbol.range.start <= last.end {
+                    last.end = last.end.max(symbol.range.end);
+                    continue;
+                }
+            }
+            code_ranges.push(symbol.range.clone());
+        }
+        self.jit_code_ranges =
+            OverlapIndex::from_sorted(code_ranges.into_iter().map(|range| (range, ())));
+        self.jit_symbols = OverlapIndex::from_sorted(symbols.into_iter().filter_map(|symbol| {
+            let name = symbol.name?;
+            let native_symbol =
+                NativeSymbol::new(name, SourceLocation::default(), symbol.module, 0);
+            Some((symbol.range, native_symbol))
+        }));
+        self.resolved_jit_symbols_by_address.clear();
+    }
+
+    #[cfg(target_os = "linux")]
+    /// Resolve an address against overlapping JIT ranges and cache the result.
+    ///
+    /// The returned offset is measured in bytes from the selected function
+    /// range start. JIT symbols take precedence over file-backed mappings at
+    /// the same target address.
+    fn find_jit_symbol(&mut self, address: u64) -> Option<SymbolsRc> {
+        if let Some(symbols) = self.resolved_jit_symbols_by_address.get(&address) {
+            return Some(symbols.clone());
+        }
+
+        let symbols = if let Some((range, symbol)) = self.jit_symbols.find(address, |_| true) {
+            let mut native = symbol.clone();
+            native.offset = address.saturating_sub(range.start);
+            SymbolsRc::from(native)
+        } else {
+            // Known generated code must never inherit an ordinary binary's name.
+            self.jit_code_ranges.find(address, |_| true)?;
+            SymbolsRc::default()
+        };
+        self.resolved_jit_symbols_by_address
+            .insert(address, symbols.clone());
+        Some(symbols)
     }
 
     fn cache_insert(&mut self, addr: u64, path: &Path, value: SymbolsRc) {
         // The reverse list lets path invalidation remove only its address results.
-        self.image_state_mut(path).cached_addresses.push(addr);
+        self.update_image_state(path, |state| {
+            state.cached_addresses.push(addr);
+        });
         self.resolved_symbols.insert(addr, value);
     }
 
@@ -1216,7 +1306,9 @@ impl SymbolizerWrapper {
             Some(_) => self.evict_path_state(path),
             None => {}
         }
-        self.image_state_mut(path).owner = owner;
+        self.update_image_state(path, |state| {
+            state.owner = owner;
+        });
     }
 
     fn evict_path_states<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
@@ -1274,10 +1366,11 @@ impl SymbolizerWrapper {
             })
             .collect::<Vec<_>>();
         if !ready.is_empty() {
-            self.symbol_generation = self
-                .symbol_generation
-                .checked_add(1)
-                .expect("symbol generation space exhausted");
+            let Some(generation) = self.symbol_generation.checked_add(1) else {
+                tracing::warn!("symbol generation space exhausted; retaining current symbols");
+                return;
+            };
+            self.symbol_generation = generation;
         }
         for path in &ready {
             self.retry_gsym_for_path(path);
@@ -1340,7 +1433,12 @@ impl SymbolizerWrapper {
     }
 
     fn rebuild_module_index(&mut self) {
-        self.module_address_index = build_module_address_index(&self.modules);
+        self.module_address_index = OverlapIndex::new(
+            self.modules
+                .iter()
+                .enumerate()
+                .map(|(index, module)| (module.avma_range.clone(), MappingId(index))),
+        );
         self.module_metadata = build_module_metadata(&self.modules);
         #[cfg(target_os = "linux")]
         {
@@ -1354,15 +1452,18 @@ impl SymbolizerWrapper {
     }
 
     fn find_mapping(&self, addr: u64, executable_only: bool) -> Option<MappingId> {
-        find_mapping(
-            &self.modules,
-            &self.module_address_index,
-            addr,
-            executable_only,
-        )
+        self.module_address_index
+            .find(addr, |mapping| {
+                !executable_only || self.modules[mapping.0].is_executable
+            })
+            .map(|(_, mapping)| *mapping)
     }
 
     pub(crate) fn module_for_address(&self, addr: u64) -> Option<NativeModuleRef> {
+        #[cfg(target_os = "linux")]
+        if self.jit_code_ranges.find(addr, |_| true).is_some() {
+            return None;
+        }
         let mapping = self.find_mapping(addr, true)?;
         let metadata = &self.module_metadata[mapping.0];
         #[cfg(target_os = "linux")]
@@ -1475,6 +1576,13 @@ impl SymbolizerWrapper {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn symbolize_address_with<B: SymbolizationBackend>(&mut self, addr: u64) -> SymbolsRc {
+        #[cfg(target_os = "linux")]
+        if !self.jit_code_ranges.is_empty() {
+            if let Some(symbols) = self.find_jit_symbol(addr) {
+                return symbols;
+            }
+        }
+
         if let Some(cached) = self.cached_symbols_by_address(addr) {
             return cached;
         }

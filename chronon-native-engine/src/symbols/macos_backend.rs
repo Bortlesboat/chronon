@@ -229,7 +229,9 @@ impl SymbolizerWrapper {
             return;
         }
         let symbol_table = self.load_symbol_table_for_module(image_path);
-        self.image_state_mut(path).symbol_table = Some(symbol_table);
+        self.update_image_state(path, |state| {
+            state.symbol_table = Some(symbol_table);
+        });
     }
 
     #[cfg(target_os = "macos")]

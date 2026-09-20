@@ -84,7 +84,9 @@ impl SymbolizerWrapper {
 
         if let Some((maps, key)) = &shared {
             if let Some(cached) = maps.take_cached(key) {
-                self.image_state_mut(path).symbol_map = LoadState::Loaded(cached);
+                self.update_image_state(path, |state| {
+                    state.symbol_map = LoadState::Loaded(cached);
+                });
                 return;
             }
         }
@@ -94,11 +96,9 @@ impl SymbolizerWrapper {
         let disambiguator = Some(MultiArchDisambiguator::BestMatchForNative);
         #[cfg(target_os = "linux")]
         let disambiguator = None;
-        self.ensure_symbol_manager();
-        let loaded = self.runtime.block_on(
-            self.symbol_manager
-                .as_ref()
-                .expect("symbol manager was initialized")
+        let runtime = Rc::clone(&self.runtime);
+        let loaded = runtime.block_on(
+            self.ensure_symbol_manager()
                 .load_symbol_map_for_binary_at_path(load_path, disambiguator),
         );
         if let Err(err) = &loaded {
@@ -109,19 +109,20 @@ impl SymbolizerWrapper {
             );
         }
         let succeeded = loaded.is_ok();
-        let state = self.image_state_mut(path);
-        state.symbol_map = loaded
-            .map(Rc::new)
-            .map_or(LoadState::Failed, LoadState::Loaded);
-        if let Some((maps, key)) = shared {
-            // Do not publish a map under stale metadata if the image was
-            // replaced while wholesym was opening it.
-            if key.matches_metadata(load_path) {
-                if let LoadState::Loaded(map) = &state.symbol_map {
-                    maps.store(key, map);
+        self.update_image_state(path, |state| {
+            state.symbol_map = loaded
+                .map(Rc::new)
+                .map_or(LoadState::Failed, LoadState::Loaded);
+            if let Some((maps, key)) = shared {
+                // Do not publish a map under stale metadata if the image was
+                // replaced while wholesym was opening it.
+                if key.matches_metadata(load_path) {
+                    if let LoadState::Loaded(map) = &state.symbol_map {
+                        maps.store(key, map);
+                    }
                 }
             }
-        }
+        });
         tracing::debug!(
             target: "chronon::native::symbols",
             module = %path.display(),
@@ -159,8 +160,8 @@ impl SymbolizerWrapper {
                     }
                 })
             });
-        self.image_state_mut(path)
-            .debug_file
-            .store_option(debug_file);
+        self.update_image_state(path, |state| {
+            state.debug_file.store_option(debug_file);
+        });
     }
 }

@@ -201,7 +201,9 @@ impl SymbolizerWrapper {
                 if map.is_usable() {
                     return true;
                 }
-                self.image_state_mut(path).gsym_map.store_failure();
+                self.update_image_state(path, |state| {
+                    state.gsym_map.store_failure();
+                });
                 return false;
             }
             if state.gsym_map.is_attempted() {
@@ -219,8 +221,9 @@ impl SymbolizerWrapper {
                 .and_then(|bytes| BuildId::new(bytes).ok())
                 .map(Arc::new)
         });
-        let state = self.image_state_mut(path);
-        state.gsym_build_id.clone_from(&cache_build_id);
+        self.update_image_state(path, |state| {
+            state.gsym_build_id.clone_from(&cache_build_id)
+        });
         let started_at = Instant::now();
         let shared_symbol_maps = self.shared_symbol_maps.as_ref();
         let mut loaded_map = None;
@@ -287,8 +290,7 @@ impl SymbolizerWrapper {
         }
 
         let loaded = loaded_map.is_some();
-        let state = self.image_state_mut(path);
-        state.gsym_map.store_option(loaded_map);
+        self.update_image_state(path, |state| state.gsym_map.store_option(loaded_map));
         if !loaded {
             // A missing sidecar can become available after the background build finishes.
             self.schedule_gsym_build(path, allow_logical_path, backing);
@@ -354,7 +356,9 @@ impl SymbolizerWrapper {
             Err(error) => {
                 // A bad lookup makes the full mapped file suspect.
                 map.invalidate();
-                self.image_state_mut(image.path).gsym_map.store_failure();
+                self.update_image_state(image.path, |state| {
+                    state.gsym_map.store_failure();
+                });
                 tracing::debug!(
                     target: "chronon::native::symbols",
                     module = %image.path.display(),

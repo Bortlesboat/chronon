@@ -128,58 +128,85 @@ pub(super) fn stale_image_paths(old: &[SymModule], new: &[SymModule]) -> Vec<Pat
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct MappingId(pub(super) usize);
 
-pub(super) struct ModuleAddressIndexEntry {
-    pub(super) start: u64,
-    pub(super) end: u64,
-    /// Largest end address at or before this entry in start order.
-    pub(super) max_end: u64,
-    pub(super) mapping: MappingId,
+struct OverlapIndexEntry<T> {
+    range: Range<u64>,
+    /// Largest range end at or before this entry in start order.
+    max_end: u64,
+    value: T,
 }
 
-pub(super) fn build_module_address_index(modules: &[SymModule]) -> Box<[ModuleAddressIndexEntry]> {
-    let mut index: Vec<_> = modules
-        .iter()
-        .enumerate()
-        .map(|(module_index, module)| ModuleAddressIndexEntry {
-            start: module.avma_range.start,
-            end: module.avma_range.end,
-            max_end: module.avma_range.end,
-            mapping: MappingId(module_index),
-        })
-        .collect();
-    index.sort_by_key(|entry| entry.start);
-    let mut max_end = 0;
-    for entry in &mut index {
-        max_end = max_end.max(entry.end);
-        entry.max_end = max_end;
+/// Start-sorted half-open ranges that support overlapping point lookups.
+///
+/// The prefix maximum permits lookup to stop once no older overlapping range
+/// can contain the requested address.
+pub(super) struct OverlapIndex<T> {
+    /// Nondecreasing range starts with prefix maxima computed in that order.
+    entries: Box<[OverlapIndexEntry<T>]>,
+    #[cfg(test)]
+    pub(super) examined_entries: std::cell::Cell<usize>,
+}
+
+impl<T> OverlapIndex<T> {
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
-    index.into_boxed_slice()
-}
 
-pub(super) fn find_mapping(
-    modules: &[SymModule],
-    index: &[ModuleAddressIndexEntry],
-    addr: u64,
-    executable_only: bool,
-) -> Option<MappingId> {
-    // Start with the latest mapping whose start can contain the address. Scan
-    // backward through overlaps until the prefix maximum proves that no older
-    // range can reach the address. This gives later starts priority.
-    let mut idx = index.partition_point(|entry| entry.start <= addr);
+    pub(super) fn new(entries: impl IntoIterator<Item = (Range<u64>, T)>) -> Self {
+        let mut entries: Vec<_> = entries.into_iter().collect();
+        entries.sort_by_key(|(range, _)| range.start);
+        Self::from_sorted(entries)
+    }
 
-    while idx > 0 {
-        idx -= 1;
-        let entry = &index[idx];
-        if addr < entry.end {
-            let module = &modules[entry.mapping.0];
-            if !executable_only || module.is_executable {
-                return Some(entry.mapping);
+    /// Build an index from entries already sorted by nondecreasing range start.
+    ///
+    /// The caller must uphold the ordering precondition. Use [`Self::new`] when
+    /// the input order is not already known.
+    pub(super) fn from_sorted(entries: impl IntoIterator<Item = (Range<u64>, T)>) -> Self {
+        let mut max_end = 0;
+        Self {
+            #[cfg(test)]
+            examined_entries: std::cell::Cell::new(0),
+            entries: entries
+                .into_iter()
+                .map(|(range, value)| {
+                    max_end = max_end.max(range.end);
+                    OverlapIndexEntry {
+                        range,
+                        max_end,
+                        value,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Return the latest-starting range that contains `address` and is accepted.
+    ///
+    /// Rejected overlapping values do not hide an older acceptable range.
+    /// Empty ranges never match.
+    pub(super) fn find(
+        &self,
+        address: u64,
+        mut accept: impl FnMut(&T) -> bool,
+    ) -> Option<(&Range<u64>, &T)> {
+        #[cfg(test)]
+        self.examined_entries.set(0);
+        let mut index = self
+            .entries
+            .partition_point(|entry| entry.range.start <= address);
+        while index > 0 {
+            #[cfg(test)]
+            self.examined_entries.set(self.examined_entries.get() + 1);
+            index -= 1;
+            let entry = &self.entries[index];
+            if entry.range.contains(&address) && accept(&entry.value) {
+                return Some((&entry.range, &entry.value));
+            }
+            if index == 0 || self.entries[index - 1].max_end <= address {
+                break;
             }
         }
-        if idx == 0 || index[idx - 1].max_end <= addr {
-            break;
-        }
+        None
     }
-
-    None
 }
