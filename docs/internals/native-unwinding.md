@@ -608,9 +608,9 @@ stopped-only raw walk because its fallback reader requires a stable stack.
 On 64-bit Linux, the native engine reads the
 [GDB JIT interface](https://sourceware.org/gdb/current/onlinedocs/gdb.html/JIT-Interface.html)
 for generated names, code ranges and live, relocated `.eh_frame` rules. This supports
-`--native`, `--native-only`, `--native-all-threads` and live dumps; `--perf` uses
+`--native`, `--native-only`, `--native-all-threads` and dumps; `--perf` uses
 Stackpulse's JIT capture. Both backends demangle names, but neither reads JIT
-source locations. Core-file dumps do not discover live registrations.
+source locations.
 
 Runtimes must publish GDB registrations. For Numba, enable debug information
 before compilation, including when starting a target that Chronon attaches to:
@@ -620,10 +620,19 @@ NUMBA_DEBUGINFO=1 chronon run --native -o profile.svg -- python workload.py
 NUMBA_DEBUGINFO=1 chronon run --perf -o profile.svg -- python workload.py
 ```
 
-Native sampling, live dumps and perf recordings share the `stackpulse-jit` registry.
+Native sampling, dumps and perf recordings share the `stackpulse-jit` registry.
 The native module manager supplies Chronon's process-memory reader and installs
 accepted symbols and unwind rules. Captured batches retain their symbol identities
 when generated code is unregistered or its addresses are reused.
+
+Core-file dumps read the saved registrations once, before unwinding any thread.
+Both `dump --core ... --native` and `dump --core ... --native-only` install the
+captured JIT symbols and relocated unwind rules. The original executable and
+shared-library files must remain available for registry discovery. The registry,
+registered ELF images and runtime unwind data must be captured in the core;
+reads can span adjacent core segments, but missing process bytes are not replaced
+with on-disk library contents. A core remains a snapshot even if the live process
+later unregisters or replaces its generated code.
 
 Registrations are polled at most every 100 ms, except after mapping changes.
 Polling can miss short registrations and rapid address reuse. Unreadable unwind

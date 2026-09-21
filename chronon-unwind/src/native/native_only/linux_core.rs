@@ -28,8 +28,7 @@ impl CoreNativeOnlyUnwinder {
             return Err(crate::Error::CoreFileHasNoThreadStates);
         }
 
-        let native_unwinder =
-            NativeUnwinder::for_core_file(core.shared_libs(), native_config.engine)?;
+        let native_unwinder = NativeUnwinder::for_core_file(&core, native_config.engine)?;
         let capture = CoreFileCapture::new(thread_states, core);
 
         Ok(Self {

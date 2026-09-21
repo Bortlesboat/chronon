@@ -44,7 +44,7 @@ use chronon_process::CapturedRegs;
 #[cfg(target_os = "linux")]
 use chronon_native_engine::{CoreModuleLoader, ModuleManager};
 #[cfg(target_os = "linux")]
-use chronon_process::process::corefile::SharedLibrary;
+use chronon_process::CoreFileProcess;
 #[cfg(target_os = "linux")]
 use rustc_hash::FxHashSet as HashSet;
 #[cfg(target_os = "linux")]
@@ -167,13 +167,13 @@ impl NativeUnwinder {
     }
 
     #[cfg(target_os = "linux")]
-    /// Create a native unwinder for core-file shared library metadata.
+    /// Create a native unwinder from the core's libraries and saved JIT registrations.
     ///
     /// # Errors
     /// Returns an error if core module loading fails.
-    pub fn for_core_file(shared_libs: &[SharedLibrary], config: NativeConfig) -> Result<Self> {
-        let core_loader =
-            CoreModuleLoader::from_shared_libs(shared_libs).map_err(map_native_error)?;
+    pub fn for_core_file(core_file: &CoreFileProcess, config: NativeConfig) -> Result<Self> {
+        let core_loader = CoreModuleLoader::from_shared_libs(core_file.shared_libs())
+            .map_err(map_native_error)?;
 
         let process = chronon_process::LinuxProcess::without_liveness_check(-1);
         let mut symbolizer = NativeStackSymbolizer::with_process(process.clone(), config)
@@ -183,6 +183,8 @@ impl NativeUnwinder {
             core_loader.modules().iter().map(SymModule::from).collect();
         symbolizer.set_symbol_modules(sym_modules);
         core.replace_framehop_modules(core_loader.build_framehop_modules());
+        let jit_symbols = core_loader.load_jit_modules(core_file, &mut core);
+        symbolizer.set_jit_symbols(jit_symbols.clone());
 
         Ok(Self {
             module_manager: ModuleManager::new(
@@ -192,7 +194,7 @@ impl NativeUnwinder {
             core_module_loader: Some(core_loader),
             python_ranges: Box::default(),
             lazy_metadata_paths: HashSet::default(),
-            jit_symbols: Vec::new(),
+            jit_symbols,
             jit_revision: 0,
             core,
             symbolizer: Some(symbolizer),

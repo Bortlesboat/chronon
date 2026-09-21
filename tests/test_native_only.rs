@@ -507,12 +507,35 @@ impl NativeFixture {
 
 impl Drop for NativeFixture {
     fn drop(&mut self) {
-        // SAFETY: pid belongs to the child owned by this fixture.
-        unsafe {
-            libc::kill(self.pid, libc::SIGKILL);
-        }
+        let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn native_fixture_cleanup_preserves_a_reused_pid_after_wait() {
+    use std::io::Write;
+
+    let mut fixture = NativeFixture::spawn_c(C_SINGLE_THREAD);
+    fixture.child.kill().unwrap();
+    fixture.child.wait().unwrap();
+
+    let mut replacement = Command::new("/bin/sh")
+        .args(["-c", "read line"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Model PID reuse after the fixture has reaped its child.
+    fixture.pid = replacement.id() as i32;
+    drop(fixture);
+
+    let released = replacement.stdin.take().unwrap().write_all(b"release\n");
+    let status = replacement.wait().unwrap();
+    assert!(released.is_ok(), "Replacement process lost its input pipe");
+    assert!(
+        status.success(),
+        "Fixture cleanup killed the replacement: {status}"
+    );
 }
 
 const C_SINGLE_THREAD: &str = r#"
@@ -1163,6 +1186,102 @@ mod gdb_jit {
     fn executable_registry_is_not_hidden_by_empty_llvm_registry() {
         check_registered_stack(true);
     }
+
+    fn dump_registered_core(core: &Path, method: &str, max_frames: Option<&str>) -> String {
+        let mut args = vec![
+            "dump",
+            "--core",
+            core.to_str().unwrap(),
+            "--native-only",
+            "--no-source",
+            "--lib-method",
+            method,
+        ];
+        if let Some(limit) = max_frames {
+            args.extend(["--native-max-frames", limit]);
+        }
+        let output = run_chronon(&args);
+        let text = common::combined_output(&output);
+        assert!(output.status.success(), "{method}: {text}");
+        text
+    }
+
+    fn check_core_registration(executable_registry: bool, options: &[&str]) {
+        let mut fixture = registered_fixture_with_options(executable_registry, options);
+        let Some((_directory, core)) = generate_core_file(fixture.pid()) else {
+            eprintln!("Skipping JIT core check: gcore unavailable");
+            return;
+        };
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+
+        for method in ["auto", "rendezvous", "nt-file"] {
+            let text = dump_registered_core(&core, method, None);
+            assert!(
+                text.contains("Frame 0  registered_leaf"),
+                "{method}: {text}"
+            );
+            assert!(text.contains("Frame 1  jit_caller"), "{method}: {text}");
+            assert!(text.contains("[jit-"), "{method}: {text}");
+        }
+    }
+
+    #[test]
+    fn core_jit_executable_registry_survives_target_exit() {
+        check_core_registration(true, &[]);
+    }
+
+    #[test]
+    fn core_jit_shared_library_registry_survives_target_exit() {
+        check_core_registration(false, &[]);
+    }
+
+    #[test]
+    fn core_jit_later_executable_section_uses_shared_cfi() {
+        check_core_registration(true, &["-DMULTI_SECTION"]);
+    }
+
+    #[test]
+    fn core_jit_keeps_saved_registration_after_live_replacement() {
+        let mut fixture = registered_fixture_with_options(true, &["-DLIFECYCLE"]);
+        let Some((_directory, core)) = generate_core_file(fixture.pid()) else {
+            eprintln!("Skipping JIT core check: gcore unavailable");
+            return;
+        };
+        change_phase(&mut fixture, libc::SIGUSR2);
+        assert!(dump_fixture(&fixture).contains("replacement_jit"));
+
+        let text = dump_registered_core(&core, "auto", None);
+        assert!(text.contains("Frame 0  registered_leaf"), "{text}");
+        assert!(text.contains("Frame 1  jit_caller"), "{text}");
+        assert!(!text.contains("replacement_jit"), "{text}");
+    }
+
+    #[test]
+    fn core_jit_missing_cfi_preserves_generated_name() {
+        let fixture = registered_fixture_with_options(true, &["-DRECOVER_CFI"]);
+        let Some((_directory, core)) = generate_core_file(fixture.pid()) else {
+            eprintln!("Skipping JIT core check: gcore unavailable");
+            return;
+        };
+        let text = dump_registered_core(&core, "auto", None);
+        assert!(text.contains("Frame 0  registered_leaf"), "{text}");
+        assert!(!text.contains("jit_caller"), "{text}");
+    }
+
+    #[test]
+    fn core_jit_frame_limit_preserves_leaf_and_truncation_marker() {
+        let fixture = registered_fixture(true);
+        let Some((_directory, core)) = generate_core_file(fixture.pid()) else {
+            eprintln!("Skipping JIT core check: gcore unavailable");
+            return;
+        };
+        let text = dump_registered_core(&core, "auto", Some("1"));
+        assert!(text.contains("Frame 0  registered_leaf"), "{text}");
+        assert_eq!(text.matches("<stack truncated>").count(), 1, "{text}");
+        assert!(!text.contains("jit_caller"), "{text}");
+    }
+
     #[test]
     fn native_profiling_keeps_registered_caller_chain() {
         let fixture = registered_fixture(true);

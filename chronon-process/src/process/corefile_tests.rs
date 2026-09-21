@@ -98,6 +98,154 @@ fn rendezvous_process_for_path(path: &Path) -> CoreFileProcess {
     }
 }
 
+fn captured_memory(bytes: &[u8], segments: Vec<ProgramHeader>) -> CoreFileProcess {
+    let mut mmap = MmapMut::map_anon(bytes.len()).unwrap();
+    mmap.copy_from_slice(bytes);
+    CoreFileProcess {
+        source_path: PathBuf::from("/tmp/test.core"),
+        mmap: Arc::new(mmap.make_read_only().unwrap()),
+        ctx: Ctx::new(goblin::container::CONTAINER, NATIVE_ENDIAN),
+        segments,
+        shared_libs: Vec::new(),
+        elf_cache: RefCell::new(HashMap::new()),
+        executable_path: None,
+    }
+}
+
+fn captured_segment(address: u64, offset: u64, size: u64) -> ProgramHeader {
+    ProgramHeader {
+        p_type: PT_LOAD,
+        p_flags: PF_R,
+        p_vaddr: address,
+        p_offset: offset,
+        p_filesz: size,
+        p_memsz: size,
+        ..ProgramHeader::default()
+    }
+}
+
+#[test]
+fn captured_read_spans_adjacent_segments_at_distinct_file_offsets() {
+    let process = captured_memory(
+        b"efgh----abcd",
+        vec![
+            captured_segment(0x1000, 8, 4),
+            captured_segment(0x1004, 0, 4),
+        ],
+    );
+    let mut bytes = [0; 6];
+
+    process.read_from_core(0x1001, &mut bytes).unwrap();
+
+    assert_eq!(&bytes, b"bcdefg");
+}
+
+#[test]
+fn captured_read_rejects_virtual_gaps() {
+    let process = captured_memory(
+        b"abcdwxyz",
+        vec![
+            captured_segment(0x1000, 0, 4),
+            captured_segment(0x1008, 4, 4),
+        ],
+    );
+    let mut bytes = [0; 8];
+
+    let error = process.read_from_core(0x1000, &mut bytes).unwrap_err();
+
+    assert!(matches!(
+        error,
+        Error::MemoryRead {
+            address: 0x1004,
+            size: 4,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn captured_read_rejects_uncaptured_segment_tail() {
+    let mut segment = captured_segment(0x1000, 0, 4);
+    segment.p_memsz = 8;
+    let process = captured_memory(b"abcd----", vec![segment]);
+
+    for address in [0x1002, 0x1004] {
+        let mut bytes = [0; 4];
+        assert!(matches!(
+            process.read_from_core(address, &mut bytes),
+            Err(Error::MemoryRead {
+                address: 0x1004,
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn captured_read_rejects_truncated_or_overflowing_file_ranges() {
+    for offset in [2, u64::MAX] {
+        let process = captured_memory(b"abcd", vec![captured_segment(0x1000, offset, 4)]);
+        let mut bytes = [0; 4];
+
+        assert!(matches!(
+            process.read_from_core(0x1000, &mut bytes),
+            Err(Error::MemoryRead { .. })
+        ));
+    }
+}
+
+#[test]
+fn captured_read_rejects_unmapped_and_overflowing_addresses() {
+    let process = captured_memory(b"abcd", vec![captured_segment(u64::MAX - 1, 0, 4)]);
+
+    for address in [0, u64::MAX - 1] {
+        let mut bytes = [0; 4];
+        assert!(matches!(
+            process.read_from_core(address, &mut bytes),
+            Err(Error::MemoryRead { .. })
+        ));
+    }
+}
+
+#[test]
+fn captured_read_does_not_substitute_backing_file_state() {
+    use crate::{ProcessMemory, RemoteAddress};
+
+    let path = PathBuf::from("/tmp/registry.so");
+    let mut segment = captured_segment(0x1000, 0, 0);
+    segment.p_memsz = 4;
+    let mut process = captured_memory(b"----", vec![segment]);
+    process.shared_libs.push(SharedLibrary::Mapping {
+        path: path.clone(),
+        avma_range: 0x1000..0x1004,
+        file_offset: 0,
+        page_size: 0x1000,
+    });
+    let mut mmap = MmapMut::map_anon(4).unwrap();
+    mmap.copy_from_slice(b"disk");
+    process.elf_cache.borrow_mut().insert(
+        path,
+        CachedElf {
+            mmap: mmap.make_read_only().unwrap(),
+            load_segments: Vec::new(),
+        },
+    );
+    let mut bytes = [0; 4];
+    process
+        .read(RemoteAddress::new(0x1000), &mut bytes)
+        .unwrap();
+    assert_eq!(&bytes, b"disk");
+
+    assert!(matches!(
+        process.read_from_core(0x1000, &mut bytes),
+        Err(Error::MemoryRead {
+            address: 0x1000,
+            size: 4,
+            ..
+        })
+    ));
+}
+
 #[test]
 fn nt_file_page_size_prefers_auxv_when_offset_unit_is_one() {
     assert_eq!(nt_file_target_page_size(1, Some(0x1000)), 0x1000);

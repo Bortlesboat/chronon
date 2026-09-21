@@ -57,27 +57,39 @@ impl CoreFileProcess {
         Ok(value)
     }
 
-    // 64-bit only target: ELF u64 addresses and offsets fit in usize
-    /// Reads only bytes stored in the core image, without library fallback.
-    pub(super) fn read_from_core(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
-        let segment = self.find_segment(addr).ok_or_else(|| Error::MemoryRead {
-            address: addr as usize,
-            size: buf.len(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "Address not in any core segment",
-            ),
-        })?;
-
-        let src = self
-            .segment_bytes(segment, addr, buf.len())
-            .ok_or_else(|| Error::MemoryRead {
+    /// Read captured memory, including ranges spanning adjacent core segments.
+    ///
+    /// This never substitutes mapped-file bytes for omitted process state.
+    ///
+    /// # Errors
+    /// Returns an error if any requested byte is absent from the core image.
+    pub fn read_from_core(&self, mut addr: u64, mut buf: &mut [u8]) -> Result<()> {
+        while !buf.is_empty() {
+            let unavailable = || Error::MemoryRead {
                 address: addr as usize,
                 size: buf.len(),
-                source: std::io::Error::new(std::io::ErrorKind::NotFound, "Address beyond filesz"),
-            })?;
-        buf.copy_from_slice(src);
-
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Requested memory was not captured in the core",
+                ),
+            };
+            let segment = self.find_segment(addr).ok_or_else(unavailable)?;
+            let available = segment
+                .p_filesz
+                .min(segment.p_memsz)
+                .checked_sub(addr - segment.p_vaddr)
+                .filter(|size| *size > 0)
+                .ok_or_else(unavailable)?;
+            let count = available.min(buf.len() as u64) as usize;
+            let src = self
+                .segment_bytes(segment, addr, count)
+                .ok_or_else(unavailable)?;
+            let next_addr = addr.checked_add(count as u64).ok_or_else(unavailable)?;
+            let (chunk, rest) = buf.split_at_mut(count);
+            chunk.copy_from_slice(src);
+            buf = rest;
+            addr = next_addr;
+        }
         Ok(())
     }
 

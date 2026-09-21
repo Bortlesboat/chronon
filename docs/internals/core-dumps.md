@@ -93,7 +93,14 @@ chronon dump --core /path/to/core
 
 # Hybrid Python + native (C/C++/Rust) stacks
 chronon dump --core /path/to/core --native
+
+# Native stacks, including processes without Python
+chronon dump --core /path/to/core --native-only
 ```
+
+Both native modes read saved [GDB JIT registrations](native-unwinding.md#linux-jit-code)
+for generated function names and unwind rules. The registered objects and their
+runtime unwind data must be present in the core.
 
 The `--lib-method` flag controls how shared libraries are discovered in
 the core file:

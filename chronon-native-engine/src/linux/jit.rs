@@ -1,7 +1,7 @@
 //! Adapt Stackpulse's registry to Chronon's memory reader and module state.
 use super::types::{ElfSectionData, MappingBacking, ModuleInfo};
 use crate::{JitSymbol, NativeUnwinderCore};
-use chronon_process::{LinuxProcess, ProcessMemory, RemoteAddress};
+use chronon_process::{CoreFileProcess, LinuxProcess, ProcessMemory, RemoteAddress};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use stackpulse_jit::{Mapping, MemoryReader, Registry, Update};
 use std::io;
@@ -20,6 +20,20 @@ impl MemoryReader for JitMemory {
         let address = usize::try_from(address).map_err(io::Error::other)?;
         self.0
             .read(RemoteAddress::new(address), bytes)
+            .map_err(io::Error::other)
+    }
+}
+
+pub(super) struct CoreJitMemory<'a>(pub(super) &'a CoreFileProcess);
+
+impl MemoryReader for CoreJitMemory<'_> {
+    fn pid(&self) -> i32 {
+        self.0.pid().as_raw()
+    }
+
+    fn read(&self, address: u64, bytes: &mut [u8]) -> io::Result<()> {
+        self.0
+            .read_from_core(address, bytes)
             .map_err(io::Error::other)
     }
 }
@@ -56,15 +70,21 @@ impl From<Arc<[u8]>> for ElfSectionData {
     }
 }
 
-pub(super) struct JitDebugReader {
-    pub(super) registry: Registry<JitMemory, ElfSectionData>,
+pub(super) struct JitDebugReader<M = JitMemory> {
+    pub(super) registry: Registry<M, ElfSectionData>,
     symbols: HashMap<PathBuf, Vec<JitSymbol>>,
 }
 
 impl JitDebugReader {
     pub(super) fn new(process: LinuxProcess) -> Self {
+        Self::with_memory(JitMemory(process))
+    }
+}
+
+impl<M: MemoryReader> JitDebugReader<M> {
+    pub(super) fn with_memory(memory: M) -> Self {
         Self {
-            registry: Registry::new(JitMemory(process)),
+            registry: Registry::new(memory),
             symbols: HashMap::default(),
         }
     }

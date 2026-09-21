@@ -588,11 +588,11 @@ impl CoreFileUnwinder {
 
         let builder = UnwinderBuilder::from_core_file(core)?;
         let capture = CoreFileCapture::new(thread_states, builder.handle.clone());
-        let shared_libs = match &builder.handle {
-            Process::CoreFile(core) => core.shared_libs(),
+        let core_file = match &builder.handle {
+            Process::CoreFile(core) => core,
             _ => return Err(Error::CoreFileRequired),
         };
-        let native_unwinder = NativeUnwinder::for_core_file(shared_libs, config.native.engine)?;
+        let native_unwinder = NativeUnwinder::for_core_file(core_file, config.native.engine)?;
         builder.build_with_native(capture, native_unwinder, config)
     }
 }

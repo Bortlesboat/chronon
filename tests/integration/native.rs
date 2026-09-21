@@ -947,6 +947,58 @@ fn test_native_unwinding_through_numba_jit() {
     matched_stack.expect("Expected a Numba JIT frame and its Python caller in one stack");
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "cli"))]
+fn check_numba_jit_core(mode: &str) {
+    if !numba_is_available() {
+        eprintln!("Skipping Numba JIT core test: numba is not installed");
+        return;
+    }
+    let (fixture, _stream) =
+        spawn_ready_python_fixture(native_scripts::NUMBA_JIT, b"ready").expect("Numba fixture");
+    let Some(core_path) = generate_core_file(fixture.pid()) else {
+        eprintln!("Skipping Numba JIT core test: gcore unavailable");
+        return;
+    };
+    let core = scopeguard::guard(core_path, |path| {
+        let _ = std::fs::remove_file(path);
+    });
+    drop(fixture);
+
+    for method in ["auto", "rendezvous", "nt-file"] {
+        let output = super::common::run_chronon(&[
+            "dump",
+            "--core",
+            core.to_str().unwrap(),
+            mode,
+            "--no-source",
+            "--lib-method",
+            method,
+        ]);
+        let text = super::common::combined_output(&output);
+        assert!(output.status.success(), "{mode}, {method}: {text}");
+        assert!(
+            text.contains("chronon_numba_kernel"),
+            "{mode}, {method}: {text}"
+        );
+        assert!(text.contains("[jit-"), "{mode}, {method}: {text}");
+        if mode == "--native" {
+            assert!(text.contains("python_caller"), "{method}: {text}");
+        }
+    }
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "cli"))]
+fn test_numba_jit_core_native_only() {
+    check_numba_jit_core("--native-only");
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "cli"))]
+fn test_numba_jit_core_hybrid() {
+    check_numba_jit_core("--native");
+}
+
 /// Test native unwinding with 3 threads (main + 2 workers).
 #[test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]

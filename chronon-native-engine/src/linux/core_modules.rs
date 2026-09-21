@@ -12,8 +12,8 @@ use crate::error::Result;
 use crate::module_traits::SortedModules;
 use crate::FramehopSectionData;
 use crate::ModuleImageBase;
-use crate::{is_python_module, path_to_name, ModuleSource};
-use chronon_process::process::corefile::SharedLibrary;
+use crate::{is_python_module, path_to_name, JitSymbol, ModuleSource, NativeUnwinderCore};
+use chronon_process::process::corefile::{CoreFileProcess, SharedLibrary};
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -32,6 +32,29 @@ pub struct CoreModuleLoader {
 }
 
 impl CoreModuleLoader {
+    /// Install the core's saved JIT unwind data and return its generated symbols.
+    ///
+    /// The registry is read once. Installed modules own their captured metadata.
+    pub fn load_jit_modules(
+        &self,
+        process: &CoreFileProcess,
+        core: &mut NativeUnwinderCore,
+    ) -> Vec<JitSymbol> {
+        #[cfg(target_pointer_width = "64")]
+        {
+            use super::jit::{CoreJitMemory, JitDebugReader};
+
+            let mut reader = JitDebugReader::with_memory(CoreJitMemory(process));
+            reader.registry.initialize(0, &self.modules);
+            reader.apply_updates(core).unwrap_or_default()
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let _ = (process, core);
+            Vec::new()
+        }
+    }
+
     /// Create a module loader from core file's shared library list.
     ///
     /// Handles two kinds of `SharedLibrary` entries:
