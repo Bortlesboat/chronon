@@ -42,21 +42,6 @@ struct TaskDyldInfo {
     format: i32,
 }
 
-/// Simplified `dyld_all_image_infos` structure (partial - we only need a few fields)
-/// Full definition is in `dyld_images.h`
-///
-/// Note: We need to read up to `infoArrayChangeTimestamp` for polling-based
-/// change detection. The actual struct layout is:
-///   version: u32
-///   infoArrayCount: u32
-///   infoArray: ptr
-///   notification: ptr
-///   processDetachedFromSharedRegion: bool (1 byte)
-///   libSystemInitialized: bool (1 byte)
-///   padding: [u8; 6]
-///   dyldImageLoadAddress: ptr
-///   ... more fields ...
-///   infoArrayChangeTimestamp: u64 (at offset 0x78 on 64-bit)
 /// Prefix of the 64-bit `dyld_all_image_infos` layout through the v14
 /// change timestamp. Its field order must stay in sync with `dyld_images.h`.
 #[repr(C)]
@@ -80,8 +65,17 @@ struct DyldAllImageInfos {
     uuid_array: u64,                  // pointer to UUID array (version >= 14)
     dyld_all_image_infos: u64,        // address of this structure (version >= 14)
     initial_image_count: u64,         // initial image count at startup (version >= 14)
+    error_kind: u64,
+    error_client_of_dylib_path: u64,
+    error_target_dylib_path: u64,
+    error_symbol: u64,
+    shared_cache_slide: u64,
+    shared_cache_uuid: [u8; 16],
+    shared_cache_base_address: u64,
     info_array_change_timestamp: u64, // timestamp incremented on library changes (version >= 14)
 }
+
+const _: () = assert!(std::mem::offset_of!(DyldAllImageInfos, info_array_change_timestamp) == 184);
 
 /// `dyld_image_info` structure
 #[repr(C)]
@@ -242,6 +236,8 @@ pub struct DyldModuleManager {
     all_image_info_addr: Option<u64>,
     /// Last observed `infoArrayChangeTimestamp` for change detection
     last_change_timestamp: u64,
+    /// Raw dyld entry count, including entries whose paths could not be read.
+    last_image_count: u32,
 }
 
 impl DyldModuleManager {
@@ -256,6 +252,7 @@ impl DyldModuleManager {
             macho_cache: HashMap::new(),
             all_image_info_addr: None,
             last_change_timestamp: 0,
+            last_image_count: 0,
         }
     }
 
@@ -319,8 +316,7 @@ impl DyldModuleManager {
             return true;
         }
 
-        let current_count = infos.info_array_count as usize;
-        current_count + usize::from(infos.dyld_image_load_address != 0) != self.modules.len()
+        infos.info_array_count != self.last_image_count
     }
 
     /// Refresh modules from dyld.
@@ -331,6 +327,17 @@ impl DyldModuleManager {
     /// Returns an error if reading dyld image information from the target process fails.
     pub fn refresh(&mut self) -> Result<bool> {
         let (_, image_infos) = self.read_current_image_infos()?;
+        if image_infos.info_array == 0 {
+            // dyld temporarily clears the pointer while replacing its array.
+            // Leave the timestamp pending so the next poll retries the read.
+            tracing::debug!(
+                target: "chronon::native::modules",
+                image_count = image_infos.info_array_count,
+                retained_modules = self.modules.len(),
+                "dyld image array unavailable; keeping previous modules"
+            );
+            return Ok(false);
+        }
         let new_modules = self.read_image_info_array(&image_infos)?;
         let pending_section_info = self
             .modules
@@ -347,6 +354,7 @@ impl DyldModuleManager {
             self.macho_cache.clear();
         }
 
+        self.last_image_count = image_infos.info_array_count;
         self.record_processed_timestamp(&image_infos);
 
         Ok(changed || pending_section_info)
@@ -391,7 +399,7 @@ impl DyldModuleManager {
 
     /// Read the image info array from the target process.
     fn read_image_info_array(&self, infos: &DyldAllImageInfos) -> Result<Vec<ModuleInfo>> {
-        if infos.info_array == 0 || infos.info_array_count == 0 {
+        if infos.info_array_count == 0 {
             return Ok(Vec::new());
         }
 
@@ -1110,7 +1118,7 @@ mod tests {
 
     #[test]
     fn test_dyld_all_image_infos_struct_size() {
-        assert_eq!(std::mem::size_of::<DyldAllImageInfos>(), 128);
+        assert_eq!(std::mem::size_of::<DyldAllImageInfos>(), 192);
     }
 
     #[test]
