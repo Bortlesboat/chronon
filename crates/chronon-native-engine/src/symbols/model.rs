@@ -21,6 +21,8 @@ pub struct SymModule {
     pub(super) is_executable: bool,
     #[cfg(target_os = "linux")]
     pub(super) backing: MappingBacking,
+    #[cfg(target_os = "linux")]
+    pub(super) file_identity: Option<stackpulse_jit::FileIdentity>,
     /// Whether this module is the Python runtime binary/shared library.
     pub(super) is_python_runtime: bool,
 }
@@ -45,6 +47,8 @@ impl SymModule {
             is_executable,
             #[cfg(target_os = "linux")]
             backing: MappingBacking::Linked,
+            #[cfg(target_os = "linux")]
+            file_identity: None,
             is_python_runtime,
         }
     }
@@ -59,6 +63,7 @@ impl From<&LinuxModuleInfo> for SymModule {
             image_base: module.image_base,
             is_executable: module.is_executable,
             backing: module.backing,
+            file_identity: module.file_identity,
             is_python_runtime: module.is_python,
         }
     }
@@ -85,6 +90,8 @@ pub(super) struct MappingLayout {
     is_executable: bool,
     #[cfg(target_os = "linux")]
     backing: MappingBacking,
+    #[cfg(target_os = "linux")]
+    file_identity: Option<stackpulse_jit::FileIdentity>,
     is_python_runtime: bool,
 }
 
@@ -96,6 +103,8 @@ impl From<&SymModule> for MappingLayout {
             is_executable: module.is_executable,
             #[cfg(target_os = "linux")]
             backing: module.backing,
+            #[cfg(target_os = "linux")]
+            file_identity: module.file_identity,
             is_python_runtime: module.is_python_runtime,
         }
     }

@@ -164,6 +164,7 @@ fn deleted_image_symbolizer() -> crate::Result<(SymbolizerWrapper, PathBuf)> {
         image_base: Some(ModuleImageBase::new(0x1000, 0)),
         is_executable: true,
         backing: MappingBacking::Deleted,
+        file_identity: None,
         is_python_runtime: false,
     }]);
     Ok((symbolizer, path))
@@ -815,6 +816,7 @@ fn symbolize_deleted_fixture(
         image_base: Some(ModuleImageBase::new(image_base, 0)),
         is_executable: true,
         backing: MappingBacking::Deleted,
+        file_identity: None,
         is_python_runtime: false,
     }]);
 
@@ -2295,6 +2297,7 @@ fn deleted_mapping_never_reads_replacement_path() -> crate::Result<()> {
         image_base: Some(ModuleImageBase::new(1, 0)),
         is_executable: true,
         backing: MappingBacking::Deleted,
+        file_identity: None,
         is_python_runtime: false,
     }]);
 
