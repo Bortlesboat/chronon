@@ -153,7 +153,9 @@ impl<P: ProcessMemory> RDebugReader<P> {
                 }
                 name.extend_from_slice(&bytes[..len]);
             }
-            return Err(Error::InvalidData("link_map image name exceeds 4096 bytes".into()));
+            return Err(Error::InvalidData(
+                "link_map image name exceeds 4096 bytes".into(),
+            ));
         }
         Ok(LinkMapImage {
             load_bias: link_map.l_addr,
@@ -377,7 +379,8 @@ impl<P: ProcessMemory> LinkMapReader for RDebugReader<P> {
     }
 
     fn read_link_map_image(&self, addr: u64) -> crate::Result<LinkMapImage> {
-        self.read_link_map_image_inner(addr).map_err(crate::Error::from)
+        self.read_link_map_image_inner(addr)
+            .map_err(crate::Error::from)
     }
 
     fn link_map_tail(&self) -> crate::Result<u64> {

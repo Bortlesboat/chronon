@@ -120,17 +120,17 @@ pub(super) fn symbol_name_offset(data: &[u8], name: &str) -> Option<Range<u32>> 
 }
 
 impl MemSymTable {
-    pub(super) fn build(symbols: crate::linux::elf_loader::MemFuncSyms) -> Option<Self> {
+    pub(super) fn build(symbols: &crate::linux::elf_loader::MemFuncSyms) -> Option<Self> {
         let crate::linux::elf_loader::MemFuncSyms {
             funcs,
             names: source_names,
         } = symbols;
         let funcs = funcs
-            .into_iter()
+            .iter()
             .map(|function| {
                 Some(ElfFunction {
-                    address: function.address,
-                    name: std::str::from_utf8(name_bytes(&source_names, &function.name)?).ok()?,
+                    address: function.address.clone(),
+                    name: std::str::from_utf8(name_bytes(source_names, &function.name)?).ok()?,
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -605,7 +605,11 @@ impl SymbolizerWrapper {
         symbol_tables.extend(disk_symbols);
         let use_mapped_image =
             allow_process_memory && (backing == MappingBacking::Deleted || !loaded_disk);
-        let mapped_symbols = if use_mapped_image && self.mapped_image_matches_capture(image) {
+        let mapped_symbols = if !use_mapped_image {
+            None
+        } else if let Some(symbols) = &image.captured_memory_symbols {
+            MemSymTable::build(symbols)
+        } else if self.mapped_image_matches_capture(image) {
             // TODO: Deferred symbolization can reach this after `dlclose`,
             // `exec`, or process exit removes a deleted mapping. Live memory
             // recovery cannot resolve those late samples.
@@ -614,7 +618,7 @@ impl SymbolizerWrapper {
                 recovery_header_avma(image_base),
             ) {
                 Ok(symbols) if self.mapped_image_matches_capture(image) => {
-                    MemSymTable::build(symbols)
+                    MemSymTable::build(&symbols)
                 }
                 Ok(_) => None,
                 Err(error) => {

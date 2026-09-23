@@ -15,6 +15,7 @@ fn linked_resolved_image(path: &Path, image_base: ModuleImageBase) -> ResolvedIm
         backing: MappingBacking::Linked,
         file_identity: None,
         captured_build_id: CapturedBuildId::Uncaptured,
+        captured_memory_symbols: None,
         module_offset: 0,
         module_name: module_name_rc(path),
         is_python_runtime: false,
@@ -168,6 +169,7 @@ fn deleted_image_symbolizer() -> crate::Result<(SymbolizerWrapper, PathBuf)> {
         backing: MappingBacking::Deleted,
         file_identity: None,
         captured_build_id: CapturedBuildId::Uncaptured,
+        captured_memory_symbols: None,
         is_python_runtime: false,
     }]);
     Ok((symbolizer, path))
@@ -226,7 +228,7 @@ fn test_mem_sym_table_lookup_covers_ranges() {
         mk(0x1000, 0x80, "one"),
         mk(0x1500, 0, "gap"),
     ];
-    let table = MemSymTable::build(MemFuncSyms {
+    let table = MemSymTable::build(&MemFuncSyms {
         funcs,
         names: names.into_boxed_slice(),
     })
@@ -239,11 +241,46 @@ fn test_mem_sym_table_lookup_covers_ranges() {
     assert_eq!(table.lookup(0x1fff), Some("gap"));
     assert_eq!(table.lookup(0x2010), Some("two"));
     assert_eq!(table.lookup(0x3000), None);
-    assert!(MemSymTable::build(MemFuncSyms {
+    assert!(MemSymTable::build(&MemFuncSyms {
         funcs: Vec::new(),
         names: Box::default(),
     })
     .is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn later_captured_symbols_replace_a_failed_lookup() -> crate::Result<()> {
+    use crate::linux::elf_loader::{MemFuncSym, MemFuncSyms};
+
+    let path = PathBuf::from("/chronon-test/liblate-capture.so");
+    let mut first = SymModule::new(path.clone(), 0x1000..0x2000, Some((0x1000, 0)), true, false);
+    first.backing = MappingBacking::Deleted;
+    first.captured_build_id = CapturedBuildId::Missing;
+
+    let mut symbolizer = SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Dynsym)?;
+    symbolizer.set_modules(vec![first.clone()]);
+    assert!(symbolize_two(&mut symbolizer, [0x1001, 0x1001])[0].is_none());
+    assert!(symbolizer.image_states[&path]
+        .function_symbols
+        .is_attempted());
+
+    let mut second = first;
+    second.set_captured_memory_symbols(MemFuncSyms {
+        funcs: vec![MemFuncSym {
+            address: 0..8,
+            name: 0..4,
+        }],
+        names: Box::from(&b"late"[..]),
+    });
+    symbolizer.update_modules_for_path(&path, vec![second].into_boxed_slice());
+
+    let recovered = symbolize_two(&mut symbolizer, [0x1001, 0x1001])[0].clone();
+    assert_eq!(
+        recovered.as_ref().map(|symbol| symbol.name.as_ref()),
+        Some("late")
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -821,6 +858,7 @@ fn symbolize_deleted_fixture(
         backing: MappingBacking::Deleted,
         file_identity: None,
         captured_build_id: CapturedBuildId::Uncaptured,
+        captured_memory_symbols: None,
         is_python_runtime: false,
     }]);
 
@@ -2303,6 +2341,7 @@ fn deleted_mapping_never_reads_replacement_path() -> crate::Result<()> {
         backing: MappingBacking::Deleted,
         file_identity: None,
         captured_build_id: CapturedBuildId::Uncaptured,
+        captured_memory_symbols: None,
         is_python_runtime: false,
     }]);
 

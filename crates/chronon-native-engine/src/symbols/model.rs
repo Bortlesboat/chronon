@@ -37,6 +37,8 @@ pub struct SymModule {
     pub(super) file_identity: Option<stackpulse_jit::FileIdentity>,
     #[cfg(target_os = "linux")]
     pub(super) captured_build_id: CapturedBuildId,
+    #[cfg(target_os = "linux")]
+    pub(super) captured_memory_symbols: Option<Arc<crate::linux::elf_loader::MemFuncSyms>>,
     /// Whether this module is the Python runtime binary/shared library.
     pub(super) is_python_runtime: bool,
 }
@@ -65,6 +67,8 @@ impl SymModule {
             file_identity: None,
             #[cfg(target_os = "linux")]
             captured_build_id: CapturedBuildId::Uncaptured,
+            #[cfg(target_os = "linux")]
+            captured_memory_symbols: None,
             is_python_runtime,
         }
     }
@@ -81,6 +85,7 @@ impl From<&LinuxModuleInfo> for SymModule {
             backing: module.backing,
             file_identity: module.file_identity,
             captured_build_id: CapturedBuildId::Uncaptured,
+            captured_memory_symbols: None,
             is_python_runtime: module.is_python,
         }
     }
@@ -102,6 +107,7 @@ impl SymModule {
                 && previous.file_identity == module.file_identity
         }) {
             result.captured_build_id = previous.captured_build_id.clone();
+            result.captured_memory_symbols = previous.captured_memory_symbols.clone();
             return result;
         }
         result.captured_build_id = module
@@ -120,6 +126,19 @@ impl SymModule {
                 }
             });
         result
+    }
+
+    pub(crate) fn needs_memory_symbol_capture(&self) -> bool {
+        self.image_base.is_some()
+            && matches!(self.captured_build_id, CapturedBuildId::Missing)
+            && self.captured_memory_symbols.is_none()
+    }
+
+    pub(crate) fn set_captured_memory_symbols(
+        &mut self,
+        symbols: crate::linux::elf_loader::MemFuncSyms,
+    ) {
+        self.captured_memory_symbols = Some(Arc::new(symbols));
     }
 }
 
@@ -148,6 +167,8 @@ pub(super) struct MappingLayout {
     file_identity: Option<stackpulse_jit::FileIdentity>,
     #[cfg(target_os = "linux")]
     captured_build_id: CapturedBuildId,
+    #[cfg(target_os = "linux")]
+    has_captured_memory_symbols: bool,
     is_python_runtime: bool,
 }
 
@@ -163,6 +184,8 @@ impl From<&SymModule> for MappingLayout {
             file_identity: module.file_identity,
             #[cfg(target_os = "linux")]
             captured_build_id: module.captured_build_id.clone(),
+            #[cfg(target_os = "linux")]
+            has_captured_memory_symbols: module.captured_memory_symbols.is_some(),
             is_python_runtime: module.is_python_runtime,
         }
     }

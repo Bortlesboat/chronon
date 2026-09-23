@@ -121,13 +121,44 @@ impl ModuleManager {
     ) -> Vec<SymModule> {
         let mut captured = Vec::new();
         for module in modules {
-            captured.push(SymModule::from_live_module(
-                module,
-                &self.process,
-                captured.last(),
-            ));
+            let mut symbol_module =
+                SymModule::from_live_module(module, &self.process, captured.last());
+            if symbol_module.needs_memory_symbol_capture() && self.mapping_still_current(module) {
+                if let Some(symbols) = module
+                    .image_base
+                    .and_then(|base| {
+                        super::elf_loader::load_dynamic_symbols_from_memory(
+                            &self.process,
+                            base.avma,
+                        )
+                        .ok()
+                    })
+                    .filter(|_| self.mapping_still_current(module))
+                {
+                    symbol_module.set_captured_memory_symbols(symbols);
+                }
+            }
+            captured.push(symbol_module);
         }
         captured
+    }
+
+    fn mapping_still_current(&self, module: &ModuleInfo) -> bool {
+        let Some(identity) = module.file_identity else {
+            return false;
+        };
+        let maps_path = format!("/proc/{}/maps", self.process.pid());
+        std::fs::read_to_string(maps_path)
+            .ok()
+            .and_then(|maps| Self::parse_maps(&maps).ok())
+            .is_some_and(|maps| {
+                maps.iter().any(|current| {
+                    current.avma_range == module.avma_range
+                        && current.file_identity == Some(identity)
+                        && current.backing == module.backing
+                        && current.path == module.path
+                })
+            })
     }
 
     /// Create a new module manager for the given process.

@@ -842,6 +842,8 @@ struct ResolvedImage<'a> {
     file_identity: Option<stackpulse_jit::FileIdentity>,
     #[cfg(target_os = "linux")]
     captured_build_id: CapturedBuildId,
+    #[cfg(target_os = "linux")]
+    captured_memory_symbols: Option<Arc<crate::linux::elf_loader::MemFuncSyms>>,
     module_offset: u64,
     module_name: Rc<NativeSymbolPath>,
     is_python_runtime: bool,
@@ -1548,6 +1550,8 @@ impl SymbolizerWrapper {
             file_identity: module.file_identity,
             #[cfg(target_os = "linux")]
             captured_build_id: module.captured_build_id.clone(),
+            #[cfg(target_os = "linux")]
+            captured_memory_symbols: module.captured_memory_symbols.clone(),
             module_offset,
             module_name: Rc::clone(&exact.name),
             is_python_runtime: module.is_python_runtime,
@@ -1604,6 +1608,8 @@ impl SymbolizerWrapper {
         let file_identity = module.file_identity;
         #[cfg(target_os = "linux")]
         let captured_build_id = module.captured_build_id.clone();
+        #[cfg(target_os = "linux")]
+        let captured_memory_symbols = module.captured_memory_symbols.clone();
         let module_name = Rc::clone(metadata.module.symbol_path());
         let Some(image_base) = module.image_base else {
             let symbols = SymbolsRc::default();
@@ -1637,6 +1643,8 @@ impl SymbolizerWrapper {
             file_identity,
             #[cfg(target_os = "linux")]
             captured_build_id,
+            #[cfg(target_os = "linux")]
+            captured_memory_symbols,
             module_offset,
             module_name,
             is_python_runtime,
