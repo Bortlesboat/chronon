@@ -149,13 +149,18 @@ fn code_id_for<P: ProcessMemory>(
         })?;
 
     let linetable_addr = code_object.linetable()?;
-    let linetable = read_py_bytes_raw(&state.handle, &state.debug_offsets, linetable_addr, 4096)
-        .with_context(|| {
-            format!(
-                "failed to read linetable from code object at 0x{:x}",
-                address.as_usize()
-            )
-        })?;
+    let linetable = read_py_bytes_raw(
+        &state.handle,
+        &state.debug_offsets,
+        linetable_addr,
+        64 * 1024,
+    )
+    .with_context(|| {
+        format!(
+            "failed to read linetable from code object at 0x{:x}",
+            address.as_usize()
+        )
+    })?;
 
     // A torn or transient code object can leave co_qualname/co_filename pointing at
     // arbitrary memory that still decodes as a valid PyUnicode (garbage CJK glyphs,
