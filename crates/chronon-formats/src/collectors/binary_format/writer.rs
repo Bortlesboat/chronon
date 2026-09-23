@@ -428,9 +428,8 @@ impl<W: Write + Seek> ProfileWriter<W> {
             frame_indices,
             state,
         )?;
-        self.flush_encode_buffer_if_full()?;
-
         self.sample_count = next_sample_count;
+        self.flush_encode_buffer_if_full()?;
         Ok(())
     }
 

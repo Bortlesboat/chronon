@@ -12,17 +12,24 @@ use super::error::{Error, Result};
 /// snapshots. Copy methods return the number of bytes written to the output.
 pub(super) struct SampleSink {
     file: File,
+    committed_len: u64,
 }
 
 impl SampleSink {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
             file: tempfile::tempfile_in(std::env::temp_dir())?,
+            committed_len: 0,
         })
     }
 
     pub(super) fn write_chunk(&mut self, bytes: &[u8]) -> Result<()> {
-        self.file.write_all(bytes)?;
+        self.file.seek(SeekFrom::Start(self.committed_len))?;
+        if let Err(error) = self.file.write_all(bytes) {
+            self.file.set_len(self.committed_len)?;
+            return Err(error.into());
+        }
+        self.committed_len += bytes.len() as u64;
         Ok(())
     }
 
