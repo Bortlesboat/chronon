@@ -13,6 +13,8 @@ fn linked_resolved_image(path: &Path, image_base: ModuleImageBase) -> ResolvedIm
         image_base,
         svma: 0,
         backing: MappingBacking::Linked,
+        file_identity: None,
+        captured_build_id: CapturedBuildId::Uncaptured,
         module_offset: 0,
         module_name: module_name_rc(path),
         is_python_runtime: false,
@@ -165,6 +167,7 @@ fn deleted_image_symbolizer() -> crate::Result<(SymbolizerWrapper, PathBuf)> {
         is_executable: true,
         backing: MappingBacking::Deleted,
         file_identity: None,
+        captured_build_id: CapturedBuildId::Uncaptured,
         is_python_runtime: false,
     }]);
     Ok((symbolizer, path))
@@ -817,6 +820,7 @@ fn symbolize_deleted_fixture(
         is_executable: true,
         backing: MappingBacking::Deleted,
         file_identity: None,
+        captured_build_id: CapturedBuildId::Uncaptured,
         is_python_runtime: false,
     }]);
 
@@ -2298,6 +2302,7 @@ fn deleted_mapping_never_reads_replacement_path() -> crate::Result<()> {
         is_executable: true,
         backing: MappingBacking::Deleted,
         file_identity: None,
+        captured_build_id: CapturedBuildId::Uncaptured,
         is_python_runtime: false,
     }]);
 

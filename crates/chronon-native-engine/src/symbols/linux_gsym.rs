@@ -228,7 +228,7 @@ impl SymbolizerWrapper {
         let shared_symbol_maps = self.shared_symbol_maps.as_ref();
         let mut loaded_map = None;
 
-        let matching_path = allow_logical_path.then_some(path);
+        let matching_path = (allow_logical_path && image.disk_path_allowed()).then_some(path);
         let _ = visit_gsym_candidate_paths(
             matching_path,
             expected_build_id.as_deref(),

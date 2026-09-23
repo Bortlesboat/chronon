@@ -10,6 +10,7 @@ use super::RDebugReader;
 use crate::error::{Error, Result};
 use crate::module_traits::SortedModules;
 use crate::FramehopSectionData;
+use crate::SymModule;
 use crate::{
     path_to_name, JitSymbol, ModuleImageBase, ModuleSource, NativeUnwinderCore, RawNativeStack,
 };
@@ -102,6 +103,33 @@ pub(super) struct LinkMapImage {
 }
 
 impl ModuleManager {
+    /// Module snapshot with build IDs read while the mappings are current.
+    #[must_use]
+    pub fn symbol_modules(&self) -> Vec<SymModule> {
+        self.capture_symbol_modules(self.modules.iter())
+    }
+
+    /// Modules for one changed image path, with the same capture-time identity.
+    #[must_use]
+    pub fn symbol_modules_for_path(&self, path: &Path) -> Vec<SymModule> {
+        self.capture_symbol_modules(self.modules.iter().filter(|module| module.path == path))
+    }
+
+    fn capture_symbol_modules<'a>(
+        &self,
+        modules: impl Iterator<Item = &'a ModuleInfo>,
+    ) -> Vec<SymModule> {
+        let mut captured = Vec::new();
+        for module in modules {
+            captured.push(SymModule::from_live_module(
+                module,
+                &self.process,
+                captured.last(),
+            ));
+        }
+        captured
+    }
+
     /// Create a new module manager for the given process.
     #[must_use]
     pub fn new(

@@ -252,11 +252,7 @@ impl NativeUnwinder {
         let modules = if let Some(loader) = &self.core_module_loader {
             loader.modules().iter().map(SymModule::from).collect()
         } else {
-            self.module_manager
-                .modules()
-                .iter()
-                .map(SymModule::from)
-                .collect()
+            self.module_manager.symbol_modules()
         };
 
         #[cfg(target_os = "macos")]
@@ -288,14 +284,8 @@ impl NativeUnwinder {
         }
         if let Some(symbolizer) = &mut self.symbolizer {
             for path in paths {
-                let modules = self
-                    .module_manager
-                    .modules()
-                    .iter()
-                    .filter(|module| module.path.as_path() == path.as_path())
-                    .map(SymModule::from)
-                    .collect();
-                symbolizer.update_symbol_modules_for_path(path, modules);
+                let modules = self.module_manager.symbol_modules_for_path(path);
+                symbolizer.update_symbol_modules_for_path(path, modules.into_boxed_slice());
             }
         }
         self.symbol_revision = self.symbol_revision.wrapping_add(1);

@@ -4,7 +4,7 @@ use super::linux_backend::{
     find_linux_debug_file_for_build_id, gnu_debuglink_file, read_linux_build_id,
     recovery_header_avma,
 };
-use super::{AttemptState, LoadState, ResolvedImage, SymbolizerWrapper};
+use super::{AttemptState, CapturedBuildId, LoadState, ResolvedImage, SymbolizerWrapper};
 use crate::linux::MappingBacking;
 use crate::{ModuleImageBase, NativeSymbolizationMode};
 use memmap2::Mmap;
@@ -450,6 +450,35 @@ fn elf_function_table_for_image(
 }
 
 impl SymbolizerWrapper {
+    fn image_build_id(&mut self, image: &ResolvedImage<'_>) -> Option<MappedBuildId> {
+        match &image.captured_build_id {
+            CapturedBuildId::Present {
+                bytes,
+                little_endian,
+            } => Some(MappedBuildId {
+                bytes: Rc::from(bytes.as_ref()),
+                little_endian: *little_endian,
+            }),
+            CapturedBuildId::Missing => None,
+            CapturedBuildId::Uncaptured => self.mapped_build_id(image.path, image.image_base),
+        }
+    }
+
+    fn mapped_image_matches_capture(&self, image: &ResolvedImage<'_>) -> bool {
+        match &image.captured_build_id {
+            CapturedBuildId::Uncaptured => true,
+            CapturedBuildId::Missing => false,
+            CapturedBuildId::Present { bytes, .. } => {
+                crate::linux::elf_loader::load_build_id_from_memory(
+                    &self.process,
+                    recovery_header_avma(image.image_base),
+                )
+                .ok()
+                .is_some_and(|current| current.bytes.as_slice() == bytes.as_ref())
+            }
+        }
+    }
+
     pub(super) fn mapped_build_id(
         &mut self,
         path: &Path,
@@ -479,16 +508,21 @@ impl SymbolizerWrapper {
     pub(super) fn expected_build_id(&mut self, image: &ResolvedImage<'_>) -> Option<Rc<[u8]>> {
         // Process memory is authoritative for a deleted or possibly replaced image.
         if image.process_memory_allowed() {
-            self.mapped_build_id(image.path, image.image_base)
+            self.image_build_id(image)
                 .map(|build_id| build_id.bytes)
                 .or_else(|| {
                     image
                         .image_path()
-                        .filter(|_| image.backing == MappingBacking::Linked)
+                        .filter(|_| {
+                            image.backing == MappingBacking::Linked && image.disk_path_allowed()
+                        })
                         .and_then(read_linux_build_id)
                 })
         } else {
-            image.image_path().and_then(read_linux_build_id)
+            image
+                .image_path()
+                .filter(|_| image.disk_path_allowed())
+                .and_then(read_linux_build_id)
         }
     }
 
@@ -543,9 +577,9 @@ impl SymbolizerWrapper {
                     build_id_debug_file = Some(debug_file);
                 }
             }
-            if let Some(image_path) =
-                image_path.filter(|_| backing == MappingBacking::Linked && allow_logical_path)
-            {
+            if let Some(image_path) = image_path.filter(|_| {
+                backing == MappingBacking::Linked && allow_logical_path && image.disk_path_allowed()
+            }) {
                 if let Some(debug_file) = gnu_debuglink_file(path, image_path).map(|file| file.path)
                 {
                     if build_id_debug_file.as_ref() != Some(&debug_file) {
@@ -560,7 +594,10 @@ impl SymbolizerWrapper {
         }
         let loaded_detached = !symbol_tables.is_empty();
         let disk_symbols = image_path
-            .filter(|_| backing == MappingBacking::Linked || !allow_process_memory)
+            .filter(|_| {
+                image.disk_path_allowed()
+                    && (backing == MappingBacking::Linked || !allow_process_memory)
+            })
             .and_then(|image_path| {
                 elf_function_table_for_image(image_path, scope, expected_build_id.as_deref())
             });
@@ -568,7 +605,7 @@ impl SymbolizerWrapper {
         symbol_tables.extend(disk_symbols);
         let use_mapped_image =
             allow_process_memory && (backing == MappingBacking::Deleted || !loaded_disk);
-        let mapped_symbols = if use_mapped_image {
+        let mapped_symbols = if use_mapped_image && self.mapped_image_matches_capture(image) {
             // TODO: Deferred symbolization can reach this after `dlclose`,
             // `exec`, or process exit removes a deleted mapping. Live memory
             // recovery cannot resolve those late samples.
@@ -576,7 +613,10 @@ impl SymbolizerWrapper {
                 &self.process,
                 recovery_header_avma(image_base),
             ) {
-                Ok(symbols) => MemSymTable::build(symbols),
+                Ok(symbols) if self.mapped_image_matches_capture(image) => {
+                    MemSymTable::build(symbols)
+                }
+                Ok(_) => None,
                 Err(error) => {
                     tracing::debug!(
                         target: "chronon::native::symbols",
@@ -615,12 +655,11 @@ impl SymbolizerWrapper {
             return;
         }
         let image_path = image.image_path();
-        let image_base = image.image_base;
         let backing = image.backing;
         let allow_logical_path = image.logical_path_allowed();
         let allow_process_memory = image.process_memory_allowed();
         if allow_process_memory && backing == MappingBacking::Deleted {
-            let local_debug_file = self.mapped_build_id(path, image_base).and_then(|build_id| {
+            let local_debug_file = self.image_build_id(image).and_then(|build_id| {
                 find_linux_debug_file_for_build_id(&build_id.bytes, &self.local_debug_dirs)
             });
             if let Some(debug_file) = local_debug_file {
@@ -634,9 +673,10 @@ impl SymbolizerWrapper {
                 }
             }
         }
-        if let Some(image_path) =
-            image_path.filter(|_| backing == MappingBacking::Linked || !allow_process_memory)
-        {
+        if let Some(image_path) = image_path.filter(|_| {
+            image.disk_path_allowed()
+                && (backing == MappingBacking::Linked || !allow_process_memory)
+        }) {
             let expected_build_id = self.expected_build_id(image);
             let path_matches = || {
                 expected_build_id.as_ref().is_none_or(|expected| {
@@ -660,8 +700,11 @@ impl SymbolizerWrapper {
                 });
             }
         }
-        if allow_process_memory {
-            self.ensure_memory_symbol_map_loaded(path, image_base, allow_logical_path);
+        if allow_process_memory && self.mapped_image_matches_capture(image) {
+            self.ensure_memory_symbol_map_loaded(
+                image,
+                allow_logical_path && image.disk_path_allowed(),
+            );
         } else {
             self.update_image_state(path, |state| {
                 state.memory_symbol_map = AttemptState::Complete;
@@ -671,10 +714,10 @@ impl SymbolizerWrapper {
 
     fn ensure_memory_symbol_map_loaded(
         &mut self,
-        path: &Path,
-        image_base: ModuleImageBase,
+        image: &ResolvedImage<'_>,
         allow_logical_path: bool,
     ) {
+        let path = image.path;
         let should_attempt = self.image_states.get(path).is_none_or(|state| {
             state.symbol_map.get().is_none()
                 && matches!(state.memory_symbol_map, AttemptState::Pending)
@@ -685,7 +728,7 @@ impl SymbolizerWrapper {
         self.update_image_state(path, |state| {
             state.memory_symbol_map = AttemptState::Complete;
         });
-        let Some(build_id) = self.mapped_build_id(path, image_base) else {
+        let Some(build_id) = self.image_build_id(image) else {
             self.fail_symbol_map(path);
             return;
         };

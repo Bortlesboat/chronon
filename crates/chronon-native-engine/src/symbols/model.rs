@@ -4,6 +4,18 @@ use super::*;
 #[cfg(target_os = "linux")]
 use crate::linux::MappingBacking;
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum CapturedBuildId {
+    #[default]
+    Uncaptured,
+    Missing,
+    Present {
+        bytes: Arc<[u8]>,
+        little_endian: bool,
+    },
+}
+
 /// Module information for symbolization.
 ///
 /// Each `SymModule` represents a single memory mapping with a mapping-specific
@@ -23,6 +35,8 @@ pub struct SymModule {
     pub(super) backing: MappingBacking,
     #[cfg(target_os = "linux")]
     pub(super) file_identity: Option<stackpulse_jit::FileIdentity>,
+    #[cfg(target_os = "linux")]
+    pub(super) captured_build_id: CapturedBuildId,
     /// Whether this module is the Python runtime binary/shared library.
     pub(super) is_python_runtime: bool,
 }
@@ -49,6 +63,8 @@ impl SymModule {
             backing: MappingBacking::Linked,
             #[cfg(target_os = "linux")]
             file_identity: None,
+            #[cfg(target_os = "linux")]
+            captured_build_id: CapturedBuildId::Uncaptured,
             is_python_runtime,
         }
     }
@@ -64,8 +80,46 @@ impl From<&LinuxModuleInfo> for SymModule {
             is_executable: module.is_executable,
             backing: module.backing,
             file_identity: module.file_identity,
+            captured_build_id: CapturedBuildId::Uncaptured,
             is_python_runtime: module.is_python,
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SymModule {
+    /// Capture image identity while the mapping belongs to this snapshot.
+    #[must_use]
+    pub(crate) fn from_live_module(
+        module: &LinuxModuleInfo,
+        process: &chronon_process::LinuxProcess,
+        previous: Option<&Self>,
+    ) -> Self {
+        let mut result = Self::from(module);
+        if let Some(previous) = previous.filter(|previous| {
+            previous.path == module.path
+                && previous.image_base == module.image_base
+                && previous.file_identity == module.file_identity
+        }) {
+            result.captured_build_id = previous.captured_build_id.clone();
+            return result;
+        }
+        result.captured_build_id = module
+            .image_base
+            .and_then(|base| {
+                crate::linux::elf_loader::load_build_id_from_memory(
+                    process,
+                    super::linux_backend::recovery_header_avma(base),
+                )
+                .ok()
+            })
+            .map_or(CapturedBuildId::Missing, |build_id| {
+                CapturedBuildId::Present {
+                    bytes: build_id.bytes.into(),
+                    little_endian: build_id.little_endian,
+                }
+            });
+        result
     }
 }
 
@@ -92,6 +146,8 @@ pub(super) struct MappingLayout {
     backing: MappingBacking,
     #[cfg(target_os = "linux")]
     file_identity: Option<stackpulse_jit::FileIdentity>,
+    #[cfg(target_os = "linux")]
+    captured_build_id: CapturedBuildId,
     is_python_runtime: bool,
 }
 
@@ -105,6 +161,8 @@ impl From<&SymModule> for MappingLayout {
             backing: module.backing,
             #[cfg(target_os = "linux")]
             file_identity: module.file_identity,
+            #[cfg(target_os = "linux")]
+            captured_build_id: module.captured_build_id.clone(),
             is_python_runtime: module.is_python_runtime,
         }
     }

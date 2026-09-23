@@ -47,6 +47,8 @@ use linux_memory::{ElfSymbolScope, MappedBuildId, MemSymTable};
 use macos_backend::SymbolEntry;
 #[cfg(target_os = "macos")]
 use macos_backend::{DyldSharedCacheData, SymbolTable};
+#[cfg(target_os = "linux")]
+use model::CapturedBuildId;
 pub use model::SymModule;
 use model::{stale_image_paths, MappingId, MappingLayout, OverlapIndex};
 
@@ -836,6 +838,10 @@ struct ResolvedImage<'a> {
     svma: u64,
     #[cfg(target_os = "linux")]
     backing: MappingBacking,
+    #[cfg(target_os = "linux")]
+    file_identity: Option<stackpulse_jit::FileIdentity>,
+    #[cfg(target_os = "linux")]
+    captured_build_id: CapturedBuildId,
     module_offset: u64,
     module_name: Rc<NativeSymbolPath>,
     is_python_runtime: bool,
@@ -880,6 +886,20 @@ impl ResolvedImage<'_> {
     #[cfg(target_os = "linux")]
     fn process_memory_allowed(&self) -> bool {
         !matches!(self.source, ResolvedImageSource::ExactPath(_))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn disk_path_allowed(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        if !matches!(self.source, ResolvedImageSource::LogicalPath) {
+            return true;
+        }
+        self.file_identity.is_none_or(|identity| {
+            std::fs::metadata(self.path).ok().is_some_and(|metadata| {
+                metadata.dev() == identity.device && metadata.ino() == identity.inode
+            })
+        })
     }
 }
 
@@ -1524,6 +1544,10 @@ impl SymbolizerWrapper {
             svma,
             #[cfg(target_os = "linux")]
             backing: module.backing,
+            #[cfg(target_os = "linux")]
+            file_identity: module.file_identity,
+            #[cfg(target_os = "linux")]
+            captured_build_id: module.captured_build_id.clone(),
             module_offset,
             module_name: Rc::clone(&exact.name),
             is_python_runtime: module.is_python_runtime,
@@ -1576,6 +1600,10 @@ impl SymbolizerWrapper {
         let is_python_runtime = module.is_python_runtime;
         #[cfg(target_os = "linux")]
         let backing = module.backing;
+        #[cfg(target_os = "linux")]
+        let file_identity = module.file_identity;
+        #[cfg(target_os = "linux")]
+        let captured_build_id = module.captured_build_id.clone();
         let module_name = Rc::clone(metadata.module.symbol_path());
         let Some(image_base) = module.image_base else {
             let symbols = SymbolsRc::default();
@@ -1605,6 +1633,10 @@ impl SymbolizerWrapper {
             svma,
             #[cfg(target_os = "linux")]
             backing,
+            #[cfg(target_os = "linux")]
+            file_identity,
+            #[cfg(target_os = "linux")]
+            captured_build_id,
             module_offset,
             module_name,
             is_python_runtime,
