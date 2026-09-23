@@ -202,7 +202,11 @@ impl PythonCaches {
     }
 
     pub(crate) fn check_code_object_generation(&mut self, generation: u64) {
-        self.active.code.check_generation(generation);
+        if self.active.code.check_generation(generation) {
+            if let Some(tlbc) = &mut self.active.tlbc {
+                tlbc.clear();
+            }
+        }
     }
 }
 

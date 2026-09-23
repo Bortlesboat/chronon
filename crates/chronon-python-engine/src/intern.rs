@@ -250,12 +250,13 @@ impl CodeTable {
 
     /// Flush address-keyed state and reclaim code metadata if CPython's
     /// generation counter moved.
-    pub fn check_generation(&mut self, new_generation: u64) {
+    pub fn check_generation(&mut self, new_generation: u64) -> bool {
         if new_generation == self.generation {
-            return;
+            return false;
         }
         self.generation = new_generation;
         self.invalidate();
+        true
     }
 
     /// Forget address-derived metadata when the owning interpreter changes.
