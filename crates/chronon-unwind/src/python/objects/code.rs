@@ -50,7 +50,9 @@ fn get_tlbc_bytecode_addr<P: ProcessMemory>(
 
     if let Some(cache) = state.caches.tlbc_mut() {
         if let Some(entry) = cache.get(code_addr, current_generation) {
-            return entry.get(tlbc_index);
+            if let Some(address) = entry.get(tlbc_index) {
+                return Some(address);
+            }
         }
     }
 
