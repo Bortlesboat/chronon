@@ -600,6 +600,13 @@ impl LinkMapReader for MockLinkMapReader {
         }
     }
 
+    fn read_link_map_image(&self, _addr: u64) -> Result<LinkMapImage> {
+        Ok(LinkMapImage {
+            load_bias: 0,
+            name: SmallVec::new(),
+        })
+    }
+
     fn link_map_tail(&self) -> Result<u64> {
         self.tail.ok_or_else(|| crate::Error::ModuleState {
             operation: "walk link map",
@@ -619,6 +626,10 @@ impl LinkMapReader for UnreadableConsistencyReader {
     }
 
     fn read_link_map_next(&self, _addr: u64) -> Result<u64> {
+        unreachable!()
+    }
+
+    fn read_link_map_image(&self, _addr: u64) -> Result<LinkMapImage> {
         unreachable!()
     }
 

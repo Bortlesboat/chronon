@@ -19,7 +19,7 @@ use goblin::elf::Elf;
 use rustc_hash::FxHashSet;
 use scroll::Pread;
 
-use super::modules::LinkMapReader;
+use super::modules::{LinkMapImage, LinkMapReader};
 
 /// Linker state from `r_debug.r_state`
 #[derive(Debug, PartialEq)]
@@ -131,6 +131,34 @@ impl<P: ProcessMemory> RDebugReader<P> {
     fn read_link_map_next_inner(&self, addr: u64) -> Result<u64> {
         let link_map: LinkMap = self.read_struct(addr)?;
         Ok(link_map.l_next)
+    }
+
+    fn read_link_map_image_inner(&self, addr: u64) -> Result<LinkMapImage> {
+        let link_map: LinkMap = self.read_struct(addr)?;
+        let mut name = smallvec::SmallVec::new();
+        if link_map.l_name != 0 {
+            while name.len() < 4096 {
+                let address = Self::add_address(link_map.l_name, name.len() as u64)?;
+                let page_left = 4096 - (address as usize % 4096);
+                let len = page_left.min(128).min(4096 - name.len());
+                let mut bytes = [0u8; 128];
+                self.process
+                    .read(Self::remote_address(address)?, &mut bytes[..len])?;
+                if let Some(end) = bytes[..len].iter().position(|&byte| byte == 0) {
+                    name.extend_from_slice(&bytes[..end]);
+                    return Ok(LinkMapImage {
+                        load_bias: link_map.l_addr,
+                        name,
+                    });
+                }
+                name.extend_from_slice(&bytes[..len]);
+            }
+            return Err(Error::InvalidData("link_map image name exceeds 4096 bytes".into()));
+        }
+        Ok(LinkMapImage {
+            load_bias: link_map.l_addr,
+            name,
+        })
     }
 
     fn link_map_tail_inner(&self) -> Result<u64> {
@@ -346,6 +374,10 @@ impl<P: ProcessMemory> LinkMapReader for RDebugReader<P> {
     fn read_link_map_next(&self, addr: u64) -> crate::Result<u64> {
         self.read_link_map_next_inner(addr)
             .map_err(crate::Error::from)
+    }
+
+    fn read_link_map_image(&self, addr: u64) -> crate::Result<LinkMapImage> {
+        self.read_link_map_image_inner(addr).map_err(crate::Error::from)
     }
 
     fn link_map_tail(&self) -> crate::Result<u64> {

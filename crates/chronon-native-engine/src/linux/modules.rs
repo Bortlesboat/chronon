@@ -62,6 +62,7 @@ pub struct ModuleManager {
     /// When a new library is loaded, glibc appends it after this entry,
     /// so its `l_next` becomes non-NULL. That is how we detect changes.
     last_link_map_tail: u64,
+    last_link_map_image: Option<LinkMapImage>,
 
     /// Whether we've detected a change that still needs a successful
     /// `/proc/<pid>/maps` refresh before we can safely clear the signal.
@@ -90,7 +91,14 @@ pub(super) trait LinkMapReader {
     /// Return whether the dynamic linker permits a stable traversal now.
     fn is_consistent(&self) -> Result<bool>;
     fn read_link_map_next(&self, addr: u64) -> Result<u64>;
+    fn read_link_map_image(&self, addr: u64) -> Result<LinkMapImage>;
     fn link_map_tail(&self) -> Result<u64>;
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct LinkMapImage {
+    pub(super) load_bias: u64,
+    pub(super) name: SmallVec<[u8; 128]>,
 }
 
 impl ModuleManager {
@@ -113,6 +121,7 @@ impl ModuleManager {
             #[cfg(target_pointer_width = "64")]
             jit_reader,
             last_link_map_tail: 0,
+            last_link_map_image: None,
             refresh_pending: false,
             last_maps_refresh: Instant::now(),
             last_maps_fingerprint: None,
@@ -144,6 +153,7 @@ impl ModuleManager {
             self.jit_reader = JitDebugReader::new(self.process.clone());
         }
         self.last_link_map_tail = 0;
+        self.last_link_map_image = None;
         self.refresh_pending = false;
         self.last_maps_refresh = Instant::now();
         self.last_maps_fingerprint = None;
@@ -210,12 +220,20 @@ impl ModuleManager {
         if self.last_link_map_tail == 0 {
             if let Ok(tail) = reader.link_map_tail() {
                 self.last_link_map_tail = tail;
+                self.last_link_map_image = reader.read_link_map_image(tail).ok();
             }
             return false;
         }
 
         match reader.read_link_map_next(self.last_link_map_tail) {
-            Ok(0) => false,
+            Ok(0) => match reader.read_link_map_image(self.last_link_map_tail) {
+                Ok(image) if self.last_link_map_image.as_ref() == Some(&image) => false,
+                Ok(_) => {
+                    self.refresh_pending = true;
+                    true
+                }
+                Err(_) => false,
+            },
             Ok(_) => {
                 self.refresh_pending = true;
                 true
@@ -232,6 +250,7 @@ impl ModuleManager {
                     // Neither pointer is usable. Clear the baseline and force a
                     // refresh so a later successful read starts from known state.
                     self.last_link_map_tail = 0;
+                    self.last_link_map_image = None;
                     self.refresh_pending = true;
                     true
                 }
@@ -250,6 +269,7 @@ impl ModuleManager {
             Some(reader) => self.update_link_map_tail_with(reader),
             None => {
                 self.last_link_map_tail = 0;
+                self.last_link_map_image = None;
                 self.refresh_pending = false;
             }
         }
@@ -262,6 +282,7 @@ impl ModuleManager {
         match reader.link_map_tail() {
             Ok(tail) => {
                 self.last_link_map_tail = tail;
+                self.last_link_map_image = reader.read_link_map_image(tail).ok();
                 self.refresh_pending = false;
                 self.refresh_failed = false;
             }
@@ -318,6 +339,7 @@ impl ModuleManager {
             self.identify_python_runtime()?;
             self.generation += 1;
             self.last_link_map_tail = 0;
+            self.last_link_map_image = None;
             self.framehop_attempted_paths
                 .retain(|path| !stale_paths.contains(path));
             self.framehop_attempted_ranges.clear();
