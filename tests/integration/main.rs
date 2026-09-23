@@ -42,6 +42,7 @@ mod support;
 #[allow(dead_code, unused_imports)]
 mod value_render;
 
+mod api;
 mod caching;
 mod children;
 mod exception;
@@ -50,6 +51,9 @@ mod locals;
 mod sampling;
 mod stack_unwinding;
 mod thread_status;
+
+#[cfg(target_os = "linux")]
+mod thread_events;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native;

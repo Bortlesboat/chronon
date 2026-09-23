@@ -61,7 +61,7 @@ impl<'a> StartupProbeContext<'a> {
         }
     }
 
-    pub(super) fn timeout_diagnostic_with_kind(
+    pub fn timeout_diagnostic_with_kind(
         self,
         pid: i32,
         executable_kind: ExecutableKind,
@@ -193,7 +193,7 @@ impl<'a> StartupProbeContext<'a> {
     }
 }
 
-pub(crate) const fn mode_name(mode: ProfilingMode) -> &'static str {
+pub const fn mode_name(mode: ProfilingMode) -> &'static str {
     match mode {
         ProfilingMode::Wall => "wall",
         ProfilingMode::Cpu => "cpu",
@@ -203,7 +203,7 @@ pub(crate) const fn mode_name(mode: ProfilingMode) -> &'static str {
     }
 }
 
-pub(crate) const fn mode_requires_python(mode: ProfilingMode) -> bool {
+pub const fn mode_requires_python(mode: ProfilingMode) -> bool {
     matches!(mode, ProfilingMode::Gil | ProfilingMode::Exception)
 }
 
@@ -243,7 +243,7 @@ pub(super) fn run_startup_loop(
         match context.create_unwinder(pid) {
             Ok(unwinder) => return Ok(StartupTarget::new(pid, unwinder)),
             Err(error) => {
-                tracing::trace!(pid, %error, "waiting for Python runtime");
+                tracing::trace!(target: "chronon::profiler::run::startup::probe", pid, %error, "waiting for Python runtime");
                 record_probe_error(&mut last_error, error)?;
             }
         }
@@ -287,7 +287,6 @@ mod tests {
     use std::time::Duration;
 
     use chronon_python_engine::startup::ExecutableKind;
-    use chronon_suspend::ProcessExit;
 
     use super::super::error::StartupError;
     use super::super::types::{ForkedChildPolicy, StartupCapture, StartupProbeContext};
@@ -320,73 +319,5 @@ mod tests {
         assert!(summary.contains("`--native` requires a Python process"));
         assert!(detail.contains("never loaded a Python runtime"));
         assert!(fix.contains("--native-only"));
-    }
-
-    fn assert_permission_fallback(capture: StartupCapture, mode: &str) {
-        let context = StartupProbeContext::new(
-            "/usr/bin/python3",
-            capture,
-            chronon::UnwinderConfig::default(),
-            Duration::from_millis(500),
-            ForkedChildPolicy::Ignore,
-        );
-
-        let err = context.timeout_diagnostic_with_kind(
-            -1,
-            ExecutableKind::PythonBinary,
-            Some(chronon_process::Error::permission_denied("task_for_pid failed").into()),
-        );
-
-        let rendered = err
-            .into_diagnostic("chronon top -- python3", "/usr/bin/python3")
-            .render();
-        assert!(
-            rendered.contains("permission") || rendered.contains("Permission"),
-            "{mode} diagnostic should mention permission: {rendered}"
-        );
-        assert!(
-            rendered.contains("sudo") || rendered.contains("elevated privileges"),
-            "{mode} diagnostic should include permission guidance: {rendered}"
-        );
-        assert!(
-            !rendered.contains("did not expose a supported Python runtime"),
-            "{mode} diagnostic must not pretend permission denied is missing Python runtime: {rendered}"
-        );
-        assert!(
-            !rendered.contains("never exposed the Python runtime debug offsets"),
-            "{mode} diagnostic must not pretend permission denied is missing debug offsets: {rendered}"
-        );
-    }
-
-    #[test]
-    fn python_startup_permission_denied_stays_permission_denied() {
-        assert_permission_fallback(
-            StartupCapture {
-                mode: chronon::ProfilingMode::Wall,
-                stack_mode: crate::profiler::StackMode::Python,
-            },
-            "python",
-        );
-    }
-
-    #[test]
-    fn native_startup_permission_denied_stays_permission_denied() {
-        assert_permission_fallback(
-            StartupCapture {
-                mode: chronon::ProfilingMode::Wall,
-                stack_mode: crate::profiler::StackMode::Hybrid,
-            },
-            "native",
-        );
-    }
-
-    #[test]
-    fn success_exit_produces_fast_finish_diagnostic() {
-        let rendered = StartupError::process_gone(ProcessExit::Exited(0))
-            .into_diagnostic("python -m test test_tokenize", "python")
-            .render();
-
-        assert!(rendered.contains("finished before Chronon could collect its first sample"));
-        assert!(rendered.contains("exited successfully"));
     }
 }

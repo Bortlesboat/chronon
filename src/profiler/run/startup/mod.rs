@@ -13,22 +13,21 @@ use chronon_suspend::ProcessExit;
 
 use crate::profiler::unwinder::AnyUnwinder;
 
-#[cfg(test)]
-pub(crate) use discovery::unsupported_python_runtime_message;
-pub(crate) use discovery::{
+pub use discovery::unsupported_python_runtime_message;
+pub use discovery::{
     attached_pid_executable, detect_unsupported_python_runtime_from_executable,
     detected_unsupported_python_runtime, UnsupportedPythonRuntimeMessage,
 };
-pub(crate) use error::StartupError;
-pub(crate) use probe::{mode_name, mode_requires_python};
-pub(crate) use types::{ForkedChildPolicy, StartupCapture, StartupProbeContext, StartupTarget};
+pub use error::StartupError;
+pub use probe::{mode_name, mode_requires_python};
+pub use types::{ForkedChildPolicy, StartupCapture, StartupProbeContext, StartupTarget};
 
 use super::lifecycle::child_pid;
 use discovery::cleanup_failed_spawn_startup_child;
 use probe::run_startup_loop;
 use types::StartupResult;
 
-pub(crate) fn run_spawn_startup(
+pub fn run_spawn_startup(
     child: &mut Child,
     context: StartupProbeContext<'_>,
 ) -> StartupResult<StartupTarget> {
@@ -44,7 +43,7 @@ pub(crate) fn run_spawn_startup(
     .map_err(|error| cleanup_failed_spawn_startup_child(child, pid, error))
 }
 
-pub(crate) fn run_attached_pid_startup_raw(
+pub fn run_attached_pid_startup_raw(
     pid: i32,
     context: StartupProbeContext<'_>,
 ) -> StartupResult<AnyUnwinder> {

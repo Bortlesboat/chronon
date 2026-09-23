@@ -7,7 +7,7 @@ use super::types::StartupProbeContext;
 
 /// Error from startup probing.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum StartupError {
+pub enum StartupError {
     #[error("failed checking child status during startup: {source}")]
     ChildStatus {
         #[source]
@@ -55,7 +55,7 @@ pub(crate) enum StartupError {
 }
 
 impl StartupError {
-    pub(crate) fn is_permission_denied(&self) -> bool {
+    pub fn is_permission_denied(&self) -> bool {
         match self {
             Self::PermissionDenied { .. } => true,
             Self::Cleanup { startup, .. } => startup.is_permission_denied(),
@@ -64,7 +64,7 @@ impl StartupError {
     }
 
     /// Create an [`Operation`](Self::Operation) error.
-    pub(super) fn operation(
+    pub fn operation(
         step: &'static str,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
@@ -75,12 +75,12 @@ impl StartupError {
     }
 
     /// Create a [`ProcessGone`](Self::ProcessGone) error.
-    pub(super) fn process_gone(exit: ProcessExit) -> Self {
+    pub fn process_gone(exit: ProcessExit) -> Self {
         Self::ProcessGone(exit)
     }
 
     /// Create a direct user-facing startup error.
-    pub(super) fn direct(
+    pub fn direct(
         summary: impl Into<String>,
         detail: impl Into<String>,
         fix: impl Into<String>,
@@ -93,7 +93,7 @@ impl StartupError {
     }
 
     /// Create a permission-denied startup error.
-    pub(super) fn permission_denied(summary: impl Into<String>, detail: impl Into<String>) -> Self {
+    pub fn permission_denied(summary: impl Into<String>, detail: impl Into<String>) -> Self {
         Self::PermissionDenied {
             summary: summary.into(),
             detail: detail.into(),
@@ -101,7 +101,7 @@ impl StartupError {
     }
 
     /// Create an unsupported-Python startup error.
-    pub(super) fn unsupported_python(message: UnsupportedPythonRuntimeMessage) -> Self {
+    pub fn unsupported_python(message: UnsupportedPythonRuntimeMessage) -> Self {
         Self::Direct {
             summary: message.summary,
             detail: message.cause,
@@ -110,10 +110,7 @@ impl StartupError {
     }
 
     /// Wrap this error with an additional cleanup-failure message.
-    pub(super) fn with_cleanup(
-        self,
-        cleanup: impl std::error::Error + Send + Sync + 'static,
-    ) -> Self {
+    pub fn with_cleanup(self, cleanup: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::Cleanup {
             startup: Box::new(self),
             cleanup: Box::new(cleanup),
@@ -121,7 +118,7 @@ impl StartupError {
     }
 
     /// Return the child's exit status if this error observed one.
-    pub(crate) fn process_exit(&self) -> Option<ProcessExit> {
+    pub fn process_exit(&self) -> Option<ProcessExit> {
         match self {
             Self::ProcessGone(exit) => Some(*exit),
             Self::Cleanup { startup, .. } => startup.process_exit(),

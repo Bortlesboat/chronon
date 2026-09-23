@@ -10,12 +10,10 @@ pub mod timing;
 
 pub use error::Error;
 
-use error::{map_attach_error, map_sample_error, Result};
+pub(crate) use error::map_sample_error;
+use error::{map_attach_error, Result};
 
-use crate::{
-    HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, ProfilingMode,
-    PythonUnwinder, UnwinderConfig,
-};
+use crate::{HybridUnwinder, ProfilingMode, PythonUnwinder, UnwinderConfig};
 
 /// Options applied when a [`Sampler`] attaches to a process.
 #[derive(Clone, Copy, Default)]
@@ -48,11 +46,13 @@ impl SamplingOptions {
 }
 
 /// Keeps the Python and hybrid implementations behind one stable sampler API.
+#[cfg(not(feature = "capture"))]
 enum SamplerUnwinder {
     Python(Box<InitializedPythonUnwinder>),
     Hybrid(Box<InitializedHybridUnwinder>),
 }
 
+#[cfg(not(feature = "capture"))]
 impl SamplerUnwinder {
     fn get_stack_trace(
         &mut self,
@@ -77,6 +77,9 @@ impl SamplerUnwinder {
     }
 }
 
+#[cfg(feature = "capture")]
+type SamplerUnwinder = crate::profiler::unwinder::InitializedAnyUnwinder;
+
 /// Main entry point for stack sampling.
 ///
 /// Owns the unwinder state and its frame caches.
@@ -85,6 +88,11 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    #[cfg(feature = "capture")]
+    pub fn capture_unwinder(&mut self) -> &mut crate::capture::unwinder::InitializedAnyUnwinder {
+        &mut self.unwinder
+    }
+
     /// Attach to `pid` and initialize the selected Python or hybrid unwinder.
     pub fn attach(pid: i32, options: SamplingOptions) -> Result<Self> {
         let unwinder_config = options.unwinder_config();
@@ -118,7 +126,14 @@ impl Sampler {
     /// Returns (major, minor, micro) version tuple.
     #[inline]
     pub fn python_version(&self) -> (u32, u32, u32) {
-        self.unwinder.python_version()
+        #[cfg(not(feature = "capture"))]
+        {
+            self.unwinder.python_version()
+        }
+        #[cfg(feature = "capture")]
+        {
+            self.unwinder.sampling_python_version()
+        }
     }
 }
 
@@ -274,3 +289,6 @@ mod tests {
         assert!(rendered.contains("ptrace seize failed"));
     }
 }
+
+#[cfg(not(feature = "capture"))]
+use crate::{InitializedHybridUnwinder, InitializedPythonUnwinder};

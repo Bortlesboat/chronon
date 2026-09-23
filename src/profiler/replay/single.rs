@@ -3,18 +3,18 @@
 use std::path::Path;
 
 use chronon_formats::collectors::binary_format::{Error as BinaryProfileError, ProfileReader};
-use chronon_formats::collectors::Collector;
+use chronon_formats::collectors::PreparedReplay;
 
 use crate::profiler::collector::{self, CollectorOptions, OutputFormat};
 
 use super::{
     validate_replay_output_path, FrameTable, FrameTableBuilder, IdentityReplayPolicy, ReplayDriver,
-    ReplayError, ReplayOutputError, REPLAY_PREPARED_BATCH_LIMIT,
+    ReplayError, ReplayOutputError,
 };
 
 #[derive(Debug, thiserror::Error)]
 /// Failure while opening, preparing, or replaying one profile.
-pub(crate) enum SingleReplayError {
+pub enum SingleReplayError {
     #[error("could not open replay input: {0}")]
     Open(#[source] BinaryProfileError),
     #[error(transparent)]
@@ -28,34 +28,34 @@ pub(crate) enum SingleReplayError {
 }
 
 /// Open input profile retained across validation and replay setup.
-pub(crate) struct SingleReplay {
+pub struct SingleReplay {
     reader: ProfileReader,
 }
 
-/// Output collector and shared frame table ready for record replay.
-pub(crate) struct PreparedSingleReplay {
-    collector: Box<dyn Collector>,
+/// Prepared output replay and shared frame table ready for record replay.
+pub struct PreparedSingleReplay {
+    replay: PreparedReplay,
     frame_table: FrameTable,
 }
 
 impl SingleReplay {
-    pub(crate) fn open(input: &str) -> Result<Self, SingleReplayError> {
+    pub fn open(input: &str) -> Result<Self, SingleReplayError> {
         ProfileReader::open(input)
             .map(|reader| Self { reader })
             .map_err(SingleReplayError::Open)
     }
 
-    pub(crate) fn reader(&self) -> &ProfileReader {
+    pub fn reader(&self) -> &ProfileReader {
         &self.reader
     }
 
-    pub(crate) fn validate_output(input: &str, output: &str) -> Result<(), SingleReplayError> {
+    pub fn validate_output(input: &str, output: &str) -> Result<(), SingleReplayError> {
         validate_replay_output_path(Path::new(output), std::iter::once(Path::new(input)))?;
         Ok(())
     }
 
     /// Build the output collector and materialize the input frame table.
-    pub(crate) fn prepare(
+    pub fn prepare(
         &self,
         format: OutputFormat,
         output: &str,
@@ -69,7 +69,7 @@ impl SingleReplay {
             warning(message);
         }
 
-        let mut collector = collector::build_replay_collector_with_options(
+        let mut replay = collector::build_prepared_replay(
             format,
             output,
             self.reader.start_timestamp(),
@@ -80,34 +80,30 @@ impl SingleReplay {
         )
         .map_err(SingleReplayError::Collector)?;
         if let Some(metadata) = self.reader.capture_metadata() {
-            collector.set_capture_metadata(metadata);
+            replay.set_capture_metadata(metadata);
         }
 
         let frame_table = FrameTableBuilder::default()
             .build(&self.reader)
             .map_err(SingleReplayError::FrameTable)?;
         Ok(PreparedSingleReplay {
-            collector,
+            replay,
             frame_table,
         })
     }
 
-    /// Decode all samples and return the collector for finalization.
-    pub(crate) fn replay(
+    /// Decode all samples and return the prepared replay for finalization.
+    pub fn replay(
         &self,
-        mut prepared: PreparedSingleReplay,
+        prepared: PreparedSingleReplay,
         progress: &mut impl FnMut(u64),
-    ) -> Result<Box<dyn Collector>, SingleReplayError> {
+    ) -> Result<PreparedReplay, SingleReplayError> {
         let mut cursor = self.reader.replay_records().map_err(ReplayError::from)?;
         let mut policy = IdentityReplayPolicy;
-        let mut driver = ReplayDriver::new(
-            prepared.collector.as_mut(),
-            Some(progress),
-            REPLAY_PREPARED_BATCH_LIMIT,
-        );
+        let mut driver = ReplayDriver::new(prepared.replay, Some(progress));
         let replay_result = driver.run(&mut cursor, &prepared.frame_table, &mut policy);
-        driver.flush_progress();
+        let replay = driver.into_replay();
         replay_result?;
-        Ok(prepared.collector)
+        Ok(replay)
     }
 }

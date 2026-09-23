@@ -95,10 +95,7 @@ pub(super) fn direct_child_looks_like_python(
         .map_err(|source| StartupError::operation("Python runtime classification", source))
 }
 
-pub(crate) fn attached_pid_executable(
-    pid: i32,
-    attach: chronon_process::ProcessAttachOptions,
-) -> String {
+pub fn attached_pid_executable(pid: i32, attach: chronon_process::ProcessAttachOptions) -> String {
     process_image_identity_with_options(Pid::from_raw(pid), attach)
         .ok()
         .flatten()
@@ -106,7 +103,7 @@ pub(crate) fn attached_pid_executable(
         .unwrap_or_else(|| format!("pid {pid}"))
 }
 
-pub(crate) fn detect_unsupported_python_runtime_from_executable(
+pub fn detect_unsupported_python_runtime_from_executable(
     executable: &str,
 ) -> Option<UnsupportedPythonRuntimeMessage> {
     let version = detect_python_version_from_executable(executable)?;
@@ -121,15 +118,13 @@ pub(crate) fn detect_unsupported_python_runtime_from_executable(
 
 #[derive(Debug)]
 /// User-facing explanation for a detected but unsupported Python runtime.
-pub(crate) struct UnsupportedPythonRuntimeMessage {
-    pub(crate) summary: String,
-    pub(crate) cause: String,
-    pub(crate) fix: &'static str,
+pub struct UnsupportedPythonRuntimeMessage {
+    pub summary: String,
+    pub cause: String,
+    pub fix: &'static str,
 }
 
-pub(crate) fn detected_unsupported_python_runtime(
-    pid: i32,
-) -> Option<UnsupportedPythonRuntimeMessage> {
+pub fn detected_unsupported_python_runtime(pid: i32) -> Option<UnsupportedPythonRuntimeMessage> {
     let version = detect_live_python_version(pid)?;
     if !version_is_definitively_unsupported(&version) {
         return None;
@@ -137,7 +132,7 @@ pub(crate) fn detected_unsupported_python_runtime(
     Some(unsupported_python_runtime_message(&version))
 }
 
-pub(crate) fn unsupported_python_runtime_message(
+pub fn unsupported_python_runtime_message(
     version: &DetectedPythonVersion,
 ) -> UnsupportedPythonRuntimeMessage {
     if version.is_upstream_312() {
@@ -169,7 +164,7 @@ pub(crate) fn unsupported_python_runtime_message(
     }
 }
 
-pub(crate) fn version_is_definitively_unsupported(version: &DetectedPythonVersion) -> bool {
+pub(super) fn version_is_definitively_unsupported(version: &DetectedPythonVersion) -> bool {
     !version.is_supported_upstream_runtime() && !version.is_upstream_312()
 }
 

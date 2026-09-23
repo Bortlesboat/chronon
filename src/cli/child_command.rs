@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use colored::Colorize;
 
-use crate::cli::commands::run::RunOptions;
-use crate::cli::output::{
-    symbols, write_status_line, INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV,
+use crate::cli::child_env::{
+    encode_pyroscope_headers, INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV,
     PYROSCOPE_BASIC_AUTH_ENV, PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
 };
+use crate::cli::commands::run::RunOptions;
+use crate::cli::labels::LabelFromEnvArg;
+use crate::cli::output::{symbols, write_status_line};
 use crate::cli::{CaptureOptions, OutputFormat, ProfileMode};
 use crate::profiler::bundle as merge_bundle;
 use crate::pyroscope::{PyroscopeAuth, PyroscopeOptions};
@@ -50,14 +52,6 @@ pub(crate) struct SubprocessConfig {
     pub(crate) control_dir: Option<std::path::PathBuf>,
 }
 
-fn label_selector(name: &str, variable: &str) -> String {
-    if name == variable {
-        variable.to_string()
-    } else {
-        format!("{name}={variable}")
-    }
-}
-
 /// Copy Pyroscope options to a child command, keeping credentials out of argv.
 fn append_pyroscope_run_flags(opts: &PyroscopeOptions, cmd: &mut Command) {
     cmd.arg("--pyroscope-base-url").arg(&opts.url);
@@ -69,7 +63,7 @@ fn append_pyroscope_run_flags(opts: &PyroscopeOptions, cmd: &mut Command) {
     }
     for (name, variable) in &opts.labels_from_env {
         cmd.arg("--pyroscope-label-from-env")
-            .arg(label_selector(name, variable));
+            .arg(LabelFromEnvArg { name, variable }.to_string());
     }
     if let Some(tenant_id) = &opts.tenant_id {
         cmd.arg("--pyroscope-tenant-id").arg(tenant_id);
@@ -94,12 +88,7 @@ fn append_pyroscope_run_flags(opts: &PyroscopeOptions, cmd: &mut Command) {
     if opts.headers.is_empty() {
         cmd.env_remove(PYROSCOPE_HEADERS_ENV);
     } else {
-        let headers = opts
-            .headers
-            .iter()
-            .map(|header| (header.name(), header.value()))
-            .collect::<Vec<_>>();
-        match serde_json::to_string(&headers) {
+        match encode_pyroscope_headers(&opts.headers) {
             Ok(headers) => {
                 cmd.env(PYROSCOPE_HEADERS_ENV, headers);
             }

@@ -57,7 +57,8 @@ PY
 report="$RUNNER_TEMP/wheel-pytest.xml"
 expected_skips=0
 if [[ "${OSTYPE:-}" == darwin* ]]; then
-  expected_skips=2
+  # Linux-only tests cover ptrace permissions, non-UTF-8 paths, and /proc names.
+  expected_skips=3
 fi
 privileged_path="$PATH"
 if command -v rustc >/dev/null; then

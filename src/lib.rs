@@ -309,8 +309,16 @@ pub use chronon_unwind::{resolve_reader, LinuxMemoryReader, UnknownMemoryReader}
 pub use chronon_unwind::{HybridUnwinder, InitializedHybridUnwinder};
 
 pub use chronon_process::ProcessAttachOptions;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use chronon_unwind::{
     HybridFrame, NativeFrame, NativeFrameKind, NativeFrameResolution, NativeStack,
     NativeUnwindFallbackKind, NativeUnwinder, NativeUnwinderStats,
 };
+
+extern crate self as chronon;
+#[cfg(feature = "capture")]
+#[path = "profiler/mod.rs"]
+pub mod capture;
+#[cfg(feature = "capture")]
+use capture as profiler;
+#[cfg(feature = "pyroscope")]
+use chronon_formats::collectors::pyroscope;

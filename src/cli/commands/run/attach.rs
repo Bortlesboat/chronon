@@ -164,6 +164,21 @@ fn exit_internal_subprocess(
     process::exit(code);
 }
 
+/// Exit an internal subprocess profiler with `attach failed: <reason>` for the
+/// parent to report.
+fn exit_internal_attach_failed(
+    pid: i32,
+    capture: crate::cli::CaptureOptions,
+    reason: impl fmt::Display,
+) -> ! {
+    exit_internal_subprocess(
+        pid,
+        capture,
+        SUBPROCESS_EXIT_ATTACH_FAILED,
+        format!("attach failed: {reason}"),
+    )
+}
+
 fn write_internal_subprocess_attached(pid: i32, capture: crate::cli::CaptureOptions) {
     let mode = subprocess_mode_tag(capture);
     tracing::debug!(
@@ -264,14 +279,10 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
         Ok(unwinder) => unwinder,
         Err(err) => {
             if internal_subprocess {
-                exit_internal_subprocess(
+                exit_internal_attach_failed(
                     pid,
                     config.opts.capture,
-                    SUBPROCESS_EXIT_ATTACH_FAILED,
-                    format!(
-                        "attach failed: {}",
-                        short_subprocess_attach_reason(pid, &err)
-                    ),
+                    short_subprocess_attach_reason(pid, &err),
                 );
             }
             fatal_with(target_pid_diagnostic(
@@ -286,12 +297,7 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
 
     if let Err(err) = ensure_exception_detection_supported(&config.opts.capture.mode(), &unwinder) {
         if internal_subprocess {
-            exit_internal_subprocess(
-                pid,
-                config.opts.capture,
-                SUBPROCESS_EXIT_ATTACH_FAILED,
-                format!("attach failed: {}", err),
-            );
+            exit_internal_attach_failed(pid, config.opts.capture, &err);
         }
         fatal_with(err);
     }
@@ -341,12 +347,7 @@ fn attach_native_unwinder(
         Ok(unwinder) => unwinder,
         Err(NativeAttachError::Create(err)) => {
             if internal_subprocess {
-                exit_internal_subprocess(
-                    pid,
-                    internal_native_only_capture(),
-                    SUBPROCESS_EXIT_ATTACH_FAILED,
-                    format!("attach failed: {}", err),
-                );
+                exit_internal_attach_failed(pid, internal_native_only_capture(), &err);
             }
             fatal_with(target_error_diagnostic(
                 format!("Chronon couldn't attach to process {pid} for native profiling."),
@@ -355,14 +356,10 @@ fn attach_native_unwinder(
         }
         Err(NativeAttachError::Initialize(err)) => {
             if internal_subprocess {
-                exit_internal_subprocess(
+                exit_internal_attach_failed(
                     pid,
                     internal_native_only_capture(),
-                    SUBPROCESS_EXIT_ATTACH_FAILED,
-                    format!(
-                        "attach failed: {}",
-                        short_subprocess_attach_reason(pid, &err)
-                    ),
+                    short_subprocess_attach_reason(pid, &err),
                 );
             }
             fatal_with(target_error_diagnostic(

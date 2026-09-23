@@ -1,0 +1,38 @@
+[package]
+name = "chronon-python-engine"
+description = "Python runtime discovery and frame walking engine for chronon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
+keywords = ["profiler", "python", "engine", "runtime"]
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+chronon-process = { path = "../chronon-process" }
+bytemuck.workspace = true
+libc.workspace = true
+goblin.workspace = true
+memmap2.workspace = true
+memchr.workspace = true
+object.workspace = true
+regex = "1"
+rustc-hash.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-error = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.4"
+
+[dev-dependencies]
+chronon-test-support = { path = "../chronon-test-support" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

@@ -16,7 +16,7 @@ struct DeferredSample {
 ///
 /// A run is emitted only when a later sample completes the same stop ID. A new
 /// stop ID replaces stale state left by a stop that will never complete.
-pub(crate) struct DeferredSamples {
+pub struct DeferredSamples {
     process_id: i32,
     by_thread: HashMap<chronon::NativeThreadId, DeferredSample>,
     interval_us: Option<u64>,
@@ -24,7 +24,7 @@ pub(crate) struct DeferredSamples {
 }
 
 impl DeferredSamples {
-    pub(crate) fn new(process_id: i32, interval_us: Option<u64>, weighted: bool) -> Self {
+    pub fn new(process_id: i32, interval_us: Option<u64>, weighted: bool) -> Self {
         Self {
             process_id,
             by_thread: HashMap::new(),
@@ -33,7 +33,7 @@ impl DeferredSamples {
         }
     }
 
-    pub(crate) fn collect(
+    pub fn collect(
         &mut self,
         collector: &mut dyn Collector,
         timestamp_us: u64,
@@ -81,7 +81,7 @@ impl DeferredSamples {
         )
     }
 
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.by_thread.clear();
     }
 

@@ -46,7 +46,7 @@ static START_ATTEMPTED: OnceLock<()> = OnceLock::new();
 ///
 /// Startup is attempted once. A failed attempt is not retried in the same
 /// process because callers may already have started symbolization without it.
-pub(crate) fn start_for(mode: NativeSymbolizationMode, generate: bool) {
+pub fn start_for(mode: NativeSymbolizationMode, generate: bool) {
     if mode == NativeSymbolizationMode::Full {
         START_ATTEMPTED.get_or_init(|| start_inner(generate));
     }
@@ -62,7 +62,7 @@ fn start_inner(generate: bool) {
     };
     let session = if generate {
         let Some(capacity) = NonZeroUsize::new(QUEUE_CAPACITY) else {
-            tracing::error!("GSYM worker queue capacity must be nonzero");
+            tracing::error!(target: "chronon::profiler::gsym_cache", "GSYM worker queue capacity must be nonzero");
             return;
         };
         let (session, queue) = GsymCacheSession::new(cache, capacity);
@@ -206,7 +206,7 @@ fn wait_for_child(child: &mut Child, timeout: Duration) -> bool {
 ///
 /// `None` means this invocation belongs to the public CLI. `Some` is the exit
 /// code for a worker invocation and must be returned directly by `main`.
-pub(crate) fn dispatch_hidden_worker() -> Option<ExitCode> {
+pub fn dispatch_hidden_worker() -> Option<ExitCode> {
     let mut arguments = std::env::args_os();
     let _program = arguments.next();
     if arguments.next().as_deref() != Some(OsStr::new(HIDDEN_WORKER_COMMAND)) {
@@ -366,11 +366,11 @@ fn record_resource_failure(cache: &Cache, build_id: &BuildId) {
 
 fn prune(cache: &Cache) {
     let Some(bytes) = ByteLimit::new(MAX_CACHE_BYTES) else {
-        tracing::error!("GSYM cache byte limit must be nonzero");
+        tracing::error!(target: "chronon::profiler::gsym_cache", "GSYM cache byte limit must be nonzero");
         return;
     };
     let Some(entries) = EntryLimit::new(MAX_CACHE_ENTRIES) else {
-        tracing::error!("GSYM cache entry limit must be nonzero");
+        tracing::error!(target: "chronon::profiler::gsym_cache", "GSYM cache entry limit must be nonzero");
         return;
     };
     let policy = PrunePolicy::new(bytes).max_entries(entries);

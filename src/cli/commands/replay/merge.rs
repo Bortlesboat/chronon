@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 
-use chronon_formats::collectors::{Collector, FrameFilters};
+use chronon_formats::collectors::{FrameFilters, PreparedReplay};
 use colored::Colorize;
 
 use crate::cli::output::{fatal_with, symbols, write_status_line, CliDiagnostic};
@@ -134,10 +134,10 @@ fn run_merged_sources(
         }
     }
 
-    let collector = merge_replay_core(&mut sources, format, output, options)
+    let replay = merge_replay_core(&mut sources, format, output, options)
         .unwrap_or_else(|err| fatal_with(err));
 
-    finish_replay_output(collector, output, format);
+    finish_replay_output(replay, output, format);
 }
 
 pub(in crate::cli) fn bundle_replay_diagnostic(error: &BundleReplayError) -> CliDiagnostic {
@@ -181,7 +181,7 @@ fn merge_replay_core(
     format: OutputFormat,
     output: &str,
     options: &MergeReplayOptions,
-) -> Result<Box<dyn Collector>, CliDiagnostic> {
+) -> Result<PreparedReplay, CliDiagnostic> {
     let mut progress = CliMergeProgress(None);
     let result = build_merged_replay(sources, format, output, options, &mut progress)
         .map_err(|error| merge_workflow_diagnostic(&error))?;
@@ -192,16 +192,16 @@ fn merge_replay_core(
 #[cfg(test)]
 pub(super) fn replay_merged_sources(
     sources: &mut [MergeSource],
-    collector: &mut dyn Collector,
+    replay: PreparedReplay,
     options: &MergeReplayOptions,
     total_samples: u64,
     identity_namespaces: &mut MergeIdentityNamespaces,
-) -> Result<(), ReplayError> {
+) -> Result<PreparedReplay, ReplayError> {
     let progress = new_replay_progress_bar(total_samples);
     let mut advance_progress = |count| progress.inc(count);
     let result = replay_merged_sources_core(
         sources,
-        collector,
+        replay,
         options.downsample_stride,
         &mut advance_progress,
         identity_namespaces,

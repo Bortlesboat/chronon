@@ -7,16 +7,17 @@ use std::time::Duration;
 
 use clap::{ArgGroup, Args, ValueHint};
 
+use super::child_env::{
+    decode_pyroscope_headers, ForwardedHeadersError, MERGE_BUNDLE_DIR_ENV,
+    PYROSCOPE_BASIC_AUTH_ENV, PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
+};
 use super::commands;
 use super::config::CaptureOptions;
 use super::duration::{parse_positive_millis_default, parse_seconds_default, DurationParseError};
 use super::enums::{
     CoreLibMethod, LocalsDisplayMode, OutputFormat, ProfileMode, ReplayOutputFormat, StatsFormat,
 };
-use super::output::{
-    fatal_with, internal_subprocess_profiler_active, CliDiagnostic, PYROSCOPE_BASIC_AUTH_ENV,
-    PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
-};
+use super::output::{fatal_with, internal_subprocess_profiler_active, CliDiagnostic};
 
 use super::{
     parse_dump_source_context, parse_nonzero_usize, parse_positive_i32, parse_positive_usize,
@@ -322,22 +323,16 @@ impl PyroscopeArgs {
     fn into_options(mut self, pyroscope_enabled: bool) -> PyroscopeOptions {
         if pyroscope_enabled && internal_subprocess_profiler_active() {
             if let Ok(value) = std::env::var(PYROSCOPE_HEADERS_ENV) {
-                match serde_json::from_str::<Vec<(String, String)>>(&value) {
-                    Ok(headers) => {
-                        for (name, value) in headers {
-                            match PyroscopeHeader::new(name, value) {
-                                Ok(header) => self.pyroscope_headers.push(header),
-                                Err(err) => fatal_with(
-                                    CliDiagnostic::error(
-                                        "The child profiler received an invalid forwarded Pyroscope header.",
-                                    )
-                                    .cause(err.to_string())
-                                    .fix("Restart the parent Chronon process. If this repeats, report it as an internal forwarding error."),
-                                ),
-                            }
-                        }
-                    }
-                    Err(err) => fatal_with(
+                match decode_pyroscope_headers(&value) {
+                    Ok(headers) => self.pyroscope_headers.extend(headers),
+                    Err(ForwardedHeadersError::Invalid(err)) => fatal_with(
+                        CliDiagnostic::error(
+                            "The child profiler received an invalid forwarded Pyroscope header.",
+                        )
+                        .cause(err.to_string())
+                        .fix("Restart the parent Chronon process. If this repeats, report it as an internal forwarding error."),
+                    ),
+                    Err(ForwardedHeadersError::Decode(err)) => fatal_with(
                         CliDiagnostic::error(
                             "The child profiler couldn't decode its forwarded Pyroscope headers.",
                         )
@@ -784,7 +779,7 @@ impl RunArgs {
             // Only honor the env var inside an actual child profiler invocation,
             // so a stale CHRONON_MERGE_BUNDLE_DIR leaked from a prior run can't
             // silently route a plain `chronon run` into the bundle pipeline.
-            std::env::var_os(crate::cli::output::MERGE_BUNDLE_DIR_ENV)
+            std::env::var_os(MERGE_BUNDLE_DIR_ENV)
                 .map(|raw| commands::run::BundleConfig::child_spool(std::path::PathBuf::from(raw)))
         } else {
             None
@@ -901,13 +896,22 @@ mod tests {
     fn parses_pyroscope_target_environment_label_selectors() {
         let direct = "REGION".parse::<LabelFromEnv>().unwrap();
         assert_eq!(direct.to_string(), "REGION");
-        assert_eq!(direct.variable(), "REGION");
+        assert_eq!(
+            direct.into_parts(),
+            ("REGION".to_string(), "REGION".to_string())
+        );
 
         let renamed = "deployment.environment=DEPLOYMENT"
             .parse::<LabelFromEnv>()
             .unwrap();
         assert_eq!(renamed.to_string(), "deployment.environment=DEPLOYMENT");
-        assert_eq!(renamed.variable(), "DEPLOYMENT");
+        assert_eq!(
+            renamed.into_parts(),
+            (
+                "deployment.environment".to_string(),
+                "DEPLOYMENT".to_string()
+            )
+        );
         assert_eq!(
             "label=".parse::<LabelFromEnv>().unwrap_err(),
             "environment variable name must not be empty"

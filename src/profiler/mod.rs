@@ -1,16 +1,16 @@
 //! Executable workflows shared independently of command-line presentation.
 
-pub(crate) mod bundle;
-pub(crate) mod collector;
-pub(crate) mod dump;
-#[cfg(target_os = "linux")]
-pub(crate) mod gsym_cache;
-#[cfg(target_os = "linux")]
-pub(crate) mod perf;
-pub(crate) mod replay;
-pub(crate) mod run;
-pub(crate) mod subprocess;
+pub mod bundle;
+pub mod collector;
+pub mod dump;
+#[cfg(all(target_os = "linux", feature = "cli"))]
+pub mod gsym_cache;
+#[cfg(all(target_os = "linux", feature = "cli"))]
+pub mod perf;
+pub mod replay;
+pub mod run;
+pub mod subprocess;
 mod types;
-pub(crate) mod unwinder;
+pub mod unwinder;
 
-pub(crate) use types::{CaptureEngine, PythonVersion, StackMode};
+pub use types::{CaptureEngine, PythonVersion, StackMode};

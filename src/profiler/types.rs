@@ -2,7 +2,7 @@
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 /// Capture backend used for one profiling session.
-pub(crate) enum CaptureEngine {
+pub enum CaptureEngine {
     #[default]
     Direct,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -11,7 +11,7 @@ pub(crate) enum CaptureEngine {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 /// Python-only, mixed Python/native, or native-only stack collection.
-pub(crate) enum StackMode {
+pub enum StackMode {
     #[default]
     Python,
     Hybrid,
@@ -20,14 +20,14 @@ pub(crate) enum StackMode {
 
 /// Exact Python version stored in output profile headers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) struct PythonVersion {
-    pub(crate) major: u8,
-    pub(crate) minor: u8,
-    pub(crate) micro: u8,
+pub struct PythonVersion {
+    pub major: u8,
+    pub minor: u8,
+    pub micro: u8,
 }
 
 impl PythonVersion {
-    pub(crate) fn as_tuple(self) -> (u8, u8, u8) {
+    pub fn as_tuple(self) -> (u8, u8, u8) {
         (self.major, self.minor, self.micro)
     }
 }

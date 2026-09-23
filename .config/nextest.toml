@@ -3,20 +3,13 @@ fail-fast = false
 global-timeout = "45m"
 slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }
 
-# Test binaries that spawn chronon, ptrace-attach to Python, or otherwise race
-# scheduler timing get bounded retries. The pure harness and workspace lib tests
-# are not matched and fail fast on the first run.
+# The root crate's integration test binaries spawn chronon, ptrace-attach to
+# Python, or otherwise race scheduler timing, so they get bounded retries. New
+# binaries under tests/ are covered automatically. Workspace lib and crate-local
+# tests are not matched and fail fast on the first run. The stderr deadlock
+# regression test is not retried, so a reintroduced deadlock fails on its first run.
 [[profile.default.overrides]]
-filter = """
-    binary(test_cli)
-    | binary(test_native_only)
-    | binary(test_api)
-    | binary(test_thread_events)
-    | binary(test_control_cli)
-    | binary(integration)
-    | test(observes_root_exec_after_initial_trace_release)
-    | test(macos_releases_trace_before_wrapper_forks)
-"""
+filter = "package(chronon) & kind(test) & !test(/^stderr_deadlock::/)"
 retries = { count = 3, backoff = "exponential", delay = "1s", jitter = true }
 
 # This timing-sensitive test spawns ten Python worker threads. Letting it
@@ -24,6 +17,32 @@ retries = { count = 3, backoff = "exponential", delay = "1s", jitter = true }
 # sampler enough to make a correct per-thread rate look artificially low.
 [[profile.default.overrides]]
 filter = "test(test_run_rate_is_per_captured_thread)"
+threads-required = "num-test-threads"
+
+# Keep the start order the root crate's tests had as separate binaries: its
+# library tests, the integration tests, the former pure harness (now the
+# chronon-formats collectors and chronon-python-engine linetable tests), the
+# former test_api tests, and only then the cli binary. Otherwise the cli binary
+# sorts first and its exclusive rate test above delays the timing-sensitive
+# native integration tests until they overlap the ptrace-heavy workspace crate
+# tests.
+[[profile.default.overrides]]
+filter = "package(chronon) & (kind(lib) | (binary_id(chronon::integration) & !test(/^(api|thread_events)::/)))"
+priority = 30
+
+[[profile.default.overrides]]
+filter = "binary_id(chronon-formats::collectors) | binary_id(chronon-python-engine::parse_linetable)"
+priority = 20
+
+[[profile.default.overrides]]
+filter = "binary_id(chronon::integration) & test(/^api::/)"
+priority = 10
+
+# These hybrid native tests race the sampler against the target's thread
+# states and syscalls, and fail when other tests compete for the CPU. Run
+# each on its own.
+[[profile.default.overrides]]
+filter = "binary_id(chronon::integration) & test(/^(native::test_native_unwinding_python_rust_mixed_threads|api::native_mode::test_native_mode_sampling)$/)"
 threads-required = "num-test-threads"
 
 [profile.default.junit]

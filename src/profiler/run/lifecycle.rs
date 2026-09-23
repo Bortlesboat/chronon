@@ -11,7 +11,7 @@ use chronon_process::state::{
 use chronon_process::{Error as ProcessError, Pid};
 use chronon_suspend::ProcessExit;
 
-pub(crate) const PROCESS_GONE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
+pub const PROCESS_GONE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const EXEC_TRANSITION_PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const CHILD_EXIT_GRACE_PERIOD: Duration = Duration::from_secs(1);
 pub(super) const FORCED_CHILD_EXIT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -19,7 +19,7 @@ const CHILD_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, thiserror::Error)]
 /// Target image change that invalidates a Python-aware profiling session.
-pub(crate) enum ProcessWatchError {
+pub enum ProcessWatchError {
     #[error("target process {pid} executed a new image: '{previous}' -> '{current}'")]
     ExecTransition {
         pid: i32,
@@ -33,11 +33,11 @@ pub(crate) enum ProcessWatchError {
 /// A watcher failure disables that watcher. An image-read failure is retried at
 /// the next cadence, but repeated diagnostics are suppressed. Neither failure
 /// ends the session without separate confirmation that the process exited.
-pub(crate) struct ProcessWatch {
+pub struct ProcessWatch {
     pid: i32,
     allow_exec_transitions: bool,
-    pub(crate) exit_watcher: Option<ProcessExitWatcher>,
-    pub(crate) last_exit_probe: Option<Instant>,
+    pub exit_watcher: Option<ProcessExitWatcher>,
+    pub last_exit_probe: Option<Instant>,
     last_exec_probe: Option<Instant>,
     initial_process_image: Option<ProcessImageIdentity>,
     logged_process_image_unavailable: bool,
@@ -45,8 +45,7 @@ pub(crate) struct ProcessWatch {
 }
 
 impl ProcessWatch {
-    #[cfg(test)]
-    pub(crate) fn new(pid: i32, allow_exec_transitions: bool) -> Self {
+    pub fn new(pid: i32, allow_exec_transitions: bool) -> Self {
         Self::with_options(
             pid,
             allow_exec_transitions,
@@ -54,18 +53,12 @@ impl ProcessWatch {
         )
     }
 
-    pub(crate) fn with_options(
+    pub fn with_options(
         pid: i32,
         allow_exec_transitions: bool,
         attach: chronon_process::ProcessAttachOptions,
     ) -> Self {
-        let exit_watcher = match ProcessExitWatcher::try_new(Pid::from_raw(pid)) {
-            Ok(watcher) => Some(watcher),
-            Err(error) => {
-                tracing::debug!(target: "chronon::cli::commands::run::lifecycle", pid, error = %error, "process exit watcher unavailable");
-                None
-            }
-        };
+        let exit_watcher = ProcessExitWatcher::try_new_or_log(Pid::from_raw(pid));
         let initial_process_image = match process_image_identity_with_options(
             Pid::from_raw(pid),
             attach,
@@ -88,7 +81,7 @@ impl ProcessWatch {
         }
     }
 
-    pub(crate) fn poll_authoritative_exit(&mut self) -> bool {
+    pub fn poll_authoritative_exit(&mut self) -> bool {
         let Some(watcher) = self.exit_watcher.as_mut() else {
             return false;
         };
@@ -107,7 +100,7 @@ impl ProcessWatch {
     ///
     /// Returns `true` after an allowed transition so the caller can reset
     /// native state. A Python-aware session reports the transition as an error.
-    pub(crate) fn check_exec_transition(&mut self) -> Result<bool, ProcessWatchError> {
+    pub fn check_exec_transition(&mut self) -> Result<bool, ProcessWatchError> {
         if !should_run_periodic_probe(&mut self.last_exec_probe, EXEC_TRANSITION_PROBE_INTERVAL) {
             return Ok(false);
         }
@@ -171,7 +164,7 @@ impl ProcessWatch {
     ///
     /// Exit-like errors and empty iterations get an immediate confirmation.
     /// Other attempts still run the rate-limited liveness fallback.
-    pub(crate) fn should_stop_after_sample_attempt(
+    pub fn should_stop_after_sample_attempt(
         &mut self,
         sample_result: &chronon::Result<()>,
         thread_count: u32,
@@ -226,7 +219,7 @@ impl ProcessWatch {
         false
     }
 
-    pub(crate) fn confirm_process_exit_immediate(&mut self) -> Option<&'static str> {
+    pub fn confirm_process_exit_immediate(&mut self) -> Option<&'static str> {
         match confirm_exit_immediate(&mut self.exit_watcher, Pid::from_raw(self.pid)) {
             Ok(confirmation) => confirmation,
             Err(error) => {
@@ -244,7 +237,7 @@ impl ProcessWatch {
         }
     }
 
-    pub(crate) fn should_stop_while_paused(&mut self) -> bool {
+    pub fn should_stop_while_paused(&mut self) -> bool {
         if let Some(source) = self.confirm_process_exit_periodic() {
             tracing::debug!(
                 target: "chronon::session",
@@ -258,7 +251,7 @@ impl ProcessWatch {
         }
     }
 
-    pub(crate) fn confirm_process_exit_periodic(&mut self) -> Option<&'static str> {
+    pub fn confirm_process_exit_periodic(&mut self) -> Option<&'static str> {
         if !should_run_periodic_probe(&mut self.last_exit_probe, PROCESS_GONE_PROBE_INTERVAL) {
             return None;
         }
@@ -294,7 +287,7 @@ fn error_needs_exit_confirmation(error: &chronon::Error) -> bool {
     error.is_process_gone() || error.os_error_code() == Some(libc::ENOENT)
 }
 
-pub(crate) fn kill_descendants(root_pid: i32) {
+pub fn kill_descendants(root_pid: i32) {
     let descendants = match chronon_process::children::discover_all_descendants(Pid::from_raw(
         root_pid,
     )) {
@@ -319,13 +312,13 @@ pub(crate) fn kill_descendants(root_pid: i32) {
     }
 }
 
-pub(crate) fn child_pid(child: &Child) -> chronon::Result<i32> {
+pub fn child_pid(child: &Child) -> chronon::Result<i32> {
     Ok(chronon_process::process_id_from_u32(child.id())?)
 }
 
 #[derive(Debug, thiserror::Error)]
 /// Failure while checking whether a spawned child exited before attach.
-pub(crate) enum EarlyChildExitError {
+pub enum EarlyChildExitError {
     #[error("could not represent the spawned process ID: {0}")]
     ProcessId(#[source] chronon::Error),
     #[error("could not inspect the spawned process: {0}")]
@@ -339,7 +332,7 @@ pub(crate) enum EarlyChildExitError {
     },
 }
 
-pub(crate) fn check_early_child_exit(child: &mut Child) -> Result<(), EarlyChildExitError> {
+pub fn check_early_child_exit(child: &mut Child) -> Result<(), EarlyChildExitError> {
     let pid = child_pid(child).map_err(EarlyChildExitError::ProcessId)?;
     match process_liveness(Pid::from_raw(pid)) {
         Ok(ProcessLiveness::Alive) => return Ok(()),
@@ -359,7 +352,7 @@ pub(crate) fn check_early_child_exit(child: &mut Child) -> Result<(), EarlyChild
     Err(EarlyChildExitError::Exited { status, exit })
 }
 
-pub(crate) fn kill_child(child: &mut Child) {
+pub fn kill_child(child: &mut Child) {
     if let Ok(pid) = child_pid(child) {
         kill_descendants(pid);
     }
@@ -369,7 +362,7 @@ pub(crate) fn kill_child(child: &mut Child) {
     reap_child(child);
 }
 
-pub(crate) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) -> Option<ProcessExit> {
+pub fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) -> Option<ProcessExit> {
     shutdown_profiled_child_with_reaped_root_exit(child, profiled_pid, None)
 }
 
@@ -378,7 +371,7 @@ pub(crate) fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) -> O
 /// A Python wrapper may have promoted another process as the profiling target.
 /// In that case the wrapper gets time to reap its children before forced
 /// cleanup, and the promoted process is checked separately after wrapper exit.
-pub(crate) fn shutdown_profiled_child_with_reaped_root_exit(
+pub fn shutdown_profiled_child_with_reaped_root_exit(
     child: &mut Child,
     profiled_pid: i32,
     reaped_root_exit: Option<ProcessExit>,
@@ -458,7 +451,7 @@ pub(crate) fn shutdown_profiled_child_with_reaped_root_exit(
     exit_status
 }
 
-pub(crate) fn kill_direct_children_best_effort(root_pid: i32) {
+pub fn kill_direct_children_best_effort(root_pid: i32) {
     let children = match chronon_process::children::discover_children(Pid::from_raw(root_pid)) {
         Ok(children) => children,
         Err(error) => {
@@ -471,7 +464,7 @@ pub(crate) fn kill_direct_children_best_effort(root_pid: i32) {
     }
 }
 
-pub(crate) fn kill_pid_best_effort(pid: i32) {
+pub fn kill_pid_best_effort(pid: i32) {
     match kill_process(Pid::from_raw(pid)) {
         Ok(()) | Err(ProcessError::ProcessNotFound { .. }) => {}
         Err(error) => tracing::debug!(
@@ -483,14 +476,14 @@ pub(crate) fn kill_pid_best_effort(pid: i32) {
     }
 }
 
-pub(crate) fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
+pub fn is_benign_child_cleanup_error(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),
         std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
     ) || matches!(err.raw_os_error(), Some(libc::ESRCH | libc::ECHILD))
 }
 
-pub(crate) fn wait_for_child_exit(
+pub fn wait_for_child_exit(
     child: &mut Child,
     timeout: Duration,
 ) -> std::io::Result<Option<ProcessExit>> {
@@ -518,7 +511,7 @@ pub(crate) fn wait_for_child_exit(
     }
 }
 
-pub(crate) fn reap_child(child: &mut Child) {
+pub fn reap_child(child: &mut Child) {
     #[cfg(target_os = "linux")]
     {
         let pid = match child_pid(child) {

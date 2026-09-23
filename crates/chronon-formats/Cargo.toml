@@ -1,0 +1,60 @@
+[package]
+name = "chronon-formats"
+description = "Profile formats and collectors for chronon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
+keywords = ["profiler", "python", "formats", "flamegraph"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { version = "1", optional = true }
+chronon-model = { path = "../chronon-model" }
+fastrand = { version = "2", optional = true }
+flate2 = { version = "1", optional = true }
+hashbrown = "0.15"
+hostname = "0.4"
+httpdate = { version = "1", optional = true }
+# Chronon uses Inferno as a library; its defaults add CLI and parallel-collapse dependencies.
+inferno = { version = "0.12", default-features = false, optional = true }
+itoa = "1.0"
+lru = "0.12"
+prost = { version = "0.14", optional = true }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-native-roots", "blocking"] }
+rustc-hash.workspace = true
+thiserror.workspace = true
+tempfile.workspace = true
+tracing = { workspace = true, optional = true, features = ["release_max_level_debug"] }
+uuid = { version = "1", optional = true, features = ["v4"] }
+zstd = "0.13"
+
+[features]
+default = ["chrometrace", "flamegraph"]
+chrometrace = ["dep:prost"]
+flamegraph = ["dep:inferno"]
+pyroscope = [
+    "dep:bytes",
+    "dep:fastrand",
+    "dep:flate2",
+    "dep:httpdate",
+    "dep:prost",
+    "dep:reqwest",
+    "dep:tracing",
+    "dep:uuid",
+]
+
+[dev-dependencies]
+perfetto_protos.workspace = true
+protobuf.workspace = true
+chronon-test-support = { path = "../chronon-test-support", features = ["chrometrace"] }
+libc.workspace = true
+serde_json = "1.0"
+
+[[test]]
+name = "collectors"
+required-features = ["chrometrace", "flamegraph"]

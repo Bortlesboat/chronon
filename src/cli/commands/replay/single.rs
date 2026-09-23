@@ -6,7 +6,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::io::{self, Write};
 
 use chronon_formats::collectors::binary_format::{Error as BinaryProfileError, ProfileReader};
-use chronon_formats::collectors::{Collector, FrameFilters};
+use chronon_formats::collectors::{FrameFilters, PreparedReplay};
 
 use crate::cli::output::{
     fatal_with, progress_ui_enabled, symbols, warn_with, write_profile_summary, CliDiagnostic,
@@ -17,9 +17,7 @@ use crate::profiler::collector;
 use super::merge::replay_output_diagnostic;
 use super::progress::new_replay_progress_bar;
 #[cfg(test)]
-use crate::profiler::replay::{
-    IdentityReplayPolicy, ReplayDriver, ReplayError, REPLAY_PREPARED_BATCH_LIMIT,
-};
+use crate::profiler::replay::{IdentityReplayPolicy, ReplayDriver, ReplayError};
 use crate::profiler::replay::{SingleReplay, SingleReplayError};
 
 pub(super) fn run_single(
@@ -67,9 +65,9 @@ pub(super) fn run_single(
     let progress = new_replay_progress_bar(u64::from(replay.reader().stats().sample_count));
     let replay_result = replay.replay(prepared, &mut |count| progress.inc(count));
     progress.finish_and_clear();
-    let collector =
+    let replayed =
         replay_result.unwrap_or_else(|error| fatal_with(single_replay_diagnostic(input, error)));
-    finish_replay_output(collector, output, format);
+    finish_replay_output(replayed, output, format);
     Ok(())
 }
 
@@ -99,33 +97,12 @@ fn single_replay_diagnostic(input: &str, error: SingleReplayError) -> CliDiagnos
 pub(super) fn replay_with_collector_hidden(
     reader: &ProfileReader,
     frame_table: &[chronon_unwind::HybridFrame],
-    collector: &mut dyn Collector,
-) -> Result<(), ReplayError> {
-    replay_with_collector_progress(
-        reader,
-        frame_table,
-        collector,
-        None,
-        REPLAY_PREPARED_BATCH_LIMIT,
-    )
-}
-
-#[cfg(test)]
-fn replay_with_collector_progress(
-    reader: &ProfileReader,
-    frame_table: &[chronon_unwind::HybridFrame],
-    collector: &mut dyn Collector,
-    pb: Option<&ProgressBar>,
-    prepared_batch_limit: usize,
-) -> Result<(), ReplayError> {
+    replay: PreparedReplay,
+) -> Result<PreparedReplay, ReplayError> {
     let mut cursor = reader.replay_records()?;
-    let mut policy = IdentityReplayPolicy;
-    let mut advance_progress = |count| pb.expect("progress callback requires a bar").inc(count);
-    let progress = pb.map(|_| &mut advance_progress);
-    let mut driver = ReplayDriver::new(collector, progress, prepared_batch_limit);
-    let result = driver.run(&mut cursor, frame_table, &mut policy);
-    driver.flush_progress();
-    result
+    let mut driver = ReplayDriver::new(replay, None::<&mut fn(u64)>);
+    driver.run(&mut cursor, frame_table, &mut IdentityReplayPolicy)?;
+    Ok(driver.into_replay())
 }
 
 fn truncated_profile_diagnostic(input: &str) -> CliDiagnostic {
@@ -229,11 +206,7 @@ fn print_metadata(out: &mut impl Write, input: &str, reader: &ProfileReader) -> 
     Ok(())
 }
 
-pub(super) fn finish_replay_output(
-    collector: Box<dyn Collector>,
-    output: &str,
-    format: OutputFormat,
-) {
+pub(super) fn finish_replay_output(replay: PreparedReplay, output: &str, format: OutputFormat) {
     let draw_target = if progress_ui_enabled() {
         ProgressDrawTarget::stderr()
     } else {
@@ -248,7 +221,7 @@ pub(super) fn finish_replay_output(
     spinner.set_message(output.to_string());
     spinner.enable_steady_tick(std::time::Duration::from_millis(80));
 
-    collector.finish().unwrap_or_else(|error| {
+    replay.finish().unwrap_or_else(|error| {
         fatal_with(
             CliDiagnostic::error("Chronon couldn't write the replay output.")
                 .cause(error.to_string())
@@ -265,7 +238,9 @@ pub(super) mod tests {
     use std::rc::Rc;
 
     use chronon_formats::collectors::binary_format::ProfileReader;
-    use chronon_formats::collectors::{BinaryCollector, Collector, GeckoCollector, GeckoOptions};
+    use chronon_formats::collectors::{
+        BinaryCollector, Collector, GeckoCollector, GeckoOptions, PreparedReplay,
+    };
     use chronon_unwind::ThreadStatus;
     use chronon_unwind::{FrameInfo, FrameList, FrameRef, LocationInfo};
     use chronon_unwind::{HybridFrame, NativeFrame, NativeSymbol, SourceLocation};
@@ -527,7 +502,7 @@ pub(super) mod tests {
 
         let output = NamedTempFile::new().expect("temp output");
         let output_path = output.path().to_string_lossy().into_owned();
-        let mut gecko = GeckoCollector::with_options(
+        let gecko = GeckoCollector::with_options(
             &output_path,
             1_000_000,
             std::num::NonZeroU64::new(1_000),
@@ -542,8 +517,10 @@ pub(super) mod tests {
         let frame_table = FrameTableBuilder::default()
             .build(&reader)
             .expect("build frame table");
-        replay_with_collector_hidden(&reader, &frame_table, &mut gecko).expect("replay binary");
-        Box::new(gecko).finish().expect("finish gecko");
+        replay_with_collector_hidden(&reader, &frame_table, PreparedReplay::from(gecko))
+            .expect("replay binary")
+            .finish()
+            .expect("finish gecko");
 
         let json: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&output_path).expect("read output"))

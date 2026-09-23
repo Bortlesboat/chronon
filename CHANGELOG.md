@@ -9,6 +9,22 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+### Changed
+
+- Chrometrace output uses Prost encoding to reduce build and replay work.
+  Protobuf fields may appear in a different order in the file; decoded contents
+  and Perfetto behavior are preserved.
+- `--native-only` profiling now reports per-thread CPU state only in `cpu` and
+  `all` modes, like Python profiling. In `wall` mode samples no longer carry an
+  `on_cpu` flag, and on macOS each thread's scheduler state is no longer read on
+  every sample. A thread whose CPU state cannot be read is reported as unknown
+  only in `cpu` mode.
+
+### Fixed
+
+- Native-only unwinding now honours `ProfilingConfig::skip_non_matching_threads`
+  instead of always filtering by mode.
+
 ## 0.14.3 - 2026-09-15
 
 ### Changed

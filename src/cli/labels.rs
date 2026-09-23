@@ -86,8 +86,25 @@ impl FromStr for LabelFromEnv {
 
 impl fmt::Display for LabelFromEnv {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        LabelFromEnvArg {
+            name: &self.name,
+            variable: &self.variable,
+        }
+        .fmt(formatter)
+    }
+}
+
+/// Renders a `(label, variable)` pair in the `[LABEL=]ENV_VAR` form that
+/// [`LabelFromEnv`] parses.
+pub(crate) struct LabelFromEnvArg<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) variable: &'a str,
+}
+
+impl fmt::Display for LabelFromEnvArg<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.name == self.variable {
-            formatter.write_str(&self.variable)
+            formatter.write_str(self.variable)
         } else {
             write!(formatter, "{}={}", self.name, self.variable)
         }

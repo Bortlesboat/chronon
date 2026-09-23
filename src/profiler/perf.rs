@@ -10,17 +10,17 @@ use super::collector::{
 use super::PythonVersion;
 
 /// Output settings captured before the perf subprocess starts.
-pub(crate) struct PerfCollectorRequest<'a> {
-    pub(crate) output: &'a str,
-    pub(crate) local_format: Option<OutputFormat>,
-    pub(crate) options: RunCollectorOptions,
-    pub(crate) python_version: Option<PythonVersion>,
-    pub(crate) capture_metadata: CaptureMetadata,
-    pub(crate) streams_pyroscope: bool,
+pub struct PerfCollectorRequest<'a> {
+    pub output: &'a str,
+    pub local_format: Option<OutputFormat>,
+    pub options: RunCollectorOptions,
+    pub python_version: Option<PythonVersion>,
+    pub capture_metadata: CaptureMetadata,
+    pub streams_pyroscope: bool,
 }
 
 /// Build the closure that turns perf replay context into configured outputs.
-pub(crate) fn collector_factory(
+pub fn collector_factory(
     mut request: PerfCollectorRequest<'_>,
     pid: i32,
 ) -> chronon_perf::Result<impl Fn(PerfCollectorContext) -> chronon_perf::Result<PreparedReplay> + '_>

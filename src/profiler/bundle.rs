@@ -16,7 +16,7 @@ const MANIFEST_FILENAME: &str = "merge-session.json";
 const PROCESS_METADATA_SUFFIX: &str = "process.meta";
 
 /// How a profiling run participates in subprocess profile merging.
-pub(crate) enum BundleConfig {
+pub enum BundleConfig {
     /// Root process that owns the final merge and optional downsampling.
     MergeRoot {
         /// Directory containing one spool per profiled process.
@@ -33,7 +33,7 @@ pub(crate) enum BundleConfig {
 
 impl BundleConfig {
     #[must_use]
-    pub(crate) fn merge_root(output: &str, downsample_stride: Option<NonZeroUsize>) -> Self {
+    pub fn merge_root(output: &str, downsample_stride: Option<NonZeroUsize>) -> Self {
         Self::MergeRoot {
             bundle_dir: bundle_dir_for_output(output),
             downsample_stride,
@@ -41,29 +41,29 @@ impl BundleConfig {
     }
 
     #[must_use]
-    pub(crate) fn child_spool(bundle_dir: PathBuf) -> Self {
+    pub fn child_spool(bundle_dir: PathBuf) -> Self {
         Self::ChildSpool { bundle_dir }
     }
 
     #[must_use]
-    pub(crate) fn bundle_dir(&self) -> &Path {
+    pub fn bundle_dir(&self) -> &Path {
         match self {
             Self::MergeRoot { bundle_dir, .. } | Self::ChildSpool { bundle_dir } => bundle_dir,
         }
     }
 
     #[must_use]
-    pub(crate) fn is_merge_root(&self) -> bool {
+    pub fn is_merge_root(&self) -> bool {
         matches!(self, Self::MergeRoot { .. })
     }
 
     #[must_use]
-    pub(crate) fn is_child_spool(&self) -> bool {
+    pub fn is_child_spool(&self) -> bool {
         matches!(self, Self::ChildSpool { .. })
     }
 
     #[must_use]
-    pub(crate) fn merge_root_downsample(&self) -> Option<NonZeroUsize> {
+    pub fn merge_root_downsample(&self) -> Option<NonZeroUsize> {
         match self {
             Self::MergeRoot {
                 downsample_stride, ..
@@ -74,7 +74,7 @@ impl BundleConfig {
 }
 
 #[must_use]
-pub(crate) fn is_binary_profile_path(path: &Path) -> bool {
+pub fn is_binary_profile_path(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|ext| ext.to_str()),
         Some("bin") | Some("chronon")
@@ -82,28 +82,35 @@ pub(crate) fn is_binary_profile_path(path: &Path) -> bool {
 }
 
 #[must_use]
-pub(crate) fn is_bundle_dir(path: &Path) -> bool {
+pub fn is_bundle_dir(path: &Path) -> bool {
+    has_sidecar_suffix(path, BUNDLE_SUFFIX)
+}
+
+/// Whether the file name ends in `.<suffix>`, as produced by [`sidecar_path`].
+#[must_use]
+fn has_sidecar_suffix(path: &Path, suffix: &str) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".chronon.d"))
+        .and_then(|name| name.strip_suffix(suffix))
+        .is_some_and(|stem| stem.ends_with('.'))
 }
 
 #[derive(Debug, PartialEq)]
 /// Process identity stored beside one child spool.
-pub(crate) struct ProcessMetadata {
-    pub(crate) pid: i32,
+pub struct ProcessMetadata {
+    pub pid: i32,
     /// Name shown in merged output when available.
-    pub(crate) display_name: Option<String>,
+    pub display_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 /// One process entry in a merge manifest.
-pub(crate) struct MergeManifestProcess {
-    pub(crate) pid: i32,
+pub struct MergeManifestProcess {
+    pub pid: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) display_name: Option<String>,
+    pub display_name: Option<String>,
     /// Spool filename relative to the bundle directory.
-    pub(crate) spool: String,
+    pub spool: String,
 }
 
 impl MergeManifestProcess {
@@ -118,18 +125,18 @@ impl MergeManifestProcess {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 /// Description of the process spools that form one merged profile.
-pub(crate) struct MergeManifest {
-    pub(crate) version: u32,
+pub struct MergeManifest {
+    pub version: u32,
     created_at_unix_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     final_output: Option<String>,
     #[serde(default)]
     /// Valid process spool entries.
-    pub(crate) processes: Vec<MergeManifestProcess>,
+    pub processes: Vec<MergeManifestProcess>,
 }
 
 impl MergeManifest {
-    pub(crate) fn new(
+    pub fn new(
         final_output: Option<String>,
         processes: Vec<MergeManifestProcess>,
     ) -> io::Result<Self> {
@@ -150,14 +157,14 @@ impl MergeManifest {
 
 #[derive(Debug, PartialEq)]
 /// Loaded bundle directory and its sanitized manifest.
-pub(crate) struct MergeBundle {
-    pub(crate) dir: PathBuf,
+pub struct MergeBundle {
+    pub dir: PathBuf,
     /// Stored manifest, or one rebuilt from spool filenames.
-    pub(crate) manifest: MergeManifest,
+    pub manifest: MergeManifest,
 }
 
 impl MergeBundle {
-    pub(crate) fn load(dir: &Path) -> io::Result<Self> {
+    pub fn load(dir: &Path) -> io::Result<Self> {
         let manifest = match read_manifest(dir)? {
             Some(manifest) => sanitize_manifest(manifest),
             None => build_manifest_from_bundle(dir, None)?,
@@ -175,7 +182,7 @@ fn bundle_dir_for_output(output: &str) -> PathBuf {
 }
 
 #[must_use]
-pub(crate) fn spool_path_for_process(bundle_dir: &Path, pid: i32) -> PathBuf {
+pub fn spool_path_for_process(bundle_dir: &Path, pid: i32) -> PathBuf {
     bundle_dir.join(format!("process.{pid}.bin"))
 }
 
@@ -187,7 +194,7 @@ const LIVE_SNAPSHOT_DIR_NAME: &str = "live-snapshot.chronon.d";
 
 /// Path to a bundle's live-snapshot scratch directory.
 #[must_use]
-pub(crate) fn live_snapshot_dir(bundle_dir: &Path) -> PathBuf {
+pub fn live_snapshot_dir(bundle_dir: &Path) -> PathBuf {
     bundle_dir.join(LIVE_SNAPSHOT_DIR_NAME)
 }
 
@@ -201,39 +208,41 @@ fn manifest_path(bundle_dir: &Path) -> PathBuf {
     bundle_dir.join(MANIFEST_FILENAME)
 }
 
-pub(crate) fn ensure_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
+pub fn ensure_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
     std::fs::create_dir_all(bundle_dir)
 }
 
-#[must_use]
-fn pid_from_bundle_process_spool_name(name: &str) -> Option<i32> {
-    let mut parts = name.split('.');
-    if parts.next()? != "process" {
-        return None;
-    }
-    let pid = parts.next()?.parse().ok()?;
-    if pid <= 0 {
-        return None;
-    }
-    if !matches!(parts.next()?, "bin" | "chronon") {
-        return None;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(pid)
+/// Classification of a file name found in a bundle directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpoolName {
+    /// Not shaped like `process.<pid>.<bin|chronon>`.
+    NotSpool,
+    /// Process spool for a positive PID.
+    Spool(i32),
+    /// Spool-shaped name whose PID is not a positive integer.
+    Invalid,
 }
 
 #[must_use]
-fn is_bundle_process_spool_name(name: &str) -> bool {
-    pid_from_bundle_process_spool_name(name).is_some()
+fn classify_spool_name(name: &str) -> SpoolName {
+    let Some((pid, extension)) = name
+        .strip_prefix("process.")
+        .and_then(|rest| rest.rsplit_once('.'))
+    else {
+        return SpoolName::NotSpool;
+    };
+    if pid.contains('.') || !matches!(extension, "bin" | "chronon") {
+        return SpoolName::NotSpool;
+    }
+    match pid.parse() {
+        Ok(pid) if pid > 0 => SpoolName::Spool(pid),
+        _ => SpoolName::Invalid,
+    }
 }
 
 #[must_use]
 fn is_process_metadata_path(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.ends_with(".process.meta"))
+    has_sidecar_suffix(path, PROCESS_METADATA_SUFFIX)
 }
 
 fn bundle_process_spools(bundle_dir: &Path) -> io::Result<Vec<(PathBuf, i32)>> {
@@ -245,29 +254,23 @@ fn bundle_process_spools(bundle_dir: &Path) -> io::Result<Vec<(PathBuf, i32)>> {
         let Some(file_name) = path.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        let Some(rest) = file_name.strip_prefix("process.") else {
-            continue;
-        };
-        let Some((pid_part, extension)) = rest.rsplit_once('.') else {
-            continue;
-        };
-        if pid_part.contains('.') || !matches!(extension, "bin" | "chronon") {
-            continue;
+        match classify_spool_name(file_name) {
+            SpoolName::NotSpool => {}
+            SpoolName::Spool(pid) => spools.push((path, pid)),
+            SpoolName::Invalid => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid process spool filename: {}", path.display()),
+                ));
+            }
         }
-        let Some(pid) = pid_from_bundle_process_spool_name(file_name) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid process spool filename: {}", path.display()),
-            ));
-        };
-        spools.push((path, pid));
     }
 
     spools.sort();
     Ok(spools)
 }
 
-pub(crate) fn reset_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
+pub fn reset_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
     ensure_bundle_dir(bundle_dir)?;
 
     // Remove only files owned by the bundle format. Leave unrelated files and
@@ -291,10 +294,7 @@ pub(crate) fn reset_bundle_dir(bundle_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn write_process_metadata(
-    spool_path: &Path,
-    metadata: &ProcessMetadata,
-) -> io::Result<()> {
+pub fn write_process_metadata(spool_path: &Path, metadata: &ProcessMetadata) -> io::Result<()> {
     let mut file = File::create(process_metadata_path(spool_path))?;
     writeln!(file, "pid {}", metadata.pid)?;
     if let Some(name) = metadata.display_name.as_deref() {
@@ -303,7 +303,7 @@ pub(crate) fn write_process_metadata(
     Ok(())
 }
 
-pub(crate) fn read_process_metadata(spool_path: &Path) -> io::Result<Option<ProcessMetadata>> {
+pub fn read_process_metadata(spool_path: &Path) -> io::Result<Option<ProcessMetadata>> {
     let Some(contents) = read_optional_to_string(&process_metadata_path(spool_path))? else {
         return Ok(None);
     };
@@ -323,7 +323,7 @@ pub(crate) fn read_process_metadata(spool_path: &Path) -> io::Result<Option<Proc
     Ok(Some(ProcessMetadata { pid, display_name }))
 }
 
-pub(crate) fn write_manifest(bundle_dir: &Path, manifest: &MergeManifest) -> io::Result<()> {
+pub fn write_manifest(bundle_dir: &Path, manifest: &MergeManifest) -> io::Result<()> {
     let mut writer = BufWriter::new(File::create(manifest_path(bundle_dir))?);
     // Keep all user-derived strings on one logical line before writing JSON.
     let stored = manifest.sanitized_for_storage();
@@ -434,11 +434,11 @@ fn sanitize_manifest(mut manifest: MergeManifest) -> MergeManifest {
     // unrelated entries before callers join them with the bundle directory.
     manifest
         .processes
-        .retain(|process| is_bundle_process_spool_name(&process.spool));
+        .retain(|process| matches!(classify_spool_name(&process.spool), SpoolName::Spool(_)));
     manifest
 }
 
-pub(crate) fn build_manifest_from_bundle(
+pub fn build_manifest_from_bundle(
     bundle_dir: &Path,
     final_output: Option<&str>,
 ) -> io::Result<MergeManifest> {
@@ -634,6 +634,44 @@ mod tests {
         assert_eq!(manifest.processes.len(), 1);
         assert_eq!(manifest.processes[0].pid, 123);
         assert_eq!(manifest.processes[0].spool, "process.123.bin");
+    }
+
+    #[test]
+    fn classify_spool_name_cases() {
+        for (name, expected) in [
+            ("process.1.bin", SpoolName::Spool(1)),
+            ("process.42.chronon", SpoolName::Spool(42)),
+            ("process.+7.bin", SpoolName::Spool(7)),
+            ("process.0.bin", SpoolName::Invalid),
+            ("process.-3.bin", SpoolName::Invalid),
+            ("process..bin", SpoolName::Invalid),
+            ("process.abc.chronon", SpoolName::Invalid),
+            ("process.99999999999.bin", SpoolName::Invalid),
+            ("process.1.001.bin", SpoolName::NotSpool),
+            ("process.1.bin.process.meta", SpoolName::NotSpool),
+            ("process.1.json", SpoolName::NotSpool),
+            ("process.1.bin.", SpoolName::NotSpool),
+            ("process.1", SpoolName::NotSpool),
+            ("process", SpoolName::NotSpool),
+            ("Process.1.bin", SpoolName::NotSpool),
+            ("merge-session.json", SpoolName::NotSpool),
+            ("../process.1.bin", SpoolName::NotSpool),
+        ] {
+            assert_eq!(classify_spool_name(name), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn sidecar_suffix_requires_separator() {
+        assert!(is_bundle_dir(Path::new("/x/out.json.chronon.d")));
+        assert!(is_bundle_dir(Path::new(".chronon.d")));
+        assert!(!is_bundle_dir(Path::new("/x/chronon.d")));
+        assert!(!is_bundle_dir(Path::new("/x/outchronon.d")));
+        assert!(is_process_metadata_path(Path::new(
+            "process.1.bin.process.meta"
+        )));
+        assert!(!is_process_metadata_path(Path::new("process.meta")));
+        assert!(!is_process_metadata_path(Path::new("xprocess.meta")));
     }
 
     #[test]

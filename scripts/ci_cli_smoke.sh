@@ -35,7 +35,7 @@ assert_surface() {
 
 # Keep this manifest exhaustive. The smoke calls below exercise the options whose
 # behavior is cheap and deterministic; the control/subprocess lifecycle ceremonies
-# and parser rejection cases are covered by tests/test_cli.rs and src/cli/mod.rs.
+# and parser rejection cases are covered by tests/cli/commands.rs and src/cli/mod.rs.
 assert_surface dump "
 --blocking
 --core

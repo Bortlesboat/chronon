@@ -13,6 +13,7 @@ use crate::cli::output::{
     warn_with, CliDiagnostic, UiVerbosity,
 };
 use crate::cli::{OutputFormat, ProfileMode};
+use chronon_formats::collectors::{CaptureMetadata, ProcessCaptureInfo};
 
 mod attach;
 mod config;
@@ -36,10 +37,7 @@ pub(crate) enum RunTarget {
     Spawn(Vec<String>),
 }
 
-fn build_capture_metadata(
-    pid: i32,
-    config: &RunConfig,
-) -> Result<chronon_formats::collectors::CaptureMetadata, CliDiagnostic> {
+fn build_capture_metadata(pid: i32, config: &RunConfig) -> Result<CaptureMetadata, CliDiagnostic> {
     let environment_labels = resolve_env_labels(pid, &config.opts.labels_from_env)?;
     let labels = config
         .opts
@@ -49,7 +47,17 @@ fn build_capture_metadata(
         .cloned()
         .map(crate::cli::ProfileLabel::into_parts)
         .collect();
-    Ok(chronon_formats::collectors::capture_metadata_for_process(pid, labels).unwrap_or_default())
+    let Ok(pid_value) = u32::try_from(pid) else {
+        return Ok(CaptureMetadata::default());
+    };
+    Ok(CaptureMetadata::for_process(ProcessCaptureInfo {
+        pid: pid_value,
+        host: Some(chronon_formats::collectors::current_host()),
+        user: chronon_process::process_owner(pid),
+        command_line: chronon_process::command_line(pid),
+        name: chronon_process::process_name(pid),
+        labels,
+    }))
 }
 
 fn resolve_env_labels(

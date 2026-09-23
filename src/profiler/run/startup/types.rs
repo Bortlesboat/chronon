@@ -17,13 +17,13 @@ use crate::profiler::StackMode;
 pub(super) type StartupResult<T> = Result<T, StartupError>;
 
 /// Uninitialized unwinder for the process selected by startup polling.
-pub(crate) struct StartupTarget {
-    pub(crate) pid: i32,
-    pub(crate) unwinder: AnyUnwinder,
+pub struct StartupTarget {
+    pub pid: i32,
+    pub unwinder: AnyUnwinder,
 }
 
 impl StartupTarget {
-    pub(crate) fn new(pid: i32, unwinder: AnyUnwinder) -> Self {
+    pub fn new(pid: i32, unwinder: AnyUnwinder) -> Self {
         Self { pid, unwinder }
     }
 }
@@ -32,13 +32,13 @@ impl StartupTarget {
 ///
 /// Select a single observed Python child; multiple current candidates are ambiguous.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum ForkedChildPolicy {
+pub enum ForkedChildPolicy {
     Ignore,
     Follow,
 }
 
 impl ForkedChildPolicy {
-    pub(crate) fn for_launch_kind(launch_kind: ExecutableKind) -> Self {
+    pub fn for_launch_kind(launch_kind: ExecutableKind) -> Self {
         if matches!(launch_kind, ExecutableKind::PythonBinary) {
             Self::Ignore
         } else {
@@ -52,10 +52,10 @@ impl ForkedChildPolicy {
 /// Captures everything the loop needs to create unwinders and decide on
 /// fallback behavior, without holding mutable references to the child.
 #[derive(Clone, Copy)]
-pub(crate) struct StartupProbeContext<'a> {
-    pub(crate) executable: &'a str,
-    pub(crate) mode: ProfilingMode,
-    pub(crate) stack_mode: StackMode,
+pub struct StartupProbeContext<'a> {
+    pub executable: &'a str,
+    pub mode: ProfilingMode,
+    pub stack_mode: StackMode,
     unwinder_config: UnwinderConfig,
     startup_timeout: Duration,
     forked_child_policy: ForkedChildPolicy,
@@ -63,14 +63,14 @@ pub(crate) struct StartupProbeContext<'a> {
 
 #[derive(Clone, Copy)]
 /// Profiling and stack modes needed during startup discovery.
-pub(crate) struct StartupCapture {
-    pub(crate) mode: ProfilingMode,
-    pub(crate) stack_mode: StackMode,
+pub struct StartupCapture {
+    pub mode: ProfilingMode,
+    pub stack_mode: StackMode,
 }
 
 impl<'a> StartupProbeContext<'a> {
     /// Build a context from the spawn request parameters.
-    pub(crate) fn new(
+    pub fn new(
         executable: &'a str,
         capture: StartupCapture,
         unwinder_config: UnwinderConfig,
@@ -86,19 +86,19 @@ impl<'a> StartupProbeContext<'a> {
             forked_child_policy,
         }
     }
-    pub(crate) fn startup_timeout(self) -> Duration {
+    pub fn startup_timeout(self) -> Duration {
         self.startup_timeout
     }
 
-    pub(super) fn forked_child_policy(self) -> ForkedChildPolicy {
+    pub fn forked_child_policy(self) -> ForkedChildPolicy {
         self.forked_child_policy
     }
 
-    pub(super) fn attach_options(self) -> chronon_process::ProcessAttachOptions {
+    pub fn attach_options(self) -> chronon_process::ProcessAttachOptions {
         self.unwinder_config.attach
     }
 
-    pub(super) fn unwinder_config(self) -> UnwinderConfig {
+    pub fn unwinder_config(self) -> UnwinderConfig {
         self.unwinder_config
     }
 }

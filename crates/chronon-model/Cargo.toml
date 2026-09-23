@@ -1,0 +1,18 @@
+[package]
+name = "chronon-model"
+description = "Platform-independent frame, stack, and sample types for chronon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+categories.workspace = true
+keywords = ["profiler", "python", "stack", "frames"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bitflags = "2.4"
+memchr.workspace = true
+thiserror.workspace = true

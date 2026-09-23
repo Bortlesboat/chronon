@@ -19,7 +19,7 @@ use super::lifecycle::{
 use super::startup::{run_spawn_startup, StartupError, StartupProbeContext, StartupTarget};
 
 /// Resolved command parts and startup mode for a spawned target.
-pub(crate) struct SpawnRequest<'a> {
+pub struct SpawnRequest<'a> {
     executable: &'a str,
     args: &'a [String],
     launch_kind: ExecutableKind,
@@ -27,7 +27,7 @@ pub(crate) struct SpawnRequest<'a> {
 }
 
 impl<'a> SpawnRequest<'a> {
-    pub(crate) fn new(command: &'a [String], stack_mode: StackMode) -> Self {
+    pub fn new(command: &'a [String], stack_mode: StackMode) -> Self {
         debug_assert!(
             !command.is_empty(),
             "SpawnRequest requires at least one command element"
@@ -50,19 +50,19 @@ impl<'a> SpawnRequest<'a> {
         }
     }
 
-    pub(crate) fn executable(&self) -> &str {
+    pub fn executable(&self) -> &str {
         self.executable
     }
 
-    pub(crate) fn args(&self) -> &[String] {
+    pub fn args(&self) -> &[String] {
         self.args
     }
 
-    pub(crate) fn launch_kind(&self) -> ExecutableKind {
+    pub fn launch_kind(&self) -> ExecutableKind {
         self.launch_kind
     }
 
-    pub(crate) fn spawn(&self) -> std::io::Result<Child> {
+    pub fn spawn(&self) -> std::io::Result<Child> {
         let mut command = Command::new(self.executable);
         command
             .args(self.args)
@@ -76,14 +76,14 @@ impl<'a> SpawnRequest<'a> {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 /// User-visible milestones during spawned-target bootstrap.
-pub(crate) enum SpawnBootstrapEvent {
+pub enum SpawnBootstrapEvent {
     Attaching { pid: i32 },
     Following { target_pid: i32, root_pid: i32 },
 }
 
 #[derive(Debug, thiserror::Error)]
 /// Failure to spawn, discover, attach, or initialize a target.
-pub(crate) enum SpawnBootstrapError {
+pub enum SpawnBootstrapError {
     #[error("could not start the spawned target")]
     Spawn(#[source] std::io::Error),
     #[error("could not represent the spawned process ID")]
@@ -126,7 +126,7 @@ pub(crate) enum SpawnBootstrapError {
 }
 
 impl SpawnBootstrapError {
-    pub(crate) fn process_exit(&self) -> Option<ProcessExit> {
+    pub fn process_exit(&self) -> Option<ProcessExit> {
         match self {
             Self::Startup { source } => source.process_exit(),
             Self::InitializeAfterExit { status, .. } => {
@@ -144,23 +144,23 @@ impl SpawnBootstrapError {
 }
 
 /// Initialized target plus the root child that must be reaped at shutdown.
-pub(crate) struct BootstrappedTarget {
+pub struct BootstrappedTarget {
     pid: i32,
     unwinder: InitializedAnyUnwinder,
     child: Child,
 }
 
 impl BootstrappedTarget {
-    pub(crate) fn pid(&self) -> i32 {
+    pub fn pid(&self) -> i32 {
         self.pid
     }
 
-    pub(crate) fn unwinder_mut(&mut self) -> &mut InitializedAnyUnwinder {
+    pub fn unwinder_mut(&mut self) -> &mut InitializedAnyUnwinder {
         &mut self.unwinder
     }
 
     /// Detach the unwinder, then stop and reap the root spawn process.
-    pub(crate) fn finish_and_reap_child(mut self) -> chronon::Result<Option<ProcessExit>> {
+    pub fn finish_and_reap_child(mut self) -> chronon::Result<Option<ProcessExit>> {
         let detach_result = self.unwinder.detach_and_take_root_process_exit();
         drop(self.unwinder);
         match detach_result {
@@ -181,7 +181,7 @@ impl BootstrappedTarget {
 ///
 /// Python startup may follow a child created by a wrapper, so the returned PID
 /// can differ from the root child retained for cleanup.
-pub(crate) fn bootstrap_spawn_target(
+pub fn bootstrap_spawn_target(
     request: &SpawnRequest<'_>,
     unwinder_config: chronon::UnwinderConfig,
     startup_context: StartupProbeContext<'_>,

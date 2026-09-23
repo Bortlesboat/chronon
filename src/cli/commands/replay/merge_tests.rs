@@ -3,9 +3,9 @@ use std::path::Path;
 
 use chronon_formats::collectors::binary_format::ProfileReader;
 use chronon_formats::collectors::{
-    CaptureMetadata, Collector, ProcessCaptureInfo, ReplaySampleInfo,
+    BinaryCollector, CaptureMetadata, PreparedReplay, ProcessCaptureInfo,
 };
-use chronon_unwind::{FrameList, ThreadStatus};
+use chronon_unwind::ThreadStatus;
 use tempfile::TempDir;
 
 use super::super::discovery::{discover_merge_sources, MergeSourceInput};
@@ -62,64 +62,12 @@ fn replay_preserves_output_identity_errors() {
 use crate::cli::{OutputFormat, PythonVersion};
 use crate::profiler::bundle as merge_bundle;
 
-#[derive(Default)]
-struct MergeRecordingCollector {
-    prepare_calls: Vec<(i32, u64, ThreadStatus)>,
-    batches: Vec<(i32, u64, Vec<u64>)>,
-}
-
-impl Collector for MergeRecordingCollector {
-    fn collect(
-        &mut self,
-        _process_id: i32,
-        _thread_id: u64,
-        _timestamp_us: u64,
-        _frame_list: &FrameList,
-        _status: ThreadStatus,
-    ) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    fn snapshot(&mut self, _output: &str) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    fn finish(self: Box<Self>) -> std::io::Result<()> {
-        Ok(())
-    }
-
-    fn replay_prepare_sample(
-        &mut self,
-        process_id: i32,
-        _thread_id: u64,
-        timestamp_us: u64,
-        status: ThreadStatus,
-    ) -> std::io::Result<bool> {
-        self.prepare_calls.push((process_id, timestamp_us, status));
-        Ok(true)
-    }
-
-    fn replay_collect_prepared(
-        &mut self,
-        process_id: i32,
-        thread_id: u64,
-        _frame_list: &FrameList,
-        samples: &[ReplaySampleInfo],
-    ) -> std::io::Result<()> {
-        self.batches.push((
-            process_id,
-            thread_id,
-            samples.iter().map(|sample| sample.timestamp_us).collect(),
-        ));
-        Ok(())
-    }
-
-    fn sample_count(&self) -> u64 {
-        self.batches
-            .iter()
-            .map(|(_, _, timestamps)| timestamps.len() as u64)
-            .sum()
-    }
+/// Replay into a binary collector whose samples can be read back.
+fn binary_replay(path: &Path) -> PreparedReplay {
+    PreparedReplay::from(
+        BinaryCollector::new(path, (3, 14, 0), 0, NonZeroU64::new(1_000), false)
+            .expect("binary collector"),
+    )
 }
 
 fn merge_source_from_spool(
@@ -228,41 +176,22 @@ fn merged_replay_concatenates_sources_preserving_per_thread_order() {
         merge_source_from_spool(&spool_a, 101, Some("parent")),
         merge_source_from_spool(&spool_b, 202, Some("child")),
     ];
-    let mut collector = MergeRecordingCollector::default();
+    let output = temp_dir.path().join("merged.bin");
 
     let mut namespaces = MergeIdentityNamespaces::new(&sources);
     replay_merged_sources(
         &mut sources,
-        &mut collector,
+        binary_replay(&output),
         &MergeReplayOptions::default(),
         4,
         &mut namespaces,
     )
-    .expect("merged replay");
+    .expect("merged replay")
+    .finish()
+    .expect("finish merged replay");
 
     assert_eq!(
-        collector
-            .prepare_calls
-            .iter()
-            .map(|(pid, timestamp, _)| (*pid, *timestamp))
-            .collect::<Vec<_>>(),
-        vec![
-            (101, 1_001_000),
-            (101, 1_001_100),
-            (101, 1_003_000),
-            (202, 1_002_000),
-        ]
-    );
-    assert_eq!(
-        collector
-            .batches
-            .iter()
-            .flat_map(|(pid, thread, timestamps)| {
-                timestamps
-                    .iter()
-                    .map(|timestamp| (*pid, *thread, *timestamp))
-            })
-            .collect::<Vec<_>>(),
+        binary_output_samples(&output),
         vec![
             (101, 101, 1_001_000),
             (101, 101, 1_001_100),
@@ -290,30 +219,36 @@ fn single_and_merged_replay_share_record_ingestion() {
     let frame_table = FrameTableBuilder::default()
         .build(&reader)
         .expect("build frame table");
-    let mut single = MergeRecordingCollector::default();
-    replay_with_collector_hidden(&reader, &frame_table, &mut single).expect("single replay");
+    let single_output = temp_dir.path().join("single.bin");
+    replay_with_collector_hidden(&reader, &frame_table, binary_replay(&single_output))
+        .expect("single replay")
+        .finish()
+        .expect("finish single replay");
 
     let mut sources = vec![merge_source_from_spool(&spool, 101, None)];
-    let mut merged = MergeRecordingCollector::default();
+    let merged_output = temp_dir.path().join("merged.bin");
     let mut namespaces = MergeIdentityNamespaces::new(&sources);
     replay_merged_sources(
         &mut sources,
-        &mut merged,
+        binary_replay(&merged_output),
         &MergeReplayOptions::default(),
         3,
         &mut namespaces,
     )
-    .expect("merged replay");
+    .expect("merged replay")
+    .finish()
+    .expect("finish merged replay");
 
-    assert_eq!(single.prepare_calls, merged.prepare_calls);
+    let single = binary_output_samples(&single_output);
     assert_eq!(
-        single.batches,
+        single,
         vec![
-            (101, 101, vec![1_001_000]),
-            (101, 101, vec![1_002_000, 1_003_000]),
+            (101, 101, 1_001_000),
+            (101, 101, 1_002_000),
+            (101, 101, 1_003_000),
         ]
     );
-    assert_eq!(single.batches, merged.batches);
+    assert_eq!(single, binary_output_samples(&merged_output));
 }
 
 #[test]
@@ -345,12 +280,12 @@ fn merged_replay_downsamples_per_process_with_stride() {
         merge_source_from_spool(&spool_a, 101, Some("parent")),
         merge_source_from_spool(&spool_b, 202, Some("child")),
     ];
-    let mut collector = MergeRecordingCollector::default();
+    let output = temp_dir.path().join("merged.bin");
 
     let mut namespaces = MergeIdentityNamespaces::new(&sources);
     replay_merged_sources(
         &mut sources,
-        &mut collector,
+        binary_replay(&output),
         &MergeReplayOptions {
             downsample_stride: NonZeroUsize::new(2),
             ..Default::default()
@@ -358,12 +293,13 @@ fn merged_replay_downsamples_per_process_with_stride() {
         7,
         &mut namespaces,
     )
-    .expect("merged replay");
+    .expect("merged replay")
+    .finish()
+    .expect("finish merged replay");
 
-    let collected: Vec<_> = collector
-        .batches
-        .iter()
-        .flat_map(|(pid, _, timestamps)| timestamps.iter().map(|ts| (*pid, *ts)))
+    let collected: Vec<_> = binary_output_samples(&output)
+        .into_iter()
+        .map(|(pid, _, timestamp)| (pid, timestamp))
         .collect();
     assert_eq!(
         collected,

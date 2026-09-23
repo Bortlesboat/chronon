@@ -18,7 +18,6 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::time::Duration;
 
 use nix::sys::stat::Mode;
@@ -371,40 +370,7 @@ fn write_response(stream: &mut std::os::unix::net::UnixStream, response: &str) -
     stream.flush()
 }
 
-impl ControlCommand {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Resume => "enable",
-            Self::Pause => "disable",
-            Self::Snapshot => "snapshot",
-            Self::Stop => "stop",
-        }
-    }
-}
-
-impl FromStr for ControlCommand {
-    type Err = ParseControlCommandError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let token = s.trim();
-        if token.eq_ignore_ascii_case("enable") {
-            Ok(Self::Resume)
-        } else if token.eq_ignore_ascii_case("disable") {
-            Ok(Self::Pause)
-        } else if token.eq_ignore_ascii_case("snapshot") {
-            Ok(Self::Snapshot)
-        } else if token.eq_ignore_ascii_case("stop") {
-            Ok(Self::Stop)
-        } else {
-            Err(ParseControlCommandError)
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, thiserror::Error)]
-#[error("invalid control command")]
-/// Input line that does not name a supported control command.
-pub(crate) struct ParseControlCommandError;
+pub(crate) use crate::profiler::run::control::ParseSessionCommandError as ParseControlCommandError;
 
 /// Create a FIFO at the given path.
 fn create_fifo(path: &Path) -> io::Result<()> {

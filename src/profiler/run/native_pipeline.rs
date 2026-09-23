@@ -53,28 +53,24 @@ struct PipelineCounters {
 
 #[derive(Clone, Copy, Default)]
 /// Counters visible without stopping the native processor thread.
-pub(crate) struct NativePipelineProgress {
+pub struct NativePipelineProgress {
     /// Submitted iterations that are queued or still being processed.
-    pub(crate) pending_iterations: u64,
+    pub pending_iterations: u64,
     /// Deferred processing failures after successful capture.
-    pub(crate) failed_iterations: u64,
+    pub failed_iterations: u64,
     /// Current cumulative native/Python merge error count.
-    pub(crate) merge_errors: u64,
+    pub merge_errors: u64,
 }
 
 /// Final processor counters returned after all submitted work is consumed.
-pub(crate) struct NativePipelineStats {
+pub struct NativePipelineStats {
     processor: chronon_unwind::NativeProcessorStats,
     processing_time: Duration,
     failed_iterations: u64,
 }
 
 impl NativePipelineStats {
-    pub(crate) fn record_into(
-        self,
-        result: &mut SampleLoopResult,
-        unwinder: &mut InitializedAnyUnwinder,
-    ) {
+    pub fn record_into(self, result: &mut SampleLoopResult, unwinder: &mut InitializedAnyUnwinder) {
         result.successful_attempts = result
             .successful_attempts
             .saturating_sub(self.failed_iterations);
@@ -86,7 +82,7 @@ impl NativePipelineStats {
 
 #[derive(Debug, thiserror::Error)]
 /// Startup, channel, or output failure in deferred native processing.
-pub(crate) enum NativePipelineError {
+pub enum NativePipelineError {
     #[error("output collector startup failed: {0}")]
     CollectorStartup(#[source] io::Error),
     #[error("native processor startup failed: {0}")]
@@ -106,7 +102,7 @@ pub(crate) enum NativePipelineError {
 /// The sampling thread captures registers and stack bytes. The worker owns the
 /// native processor and collector. A full queue drops an iteration instead of
 /// delaying the next target stop.
-pub(crate) struct NativePipeline {
+pub struct NativePipeline {
     filled: Sender<WorkerMessage>,
     free: Receiver<CapturedSampleBatch>,
     capture: DeferredCaptureState,
@@ -119,7 +115,7 @@ pub(crate) struct NativePipeline {
 }
 
 impl NativePipeline {
-    pub(crate) fn start(
+    pub fn start(
         request: OwnedRunCollectorRequest,
         setup: DeferredNativeSetup,
         capture_metadata: CaptureMetadata,
@@ -175,7 +171,7 @@ impl NativePipeline {
         ))
     }
 
-    pub(crate) fn collect_iteration(
+    pub fn collect_iteration(
         &mut self,
         unwinder: &mut InitializedAnyUnwinder,
         timestamp_us: u64,
@@ -212,11 +208,11 @@ impl NativePipeline {
         SampleCollection::Captured(capture_result, thread_count)
     }
 
-    pub(crate) fn sample_count(&self) -> u64 {
+    pub fn sample_count(&self) -> u64 {
         self.counters.sample_count.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn progress(&self) -> NativePipelineProgress {
+    pub fn progress(&self) -> NativePipelineProgress {
         let processed_iterations = self.counters.processed_iterations.load(Ordering::Relaxed);
         NativePipelineProgress {
             pending_iterations: self
@@ -227,18 +223,18 @@ impl NativePipeline {
         }
     }
 
-    pub(crate) fn supports_snapshot(&self) -> bool {
+    pub fn supports_snapshot(&self) -> bool {
         self.supports_snapshot
     }
 
-    pub(crate) fn take_error(&mut self) -> Option<NativePipelineError> {
+    pub fn take_error(&mut self) -> Option<NativePipelineError> {
         if !self.worker_has_stopped() {
             return None;
         }
         Some(self.worker_stopped_error())
     }
 
-    pub(crate) fn snapshot(&mut self, output: &str) -> io::Result<()> {
+    pub fn snapshot(&mut self, output: &str) -> io::Result<()> {
         self.request(|reply| WorkerMessage::Snapshot {
             output: output.to_string(),
             reply,
@@ -247,12 +243,12 @@ impl NativePipeline {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn clear_deferred(&mut self) {
+    pub fn clear_deferred(&mut self) {
         self.clear_deferred_on_next_iteration = true;
     }
 
     /// Wait for every earlier iteration and return a consistent stats snapshot.
-    pub(crate) fn drain(
+    pub fn drain(
         &mut self,
         mut on_wait: impl FnMut(),
     ) -> Result<NativePipelineStats, NativePipelineError> {
@@ -264,7 +260,7 @@ impl NativePipeline {
         recv_while_waiting(&response, on_wait).ok_or_else(|| self.worker_stopped_error())
     }
 
-    pub(crate) fn finish(mut self) -> Result<(), NativePipelineError> {
+    pub fn finish(mut self) -> Result<(), NativePipelineError> {
         self.filled
             .send(WorkerMessage::Finish)
             .map_err(|_| self.worker_stopped_error())?;

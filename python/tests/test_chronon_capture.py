@@ -404,3 +404,63 @@ class TestProcessCaptureAPI:
 
             job.cancel()
             job.wait(timeout=5.0)
+
+
+def _own_thread_names() -> set[str]:
+    task_dir = Path("/proc/self/task")
+    names: set[str] = set()
+    for task in task_dir.iterdir():
+        try:
+            names.add((task / "comm").read_text().strip())
+        except OSError:
+            continue
+    return names
+
+
+def _wait_for_own_thread_name(name: str, timeout: float = 5.0) -> set[str]:
+    # A worker names itself from inside the new thread, so poll until it has.
+    deadline = time.monotonic() + timeout
+    while True:
+        names = _own_thread_names()
+        if name in names or time.monotonic() >= deadline:
+            return names
+        time.sleep(0.001)
+
+
+class TestWorkerSetupContract:
+    """Pin argument validation and thread naming of background workers."""
+
+    @pytest.mark.parametrize("pid", [0, -1])
+    def test_invalid_pid_is_rejected_synchronously(
+        self, tmp_path: Path, pid: int
+    ) -> None:
+        output_path = tmp_path / "invalid_pid.bin"
+        with pytest.raises(ValueError, match="^pid must be a positive integer$"):
+            profile_process(pid, output_path)
+        with pytest.raises(ValueError, match="^pid must be a positive integer$"):
+            stream_process(pid)
+        with pytest.raises(ValueError, match="^pid must be a positive integer$"):
+            chronon.types.Profiler(pid)
+        assert not output_path.exists()
+
+    def test_zero_sample_interval_is_rejected_synchronously(
+        self, tmp_path: Path
+    ) -> None:
+        output_path = tmp_path / "zero_interval.bin"
+        message = "^sample_interval_us must be greater than zero$"
+        with pytest.raises(ValueError, match=message):
+            profile_process(os.getpid(), output_path, sample_interval_us=0)
+        with pytest.raises(ValueError, match=message):
+            stream_process(os.getpid(), sample_interval_us=0)
+        assert not output_path.exists()
+
+    @pytest.mark.skipif(
+        not sys.platform.startswith("linux"), reason="reads /proc/self/task"
+    )
+    def test_worker_thread_names(self, tmp_path: Path) -> None:
+        # Linux truncates thread names to 15 bytes.
+        with stream_process(os.getpid(), sample_interval_us=10000):
+            assert "chronon-stream-" in _wait_for_own_thread_name("chronon-stream-")
+        output_path = tmp_path / "thread_names.bin"
+        with profile_self(output_path, interval_us=10000):
+            assert "chronon-profile" in _wait_for_own_thread_name("chronon-profile")

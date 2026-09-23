@@ -5,6 +5,7 @@
 
 mod args;
 pub(crate) mod child_command;
+pub(crate) mod child_env;
 pub(crate) mod commands;
 mod config;
 pub(crate) mod control_transport;

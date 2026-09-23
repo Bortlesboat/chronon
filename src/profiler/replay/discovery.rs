@@ -14,14 +14,14 @@ use crate::profiler::PythonVersion;
 use super::{FrameTableBuilder, IdentityGroup, MergeSource};
 
 /// Explicit profile paths or one already loaded capture bundle.
-pub(crate) enum MergeSourceInput<'a> {
+pub enum MergeSourceInput<'a> {
     Paths(&'a [PathBuf]),
     Bundle(&'a MergeBundle),
 }
 
 #[derive(Debug, thiserror::Error)]
 /// Failure while locating and opening merged replay sources.
-pub(crate) enum MergeDiscoveryError {
+pub enum MergeDiscoveryError {
     #[error("could not inspect merge input {}", path.display())]
     InputMetadata {
         path: PathBuf,
@@ -83,7 +83,7 @@ pub(crate) enum MergeDiscoveryError {
 }
 
 /// Discover input spools and prepare their frame tables and replay cursors.
-pub(crate) fn discover_merge_sources(
+pub fn discover_merge_sources(
     input: MergeSourceInput<'_>,
     format: OutputFormat,
     opcodes: bool,

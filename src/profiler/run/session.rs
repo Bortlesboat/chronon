@@ -19,14 +19,14 @@ use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 const MICROS_PER_SECOND: u64 = 1_000_000;
 
 /// Sampling clock plus the interval written into profile metadata.
-pub(crate) struct SessionClock {
-    pub(crate) sample_clock: chronon::timing::SampleClock,
-    pub(crate) sample_interval_us: Option<NonZeroU64>,
+pub struct SessionClock {
+    pub sample_clock: chronon::timing::SampleClock,
+    pub sample_interval_us: Option<NonZeroU64>,
 }
 
 #[derive(Debug, thiserror::Error)]
 /// Failure while anchoring a session clock to Unix time.
-pub(crate) enum SessionClockError {
+pub enum SessionClockError {
     #[error("the system clock is before the Unix epoch: {0}")]
     BeforeEpoch(#[source] std::time::SystemTimeError),
     #[error("the profile start timestamp exceeds the supported range: {0}")]
@@ -34,7 +34,7 @@ pub(crate) enum SessionClockError {
 }
 
 impl SessionClock {
-    pub(crate) fn start(samples_per_second: Option<NonZeroU64>) -> Result<Self, SessionClockError> {
+    pub fn start(samples_per_second: Option<NonZeroU64>) -> Result<Self, SessionClockError> {
         let started_at = Instant::now();
         let epoch_duration = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -54,14 +54,14 @@ impl SessionClock {
 }
 
 /// Maps requested outputs to either final files or merge-bundle spools.
-pub(crate) struct SessionOutputPlan<'a> {
+pub struct SessionOutputPlan<'a> {
     collector_output: String,
     bundle: Option<&'a BundleConfig>,
     formats: &'a [OutputFormat],
 }
 
 impl<'a> SessionOutputPlan<'a> {
-    pub(crate) fn new(
+    pub fn new(
         pid: i32,
         output: &str,
         bundle: Option<&'a BundleConfig>,
@@ -90,26 +90,26 @@ impl<'a> SessionOutputPlan<'a> {
         }
     }
 
-    pub(crate) fn collector_output(&self) -> &str {
+    pub fn collector_output(&self) -> &str {
         &self.collector_output
     }
 
-    pub(crate) fn merge_root_bundle_dir(&self) -> Option<&'a Path> {
+    pub fn merge_root_bundle_dir(&self) -> Option<&'a Path> {
         self.bundle
             .filter(|bundle| bundle.is_merge_root())
             .map(BundleConfig::bundle_dir)
     }
 
-    pub(crate) fn formats(&self) -> &[OutputFormat] {
+    pub fn formats(&self) -> &[OutputFormat] {
         self.formats
     }
 
-    pub(crate) fn snapshot_spool(&self, pid: i32) -> Option<std::path::PathBuf> {
+    pub fn snapshot_spool(&self, pid: i32) -> Option<std::path::PathBuf> {
         self.bundle
             .map(|bundle| spool_path_for_process(&live_snapshot_dir(bundle.bundle_dir()), pid))
     }
 
-    pub(crate) fn merge_snapshotter(
+    pub fn merge_snapshotter(
         &self,
         output: &str,
         settings: impl FnOnce(&BundleConfig) -> (OutputFormat, bool, MergeReplayOptions),
@@ -129,7 +129,7 @@ impl<'a> SessionOutputPlan<'a> {
 }
 
 /// Collector setup held until capture metadata and native setup are ready.
-pub(crate) struct PreparedRunCollector {
+pub struct PreparedRunCollector {
     clock: SessionClock,
     collector: PreparedCollector,
 }
@@ -146,7 +146,7 @@ enum PreparedCollector {
 }
 
 impl PreparedRunCollector {
-    pub(crate) fn start(
+    pub fn start(
         self,
         _pid: i32,
         _sample_interval: Option<Duration>,
@@ -188,7 +188,7 @@ impl PreparedRunCollector {
 
 #[derive(Debug, thiserror::Error)]
 /// Failure while preparing the session clock or output collector.
-pub(crate) enum PrepareRunCollectorError {
+pub enum PrepareRunCollectorError {
     #[error(transparent)]
     Clock(#[from] SessionClockError),
     #[error("could not determine the target Python version: {0}")]
@@ -198,7 +198,7 @@ pub(crate) enum PrepareRunCollectorError {
 }
 
 /// Prepare output before sampling, deferring thread-bound native setup if needed.
-pub(crate) fn prepare_run_collector(
+pub fn prepare_run_collector(
     pid: i32,
     output: &SessionOutputPlan<'_>,
     samples_per_second: Option<NonZeroU64>,
@@ -238,7 +238,7 @@ pub(crate) fn prepare_run_collector(
     Ok(PreparedRunCollector { clock, collector })
 }
 
-pub(crate) fn install_capture_metadata(
+pub fn install_capture_metadata(
     output: &SessionOutputPlan<'_>,
     pid: i32,
     capture_metadata: &CaptureMetadata,
@@ -254,7 +254,7 @@ pub(crate) fn install_capture_metadata(
     )
 }
 
-pub(crate) fn prepare_merge_bundle(bundle_dir: &Path) -> std::io::Result<()> {
+pub fn prepare_merge_bundle(bundle_dir: &Path) -> std::io::Result<()> {
     clear_live_snapshots(bundle_dir);
     reset_bundle_dir(bundle_dir)
 }
@@ -279,7 +279,7 @@ fn write_bundle_process_metadata(
 
 #[derive(Debug, thiserror::Error)]
 /// Failure while writing per-process metadata beside a bundle spool.
-pub(crate) enum BundleProcessMetadataError {
+pub enum BundleProcessMetadataError {
     #[error("could not prepare the merge bundle directory: {0}")]
     EnsureBundle(#[source] std::io::Error),
     #[error("could not write process metadata: {0}")]
@@ -287,7 +287,7 @@ pub(crate) enum BundleProcessMetadataError {
 }
 
 /// Build and publish the manifest after all process spools are complete.
-pub(crate) fn assemble_merge_bundle(
+pub fn assemble_merge_bundle(
     bundle_dir: &Path,
     output: &str,
 ) -> Result<MergeBundle, AssembleMergeBundleError> {
@@ -302,14 +302,14 @@ pub(crate) fn assemble_merge_bundle(
 
 #[derive(Debug, thiserror::Error)]
 /// Failure while building or publishing a merge-bundle manifest.
-pub(crate) enum AssembleMergeBundleError {
+pub enum AssembleMergeBundleError {
     #[error("could not assemble the merge manifest: {0}")]
     BuildManifest(#[source] std::io::Error),
     #[error("could not write the merge manifest: {0}")]
     WriteManifest(#[source] std::io::Error),
 }
 
-pub(crate) fn clear_live_snapshots(bundle_dir: &Path) {
+pub fn clear_live_snapshots(bundle_dir: &Path) {
     let _ = std::fs::remove_dir_all(live_snapshot_dir(bundle_dir));
 }
 

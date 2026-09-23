@@ -1,26 +1,31 @@
 [workspace]
 members = [
     ".",
-    "chronon-formats",
-    "chronon-query",
-    "chronon-native-engine",
-    "chronon-perf",
-    "chronon-py",
-    "chronon-python-engine",
-    "chronon-process",
-    "chronon-suspend",
-    "chronon-test-support",
-    "chronon-unwind",
+    "crates/chronon-formats",
+    "crates/chronon-model",
+    "crates/chronon-query",
+    "crates/chronon-native-engine",
+    "crates/chronon-perf",
+    "crates/chronon-py",
+    "crates/chronon-python-engine",
+    "crates/chronon-process",
+    "crates/chronon-suspend",
+    "crates/chronon-test-support",
+    "crates/chronon-unwind",
 ]
 default-members = [
     ".",
-    "chronon-formats",
-    "chronon-native-engine",
-    "chronon-py",
-    "chronon-python-engine",
-    "chronon-process",
-    "chronon-suspend",
-    "chronon-unwind",
+    "crates/chronon-formats",
+    "crates/chronon-model",
+    "crates/chronon-query",
+    "crates/chronon-native-engine",
+    "crates/chronon-perf",
+    "crates/chronon-py",
+    "crates/chronon-python-engine",
+    "crates/chronon-process",
+    "crates/chronon-suspend",
+    "crates/chronon-test-support",
+    "crates/chronon-unwind",
 ]
 resolver = "2"
 
@@ -79,24 +84,20 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [[test]]
-name = "test_cli"
-required-features = ["cli"]
-
-[[test]]
-name = "test_control_cli"
-required-features = ["cli"]
-
-[[test]]
-name = "test_native_only"
-required-features = ["cli"]
-
-[[test]]
-name = "test_stderr_deadlock"
+name = "cli"
 required-features = ["cli"]
 
 [features]
 default = ["cli"]
+capture = ["dep:chronon-formats", "dep:chronon-native-engine", "dep:chronon-suspend", "dep:crossbeam-channel", "dep:libc", "dep:nix", "dep:rustc-hash", "dep:serde", "dep:serde_json", "dep:tracing"]
+chrometrace = ["capture", "chronon-formats/chrometrace"]
+flamegraph = ["capture", "chronon-formats/flamegraph"]
+pyroscope = ["capture", "chronon-formats/pyroscope"]
 cli = [
+    "capture",
+    "chrometrace",
+    "flamegraph",
+    "pyroscope",
     "dep:chronon-native-engine",
     "dep:chronon-formats",
     "dep:chronon-perf",
@@ -125,11 +126,12 @@ cli = [
 [dependencies]
 mimalloc = { version = "0.1", default-features = false, optional = true }
 # Workspace crates
-chronon-process = { path = "chronon-process" }
-chronon-python-engine = { path = "chronon-python-engine" }
-chronon-suspend = { path = "chronon-suspend", optional = true }
-chronon-unwind = { path = "chronon-unwind" }
-chronon-formats = { path = "chronon-formats", features = ["pyroscope"], optional = true }
+chronon-native-engine = { path = "crates/chronon-native-engine", optional = true }
+chronon-process = { path = "crates/chronon-process" }
+chronon-python-engine = { path = "crates/chronon-python-engine" }
+chronon-suspend = { path = "crates/chronon-suspend", optional = true }
+chronon-unwind = { path = "crates/chronon-unwind" }
+chronon-formats = { path = "crates/chronon-formats", default-features = false, optional = true }
 
 # Core dependencies
 libc = { workspace = true, optional = true }
@@ -151,23 +153,20 @@ syslog = { version = "7", optional = true }
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-chronon-native-engine = { path = "chronon-native-engine", optional = true }
-chronon-perf = { path = "chronon-perf", optional = true }
+chronon-perf = { path = "crates/chronon-perf", optional = true }
 gsym-cache = { workspace = true, features = ["manage"], optional = true }
 gsym-rs = { workspace = true, features = ["convert", "debuginfod"], optional = true }
 rustix = { version = "1", features = ["process"], optional = true }
 [dev-dependencies]
-chronon-formats = { path = "chronon-formats" }
-chronon-suspend = { path = "chronon-suspend" }
-chronon-test-support = { path = "chronon-test-support" }
+chronon-formats = { path = "crates/chronon-formats" }
+chronon-suspend = { path = "crates/chronon-suspend" }
+chronon-test-support = { path = "crates/chronon-test-support", features = ["chrometrace"] }
 colored = "2.1"
 divan = "0.1"
 libc.workspace = true
 perfetto_protos.workspace = true
-protobuf.workspace = true
 scopeguard = "1.2.0"
 tempfile.workspace = true
-serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

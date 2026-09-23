@@ -10,7 +10,7 @@ use chronon::{
 use chronon_unwind::ThreadInfo;
 
 pub(crate) use crate::common::{
-    accept_with_timeout, create_server_socket_ephemeral, retry_with_backoff,
+    accept_with_timeout, create_server_socket_ephemeral, python_path, retry_with_backoff,
     spawn_ready_python_fixture, wait_for_signal, wait_for_signals, PythonFixture,
 };
 
@@ -22,8 +22,6 @@ pub(crate) const MAX_TRIES: usize = 10;
 pub(crate) const SHORT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const RETRY_DELAY: Duration = Duration::from_millis(50);
-const INITIAL_BACKOFF: Duration = Duration::from_millis(50);
-const MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 type TestResult<T = ()> = Result<T, String>;
 
@@ -73,30 +71,13 @@ time.sleep(10_000)
 /// Poll a condition with exponential backoff until it returns `Some(T)`.
 ///
 /// The closure should return `Some(value)` when the desired condition is met,
-/// or `None` to continue polling.
+/// or `None` to continue polling. Uses the same schedule as
+/// [`retry_with_backoff`].
 pub(crate) fn poll_with_backoff<T, F>(max_tries: usize, mut f: F) -> Option<T>
 where
     F: FnMut() -> Option<T>,
 {
-    let mut delay = INITIAL_BACKOFF;
-    for attempt in 0..max_tries {
-        if let Some(val) = f() {
-            return Some(val);
-        }
-        if attempt + 1 == max_tries {
-            return None;
-        }
-        std::thread::sleep(delay);
-        delay = std::cmp::min(delay * 2, MAX_BACKOFF);
-    }
-    None
-}
-
-/// Get the Python interpreter path from environment variable (required)
-pub(crate) fn python_path() -> String {
-    std::env::var("CHRONON_TEST_PYTHON").expect(
-        "CHRONON_TEST_PYTHON environment variable must be set to Python 3.13+ interpreter path",
-    )
+    retry_with_backoff(max_tries, || f().ok_or(())).ok()
 }
 
 /// Check if the Python interpreter supports concurrent.interpreters (Python 3.14+)

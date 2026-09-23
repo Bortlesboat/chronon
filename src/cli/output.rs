@@ -1,5 +1,6 @@
 //! Output helpers for CLI commands.
 
+use crate::cli::child_env::INTERNAL_SUBPROCESS_PROFILER_ENV;
 use crate::cli::error_messages::{permission_guidance, summarize_permission_detail};
 #[cfg(test)]
 pub(crate) use crate::profiler::run::startup::unsupported_python_runtime_message;
@@ -26,12 +27,6 @@ pub(crate) mod symbols {
     pub(super) const THREAD_ICON: &str = "◎";
     pub(crate) const WARNING: &str = "⚠";
 }
-
-pub(crate) const INTERNAL_SUBPROCESS_PROFILER_ENV: &str = "CHRONON_SUBPROCESS_PROFILER";
-pub(crate) const MERGE_BUNDLE_DIR_ENV: &str = "CHRONON_MERGE_BUNDLE_DIR";
-pub(crate) const PYROSCOPE_BASIC_AUTH_ENV: &str = "CHRONON_PYROSCOPE_BASIC_AUTH";
-pub(crate) const PYROSCOPE_BEARER_TOKEN_ENV: &str = "CHRONON_PYROSCOPE_BEARER_TOKEN";
-pub(crate) const PYROSCOPE_HEADERS_ENV: &str = "CHRONON_INTERNAL_PYROSCOPE_HEADERS";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 /// Controls which user-interface messages are printed.
@@ -267,13 +262,7 @@ pub(in crate::cli) fn clear_progress_line_if_needed() {
     if !PROGRESS_LINE_ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
-    if !stderr_is_terminal() {
-        return;
-    }
-
-    let mut stderr = std::io::stderr().lock();
-    let _ = write!(stderr, "\r\x1b[2K");
-    let _ = stderr.flush();
+    clear_progress_line();
 }
 
 pub(crate) fn mark_progress_line_active() {
@@ -290,6 +279,17 @@ fn clear_progress_line() {
     let _ = stderr.flush();
 }
 
+/// Clear a pending progress line before printing a message. Internal
+/// subprocess profilers write to the parent's stderr, where the parent's
+/// progress line may be showing, so they clear unconditionally.
+fn clear_progress_line_before_message() {
+    if internal_subprocess_profiler_active() {
+        clear_progress_line();
+    } else {
+        clear_progress_line_if_needed();
+    }
+}
+
 pub(crate) fn progress_ui_enabled() -> bool {
     should_render_ui_event(UiEventKind::Progress, current_ui_verbosity())
 }
@@ -300,11 +300,7 @@ fn write_ui_message(kind: UiEventKind, newline: bool, args: fmt::Arguments<'_>) 
     }
 
     if kind != UiEventKind::Progress {
-        if internal_subprocess_profiler_active() {
-            clear_progress_line();
-        } else {
-            clear_progress_line_if_needed();
-        }
+        clear_progress_line_before_message();
     }
 
     let mut stderr = std::io::stderr().lock();
@@ -325,11 +321,7 @@ pub(crate) fn emit_diagnostic(message: &CliDiagnostic) {
         return;
     }
 
-    if internal_subprocess_profiler_active() {
-        clear_progress_line();
-    } else {
-        clear_progress_line_if_needed();
-    }
+    clear_progress_line_before_message();
     let _ = std::io::stdout().flush();
     let mut rendered = String::new();
     if report_handler()

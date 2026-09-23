@@ -1,22 +1,29 @@
 use chronon_formats::collectors::binary_format::{ProfileProcessId, ReplayCursor, ReplayRecordRef};
-use chronon_formats::collectors::{Collector, ReplaySampleInfo};
+use chronon_formats::collectors::{PreparedReplay, PreparedSample, PreparedStackId};
 use chronon_unwind::{FrameInfo, FrameList, HybridFrame};
 use chronon_unwind::{NativeThreadId, ThreadStatus};
+use rustc_hash::FxHashMap;
 
 use super::error::ReplayError;
 
-pub(crate) const REPLAY_PREPARED_BATCH_LIMIT: usize = 4_096;
+/// Maximum repeated-stack samples prepared before their shared stack.
+///
+/// Collectors see a batch's sample metadata before its frames. Output string
+/// tables depend on that order.
+const REPEAT_PREPARE_LIMIT: usize = 4_096;
+/// Distinct stacks kept prepared before the collector's stack state is released.
+const STACK_CACHE_LIMIT: usize = 16_384;
 const REPLAY_PROGRESS_FLUSH_INTERVAL: u64 = 4_096;
 
 #[derive(Clone, Copy)]
 /// Process and thread identity presented to the output collector.
-pub(crate) struct ReplayIdentity {
-    pub(crate) process_id: i32,
-    pub(crate) thread_id: u64,
+pub struct ReplayIdentity {
+    pub process_id: i32,
+    pub thread_id: u64,
 }
 
 /// Maps source identities and selects samples while a replay is decoded.
-pub(crate) trait ReplayPolicy {
+pub trait ReplayPolicy {
     /// Map one source process and thread into the output namespace.
     fn map_identity(
         &mut self,
@@ -31,7 +38,7 @@ pub(crate) trait ReplayPolicy {
 }
 
 /// Replay policy that preserves recorded process and thread IDs.
-pub(crate) struct IdentityReplayPolicy;
+pub struct IdentityReplayPolicy;
 
 impl ReplayPolicy for IdentityReplayPolicy {
     fn map_identity(
@@ -46,97 +53,98 @@ impl ReplayPolicy for IdentityReplayPolicy {
     }
 }
 
-/// Decodes replay records and feeds bounded batches to one collector.
-pub(crate) struct ReplayDriver<'a, 'p, Progress: FnMut(u64)> {
-    collector: &'a mut dyn Collector,
+/// Decodes replay records and feeds prepared stacks to one collector.
+pub struct ReplayDriver<'p, Progress: FnMut(u64)> {
+    replay: PreparedReplay,
     progress: Option<&'p mut Progress>,
     pending_progress: u64,
-    prepared: Vec<ReplaySampleInfo>,
-    prepared_batch_limit: usize,
+    prepared: Vec<PreparedSample>,
+    /// Prepared stack for each frame-index sequence of the current source;
+    /// `None` marks a stack the collector filtered.
+    stacks: FxHashMap<Box<[u32]>, Option<PreparedStackId>>,
 }
 
-impl<'a, 'p, Progress: FnMut(u64)> ReplayDriver<'a, 'p, Progress> {
-    pub(crate) fn new(
-        collector: &'a mut dyn Collector,
-        progress: Option<&'p mut Progress>,
-        prepared_batch_limit: usize,
-    ) -> Self {
-        let prepared_batch_limit = prepared_batch_limit.max(1);
+impl<'p, Progress: FnMut(u64)> ReplayDriver<'p, Progress> {
+    pub fn new(replay: PreparedReplay, progress: Option<&'p mut Progress>) -> Self {
         Self {
-            collector,
+            replay,
             progress,
             pending_progress: 0,
-            prepared: Vec::with_capacity(prepared_batch_limit.min(8)),
-            prepared_batch_limit,
+            prepared: Vec::with_capacity(8),
+            stacks: FxHashMap::default(),
         }
     }
 
-    pub(crate) fn collector_mut(&mut self) -> &mut dyn Collector {
-        self.collector
+    pub fn replay_mut(&mut self) -> &mut PreparedReplay {
+        &mut self.replay
+    }
+
+    /// Return the replay for finalization.
+    pub fn into_replay(mut self) -> PreparedReplay {
+        self.flush_progress();
+        self.replay
     }
 
     /// Replay every record from `cursor` under the supplied identity policy.
-    pub(crate) fn run<P: ReplayPolicy>(
+    ///
+    /// Stack handles are keyed by indices into `frame_table`, so they are
+    /// released once the source is exhausted. This also flushes every pending
+    /// sample before the caller changes collector settings for the next source.
+    pub fn run<P: ReplayPolicy>(
         &mut self,
         cursor: &mut ReplayCursor,
         frame_table: &[HybridFrame],
         policy: &mut P,
     ) -> Result<(), ReplayError> {
-        let mut frame_materializer = ReplayFrameMaterializer::default();
         while let Some(result) = cursor.next_record() {
             let record = result?;
+            if self.stacks.len() >= STACK_CACHE_LIMIT {
+                // Each record prepares at most one stack, and no sample of
+                // this record has been prepared yet.
+                self.release_stacks()?;
+            }
             match record {
                 ReplayRecordRef::Sample(sample) => {
                     let identity = policy.map_identity(sample.process_id, sample.thread_id)?;
-                    if let Some(info) =
+                    if let Some(prepared) =
                         self.prepare_sample(policy, identity, sample.timestamp_us, sample.status)?
                     {
-                        let frame_list = frame_materializer.materialize(frame_table, sample.frames);
-                        self.collector.replay_collect_prepared(
-                            identity.process_id,
-                            identity.thread_id,
-                            frame_list,
-                            &[info],
-                        )?;
+                        if let Some(stack) = self.prepare_stack(frame_table, sample.frames)? {
+                            self.replay.collect_sample(stack, prepared)?;
+                        }
                     }
                     self.advance_progress(1);
                 }
                 ReplayRecordRef::Repeat(run) => {
                     // A repeat record shares one stack across many timestamps.
-                    // Prepare timestamps in bounded batches and materialize the
-                    // stack once for each batch the collector accepts.
+                    // Prepare timestamps in bounded batches before the stack.
                     let identity = policy.map_identity(run.process_id, run.thread_id)?;
-                    self.prepared.clear();
                     for entry in run.entries {
-                        if let Some(info) =
+                        if let Some(prepared) =
                             self.prepare_sample(policy, identity, entry.timestamp_us, entry.status)?
                         {
-                            self.prepared.push(info);
-                            if self.prepared.len() >= self.prepared_batch_limit {
-                                self.flush_prepared(
-                                    &mut frame_materializer,
-                                    identity,
-                                    frame_table,
-                                    run.frames,
-                                )?;
+                            self.prepared.push(prepared);
+                            if self.prepared.len() >= REPEAT_PREPARE_LIMIT {
+                                self.collect_prepared(frame_table, run.frames)?;
                             }
                         }
                     }
-                    self.flush_prepared(
-                        &mut frame_materializer,
-                        identity,
-                        frame_table,
-                        run.frames,
-                    )?;
+                    self.collect_prepared(frame_table, run.frames)?;
                     self.advance_progress(run.entries.len() as u64);
                 }
             }
         }
+        self.release_stacks()
+    }
+
+    fn release_stacks(&mut self) -> Result<(), ReplayError> {
+        self.stacks.clear();
+        self.replay.reset_stacks()?;
         Ok(())
     }
 
     /// Publish any progress held below the regular flush threshold.
-    pub(crate) fn flush_progress(&mut self) {
+    fn flush_progress(&mut self) {
         if self.pending_progress == 0 {
             return;
         }
@@ -159,67 +167,52 @@ impl<'a, 'p, Progress: FnMut(u64)> ReplayDriver<'a, 'p, Progress> {
         identity: ReplayIdentity,
         timestamp_us: u64,
         status: ThreadStatus,
-    ) -> Result<Option<ReplaySampleInfo>, ReplayError> {
-        let needs_frames = self.collector.replay_prepare_sample(
+    ) -> Result<Option<PreparedSample>, ReplayError> {
+        let prepared = self.replay.prepare_sample(
             identity.process_id,
             identity.thread_id,
             timestamp_us,
             status,
         )?;
-        Ok(
-            (needs_frames && policy.retain_prepared_sample(identity)).then_some(ReplaySampleInfo {
-                timestamp_us,
-                status,
-            }),
-        )
+        Ok(prepared.filter(|_| policy.retain_prepared_sample(identity)))
     }
 
-    fn flush_prepared(
+    fn prepare_stack(
         &mut self,
-        frame_materializer: &mut ReplayFrameMaterializer,
-        identity: ReplayIdentity,
+        frame_table: &[HybridFrame],
+        frames: &[u32],
+    ) -> Result<Option<PreparedStackId>, ReplayError> {
+        if let Some(&stack) = self.stacks.get(frames) {
+            return Ok(stack);
+        }
+        let stack = self
+            .replay
+            .prepare_stack(&materialize_frame_list(frame_table, frames))?;
+        self.stacks.insert(frames.into(), stack);
+        Ok(stack)
+    }
+
+    fn collect_prepared(
+        &mut self,
         frame_table: &[HybridFrame],
         frames: &[u32],
     ) -> Result<(), ReplayError> {
         if self.prepared.is_empty() {
             return Ok(());
         }
-        let frame_list = frame_materializer.materialize(frame_table, frames);
-        self.collector.replay_collect_prepared(
-            identity.process_id,
-            identity.thread_id,
-            frame_list,
-            &self.prepared,
-        )?;
-        self.prepared.clear();
+        let Some(stack) = self.prepare_stack(frame_table, frames)? else {
+            // The collector filtered this stack, so its samples are dropped.
+            self.prepared.clear();
+            return Ok(());
+        };
+        for prepared in self.prepared.drain(..) {
+            self.replay.collect_sample(stack, prepared)?;
+        }
         Ok(())
     }
 }
 
-/// Exact-key cache for the most recently materialized stack within one source.
-#[derive(Default)]
-struct ReplayFrameMaterializer {
-    frame_indices: Vec<u32>,
-    frame_list: FrameList,
-    initialized: bool,
-}
-
-impl ReplayFrameMaterializer {
-    fn materialize(&mut self, frame_table: &[HybridFrame], frame_indices: &[u32]) -> &FrameList {
-        if !self.initialized || self.frame_indices.as_slice() != frame_indices {
-            self.frame_indices.clear();
-            self.frame_indices.extend_from_slice(frame_indices);
-            self.frame_list = materialize_frame_list(frame_table, frame_indices);
-            self.initialized = true;
-        }
-        &self.frame_list
-    }
-}
-
-pub(crate) fn materialize_frame_list(
-    frame_table: &[HybridFrame],
-    frame_indices: &[u32],
-) -> FrameList {
+pub fn materialize_frame_list(frame_table: &[HybridFrame], frame_indices: &[u32]) -> FrameList {
     let mut python_frames = Vec::with_capacity(frame_indices.len());
     let mut hybrid_frames: Option<Vec<HybridFrame>> = None;
 

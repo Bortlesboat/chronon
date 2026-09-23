@@ -2,7 +2,7 @@
 //! Chronon CLI.
 
 mod cli;
-mod profiler;
+use chronon::capture as profiler;
 mod subprocess_tracker;
 
 pub(crate) use chronon_formats::collectors::pyroscope;

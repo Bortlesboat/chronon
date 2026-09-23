@@ -324,3 +324,128 @@ t2.join()
         statuses[&normal_tid]
     );
 }
+
+/// Spawn the sleeper/busy fixture and return it with the sleeper and busy TIDs.
+#[cfg(target_os = "linux")]
+fn spawn_sleeper_busy() -> (PythonFixture, u64, u64) {
+    let (listener, port) = create_server_socket_ephemeral();
+    let script = scripts::SLEEPER_BUSY.replace("{port}", &port.to_string());
+    let fixture = PythonFixture::spawn_script(&script);
+    let mut stream = accept_with_timeout(&listener).expect("Failed to accept");
+    let response = wait_for_signals(
+        &mut stream,
+        &[b"ready:main", b"ready:sleeper", b"ready:busy"],
+    )
+    .expect("Failed to receive ready signals");
+    let (sleeper_tid, busy_tid) = parse_thread_tids(&response);
+    (fixture, sleeper_tid, busy_tid)
+}
+
+/// Collect native-only thread statuses over several samples.
+///
+/// Each thread keeps the union of the flags it was reported with.
+#[cfg(target_os = "linux")]
+fn native_only_statuses(
+    pid: i32,
+    profiling: chronon::ProfilingConfig,
+) -> HashMap<u64, ThreadStatus> {
+    let config = UnwinderConfig {
+        profiling,
+        ..Default::default()
+    };
+    let mut unwinder =
+        chronon_unwind::NativeOnlyUnwinder::new(pid, config).expect("Failed to create unwinder");
+    unwinder.init().expect("Failed to init unwinder");
+    let mut statuses: HashMap<u64, ThreadStatus> = HashMap::new();
+    for _ in 0..MAX_TRIES {
+        unwinder
+            .sample_all_threads(|sample| {
+                *statuses.entry(sample.thread_id.as_u64()).or_default() |= sample.status;
+                Ok(())
+            })
+            .expect("Failed to sample threads");
+        std::thread::sleep(RETRY_DELAY);
+    }
+    unwinder.detach().expect("Failed to detach");
+    statuses
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_native_only_wall_mode_reports_no_cpu_state() {
+    // GIVEN
+    let (fixture, sleeper_tid, busy_tid) = spawn_sleeper_busy();
+    let mut profiling = chronon::ProfilingConfig::default();
+    profiling.set_mode(ProfilingMode::Wall);
+
+    // WHEN
+    let statuses = native_only_statuses(fixture.pid(), profiling);
+
+    // THEN
+    // Wall mode keeps every thread and, like the Python path, reports no CPU
+    // state.
+    assert!(
+        statuses.contains_key(&sleeper_tid),
+        "Sleeper thread not found"
+    );
+    assert!(statuses.contains_key(&busy_tid), "Busy thread not found");
+    assert!(
+        statuses.values().all(ThreadStatus::is_empty),
+        "Wall mode should not report CPU state: {statuses:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_native_only_cpu_mode_honours_skip_non_matching_threads() {
+    // GIVEN
+    let (fixture, sleeper_tid, busy_tid) = spawn_sleeper_busy();
+    let profiling = chronon::ProfilingConfig {
+        mode: ProfilingMode::Cpu,
+        skip_non_matching_threads: false,
+        ..Default::default()
+    };
+
+    // WHEN
+    let statuses = native_only_statuses(fixture.pid(), profiling);
+
+    // THEN
+    assert!(
+        statuses.contains_key(&sleeper_tid),
+        "Off-CPU sleeper should be kept when filtering is disabled: {statuses:?}"
+    );
+    assert!(
+        !statuses[&sleeper_tid].contains(ThreadStatus::ON_CPU),
+        "Sleeper should be off CPU"
+    );
+    assert!(
+        statuses
+            .get(&busy_tid)
+            .is_some_and(|status| status.contains(ThreadStatus::ON_CPU)),
+        "Busy should be on CPU: {statuses:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_native_only_cpu_mode_skips_off_cpu_threads_by_default() {
+    // GIVEN
+    let (fixture, sleeper_tid, busy_tid) = spawn_sleeper_busy();
+    let mut profiling = chronon::ProfilingConfig::default();
+    profiling.set_mode(ProfilingMode::Cpu);
+
+    // WHEN
+    let statuses = native_only_statuses(fixture.pid(), profiling);
+
+    // THEN
+    assert!(
+        !statuses.contains_key(&sleeper_tid),
+        "Off-CPU sleeper should be skipped: {statuses:?}"
+    );
+    assert!(
+        statuses
+            .get(&busy_tid)
+            .is_some_and(|status| status.contains(ThreadStatus::ON_CPU)),
+        "Busy should be on CPU: {statuses:?}"
+    );
+}

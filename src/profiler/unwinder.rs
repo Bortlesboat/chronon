@@ -5,14 +5,15 @@ use chronon::{
     HybridUnwinder, InitializedHybridUnwinder, InitializedPythonUnwinder, PythonUnwinder, Result,
     ThreadSample, ThreadSelection, UnwinderConfig, UnwinderStats,
 };
-use chronon_process::{Process, ThreadCapture};
+use chronon_native_engine::ThreadCapture;
+use chronon_process::Process;
 #[cfg(target_os = "linux")]
 use chronon_unwind::CoreNativeOnlyUnwinder;
 use chronon_unwind::NativeOnlyUnwinder;
 use chronon_unwind::{Initialized, RemoteUnwinder};
 
 /// Trait for initialized unwinders that can perform stack trace collection.
-pub(crate) trait InitUnwinder {
+pub trait InitUnwinder {
     /// Collect thread stacks and native stop issues for one dump attempt.
     fn get_dump_stack_trace(&mut self) -> Result<Vec<chronon_unwind::DumpInterpreterResult>>;
     /// Visit each thread sample while its borrowed frame storage remains valid.
@@ -26,14 +27,14 @@ pub(crate) trait InitUnwinder {
 }
 
 /// Uninitialized unwinder enum - can be Python-only, Live (with native), or native-only.
-pub(crate) enum AnyUnwinder {
+pub enum AnyUnwinder {
     Python(Box<PythonUnwinder>),
     Hybrid(Box<HybridUnwinder>),
     NativeOnly(Box<NativeOnlyUnwinder>),
 }
 
 /// Initialized unwinder enum - result of calling `init()` on `AnyUnwinder`.
-pub(crate) enum InitializedAnyUnwinder {
+pub enum InitializedAnyUnwinder {
     Python(Box<InitializedPythonUnwinder>),
     Hybrid(Box<InitializedHybridUnwinder>),
     NativeOnly(Box<NativeOnlyUnwinder>),
@@ -50,7 +51,27 @@ macro_rules! dispatch {
 }
 
 impl InitializedAnyUnwinder {
-    pub(crate) fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats> {
+    pub fn get_stack_trace(&mut self) -> Result<Vec<chronon::InterpreterResult>> {
+        match self {
+            Self::Python(u) => u.get_stack_trace(),
+            Self::Hybrid(u) => u.get_stack_trace(),
+            Self::NativeOnly(_) => Err(chronon::Error::NativeCaptureDisabled),
+        }
+    }
+    pub fn sampling_python_version(&self) -> (u32, u32, u32) {
+        let offsets = match self {
+            Self::Python(u) => u.debug_offsets(),
+            Self::Hybrid(u) => u.debug_offsets(),
+            Self::NativeOnly(_) => return (0, 0, 0),
+        };
+        (
+            offsets.major_version(),
+            offsets.minor_version(),
+            offsets.micro_version(),
+        )
+    }
+
+    pub fn frame_cache_stats(&self) -> Option<&chronon::FrameCacheStats> {
         match self {
             InitializedAnyUnwinder::Python(u) => u.frame_cache_stats(),
             InitializedAnyUnwinder::Hybrid(u) => u.frame_cache_stats(),
@@ -58,11 +79,11 @@ impl InitializedAnyUnwinder {
         }
     }
 
-    pub(crate) fn get_stats(&self) -> Result<&UnwinderStats> {
+    pub fn get_stats(&self) -> Result<&UnwinderStats> {
         dispatch!(self, |u| u.get_stats())
     }
 
-    pub(crate) fn supports_exception_detection(&self) -> bool {
+    pub fn supports_exception_detection(&self) -> bool {
         match self {
             InitializedAnyUnwinder::Python(u) => u.debug_offsets().supports_exception_detection(),
             InitializedAnyUnwinder::Hybrid(u) => u.debug_offsets().supports_exception_detection(),
@@ -70,7 +91,7 @@ impl InitializedAnyUnwinder {
         }
     }
 
-    pub(crate) fn deferred_native_setup(&self) -> Option<chronon_unwind::DeferredNativeSetup> {
+    pub fn deferred_native_setup(&self) -> Option<chronon_unwind::DeferredNativeSetup> {
         match self {
             InitializedAnyUnwinder::Hybrid(unwinder) => unwinder.deferred_native_setup(),
             InitializedAnyUnwinder::NativeOnly(unwinder) => Some(unwinder.deferred_native_setup()),
@@ -79,7 +100,7 @@ impl InitializedAnyUnwinder {
     }
 
     /// Capture reusable raw native inputs for processing on another thread.
-    pub(crate) fn capture_deferred_batch(
+    pub fn capture_deferred_batch(
         &mut self,
         state: &mut chronon_unwind::DeferredCaptureState,
         reuse: chronon_unwind::CapturedSampleBatch,
@@ -98,10 +119,7 @@ impl InitializedAnyUnwinder {
     }
 
     /// Merge worker-side native processing counters into unwinder statistics.
-    pub(crate) fn record_deferred_symbolization(
-        &mut self,
-        stats: chronon_unwind::NativeProcessorStats,
-    ) {
+    pub fn record_deferred_symbolization(&mut self, stats: chronon_unwind::NativeProcessorStats) {
         match self {
             Self::Hybrid(unwinder) => unwinder.record_deferred_symbolization(stats),
             Self::NativeOnly(unwinder) => unwinder.record_deferred_symbolization(stats),
@@ -110,41 +128,41 @@ impl InitializedAnyUnwinder {
     }
 
     #[must_use]
-    pub(crate) fn allows_exec_transitions(&self) -> bool {
+    pub fn allows_exec_transitions(&self) -> bool {
         matches!(self, InitializedAnyUnwinder::NativeOnly(_))
     }
 
     /// Reset native-only state after the target changes executable image.
-    pub(crate) fn handle_exec_transition(&mut self) -> Result<()> {
+    pub fn handle_exec_transition(&mut self) -> Result<()> {
         if let InitializedAnyUnwinder::NativeOnly(unwinder) = self {
             unwinder.handle_exec_transition()?;
         }
         Ok(())
     }
 
-    pub(crate) fn detach_and_take_root_process_exit(
+    pub fn detach_and_take_root_process_exit(
         &mut self,
     ) -> Result<Option<chronon_suspend::ProcessExit>> {
         dispatch!(self, |u| u.detach_and_take_root_process_exit())
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn detach(&mut self) -> Result<()> {
+    pub fn detach(&mut self) -> Result<()> {
         dispatch!(self, |u| u.detach())
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn release_outstanding_stops(&mut self) -> Result<()> {
+    pub fn release_outstanding_stops(&mut self) -> Result<()> {
         dispatch!(self, |u| u.release_outstanding_stops())
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn drain_and_release_outstanding_stops(&mut self) -> Result<()> {
+    pub fn drain_and_release_outstanding_stops(&mut self) -> Result<()> {
         dispatch!(self, |u| u.drain_and_release_outstanding_stops())
     }
 
     /// Code-table statistics, when Python unwinding is active.
-    pub(crate) fn code_table_stats(&self) -> Option<&chronon::CodeTableStats> {
+    pub fn code_table_stats(&self) -> Option<&chronon::CodeTableStats> {
         match self {
             InitializedAnyUnwinder::Python(u) => Some(u.code_table_stats()),
             InitializedAnyUnwinder::Hybrid(u) => Some(u.code_table_stats()),
@@ -152,7 +170,7 @@ impl InitializedAnyUnwinder {
         }
     }
 
-    pub(crate) fn interner_stats(&self) -> Option<&chronon::InternerStats> {
+    pub fn interner_stats(&self) -> Option<&chronon::InternerStats> {
         match self {
             InitializedAnyUnwinder::Python(u) => Some(u.interner_stats()),
             InitializedAnyUnwinder::Hybrid(u) => Some(u.interner_stats()),
@@ -161,7 +179,7 @@ impl InitializedAnyUnwinder {
     }
 
     /// TLBC cache statistics, present only for free-threaded Python runtimes.
-    pub(crate) fn tlbc_cache_stats(&self) -> Option<&chronon::TLBCCacheStats> {
+    pub fn tlbc_cache_stats(&self) -> Option<&chronon::TLBCCacheStats> {
         match self {
             InitializedAnyUnwinder::Python(u) => u.tlbc_cache_stats(),
             InitializedAnyUnwinder::Hybrid(u) => u.tlbc_cache_stats(),
@@ -170,7 +188,7 @@ impl InitializedAnyUnwinder {
     }
 
     /// Native unwinder statistics, when native unwinding is active.
-    pub(crate) fn native_unwinder_stats(&self) -> Option<&chronon::NativeUnwinderStats> {
+    pub fn native_unwinder_stats(&self) -> Option<&chronon::NativeUnwinderStats> {
         match self {
             InitializedAnyUnwinder::Python(_) => None,
             InitializedAnyUnwinder::Hybrid(u) => u.native_unwinder_stats(),
@@ -180,11 +198,11 @@ impl InitializedAnyUnwinder {
 }
 
 impl AnyUnwinder {
-    pub(crate) fn create(pid: i32, config: UnwinderConfig) -> Result<Self> {
+    pub fn create(pid: i32, config: UnwinderConfig) -> Result<Self> {
         Self::create_with_hybrid(pid, config, HybridUnwinder::attach_with_config)
     }
 
-    pub(crate) fn create_deferred(pid: i32, config: UnwinderConfig) -> Result<Self> {
+    pub fn create_deferred(pid: i32, config: UnwinderConfig) -> Result<Self> {
         Self::create_with_hybrid(pid, config, HybridUnwinder::attach_deferred_with_config)
     }
 
@@ -194,7 +212,7 @@ impl AnyUnwinder {
         attach: fn(i32, UnwinderConfig) -> Result<HybridUnwinder>,
     ) -> Result<Self> {
         if config.native.enabled {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", feature = "cli"))]
             crate::profiler::gsym_cache::start_for(config.native.engine.symbolization_mode, false);
             Ok(AnyUnwinder::Hybrid(Box::new(attach(pid, config)?)))
         } else {
@@ -208,11 +226,11 @@ impl AnyUnwinder {
     ///
     /// # Errors
     /// Returns an error if attaching or creating the native unwinder fails.
-    pub(crate) fn create_native_only(pid: i32, config: UnwinderConfig) -> Result<Self> {
+    pub fn create_native_only(pid: i32, config: UnwinderConfig) -> Result<Self> {
         Self::create_with_native_only(pid, config, NativeOnlyUnwinder::new)
     }
 
-    pub(crate) fn create_native_only_deferred(pid: i32, config: UnwinderConfig) -> Result<Self> {
+    pub fn create_native_only_deferred(pid: i32, config: UnwinderConfig) -> Result<Self> {
         Self::create_with_native_only(pid, config, NativeOnlyUnwinder::new_deferred)
     }
 
@@ -221,12 +239,12 @@ impl AnyUnwinder {
         config: UnwinderConfig,
         create: fn(i32, UnwinderConfig) -> Result<NativeOnlyUnwinder>,
     ) -> Result<Self> {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", feature = "cli"))]
         crate::profiler::gsym_cache::start_for(config.native.engine.symbolization_mode, false);
         Ok(AnyUnwinder::NativeOnly(Box::new(create(pid, config)?)))
     }
 
-    pub(crate) fn init(self, selection: ThreadSelection) -> Result<InitializedAnyUnwinder> {
+    pub fn init(self, selection: ThreadSelection) -> Result<InitializedAnyUnwinder> {
         match self {
             AnyUnwinder::Python(u) => {
                 Ok(InitializedAnyUnwinder::Python(Box::new(u.init(selection)?)))

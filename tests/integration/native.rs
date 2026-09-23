@@ -236,7 +236,7 @@ const EXPECTED_RUST_MIXED_THREAD_STACK: &[ExpectedHybridFrame] = &[
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const RUST_HYBRID_SOURCE_SUFFIX: &str = "tests/fixtures/rust_hybrid_ctypes/lib.rs";
 
-// These assertion helpers are also defined in tests/test_api.rs (for `Frame`)
+// These assertion helpers are also defined in tests/integration/api.rs (for `Frame`)
 // and python/tests/test_integration_recording.py (for `FrameSnapshot`).
 // Keep in sync when modifying expected frame data or assertion logic.
 #[cfg(any(target_os = "linux", target_os = "macos"))]

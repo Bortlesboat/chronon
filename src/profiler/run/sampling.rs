@@ -3,7 +3,7 @@
 use std::io;
 use std::time::Duration;
 
-pub(crate) use chronon::timing::{advance_sample_deadline, wait_until_deadline};
+pub use chronon::timing::{advance_sample_deadline, wait_until_deadline};
 
 use chronon_formats::collectors::Collector;
 
@@ -18,31 +18,31 @@ use super::native_pipeline::{
 };
 
 /// Wall clock, optional duration, and cadence used by a sampling loop.
-pub(crate) struct SampleTiming {
-    pub(crate) clock: chronon::timing::SampleClock,
-    pub(crate) end_duration: Option<Duration>,
-    pub(crate) sample_interval: Option<Duration>,
+pub struct SampleTiming {
+    pub clock: chronon::timing::SampleClock,
+    pub end_duration: Option<Duration>,
+    pub sample_interval: Option<Duration>,
 }
 
 #[derive(Clone, Copy, Default)]
 /// Counters and termination state returned by a completed sampling loop.
-pub(crate) struct SampleLoopResult {
+pub struct SampleLoopResult {
     /// Sampling errors plus deferred processing failures after finalization.
-    pub(crate) error_count: u64,
+    pub error_count: u64,
     /// Scheduled collection attempts, including queue-backpressure drops.
-    pub(crate) total_attempts: u64,
+    pub total_attempts: u64,
     /// Successful captures. Finalization subtracts deferred processing failures.
-    pub(crate) successful_attempts: u64,
+    pub successful_attempts: u64,
     /// Capture work plus deferred processing time, in seconds.
-    pub(crate) total_work_time_secs: f64,
-    pub(crate) stop_via_control: bool,
+    pub total_work_time_secs: f64,
+    pub stop_via_control: bool,
     /// Attempts skipped because the deferred processor queue was full.
-    pub(crate) dropped_iterations: u64,
+    pub dropped_iterations: u64,
 }
 
 impl SampleLoopResult {
     #[must_use]
-    pub(crate) fn error_percentage(self) -> f64 {
+    pub fn error_percentage(self) -> f64 {
         if self.total_attempts == 0 {
             0.0
         } else {
@@ -53,23 +53,25 @@ impl SampleLoopResult {
 
 #[derive(Clone, Copy)]
 /// Point-in-time values sent to a sampling progress frontend.
-pub(crate) struct SamplingProgress {
-    pub(crate) elapsed_secs: f64,
-    pub(crate) sample_count: u64,
-    pub(crate) attempts: u64,
-    pub(crate) errors: u64,
-    pub(crate) dropped_iterations: u64,
-    pub(crate) pending_processing: u64,
-    pub(crate) thread_count: u32,
-    pub(crate) merge_errors: u64,
-    pub(crate) tick: usize,
+pub struct SamplingProgress {
+    pub elapsed_secs: f64,
+    pub sample_count: u64,
+    pub attempts: u64,
+    pub errors: u64,
+    pub dropped_iterations: u64,
+    pub pending_processing: u64,
+    pub thread_count: u32,
+    pub merge_errors: u64,
+    pub tick: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
 /// Fatal failure in sampling-loop coordination.
-pub(crate) enum SamplingError {
+pub enum SamplingError {
     #[error("profiling control failed: {0}")]
     Control(#[source] io::Error),
+    #[error(transparent)]
+    Probe(Box<ProbeError>),
     #[error("the profiling elapsed time exceeded the supported range")]
     ElapsedTimeOverflow,
     #[error("the profiling timestamp exceeded the supported range")]
@@ -85,8 +87,29 @@ pub(crate) enum SamplingError {
     ReleaseStop(#[source] chronon::Error),
 }
 
+impl From<ProbeError> for SamplingError {
+    fn from(error: ProbeError) -> Self {
+        Self::Probe(Box::new(error))
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+/// Failure under [`TargetPolicy::Probe`](super::sample_loop::TargetPolicy::Probe).
+pub enum ProbeError {
+    #[error("could not check whether the target process is alive: {0}")]
+    Liveness(#[source] chronon_process::Error),
+    #[error(transparent)]
+    PermissionDenied(crate::SamplerError),
+    #[error("sampling failed {attempts} consecutive times: {source}")]
+    RepeatedFailure {
+        attempts: u32,
+        #[source]
+        source: crate::SamplerError,
+    },
+}
+
 /// Collector running on the sampling thread or on a native processor thread.
-pub(crate) enum SamplingCollector {
+pub enum SamplingCollector {
     Inline {
         collector: Box<dyn Collector>,
         #[cfg(target_os = "linux")]
@@ -97,7 +120,7 @@ pub(crate) enum SamplingCollector {
 
 #[derive(Debug, thiserror::Error)]
 /// Failure while finalizing either collector mode.
-pub(crate) enum SamplingFinishError {
+pub enum SamplingFinishError {
     #[error(transparent)]
     Inline(#[from] io::Error),
     #[error(transparent)]
@@ -105,15 +128,16 @@ pub(crate) enum SamplingFinishError {
 }
 
 /// Result of one capture attempt, including queue-backpressure drops.
-pub(crate) enum SampleCollection {
+pub enum SampleCollection {
     /// Capture result and the number of target threads observed.
     Captured(chronon::Result<()>, u32),
     /// Queue drop. The result reports whether pending target stops were released.
     Dropped(chronon::Result<()>),
+    Finished,
 }
 
 impl SamplingCollector {
-    pub(crate) fn drain(
+    pub fn drain(
         &mut self,
         on_wait: impl FnMut(),
     ) -> Result<Option<NativePipelineStats>, NativePipelineError> {
@@ -123,7 +147,7 @@ impl SamplingCollector {
         }
     }
 
-    pub(crate) fn end_sampling(&mut self) {
+    pub fn end_sampling(&mut self) {
         #[cfg(target_os = "linux")]
         if let Self::Inline { deferred, .. } = self {
             deferred.clear();
@@ -131,7 +155,7 @@ impl SamplingCollector {
     }
 
     /// Release state that cannot be retained across a collector snapshot.
-    pub(crate) fn prepare_snapshot(
+    pub fn prepare_snapshot(
         &mut self,
         _unwinder: &mut InitializedAnyUnwinder,
     ) -> Result<(), SamplingError> {
@@ -147,7 +171,7 @@ impl SamplingCollector {
         Ok(())
     }
 
-    pub(crate) fn pause_collection(&mut self, control: &mut SessionControl) -> bool {
+    pub fn pause_collection(&mut self, control: &mut SessionControl) -> bool {
         #[cfg(target_os = "linux")]
         if control.collection_enabled() {
             self.clear_deferred();
@@ -155,7 +179,7 @@ impl SamplingCollector {
         control.pause()
     }
 
-    pub(crate) fn handle_exec_transition(
+    pub fn handle_exec_transition(
         &mut self,
         unwinder: &mut InitializedAnyUnwinder,
     ) -> Result<(), SamplingError> {
@@ -167,7 +191,7 @@ impl SamplingCollector {
         Ok(())
     }
 
-    pub(crate) fn while_paused(
+    pub fn while_paused(
         &mut self,
         _unwinder: &mut InitializedAnyUnwinder,
     ) -> Result<(), SamplingError> {
@@ -178,21 +202,21 @@ impl SamplingCollector {
         Ok(())
     }
 
-    pub(crate) fn snapshot(&mut self, output: &str) -> io::Result<()> {
+    pub fn snapshot(&mut self, output: &str) -> io::Result<()> {
         match self {
             Self::Inline { collector, .. } => collector.snapshot(output),
             Self::Deferred(pipeline) => pipeline.snapshot(output),
         }
     }
 
-    pub(crate) fn supports_snapshot(&self) -> bool {
+    pub fn supports_snapshot(&self) -> bool {
         match self {
             Self::Inline { collector, .. } => collector.supports_snapshot(),
             Self::Deferred(pipeline) => pipeline.supports_snapshot(),
         }
     }
 
-    pub(crate) fn finish(self) -> Result<(), SamplingFinishError> {
+    pub fn finish(self) -> Result<(), SamplingFinishError> {
         match self {
             Self::Inline { collector, .. } => collector.finish()?,
             Self::Deferred(pipeline) => pipeline.finish()?,
@@ -200,7 +224,7 @@ impl SamplingCollector {
         Ok(())
     }
 
-    pub(crate) fn collect_iteration(
+    pub fn collect_iteration(
         &mut self,
         unwinder: &mut InitializedAnyUnwinder,
         current_timestamp_us: u64,
@@ -233,7 +257,7 @@ impl SamplingCollector {
     }
 
     /// Surface a stopped worker and release any target threads it left stopped.
-    pub(crate) fn check_health(
+    pub fn check_health(
         &mut self,
         _unwinder: &mut InitializedAnyUnwinder,
     ) -> Result<(), SamplingError> {
@@ -251,14 +275,14 @@ impl SamplingCollector {
         Err(SamplingError::NativeProcessor(error))
     }
 
-    pub(crate) fn sample_count(&self) -> u64 {
+    pub fn sample_count(&self) -> u64 {
         match self {
             Self::Inline { collector, .. } => collector.sample_count(),
             Self::Deferred(pipeline) => pipeline.sample_count(),
         }
     }
 
-    pub(crate) fn processing_progress(
+    pub fn processing_progress(
         &self,
         unwinder: &InitializedAnyUnwinder,
         show_stats: bool,
@@ -317,9 +341,55 @@ fn collect_sample_iteration(
 }
 
 /// Return elapsed profile time added to the session's epoch timestamp.
-pub(crate) fn current_profile_timestamp(timing: &SampleTiming) -> Result<u64, SamplingError> {
+pub fn current_profile_timestamp(timing: &SampleTiming) -> Result<u64, SamplingError> {
     timing.clock.timestamp().map_err(|error| match error {
         chronon::timing::TimestampOverflow::Elapsed => SamplingError::ElapsedTimeOverflow,
         chronon::timing::TimestampOverflow::Timestamp => SamplingError::TimestampOverflow,
     })
+}
+
+impl super::sample_loop::CaptureSink for SamplingCollector {
+    type Error = SamplingError;
+    fn collect_iteration(
+        &mut self,
+        u: &mut InitializedAnyUnwinder,
+        t: &SampleTiming,
+    ) -> Result<SampleCollection, SamplingError> {
+        let timestamp = current_profile_timestamp(t)?;
+        Ok(SamplingCollector::collect_iteration(self, u, timestamp))
+    }
+    fn sample_count(&self) -> u64 {
+        self.sample_count()
+    }
+    fn supports_snapshot(&self) -> bool {
+        self.supports_snapshot()
+    }
+    fn prepare_snapshot(&mut self, u: &mut InitializedAnyUnwinder) -> Result<(), SamplingError> {
+        self.prepare_snapshot(u)
+    }
+    fn pause_collection(&mut self, c: &mut SessionControl) -> bool {
+        self.pause_collection(c)
+    }
+    fn handle_exec_transition(
+        &mut self,
+        u: &mut InitializedAnyUnwinder,
+    ) -> Result<(), SamplingError> {
+        self.handle_exec_transition(u)
+    }
+    fn while_paused(&mut self, u: &mut InitializedAnyUnwinder) -> Result<(), SamplingError> {
+        self.while_paused(u)
+    }
+    fn check_health(&mut self, u: &mut InitializedAnyUnwinder) -> Result<(), SamplingError> {
+        self.check_health(u)
+    }
+    fn processing_progress(
+        &self,
+        u: &InitializedAnyUnwinder,
+        stats: bool,
+    ) -> NativePipelineProgress {
+        self.processing_progress(u, stats)
+    }
+    fn end_sampling(&mut self) {
+        self.end_sampling();
+    }
 }

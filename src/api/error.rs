@@ -61,7 +61,7 @@ pub(super) fn map_attach_error(err: chronon_unwind::Error) -> Error {
 }
 
 #[inline]
-pub(super) fn map_sample_error(err: chronon_unwind::Error) -> Error {
+pub(crate) fn map_sample_error(err: chronon_unwind::Error) -> Error {
     if err.is_permission_denied() {
         return Error::PermissionDenied { source: err };
     }

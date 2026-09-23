@@ -2,11 +2,11 @@ use super::*;
 use std::path::Path;
 
 use crate::cli::child_command::build_profiler_command;
-use crate::cli::commands::run::RunOptions;
-use crate::cli::output::{
+use crate::cli::child_env::{
     MERGE_BUNDLE_DIR_ENV, PYROSCOPE_BASIC_AUTH_ENV, PYROSCOPE_BEARER_TOKEN_ENV,
     PYROSCOPE_HEADERS_ENV,
 };
+use crate::cli::commands::run::RunOptions;
 use crate::cli::OutputFormat;
 use crate::profiler::subprocess::PYTHON_GRACE_WINDOW_FLOOR;
 use crate::pyroscope::PyroscopeAuth;

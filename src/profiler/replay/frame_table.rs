@@ -22,13 +22,13 @@ use super::types::FrameTable;
 
 #[derive(Default)]
 /// Rebuilds frames while interning strings across all replay sources it sees.
-pub(crate) struct FrameTableBuilder {
+pub struct FrameTableBuilder {
     strings: FxHashSet<Rc<str>>,
 }
 
 impl FrameTableBuilder {
     /// Build the indexed frame table for one profile reader.
-    pub(crate) fn build(&mut self, reader: &ProfileReader) -> Result<FrameTable, Error> {
+    pub fn build(&mut self, reader: &ProfileReader) -> Result<FrameTable, Error> {
         let shared_strings: Vec<_> = reader
             .strings()
             .iter()

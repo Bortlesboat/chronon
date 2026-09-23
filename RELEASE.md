@@ -2,7 +2,7 @@
 
 GitHub releases use tags in the exact form `vX.Y.Z`. The project version is
 defined in the root `Cargo.toml`; the Python distribution inherits it through
-`chronon-py/Cargo.toml`.
+`crates/chronon-py/Cargo.toml`.
 
 ## Prepare the release
 

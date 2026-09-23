@@ -44,7 +44,7 @@ cache-keys = [{file = "Cargo.lock"}, {file = "**/Cargo.toml"}, {file = "**/*.rs"
 [tool.maturin]
 python-source = "python"
 module-name = "chronon._native"
-manifest-path = "chronon-py/Cargo.toml"
+manifest-path = "crates/chronon-py/Cargo.toml"
 
 [tool.cibuildwheel]
 build = "cp312-* cp313-* cp314-*"

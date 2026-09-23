@@ -1,5 +1,6 @@
 //! Spawn-and-profile path for the `run` command.
 
+use super::startup::StartupDiagnostic;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;

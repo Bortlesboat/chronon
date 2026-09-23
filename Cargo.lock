@@ -336,7 +336,6 @@ dependencies = [
  "mimalloc",
  "nix",
  "perfetto_protos",
- "protobuf",
  "rustc-hash",
  "rustix 1.1.4",
  "scopeguard",
@@ -356,8 +355,8 @@ name = "chronon-formats"
 version = "0.14.3"
 dependencies = [
  "bytes",
- "chronon-process",
- "chronon-unwind",
+ "chronon-model",
+ "chronon-test-support",
  "fastrand",
  "flate2",
  "hashbrown 0.15.5",
@@ -365,8 +364,8 @@ dependencies = [
  "httpdate",
  "inferno",
  "itoa",
+ "libc",
  "lru",
- "memchr",
  "perfetto_protos",
  "prost",
  "protobuf",
@@ -378,6 +377,15 @@ dependencies = [
  "tracing",
  "uuid",
  "zstd",
+]
+
+[[package]]
+name = "chronon-model"
+version = "0.14.3"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -416,7 +424,6 @@ dependencies = [
  "chronon-formats",
  "chronon-native-engine",
  "chronon-process",
- "chronon-unwind",
  "rustc-hash",
  "stackpulse",
  "tempfile",
@@ -428,8 +435,8 @@ dependencies = [
 name = "chronon-process"
 version = "0.14.3"
 dependencies = [
- "bitflags",
  "bytemuck",
+ "chronon-model",
  "goblin",
  "libc",
  "linux-raw-sys 0.12.1",
@@ -475,6 +482,8 @@ dependencies = [
  "object 0.40.0",
  "regex",
  "rustc-hash",
+ "serde",
+ "serde_json",
  "thiserror 2.0.20",
  "tracing",
  "tracing-error",
@@ -486,7 +495,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chronon-formats",
- "chronon-unwind",
+ "chronon-model",
  "clap",
  "rusqlite",
  "rustc-hash",

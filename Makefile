@@ -10,9 +10,10 @@ RUSTUP              ?= rustup
 UV                  ?= uv
 UV_PYTHON           ?= python3
 UV_VENV_DIR         ?= .venv
-CLIPPY_ARGS         ?= --workspace --all-targets -- -D warnings
+CLIPPY_ARGS         ?= --locked --workspace --all-targets -- -D warnings
 STRICT_CLIPPY_ARGS  ?= --workspace --lib --bins -- -D warnings -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::unreachable
-PYTHON_PATHS        ?= python/chronon python/tests
+PYTHON_PATHS        ?= python scripts
+PY_TYPECHECK_PATHS  ?= python
 PYTEST_ARGS         ?= --import-mode=importlib python/tests -q
 PY_COVERAGE_DIR     ?= target/llvm-cov
 PY_COVERAGE_OUTPUT  ?= $(PY_COVERAGE_DIR)/python-tests.lcov
@@ -21,6 +22,7 @@ PY_COVERAGE_REPORT_ARGS ?= \
   -p chronon-py \
   -p chronon \
   -p chronon-formats \
+  -p chronon-model \
   -p chronon-native-engine \
   -p chronon-python-engine \
   -p chronon-process \
@@ -56,7 +58,7 @@ install: build-release          ## Install chronon to ~/.cargo/bin
 #  Quality
 # ---------------------------------------------------------------
 
-.PHONY: check fmt lint py py-env py-lint py-typecheck py-format py-fix py-check py-test py-coverage py-coverage-html py-coverage-open test test-unit bench
+.PHONY: check fmt fmt-check lint lint-strict doc py py-env py-lint py-typecheck py-format py-fix py-check py-test py-coverage py-coverage-html py-coverage-open test test-nextest test-unit bench
 
 check:                          ## Type-check without codegen
 	$(CARGO) check --all-targets
@@ -64,9 +66,18 @@ check:                          ## Type-check without codegen
 fmt:                            ## Format all code (rustfmt)
 	$(CARGO) fmt --all
 
+fmt-check:                      ## Check formatting without rewriting files
+	$(CARGO) fmt --all -- --check
+
 lint:                           ## Clippy with warnings as errors
 	$(CARGO) clippy $(CLIPPY_ARGS)
+
+lint-strict:                    ## Extra clippy denying unwrap/expect/panic (not run in CI)
 	$(CARGO) clippy $(STRICT_CLIPPY_ARGS)
+
+doc:                            ## Build rustdoc with warnings as errors and run doctests
+	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --locked --workspace --no-deps
+	$(CARGO) test --locked --workspace --doc
 
 py: py-check                    ## Run default Python quality checks
 
@@ -79,10 +90,11 @@ py-env:                         ## Create/update the project .venv with uv
 	@$(UV_ENV) $(UV) sync --active --extra dev
 
 py-lint: py-env
+	@$(UV_RUN) ruff format --check $(PYTHON_PATHS)
 	@$(UV_RUN) ruff check $(PYTHON_PATHS)
 
 py-typecheck: py-env
-	@$(UV_RUN) ty check $(PYTHON_PATHS)
+	@$(UV_RUN) ty check $(PY_TYPECHECK_PATHS)
 
 py-format: py-env
 	@$(UV_RUN) ruff format $(PYTHON_PATHS)
@@ -175,6 +187,13 @@ else
 	$(CARGO) test
 endif
 
+test-nextest:                   ## Run all tests the way CI does (needs cargo-nextest)
+ifeq ($(UNAME_S),Darwin)
+	sudo -E $(CARGO) nextest run --locked --workspace
+else
+	$(CARGO) nextest run --locked --workspace
+endif
+
 test-unit:                      ## Unit tests only (no integration tests, no sudo)
 	$(CARGO) test --lib
 
@@ -213,7 +232,12 @@ clean:                          ## Remove build artifacts
 
 .PHONY: ci all
 
-ci: lint py-check py-test test  ## What CI runs (Rust lint + Python checks + tests)
+# Mirrors the format, clippy, docs, Python quality, and test jobs in
+# .github/workflows/test.yml. CI additionally runs clippy and tests on macOS
+# and ARM64, tests an installed wheel rather than the dev build, runs a
+# static-release test pass and the Numba JIT unwinding test, builds the docs
+# site, and runs the coverage and CLI smoke jobs; those are not reproduced here.
+ci: fmt-check lint doc py-check py-test test-nextest ## Local equivalent of the main CI checks
 
 all: fmt py-fix lint py-check py-test test ## Format, lint, and full test suite
 

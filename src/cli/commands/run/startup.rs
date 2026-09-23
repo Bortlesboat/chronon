@@ -14,8 +14,11 @@ pub(super) use crate::profiler::run::startup::{
     run_attached_pid_startup_raw, ForkedChildPolicy, StartupError,
 };
 
-impl StartupError {
-    pub(crate) fn into_diagnostic(self, command: &str, executable: &str) -> CliDiagnostic {
+pub(crate) trait StartupDiagnostic {
+    fn into_diagnostic(self, command: &str, executable: &str) -> CliDiagnostic;
+}
+impl StartupDiagnostic for StartupError {
+    fn into_diagnostic(self, command: &str, executable: &str) -> CliDiagnostic {
         let permission_denied = self.is_permission_denied();
         match self {
             Self::ChildStatus { source } => source_error_diagnostic(
@@ -199,4 +202,77 @@ pub(super) fn context_from_capture<'a>(
         startup_timeout,
         forked_child_policy,
     )
+}
+
+#[cfg(test)]
+mod capture_diagnostics_tests {
+    use super::*;
+    use chronon_python_engine::startup::ExecutableKind;
+    fn assert_permission_fallback(capture: StartupCapture, mode: &str) {
+        let context = StartupProbeContext::new(
+            "/usr/bin/python3",
+            capture,
+            chronon::UnwinderConfig::default(),
+            Duration::from_millis(500),
+            ForkedChildPolicy::Ignore,
+        );
+
+        let err = context.timeout_diagnostic_with_kind(
+            -1,
+            ExecutableKind::PythonBinary,
+            Some(chronon_process::Error::permission_denied("task_for_pid failed").into()),
+        );
+
+        let rendered = err
+            .into_diagnostic("chronon top -- python3", "/usr/bin/python3")
+            .render();
+        assert!(
+            rendered.contains("permission") || rendered.contains("Permission"),
+            "{mode} diagnostic should mention permission: {rendered}"
+        );
+        assert!(
+            rendered.contains("sudo") || rendered.contains("elevated privileges"),
+            "{mode} diagnostic should include permission guidance: {rendered}"
+        );
+        assert!(
+            !rendered.contains("did not expose a supported Python runtime"),
+            "{mode} diagnostic must not pretend permission denied is missing Python runtime: {rendered}"
+        );
+        assert!(
+            !rendered.contains("never exposed the Python runtime debug offsets"),
+            "{mode} diagnostic must not pretend permission denied is missing debug offsets: {rendered}"
+        );
+    }
+
+    #[test]
+    fn python_startup_permission_denied_stays_permission_denied() {
+        assert_permission_fallback(
+            StartupCapture {
+                mode: chronon::ProfilingMode::Wall,
+                stack_mode: crate::profiler::StackMode::Python,
+            },
+            "python",
+        );
+    }
+
+    #[test]
+    fn native_startup_permission_denied_stays_permission_denied() {
+        assert_permission_fallback(
+            StartupCapture {
+                mode: chronon::ProfilingMode::Wall,
+                stack_mode: crate::profiler::StackMode::Hybrid,
+            },
+            "native",
+        );
+    }
+
+    #[test]
+    fn success_exit_produces_fast_finish_diagnostic() {
+        let rendered = StartupError::process_gone(ProcessExit::Exited(0))
+            .into_diagnostic("python -m test test_tokenize", "python")
+            .render();
+
+        assert!(rendered.contains("finished before Chronon could collect its first sample"));
+        assert!(rendered.contains("exited successfully"));
+    }
 }

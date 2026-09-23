@@ -6,25 +6,27 @@
 use std::io;
 use std::num::NonZeroU64;
 
-#[cfg(any(target_os = "linux", test))]
-use chronon_formats::collectors::PreparedReplay;
 use chronon_formats::collectors::{
-    BinaryCollector, ChrometraceCollector, Collector, GeckoCollector, GeckoOptions,
-    MultiplexCollector, OpcodeLabels, OpcodeNameTable, SpeedscopeCollector, StackCountCollector,
+    BinaryCollector, Collector, GeckoCollector, GeckoOptions, MultiplexCollector, OpcodeLabels,
+    OpcodeNameTable, PreparedReplay, SpeedscopeCollector, StackCountCollector,
 };
 
 use crate::profiler::PythonVersion;
+#[cfg(feature = "pyroscope")]
 use crate::pyroscope::{
     PyroscopeCollector, PyroscopeConfig, PyroscopeProfileKind, PyroscopeRuntime,
 };
+#[cfg(feature = "chrometrace")]
+use chronon_formats::collectors::ChrometraceCollector;
 use chronon_formats::collectors::FrameFilters;
 use chronon_formats::opcodes;
 
 const NUMERIC_OPCODE_NAMES: OpcodeNameTable = [None; 256];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum, Default)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
 /// Output formats accepted by live capture and replay.
-pub(crate) enum OutputFormat {
+#[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
+pub enum OutputFormat {
     /// Flamegraph SVG output
     #[default]
     Flamegraph,
@@ -43,27 +45,28 @@ pub(crate) enum OutputFormat {
 }
 
 /// Collector settings that do not depend on one output path.
-pub(crate) struct RunCollectorOptions {
-    pub(crate) collector: CollectorOptions,
-    pub(crate) pyroscope: crate::pyroscope::PyroscopeOptions,
-    pub(crate) profiling_mode: chronon::ProfilingMode,
-    pub(crate) native_only: bool,
+pub struct RunCollectorOptions {
+    pub collector: CollectorOptions,
+    #[cfg(feature = "pyroscope")]
+    pub pyroscope: crate::pyroscope::PyroscopeOptions,
+    pub profiling_mode: chronon::ProfilingMode,
+    pub native_only: bool,
 }
 
 /// Owned request that can build collectors on a worker thread.
-pub(crate) struct OwnedRunCollectorRequest {
-    pub(crate) pid: i32,
-    pub(crate) output: String,
-    pub(crate) formats: Vec<OutputFormat>,
-    pub(crate) python_version: PythonVersion,
-    pub(crate) start_timestamp_us: u64,
-    pub(crate) sample_interval_us: Option<NonZeroU64>,
-    pub(crate) options: RunCollectorOptions,
-    pub(crate) opcodes: bool,
+pub struct OwnedRunCollectorRequest {
+    pub pid: i32,
+    pub output: String,
+    pub formats: Vec<OutputFormat>,
+    pub python_version: PythonVersion,
+    pub start_timestamp_us: u64,
+    pub sample_interval_us: Option<NonZeroU64>,
+    pub options: RunCollectorOptions,
+    pub opcodes: bool,
 }
 
 impl OwnedRunCollectorRequest {
-    pub(crate) fn build(self) -> io::Result<(Box<dyn Collector>, Option<String>)> {
+    pub fn build(self) -> io::Result<(Box<dyn Collector>, Option<String>)> {
         let opcode_format = self
             .formats
             .iter()
@@ -88,6 +91,7 @@ impl OwnedRunCollectorRequest {
     }
 }
 
+#[cfg(feature = "pyroscope")]
 fn pyroscope_profile_kind(mode: chronon::ProfilingMode) -> PyroscopeProfileKind {
     match mode {
         chronon::ProfilingMode::Cpu => PyroscopeProfileKind::ProcessCpu,
@@ -97,12 +101,14 @@ fn pyroscope_profile_kind(mode: chronon::ProfilingMode) -> PyroscopeProfileKind 
     }
 }
 
-pub(crate) fn pyroscope_fallback_service_name(pid: i32) -> String {
+#[cfg(feature = "pyroscope")]
+pub fn pyroscope_fallback_service_name(pid: i32) -> String {
     chronon_process::process_name(pid).unwrap_or_else(|| format!("pid-{pid}"))
 }
 
 #[derive(Debug, thiserror::Error)]
 /// Failure to resolve a Pyroscope label from the target environment.
+#[cfg(feature = "pyroscope")]
 enum PyroscopeLabelError {
     #[error("Failed to read target environment variables from process {pid}: {source}")]
     ReadTarget {
@@ -123,6 +129,7 @@ enum PyroscopeLabelError {
     MissingVariable { pid: i32, variable: String },
 }
 
+#[cfg(feature = "pyroscope")]
 fn resolve_pyroscope_environment_labels(
     mut options: crate::pyroscope::PyroscopeOptions,
     pid: i32,
@@ -156,7 +163,8 @@ fn resolve_pyroscope_environment_labels(
     Ok(options)
 }
 
-pub(crate) fn resolve_pyroscope_target_options(
+#[cfg(feature = "pyroscope")]
+pub fn resolve_pyroscope_target_options(
     options: crate::pyroscope::PyroscopeOptions,
     pid: i32,
 ) -> io::Result<crate::pyroscope::PyroscopeOptions> {
@@ -164,7 +172,8 @@ pub(crate) fn resolve_pyroscope_target_options(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
-pub(crate) fn build_pyroscope_collector(
+#[cfg(feature = "pyroscope")]
+pub fn build_pyroscope_collector(
     ctx: &CollectorContext<'_>,
     opts: &RunCollectorOptions,
     options: crate::pyroscope::PyroscopeOptions,
@@ -193,30 +202,30 @@ pub(crate) fn build_pyroscope_collector(
 }
 
 /// Target and timing metadata passed to a file collector.
-pub(crate) struct CollectorContext<'a> {
-    pub(crate) pid: i32,
-    pub(crate) output: &'a str,
-    pub(crate) python_version: Option<PythonVersion>,
-    pub(crate) start_timestamp_us: u64,
-    pub(crate) sample_interval_us: Option<NonZeroU64>,
+pub struct CollectorContext<'a> {
+    pub pid: i32,
+    pub output: &'a str,
+    pub python_version: Option<PythonVersion>,
+    pub start_timestamp_us: u64,
+    pub sample_interval_us: Option<NonZeroU64>,
 }
 
 #[derive(Default)]
 /// Output behavior shared by live capture and replay.
-pub(crate) struct CollectorOptions {
-    pub(crate) filters: FrameFilters,
-    pub(crate) gecko_skip_idle: bool,
-    pub(crate) full_filenames: bool,
-    pub(crate) binary_compression: bool,
+pub struct CollectorOptions {
+    pub filters: FrameFilters,
+    pub gecko_skip_idle: bool,
+    pub full_filenames: bool,
+    pub binary_compression: bool,
 }
 
 /// Opcode names selected for an output format, plus an optional fallback warning.
-pub(crate) struct OpcodeLabelPlan {
-    pub(crate) labels: Option<OpcodeLabels>,
-    pub(crate) warning: Option<String>,
+pub struct OpcodeLabelPlan {
+    pub labels: Option<OpcodeLabels>,
+    pub warning: Option<String>,
 }
 
-pub(crate) fn plan_opcode_labels(
+pub fn plan_opcode_labels(
     format: OutputFormat,
     version: PythonVersion,
     enabled: bool,
@@ -249,6 +258,7 @@ pub(super) enum FileCollector {
     Binary(BinaryCollector),
     Gecko(GeckoCollector),
     Speedscope(SpeedscopeCollector),
+    #[cfg(feature = "chrometrace")]
     Chrometrace(ChrometraceCollector),
 }
 
@@ -259,17 +269,18 @@ impl FileCollector {
             Self::Binary(collector) => Box::new(collector),
             Self::Gecko(collector) => Box::new(collector),
             Self::Speedscope(collector) => Box::new(collector),
+            #[cfg(feature = "chrometrace")]
             Self::Chrometrace(collector) => Box::new(collector),
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub(super) fn into_prepared_replay(self) -> PreparedReplay {
         match self {
             Self::StackCount(collector) => PreparedReplay::from(collector),
             Self::Binary(collector) => PreparedReplay::from(collector),
             Self::Gecko(collector) => PreparedReplay::from(collector),
             Self::Speedscope(collector) => PreparedReplay::from(collector),
+            #[cfg(feature = "chrometrace")]
             Self::Chrometrace(collector) => PreparedReplay::from(collector),
         }
     }
@@ -282,6 +293,7 @@ pub(super) fn build_file_collector(
     labels: Option<OpcodeLabels>,
 ) -> io::Result<FileCollector> {
     match format {
+        #[cfg(feature = "flamegraph")]
         OutputFormat::Flamegraph => Ok(FileCollector::StackCount(
             StackCountCollector::flamegraph(ctx.output, ctx.pid)
                 .with_filters(options.filters)
@@ -317,6 +329,7 @@ pub(super) fn build_file_collector(
                 .with_opcode_labels(labels)
                 .with_full_filenames(options.full_filenames),
         )),
+        #[cfg(feature = "chrometrace")]
         OutputFormat::Chrometrace => Ok(FileCollector::Chrometrace(
             ChrometraceCollector::new(ctx.output, ctx.start_timestamp_us, ctx.sample_interval_us)?
                 .with_filters(options.filters)
@@ -329,6 +342,16 @@ pub(super) fn build_file_collector(
                 .with_opcode_labels(labels)
                 .with_full_filenames(options.full_filenames),
         )),
+        #[cfg(not(feature = "flamegraph"))]
+        OutputFormat::Flamegraph => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "flamegraph feature is disabled",
+        )),
+        #[cfg(not(feature = "chrometrace"))]
+        OutputFormat::Chrometrace => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "chrometrace feature is disabled",
+        )),
         OutputFormat::Pyroscope => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "pyroscope format is handled by the run collector builder",
@@ -336,7 +359,7 @@ pub(super) fn build_file_collector(
     }
 }
 
-pub(crate) fn build_run_collector<I>(
+pub fn build_run_collector<I>(
     ctx: &CollectorContext,
     formats: I,
     opts: &RunCollectorOptions,
@@ -349,6 +372,7 @@ where
 
     for format in formats {
         let collector: Box<dyn Collector> = match format {
+            #[cfg(feature = "pyroscope")]
             OutputFormat::Pyroscope => {
                 let options = resolve_pyroscope_target_options(opts.pyroscope.clone(), ctx.pid)?;
                 Box::new(build_pyroscope_collector(
@@ -379,7 +403,7 @@ where
     }
 }
 
-pub(crate) fn build_replay_collector_with_options(
+pub fn build_prepared_replay(
     format: OutputFormat,
     output: &str,
     start_timestamp_us: u64,
@@ -387,7 +411,7 @@ pub(crate) fn build_replay_collector_with_options(
     python_version: PythonVersion,
     opcode_labels: Option<OpcodeLabels>,
     options: &CollectorOptions,
-) -> io::Result<Box<dyn Collector>> {
+) -> io::Result<PreparedReplay> {
     const REPLAY_PID: i32 = 0;
 
     build_file_collector(
@@ -402,7 +426,14 @@ pub(crate) fn build_replay_collector_with_options(
         options,
         opcode_labels,
     )
-    .map(FileCollector::into_collector)
+    .map(|collector| match collector {
+        // Replay output must match feeding every record through `collect`.
+        #[cfg(feature = "chrometrace")]
+        FileCollector::Chrometrace(collector) => {
+            PreparedReplay::from(collector.with_replay_interning_like_collect())
+        }
+        collector => collector.into_prepared_replay(),
+    })
     .map_err(|error| collector_io_error(format, error))
 }
 
@@ -420,6 +451,116 @@ fn collector_io_error(format: OutputFormat, error: io::Error) -> io::Error {
         error.kind(),
         format!("failed to create {format} collector: {error}"),
     )
+}
+
+/// CLI presentation and capability data for one output format.
+struct FormatMeta {
+    default_filename: &'static str,
+    cli_name: &'static str,
+    label: &'static str,
+    viewer_url: Option<&'static str>,
+    supports_merge: bool,
+}
+
+impl OutputFormat {
+    fn meta(self) -> FormatMeta {
+        match self {
+            Self::Flamegraph => FormatMeta {
+                default_filename: "profile.svg",
+                cli_name: "flamegraph",
+                label: "flamegraph SVG",
+                viewer_url: None,
+                supports_merge: false,
+            },
+            Self::Binary => FormatMeta {
+                default_filename: "profile.bin",
+                cli_name: "binary",
+                label: "binary profile",
+                viewer_url: None,
+                supports_merge: true,
+            },
+            Self::Gecko => FormatMeta {
+                default_filename: "profile.gecko.json",
+                cli_name: "gecko",
+                label: "Firefox Profiler JSON",
+                viewer_url: Some("https://profiler.firefox.com/"),
+                supports_merge: true,
+            },
+            Self::Speedscope => FormatMeta {
+                default_filename: "profile.speedscope.json",
+                cli_name: "speedscope",
+                label: "speedscope JSON",
+                viewer_url: Some("https://www.speedscope.app/"),
+                supports_merge: true,
+            },
+            Self::Chrometrace => FormatMeta {
+                default_filename: "profile.chrometrace.json",
+                cli_name: "chrometrace",
+                label: "Perfetto protobuf trace",
+                viewer_url: Some("https://ui.perfetto.dev/"),
+                supports_merge: true,
+            },
+            Self::Stackcollapse => FormatMeta {
+                default_filename: "profile.folded",
+                cli_name: "stackcollapse",
+                label: "collapsed stacks",
+                viewer_url: None,
+                supports_merge: false,
+            },
+            Self::Pyroscope => FormatMeta {
+                default_filename: "pyroscope",
+                cli_name: "pyroscope",
+                label: "Pyroscope remote stream",
+                viewer_url: None,
+                supports_merge: false,
+            },
+        }
+    }
+
+    /// Returns the default output filename for this format.
+    pub fn default_filename(self) -> &'static str {
+        self.meta().default_filename
+    }
+
+    /// Returns the CLI value name used with `--format`.
+    pub fn cli_name(self) -> &'static str {
+        self.meta().cli_name
+    }
+
+    /// Returns a human-readable description of the format.
+    pub fn label(self) -> &'static str {
+        self.meta().label
+    }
+
+    /// Returns the URL of an interactive viewer for this format, if any.
+    #[must_use]
+    pub fn viewer_url(self) -> Option<&'static str> {
+        self.meta().viewer_url
+    }
+
+    /// Whether this format can be produced by replaying a merged bundle.
+    #[must_use]
+    pub fn supports_merge(self) -> bool {
+        self.meta().supports_merge
+    }
+
+    #[must_use]
+    pub fn writes_local_file(self) -> bool {
+        !matches!(self, Self::Pyroscope)
+    }
+
+    /// The first requested format that writes a local file, falling back to the
+    /// first format when every requested format streams remotely.
+    ///
+    /// Panics if `formats` is empty; callers always pass a non-empty list.
+    #[must_use]
+    pub fn primary(formats: &[OutputFormat]) -> OutputFormat {
+        formats
+            .iter()
+            .copied()
+            .find(|format| format.writes_local_file())
+            .unwrap_or(formats[0])
+    }
 }
 
 #[cfg(test)]
@@ -552,6 +693,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "pyroscope")]
     #[test]
     fn resolves_label_from_target_environment() {
         let Ok(expected) = std::env::var("PATH") else {

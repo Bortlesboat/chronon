@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use super::sampling::SamplingCollector;
-use chronon_formats::collectors::Collector;
+use chronon_formats::collectors::PreparedReplay;
 
 use crate::profiler::collector::OutputFormat;
 use crate::profiler::replay::{
@@ -11,7 +11,7 @@ use crate::profiler::replay::{
 };
 
 /// Write a direct snapshot and return its final path when a file was produced.
-pub(crate) fn write_direct_snapshot(
+pub fn write_direct_snapshot(
     collector: &mut SamplingCollector,
     output: &mut String,
 ) -> std::io::Result<Option<String>> {
@@ -27,10 +27,7 @@ pub(crate) fn write_direct_snapshot(
 }
 
 /// Atomically replace a live spool so a merge never reads a partial file.
-pub(crate) fn write_spool_atomic(
-    collector: &mut SamplingCollector,
-    spool: &Path,
-) -> std::io::Result<()> {
+pub fn write_spool_atomic(collector: &mut SamplingCollector, spool: &Path) -> std::io::Result<()> {
     let tmp = spool.with_extension("part");
     collector.snapshot(&tmp.to_string_lossy())?;
     if tmp.exists() {
@@ -40,7 +37,7 @@ pub(crate) fn write_spool_atomic(
 }
 
 /// Replays atomic per-process spools into one user-facing snapshot.
-pub(crate) struct MergeSnapshotter {
+pub struct MergeSnapshotter {
     snap_dir: PathBuf,
     output: String,
     format: OutputFormat,
@@ -49,7 +46,7 @@ pub(crate) struct MergeSnapshotter {
 }
 
 impl MergeSnapshotter {
-    pub(crate) fn new(
+    pub fn new(
         snap_dir: PathBuf,
         output: String,
         format: OutputFormat,
@@ -66,20 +63,20 @@ impl MergeSnapshotter {
     }
 
     /// Drop stale spools before the current generation starts.
-    pub(crate) fn begin(&self) {
+    pub fn begin(&self) {
         let _ = std::fs::remove_dir_all(&self.snap_dir);
         let _ = std::fs::create_dir_all(&self.snap_dir);
     }
 
     /// Replay the current spool generation into an unfinished collector.
-    pub(crate) fn prepare<P: MergeReplayProgress>(
+    pub fn prepare<P: MergeReplayProgress>(
         &self,
         sequence: u32,
         on_warning: &mut impl FnMut(&str),
         progress: &mut P,
     ) -> Result<PreparedMergedSnapshot, BundleReplayError> {
         let output = chronon_formats::output::snapshot_filename(&self.output, sequence);
-        let collector = prepare_bundle_replay(
+        let replay = prepare_bundle_replay(
             &self.snap_dir,
             self.format,
             &output,
@@ -88,19 +85,19 @@ impl MergeSnapshotter {
             on_warning,
             progress,
         )?;
-        Ok(PreparedMergedSnapshot { output, collector })
+        Ok(PreparedMergedSnapshot { output, replay })
     }
 }
 
-/// Snapshot output whose collector still needs finalization.
-pub(crate) struct PreparedMergedSnapshot {
+/// Snapshot output whose prepared replay still needs finalization.
+pub struct PreparedMergedSnapshot {
     output: String,
-    collector: Box<dyn Collector>,
+    replay: PreparedReplay,
 }
 
 impl PreparedMergedSnapshot {
-    pub(crate) fn finish(self) -> std::io::Result<String> {
-        self.collector.finish()?;
+    pub fn finish(self) -> std::io::Result<String> {
+        self.replay.finish()?;
         Ok(self.output)
     }
 }
