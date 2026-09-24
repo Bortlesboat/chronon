@@ -94,6 +94,16 @@ impl VmSubData {
             slice_len,
         })
     }
+
+    /// Extend the visible range without remapping when it fits in the pages
+    /// already mapped for this subrange.
+    pub(super) fn with_len(&self, len: usize) -> Option<Self> {
+        (self.slice_offset.checked_add(len)? <= self.mapping.data_size).then(|| Self {
+            mapping: Arc::clone(&self.mapping),
+            slice_offset: self.slice_offset,
+            slice_len: len,
+        })
+    }
 }
 
 impl Deref for VmSubData {

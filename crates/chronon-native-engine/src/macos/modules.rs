@@ -684,8 +684,10 @@ fn load_macho_sections_from_process(task: mach_port_t, base_avma: u64) -> Result
     let total_header_size = header_size
         .checked_add(sizeofcmds)
         .ok_or(Error::IntegerOverflow("remote Mach-O load command size"))?;
-    let header_and_command_data =
-        VmSubData::map_from_task(task, base_avma, total_header_size as u64)?;
+    let header_and_command_data = match header_data.with_len(total_header_size) {
+        Some(data) => data,
+        None => VmSubData::map_from_task(task, base_avma, total_header_size as u64)?,
+    };
     let load_commands = header_and_command_data
         .as_ref()
         .get(header_size..total_header_size)
