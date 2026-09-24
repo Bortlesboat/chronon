@@ -217,6 +217,20 @@ pub mod test_support {
         wire.to_canonical().expect("valid test debug offsets")
     }
 
+    /// Non-overlapping interpreter/thread identity fields for memory-backed list fixtures.
+    #[must_use]
+    pub fn interpreter_thread_debug_offsets() -> PyDebugOffsets {
+        use chronon_process::StructOffset;
+        let mut offsets = debug_offsets();
+        offsets.interpreter_state.id = StructOffset::new(8);
+        offsets.interpreter_state.threads_head = StructOffset::new(16);
+        offsets.interpreter_state.ceval_gil = StructOffset::new(24);
+        offsets.thread_state.status = Some(StructOffset::new(8));
+        offsets.thread_state.interp = StructOffset::new(16);
+        offsets.thread_state.native_thread_id = StructOffset::new(24);
+        offsets
+    }
+
     #[must_use]
     pub fn free_threaded_debug_offsets() -> PyDebugOffsets {
         let mut wire = wire_offsets();

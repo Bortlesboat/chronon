@@ -136,6 +136,17 @@ impl RemoteThreadStateReadSpec {
 impl RemoteThreadState {
     #[inline]
     pub fn native_thread_id(&self) -> Result<Option<NativeThreadId>> {
+        // CPython keeps native_thread_id after unbinding for diagnostics.
+        // Detached states (for example a thread in sleep()) still have useful stacks.
+        if let Some(offset) = self.offsets.status {
+            const UNBOUND: u32 = 1 << 2;
+            const CLEARED: u32 = 1 << 6;
+            const FINALIZED: u32 = 1 << 7;
+            let status = get_member_u32(&self.buffer, offset.as_usize())?;
+            if status & (UNBOUND | CLEARED | FINALIZED) != 0 {
+                return Ok(None);
+            }
+        }
         let id = get_member_isize(&self.buffer, self.offsets.native_thread_id.as_usize())?;
         if id > 0 {
             let id = u64::try_from(id).map_err(|_| {

@@ -43,8 +43,8 @@ wire_offsets! {
     /// Patched Python 3.12 interpreter-state offset group in wire order.
     pub(super) struct InterpreterStateOffsets312 -> InterpreterStateOffsets {
         size: store, id: store, next: store, threads_head: store, gc: store,
-        sysdict: validate, builtins: validate, ceval_gil: validate,
-        gil_runtime_state: validate, gil_runtime_state_locked: store,
+        sysdict: validate, builtins: validate, ceval_gil: store,
+        gil_runtime_state: store, gil_runtime_state_locked: store,
         gil_runtime_state_holder: store,
     }
     missing { threads_main, code_object_generation, tlbc_generation }

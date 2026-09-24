@@ -155,6 +155,55 @@ impl RemoteInterpreterStateReadSpec {
         })
     }
 
+    /// Parse a snapshot and resolve a shared GIL through `ceval.gil`.
+    /// The embedded GIL can belong to this interpreter even when it uses another one's GIL.
+    pub fn parse_with_gil<P: ProcessMemory>(
+        self,
+        process: &P,
+        address: InterpreterStateAddr,
+        buffer: &[u8],
+    ) -> Result<RemoteInterpreterState> {
+        let gil = RemoteAddress::new(get_member_usize(
+            buffer,
+            self.interpreter.ceval_gil.as_usize(),
+        )?);
+        let embedded = crate::types::checked_remote_offset(
+            address.as_remote(),
+            self.interpreter.gil_runtime_state,
+        )?;
+        if gil == embedded {
+            return self.parse(address, buffer);
+        }
+        let mut state = self.parse(address, buffer)?;
+        state.gil_locked = false;
+        state.gil_holder = ThreadStateAddr::NULL;
+        if !gil.is_null() {
+            let member = |offset: StructOffset| -> Result<RemoteAddress> {
+                let relative = offset
+                    .as_usize()
+                    .checked_sub(self.interpreter.gil_runtime_state.as_usize())
+                    .ok_or_else(|| {
+                        Error::InvalidData("GIL member precedes its structure".into())
+                    })?;
+                crate::types::checked_remote_add(gil, relative)
+            };
+            let mut locked = [0; 4];
+            process.read(
+                member(self.interpreter.gil_runtime_state_locked)?,
+                &mut locked,
+            )?;
+            state.gil_locked = i32::from_ne_bytes(locked) != 0;
+            if state.gil_locked {
+                state.gil_holder = ThreadStateAddr::new(
+                    process
+                        .read_ptr(member(self.interpreter.gil_runtime_state_holder)?)?
+                        .as_usize(),
+                );
+            }
+        }
+        Ok(state)
+    }
+
     /// Read and parse one interpreter state.
     ///
     /// # Errors
@@ -172,7 +221,7 @@ impl RemoteInterpreterStateReadSpec {
                     address.as_usize()
                 )
             })?;
-        self.parse(address, &buffer)
+        self.parse_with_gil(process, address, &buffer)
     }
 
     /// Address of a code-object generation counter that [`Self::parse`] leaves
@@ -227,6 +276,7 @@ fn required_interpreter_state_bytes(
     let mut read_size = RemoteStructReadSize::new(Some(interpreter.size), interpreter_size);
     read_size
         .include::<i64>(interpreter.id)
+        .include::<usize>(interpreter.ceval_gil)
         .include::<i32>(interpreter.gil_runtime_state_locked)
         .include::<usize>(interpreter.gil_runtime_state_holder)
         .include::<usize>(interpreter.threads_head)
@@ -274,6 +324,39 @@ pub fn read_interpreters_head<P: ProcessMemory>(
                 runtime_address.as_usize()
             )
         })
+}
+
+/// Find interpreter ID zero without reading other interpreters' thread or GC state.
+pub fn find_main_interpreter<P: ProcessMemory>(
+    process: &P,
+    head: InterpreterStateAddr,
+    offsets: &PyDebugOffsets,
+) -> Result<InterpreterStateAddr> {
+    let mut walk = InterpreterStateWalk::default();
+    let mut next = head;
+    while let Some(address) = walk
+        .visit(next)
+        .map_err(|error| linked_list_error("interpreter", error))?
+    {
+        let id_address =
+            crate::types::checked_remote_offset(address.as_remote(), offsets.interpreter_state.id)?;
+        let mut id = [0; 8];
+        process.read(id_address, &mut id)?;
+        if i64::from_ne_bytes(id) == 0 {
+            return Ok(address);
+        }
+        next = InterpreterStateAddr::new(
+            process
+                .read_ptr(crate::types::checked_remote_offset(
+                    address.as_remote(),
+                    offsets.interpreter_state.next,
+                )?)?
+                .as_usize(),
+        );
+    }
+    Err(Error::NotPython(
+        "main interpreter is not present in the runtime list".into(),
+    ))
 }
 
 /// Failure while validating a bounded CPython linked-list traversal.
@@ -329,7 +412,7 @@ pub type InterpreterStateWalk = LinkedListWalk<InterpreterStateAddr>;
 
 impl Default for InterpreterStateWalk {
     fn default() -> Self {
-        Self::new(None)
+        Self::new(Some(4096))
     }
 }
 
@@ -392,6 +475,47 @@ fn linked_list_error(kind: &str, error: LinkedListWalkError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gil_resolution_uses_the_selected_gil() -> Result<()> {
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.interpreter_state.size = crate::offsets::RemoteStructSize::from_wire(128)
+            .expect("nonzero interpreter-state test size");
+        offsets.interpreter_state.ceval_gil = StructOffset::new(24);
+        offsets.interpreter_state.gil_runtime_state = StructOffset::new(64);
+        offsets.interpreter_state.gil_runtime_state_locked = StructOffset::new(64);
+        offsets.interpreter_state.gil_runtime_state_holder = StructOffset::new(72);
+        let spec = RemoteInterpreterStateReadSpec::new(&offsets, PythonRuntime::Gil, false)?;
+        let address = InterpreterStateAddr::new(0x1000);
+        let mock = chronon_test_support::MockProcess::new(1);
+        let mut buffer = vec![0; spec.byte_len()];
+        buffer[64..68].copy_from_slice(&1_i32.to_ne_bytes());
+        buffer[72..80].copy_from_slice(&0x2000_usize.to_ne_bytes());
+
+        // The embedded GIL needs no remote reads: the mock has no memory yet.
+        buffer[24..32].copy_from_slice(&0x1040_usize.to_ne_bytes());
+        let state = spec.parse_with_gil(&mock, address, &buffer)?;
+        assert!(state.gil_locked);
+        assert_eq!(state.gil_holder, ThreadStateAddr::new(0x2000));
+
+        buffer[24..32].copy_from_slice(&0x9000_usize.to_ne_bytes());
+        mock.set_value(0x9000, 1_i32);
+        mock.set_value(0x9008, 0x3000_usize);
+        let state = spec.parse_with_gil(&mock, address, &buffer)?;
+        assert!(state.gil_locked);
+        assert_eq!(state.gil_holder, ThreadStateAddr::new(0x3000));
+
+        mock.set_value(0x9000, 0_i32);
+        let state = spec.parse_with_gil(&mock, address, &buffer)?;
+        assert!(!state.gil_locked);
+        assert_eq!(state.gil_holder, ThreadStateAddr::NULL);
+
+        buffer[24..32].fill(0);
+        let state = spec.parse_with_gil(&mock, address, &buffer)?;
+        assert!(!state.gil_locked);
+        assert_eq!(state.gil_holder, ThreadStateAddr::NULL);
+        Ok(())
+    }
 
     #[test]
     fn interpreter_read_spec_rejects_short_buffers() -> Result<()> {

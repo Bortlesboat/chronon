@@ -131,8 +131,9 @@ pub use error::{
 pub use objects::preview;
 pub use objects::remote::RemoteThreadState;
 pub use objects::{
-    clear_last_profiled_frames, read_interpreters_head, InterpreterStateWalk, LinkedListWalkError,
-    RemoteInterpreterState, RemoteInterpreterStateReadSpec, ThreadStateWalk,
+    clear_last_profiled_frames, find_main_interpreter, read_interpreters_head,
+    InterpreterStateWalk, LinkedListWalkError, RemoteInterpreterState,
+    RemoteInterpreterStateReadSpec, ThreadStateWalk,
 };
 pub use objects::{LocalBinding, LocalRenderMode, NodeKind};
 pub use runtime::PythonRuntime;

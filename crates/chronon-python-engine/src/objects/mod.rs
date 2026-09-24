@@ -15,8 +15,9 @@ mod unicode;
 pub use code::parse_linetable;
 pub use graph::NodeKind;
 pub use interpreter::{
-    clear_last_profiled_frames, read_interpreters_head, InterpreterStateWalk, LinkedListWalkError,
-    RemoteInterpreterState, RemoteInterpreterStateReadSpec, ThreadStateWalk,
+    clear_last_profiled_frames, find_main_interpreter, read_interpreters_head,
+    InterpreterStateWalk, LinkedListWalkError, RemoteInterpreterState,
+    RemoteInterpreterStateReadSpec, ThreadStateWalk,
 };
 pub use locals::{LocalBinding, LocalRenderMode};
 pub use reading::{read_ptr, read_py_bytes_raw};

@@ -263,3 +263,28 @@ fn thread_identifiers_keep_python_and_native_domains_distinct() -> Result<()> {
     assert_eq!(state.native_thread_id()?, None);
     Ok(())
 }
+
+#[test]
+fn native_thread_identity_excludes_retired_states_but_keeps_detached_states() {
+    let mut offsets = crate::offsets::test_offsets();
+    offsets.thread_state.size = crate::offsets::RemoteStructSize::from_wire(32).unwrap();
+    offsets.thread_state.status = Some(StructOffset::new(8));
+    offsets.thread_state.native_thread_id = StructOffset::new(16);
+    let status_offset = offsets.thread_state.status.unwrap().as_usize();
+    let tid_offset = offsets.thread_state.native_thread_id.as_usize();
+    for (status, eligible) in [
+        (0b11_u32, true),    // initialized and bound, but not active
+        (0b10011, true),     // active
+        (0b111, false),      // unbound, with a retained native ID
+        (0b1000011, false),  // cleared
+        (0b10000011, false), // finalized
+    ] {
+        let mut buffer = [0u8; SIZEOF_THREAD_STATE];
+        buffer[status_offset..status_offset + 4].copy_from_slice(&status.to_ne_bytes());
+        buffer[tid_offset..tid_offset + 8].copy_from_slice(&42isize.to_ne_bytes());
+        let thread = RemoteThreadStateReadSpec::new(&offsets)
+            .unwrap()
+            .parse_array(buffer);
+        assert_eq!(thread.native_thread_id().unwrap().is_some(), eligible);
+    }
+}

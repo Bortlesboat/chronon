@@ -767,7 +767,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         addr.as_usize()
                     )
                 })?;
-            let state = read_spec.parse(addr, &scratch)?;
+            let state = read_spec.parse_with_gil(&self.state.handle, addr, &scratch)?;
             Ok(InterpreterRead {
                 state,
                 thread_snapshot: None,
@@ -890,7 +890,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             frame_read,
             &self.state.debug_offsets,
         )?;
-        let mut state = read_spec.parse(addr, interpreter_buffer)?;
+        let mut state = read_spec.parse_with_gil(&self.state.handle, addr, interpreter_buffer)?;
         if generation_address.is_some() {
             state.code_object_generation = Some(u64::from_ne_bytes(generation_buffer));
         }

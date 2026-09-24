@@ -155,6 +155,8 @@ pub struct InterpreterStateOffsets {
     /// Offset of the main thread-state pointer, when CPython exports it.
     pub threads_main: Option<StructOffset>,
     pub(crate) gc: StructOffset,
+    pub(crate) ceval_gil: StructOffset,
+    pub(crate) gil_runtime_state: StructOffset,
     pub(crate) gil_runtime_state_locked: StructOffset,
     pub(crate) gil_runtime_state_holder: StructOffset,
     pub(crate) code_object_generation: Option<StructOffset>,

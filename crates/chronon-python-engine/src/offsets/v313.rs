@@ -18,7 +18,7 @@ wire_offsets! {
     pub(super) struct InterpreterStateOffsets313 -> InterpreterStateOffsets {
         size: store, id: store, next: store, threads_head: store, gc: store,
         imports_modules: ignore, sysdict: validate, builtins: validate,
-        ceval_gil: validate, gil_runtime_state: validate,
+        ceval_gil: store, gil_runtime_state: store,
         gil_runtime_state_enabled: ignore, gil_runtime_state_locked: store,
         gil_runtime_state_holder: store,
     }
