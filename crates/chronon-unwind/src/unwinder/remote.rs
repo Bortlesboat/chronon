@@ -56,6 +56,7 @@ pub(crate) struct RemoteUnwinderState<P: ProcessMemory> {
     pub(crate) seen_threads: FxHashSet<NativeThreadId>,
     pub(crate) interpreter_walk: InterpreterStateWalk,
     pub(crate) thread_walk: ThreadStateWalk,
+    pub(crate) stack_chunk_scratch: chronon_python_engine::StackChunkList,
 
     pub(crate) runtime: PythonRuntime,
 
@@ -182,6 +183,7 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
             seen_threads: FxHashSet::default(),
             interpreter_walk: InterpreterStateWalk::default(),
             thread_walk: ThreadStateWalk::default(),
+            stack_chunk_scratch: Vec::new(),
             runtime,
             profiling_config: config.profiling,
             thread_selection: ThreadSelection::AllThreads,

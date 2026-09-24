@@ -7,6 +7,44 @@ fn addr(val: usize) -> FrameAddr {
     FrameAddr::new(val)
 }
 
+#[test]
+fn reused_chunk_buffers_refresh_contents_and_hide_failed_reads() {
+    use chronon_python_engine::offsets::{
+        PY_DATA_STACK_CHUNK_SIZE, STACK_CHUNK_PREVIOUS_OFFSET, STACK_CHUNK_SIZE_OFFSET,
+    };
+    let offsets = chronon_python_engine::offsets::test_support::debug_offsets();
+    let mock = chronon_test_support::MockProcess::new(1);
+    let tstate = ThreadStateAddr::new(0x1000);
+    mock.set_value(
+        0x1000 + offsets.thread_state.datastack_chunk.as_usize(),
+        0x8000_usize,
+    );
+    let mut bytes = vec![0; PY_DATA_STACK_CHUNK_SIZE];
+    bytes[STACK_CHUNK_SIZE_OFFSET..STACK_CHUNK_SIZE_OFFSET + 8]
+        .copy_from_slice(&PY_DATA_STACK_CHUNK_SIZE.to_ne_bytes());
+    mock.set_memory(0x8000, &bytes);
+    let mut unwinder = crate::unwinder::RemoteUnwinder::new_for_test(mock, offsets).unwrap();
+    let state = &mut unwinder.state;
+    let mut output = Vec::new();
+    chunks::copy_stack_chunks(state, tstate, &mut output).unwrap();
+    let buffer = output[0].local_copy.as_ptr();
+    state.stack_chunk_scratch = std::mem::take(&mut output);
+
+    // A corrupt new observation must not leave the old valid snapshot usable.
+    bytes[STACK_CHUNK_PREVIOUS_OFFSET..STACK_CHUNK_PREVIOUS_OFFSET + 8]
+        .copy_from_slice(&0x8000_usize.to_ne_bytes());
+    state.handle.set_memory(0x8000, &bytes);
+    assert!(chunks::copy_stack_chunks(state, tstate, &mut output).is_err());
+    assert!(output.is_empty());
+
+    bytes[STACK_CHUNK_PREVIOUS_OFFSET..STACK_CHUNK_PREVIOUS_OFFSET + 8].fill(0);
+    bytes[STACK_CHUNK_DATA_OFFSET] = 42;
+    state.handle.set_memory(0x8000, &bytes);
+    chunks::copy_stack_chunks(state, tstate, &mut output).unwrap();
+    assert_eq!(output[0].local_copy.as_ptr(), buffer);
+    assert_eq!(output[0].local_copy[STACK_CHUNK_DATA_OFFSET], 42);
+}
+
 /// Create a test stack chunk with specified parameters
 fn create_test_chunk(remote_addr: usize, size: usize) -> StackChunkInfo {
     let local_copy = vec![0u8; size];

@@ -63,7 +63,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
     /// reason with the frames collected so far.
     pub(super) fn collect_uncached(mut self) -> Result<CollectedFrames> {
         self.buffer.set_record_links(false);
-        self.chunks = copy_stack_chunks(self.state, self.owner_tstate).with_context(|| {
+        copy_stack_chunks(self.state, self.owner_tstate, &mut self.chunks).with_context(|| {
             format!(
                 "failed to copy stack chunks for thread {} at 0x{:x}",
                 self.ctx.thread_id,
@@ -95,6 +95,9 @@ impl<P: ProcessMemory> Drop for FrameWalker<'_, P> {
         // always return the cache-link capacities, including on `?` errors.
         self.buffer.clear();
         self.state.frame_walk_buffer = std::mem::take(&mut self.buffer);
+        if self.chunks.capacity() != 0 {
+            self.state.stack_chunk_scratch = std::mem::take(&mut self.chunks);
+        }
     }
 }
 

@@ -22,12 +22,14 @@ const MAX_STACK_CHUNK_SIZE: usize = 64 * 1024 * 1024;
 fn process_single_stack_chunk<P: ProcessMemory>(
     state: &mut RemoteUnwinderState<P>,
     chunk_addr: RemoteAddress,
-) -> Result<StackChunkInfo> {
+    chunk: &mut StackChunkInfo,
+) -> Result<()> {
     let mut current_size = PY_DATA_STACK_CHUNK_SIZE;
-
-    let mut this_chunk = state
+    let this_chunk = &mut chunk.local_copy;
+    this_chunk.resize(current_size, 0);
+    state
         .handle
-        .read_memory(chunk_addr, current_size)
+        .read(chunk_addr, this_chunk)
         .inspect_err(|_| {
             state.record_sample_error(SampleErrorKind::StackChunkReadFailure);
         })
@@ -39,7 +41,7 @@ fn process_single_stack_chunk<P: ProcessMemory>(
             )
         })?;
 
-    let actual_size = get_member_usize(&this_chunk, STACK_CHUNK_SIZE_OFFSET)?;
+    let actual_size = get_member_usize(this_chunk, STACK_CHUNK_SIZE_OFFSET)?;
 
     debug_log!(
         "Stack chunk metadata",
@@ -63,9 +65,10 @@ fn process_single_stack_chunk<P: ProcessMemory>(
 
     // Chunks can vary in size; re-read with correct size if our initial guess was wrong
     if actual_size != current_size {
-        this_chunk = state
+        this_chunk.resize(actual_size, 0);
+        state
             .handle
-            .read_memory(chunk_addr, actual_size)
+            .read(chunk_addr, this_chunk)
             .inspect_err(|_| {
                 state.record_sample_error(SampleErrorKind::StackChunkReadFailure);
             })
@@ -79,11 +82,9 @@ fn process_single_stack_chunk<P: ProcessMemory>(
         current_size = actual_size;
     }
 
-    Ok(StackChunkInfo {
-        remote_addr: chunk_addr,
-        size: current_size,
-        local_copy: this_chunk,
-    })
+    chunk.remote_addr = chunk_addr;
+    chunk.size = current_size;
+    Ok(())
 }
 
 /// Copy stack chunks from remote process memory.
@@ -93,7 +94,8 @@ fn process_single_stack_chunk<P: ProcessMemory>(
 pub(in crate::python::stack) fn copy_stack_chunks<P: ProcessMemory>(
     state: &mut RemoteUnwinderState<P>,
     tstate_addr: ThreadStateAddr,
-) -> Result<StackChunkList> {
+    output: &mut StackChunkList,
+) -> Result<()> {
     // Maximum stack chunks to prevent infinite loops from corrupted chunk list
     // Chunks are copied from current to previous. A direct self-link is reported
     // as a cycle; longer cycles terminate at this corruption bound.
@@ -106,64 +108,85 @@ pub(in crate::python::stack) fn copy_stack_chunks<P: ProcessMemory>(
         state.debug_offsets.thread_state.datastack_chunk.as_usize()
     );
 
-    let mut chunks: Vec<StackChunkInfo> = Vec::with_capacity(16);
-
-    let chunk_pointer_address = tstate_addr
-        .as_remote()
-        .checked_add(state.debug_offsets.thread_state.datastack_chunk.as_usize())
-        .ok_or_else(|| Error::InvalidData("stack chunk pointer address overflow".to_string()))?;
-    let mut chunk_addr = read_ptr(&state.handle, chunk_pointer_address).with_context(|| {
-        format!(
-            "failed to read initial stack chunk address for thread at 0x{:x}",
-            tstate_addr.as_usize()
-        )
-    })?;
-
-    debug_log!(
-        "Initial chunk address",
-        "copy_stack_chunks: initial chunk_addr=0x{:x}",
-        chunk_addr.as_usize()
-    );
-
-    while !chunk_addr.is_null() {
-        let prev_addr = chunk_addr;
-
-        let chunk_info = process_single_stack_chunk(state, chunk_addr).with_context(|| {
+    debug_assert!(output.is_empty());
+    let mut chunks = std::mem::take(&mut state.stack_chunk_scratch);
+    let mut chunk_count = 0;
+    let result = (|| {
+        let chunk_pointer_address = tstate_addr
+            .as_remote()
+            .checked_add(state.debug_offsets.thread_state.datastack_chunk.as_usize())
+            .ok_or_else(|| {
+                Error::InvalidData("stack chunk pointer address overflow".to_string())
+            })?;
+        let mut chunk_addr = read_ptr(&state.handle, chunk_pointer_address).with_context(|| {
             format!(
-                "failed to process stack chunk at 0x{:x}",
-                chunk_addr.as_usize()
+                "failed to read initial stack chunk address for thread at 0x{:x}",
+                tstate_addr.as_usize()
             )
         })?;
 
-        chunk_addr = RemoteAddress::new(get_member_usize(
-            &chunk_info.local_copy,
-            STACK_CHUNK_PREVIOUS_OFFSET,
-        )?);
-        chunks.push(chunk_info);
+        debug_log!(
+            "Initial chunk address",
+            "copy_stack_chunks: initial chunk_addr=0x{:x}",
+            chunk_addr.as_usize()
+        );
 
-        if chunk_addr == prev_addr {
-            state.record_sample_error(SampleErrorKind::StackChunkCycle);
-            return Err(invalid_frame_structure(FrameStructureError::ChunkCycle {
-                address: prev_addr.as_usize(),
-            }));
+        while !chunk_addr.is_null() {
+            let prev_addr = chunk_addr;
+
+            if chunk_count == chunks.len() {
+                chunks.push(StackChunkInfo {
+                    remote_addr: RemoteAddress::NULL,
+                    size: 0,
+                    local_copy: Vec::new(),
+                });
+            }
+            let chunk_info = &mut chunks[chunk_count];
+            process_single_stack_chunk(state, chunk_addr, chunk_info).with_context(|| {
+                format!(
+                    "failed to process stack chunk at 0x{:x}",
+                    chunk_addr.as_usize()
+                )
+            })?;
+
+            chunk_addr = RemoteAddress::new(get_member_usize(
+                &chunk_info.local_copy,
+                STACK_CHUNK_PREVIOUS_OFFSET,
+            )?);
+            chunk_count += 1;
+
+            if chunk_addr == prev_addr {
+                state.record_sample_error(SampleErrorKind::StackChunkCycle);
+                return Err(invalid_frame_structure(FrameStructureError::ChunkCycle {
+                    address: prev_addr.as_usize(),
+                }));
+            }
+
+            if chunk_count > MAX_STACK_CHUNKS {
+                state.record_sample_error(SampleErrorKind::StackChunkTooMany);
+                return Err(invalid_frame_structure(
+                    FrameStructureError::TooManyChunks {
+                        maximum: MAX_STACK_CHUNKS,
+                    },
+                ));
+            }
         }
 
-        if chunks.len() > MAX_STACK_CHUNKS {
-            state.record_sample_error(SampleErrorKind::StackChunkTooMany);
-            return Err(invalid_frame_structure(
-                FrameStructureError::TooManyChunks {
-                    maximum: MAX_STACK_CHUNKS,
-                },
-            ));
-        }
+        debug_log!(
+            "Stack chunks copied",
+            "copy_stack_chunks: copied {} chunks",
+            chunk_count
+        );
+        Ok(())
+    })();
+    if result.is_ok() {
+        chunks.truncate(chunk_count);
+        *output = chunks;
+    } else {
+        // Failed reads must not expose partially refreshed chunks to the walker.
+        state.stack_chunk_scratch = chunks;
     }
-
-    debug_log!(
-        "Stack chunks copied",
-        "copy_stack_chunks: copied {} chunks",
-        chunks.len()
-    );
-    Ok(chunks)
+    result
 }
 
 pub(super) fn find_frame_in_chunks(

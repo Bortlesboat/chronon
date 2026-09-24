@@ -295,8 +295,9 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
 
     fn snapshot_chunks_if_needed(&mut self) {
         if self.chunks.is_empty() {
-            match super::chunks::copy_stack_chunks(self.state, self.owner_tstate) {
-                Ok(chunks) => self.chunks = chunks,
+            match super::chunks::copy_stack_chunks(self.state, self.owner_tstate, &mut self.chunks)
+            {
+                Ok(()) => {}
                 Err(error) => {
                     tracing::debug!(
                         error = %error,
