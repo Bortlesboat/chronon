@@ -47,6 +47,8 @@ class ThreadSnapshot:
     @property
     def id(self) -> int: ...
     @property
+    def interpreter_id(self) -> int: ...
+    @property
     def has_gil(self) -> bool: ...
     @property
     def on_cpu(self) -> bool: ...
@@ -264,6 +266,7 @@ class Profiler:
         native: bool = False,
         mode: SamplingMode = SamplingMode.All,
         blocking: bool = False,
+        subinterpreters: bool = False,
     ) -> None: ...
     def sample(self) -> list[ThreadSnapshot]:
         """Take a single sample, returning stack traces for all captured threads."""

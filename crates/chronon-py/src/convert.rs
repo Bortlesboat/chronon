@@ -85,6 +85,9 @@ pub(crate) struct ThreadSnapshot {
     /// Native thread ID in the target process.
     #[pyo3(get)]
     id: u64,
+    /// Interpreter owning the innermost Python segment of this stack.
+    #[pyo3(get)]
+    interpreter_id: i64,
     flags: ThreadStatus,
     #[pyo3(get)]
     frames: Vec<FrameSnapshot>,
@@ -128,6 +131,7 @@ fn snapshot_frame_from(
 
 fn snapshot_thread_from(
     thread: &chronon::ThreadInfo,
+    interpreter_id: i64,
     interners: &mut StreamInterners,
 ) -> ThreadSnapshot {
     let frames = thread
@@ -138,6 +142,7 @@ fn snapshot_thread_from(
 
     ThreadSnapshot {
         id: thread.thread_id.as_u64(),
+        interpreter_id,
         flags: ThreadStatus::from_bits_truncate(thread.status.bits()),
         frames,
     }
@@ -149,8 +154,13 @@ pub(crate) fn snapshot_threads_from(
 ) -> Vec<ThreadSnapshot> {
     interpreters
         .iter()
-        .flat_map(|interpreter| &interpreter.threads)
-        .map(|thread| snapshot_thread_from(thread, interners))
+        .flat_map(|interpreter| {
+            interpreter
+                .threads
+                .iter()
+                .map(move |thread| (interpreter.interpreter_id, thread))
+        })
+        .map(|(interpreter_id, thread)| snapshot_thread_from(thread, interpreter_id, interners))
         .collect()
 }
 
@@ -204,6 +214,7 @@ mod tests {
             panic!("expected both threads");
         };
         assert_eq!((populated.id, empty.id), (21, 22));
+        assert_eq!((populated.interpreter_id, empty.interpreter_id), (1, 2));
         assert_eq!(populated.flags, ThreadStatus::default());
         assert_eq!(empty.flags, ThreadStatus::default());
         assert!(empty.frames.is_empty());

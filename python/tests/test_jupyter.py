@@ -88,6 +88,7 @@ def test_profile_context_uses_unbounded_default_duration(
             interval=100,
             mode="wall",
             opcodes=False,
+            subinterpreters=False,
         ),
         "tmp.chronon",
     )
@@ -98,6 +99,7 @@ def test_profile_context_uses_unbounded_default_duration(
         "interval_us": 100,
         "mode": jupyter.SamplingMode.All,
         "opcodes": False,
+        "subinterpreters": False,
     }
 
 
@@ -119,6 +121,7 @@ def test_profile_context_respects_explicit_duration(
             interval=100,
             mode="wall",
             opcodes=False,
+            subinterpreters=False,
         ),
         "tmp.chronon",
     )

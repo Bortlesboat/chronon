@@ -29,6 +29,7 @@ class _ProfileSelfContext:
         native: bool = False,
         blocking: bool = False,
         opcodes: bool = False,
+        subinterpreters: bool = False,
         compression: bool = True,
         duration_secs: float | None = None,
     ) -> None:
@@ -38,6 +39,7 @@ class _ProfileSelfContext:
         self._native = native
         self._blocking = blocking
         self._opcodes = opcodes
+        self._subinterpreters = subinterpreters
         self._compression = compression
         self._duration_secs = duration_secs
         self._job: types.ProfileProcessJob | None = None
@@ -54,6 +56,7 @@ class _ProfileSelfContext:
             native=self._native,
             blocking=self._blocking,
             opcodes=self._opcodes,
+            subinterpreters=self._subinterpreters,
             compression=self._compression,
         )
         return self._job
@@ -99,6 +102,7 @@ def profile_self(
     native: bool = False,
     blocking: bool = False,
     opcodes: bool = False,
+    subinterpreters: bool = False,
     compression: bool = True,
     duration_secs: float | None = None,
 ) -> _ProfileSelfContext:
@@ -113,6 +117,7 @@ def profile_self(
         native=native,
         blocking=blocking,
         opcodes=opcodes,
+        subinterpreters=subinterpreters,
         compression=compression,
         duration_secs=duration_secs,
     )
@@ -125,6 +130,7 @@ def stream_self(
     native: bool = False,
     blocking: bool = False,
     opcodes: bool = False,
+    subinterpreters: bool = False,
     duration_secs: float | None = None,
 ) -> types.ProcessRecordStream:
     return stream_process(
@@ -134,6 +140,7 @@ def stream_self(
         native=native,
         blocking=blocking,
         opcodes=opcodes,
+        subinterpreters=subinterpreters,
         duration_secs=duration_secs,
     )
 

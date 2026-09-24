@@ -354,3 +354,46 @@ class TestSamplingModes:
 
             finally:
                 client.close()
+
+
+def test_subinterpreter_snapshot_identity(server_socket, temp_script):
+    pytest.importorskip("_interpreters")
+    sock, port = server_socket
+    code = f"""
+import socket, time
+def sub_worker():
+    sock = socket.create_connection(('localhost', {port}))
+    sock.sendall(b'ready\\n')
+    time.sleep(1000)
+sub_worker()
+"""
+    script = temp_script(f"""
+        import _interpreters, threading
+        sub = _interpreters.create()
+        def main_worker():
+            _interpreters.exec(sub, {code!r})
+        thread = threading.Thread(target=main_worker)
+        thread.start()
+        thread.join()
+    """)
+    with managed_subprocess([sys.executable, str(script)]) as proc:
+        client, _ = sock.accept()
+        try:
+            _wait_for_signal(client, b"ready")
+            default = Profiler(proc.pid).sample()
+            assert all(thread.interpreter_id == 0 for thread in default)
+            assert find_thread_with_function(default, "sub_worker") is None
+            profiler = Profiler(proc.pid, subinterpreters=True)
+            sample = retry_sample(
+                profiler,
+                lambda sample: (
+                    find_thread_with_function(sample, "sub_worker") is not None
+                ),
+            )
+            thread = find_thread_with_function(sample, "sub_worker")
+            assert thread is not None
+            assert thread.interpreter_id == 1
+            assert "main_worker" in get_function_names(thread)
+            assert len({thread.id for thread in sample}) == len(sample) == 2
+        finally:
+            client.close()

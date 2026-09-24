@@ -95,6 +95,7 @@ code begins:
 | `--interval` | `-i` | `100` | Sample interval in microseconds. Lower values give finer resolution but higher overhead. |
 | `--mode` | `-m` | `wall` | Sampling mode: `wall`, `cpu`, `gil`, or `exception`. |
 | `--opcodes` | | off | Insert synthetic per-frame opcode markers into the profile for instruction-level analysis. |
+| `--subinterpreters` | | off | Include all Python interpreters. By default, capture only the main interpreter. |
 | `--output` | `-o` | | Save the binary profile to a file for later analysis. |
 
 Arguments follow standard CLI conventions. You can combine short forms:

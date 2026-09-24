@@ -14,6 +14,12 @@ package. For conceptual background on how the pieces fit together, see
 
 ---
 
+Capture APIs default to the main interpreter. Pass `subinterpreters=True` to
+`profile_process`, `profile_self`, `stream_process`, `stream_self`, or
+`types.Profiler` to include all interpreters. A nested interpreter call chain on
+one OS thread produces one sample, with `<interpreter N>` boundary frames. The
+option is also available as `%%profile --subinterpreters` in Jupyter.
+
 ## Module overview
 
 | Symbol | Kind | Summary |
@@ -63,6 +69,7 @@ chronon.profile_process(
     blocking: bool = False,
     opcodes: bool = False,
     compression: bool = True,
+    subinterpreters: bool = False,
 ) -> ProfileProcessJob
 ```
 
@@ -104,6 +111,7 @@ print(f"Collected {result.sample_count} samples")
 | `mode` | [`SamplingMode`](#chronon.types.SamplingMode) | `SamplingMode.All` | Which samples to keep. `All` keeps every sample (wall-clock). `CpuOnly` discards idle samples. `GilOnly` keeps only GIL-holding samples. `Exception` keeps only exception-handling samples. |
 | `native` | `bool` | `False` | When `True`, capture C/C++/Rust stack frames in addition to Python frames. Produces hybrid stacks. Higher overhead. See [Native Profiling](../guide/concepts.md#native-stack-unwinding). |
 | `blocking` | `bool` | `False` | When `True`, briefly suspend target threads during each sample for atomic snapshots. Reduces failed samples at the cost of small perturbation. See [Blocking vs Non-blocking](../internals/blocking-mode.md). |
+| `subinterpreters` | `bool` | `False` | Include all Python interpreters. By default, capture only the main interpreter. |
 | `compression` | `bool` | `True` | Compress binary sample data with zstd. Set to `False` to write an uncompressed profile. |
 | `opcodes` | `bool` | `False` | When `True`, record the bytecode opcode executing in each frame. Enables opcode-level analysis via per-frame `Frame.opcode`. |
 
@@ -129,6 +137,7 @@ chronon.profile_self(
     native: bool = False,
     blocking: bool = False,
     opcodes: bool = False,
+    subinterpreters: bool = False,
     compression: bool = True,
     duration_secs: float | None = None,
 ) -> context manager[ProfileProcessJob]
@@ -162,6 +171,7 @@ automatically. The context manager's `result` property contains the completed
 | `mode` | [`SamplingMode`](#chronon.types.SamplingMode) | `SamplingMode.All` | Sampling mode. |
 | `native` | `bool` | `False` | Enable native stack unwinding. |
 | `blocking` | `bool` | `False` | Use blocking mode. |
+| `subinterpreters` | `bool` | `False` | Include all Python interpreters. By default, capture only the main interpreter. |
 | `opcodes` | `bool` | `False` | Capture bytecode opcodes. |
 | `compression` | `bool` | `True` | Compress binary sample data with zstd. |
 | `duration_secs` | `float \| None` | `None` | Maximum profiling duration. `None` means profile until the context exits. |
@@ -179,6 +189,7 @@ chronon.stream_process(
     blocking: bool = False,
     opcodes: bool = False,
     duration_secs: float | None = None,
+    subinterpreters: bool = False,
 ) -> ProcessRecordStream
 ```
 
@@ -209,6 +220,7 @@ with chronon.stream_process(pid=12345, duration_secs=5.0) as records:
 | `mode` | [`SamplingMode`](#chronon.types.SamplingMode) | `SamplingMode.All` | Sampling mode. |
 | `native` | `bool` | `False` | Enable native stack unwinding. |
 | `blocking` | `bool` | `False` | Use blocking mode. |
+| `subinterpreters` | `bool` | `False` | Include all Python interpreters. By default, capture only the main interpreter. |
 | `opcodes` | `bool` | `False` | Capture bytecode opcodes. |
 | `duration_secs` | `float \| None` | `None` | Maximum streaming duration. `None` means stream until the target exits or `close()` is called. |
 
@@ -228,6 +240,7 @@ chronon.stream_self(
     native: bool = False,
     blocking: bool = False,
     opcodes: bool = False,
+    subinterpreters: bool = False,
     duration_secs: float | None = None,
 ) -> ProcessRecordStream
 ```
@@ -795,6 +808,7 @@ class chronon.types.Profiler(
     native: bool = False,
     mode: SamplingMode = SamplingMode.All,
     blocking: bool = False,
+    subinterpreters: bool = False,
 )
 ```
 
@@ -824,6 +838,7 @@ for t in threads:
 | `native` | `bool` | `False` | Enable native (C/C++/Rust) stack unwinding. |
 | `mode` | [`SamplingMode`](#chronon.types.SamplingMode) | `SamplingMode.All` | Filtering mode for which threads/states to include in samples. |
 | `blocking` | `bool` | `False` | Use blocking mode for atomic snapshots. |
+| `subinterpreters` | `bool` | `False` | Include all Python interpreters. By default, capture only the main interpreter. |
 
 **Raises:** `RuntimeError`; if the process does not exist, is not a
 supported Python process, or cannot be attached to.
@@ -901,6 +916,7 @@ you where it was in the code.
 | Property | Type | Description |
 |----------|------|-------------|
 | `id` | `int` | OS thread ID. |
+| `interpreter_id` | `int` | Interpreter owning the innermost Python stack segment. With `subinterpreters=True`, boundary frames identify the other interpreters on a shared OS thread. |
 | `has_gil` | `bool` | Thread currently holds the GIL. |
 | `on_cpu` | `bool` | Thread is running on a CPU core (not sleeping or blocked). |
 | `cpu_unknown` | `bool` | CPU state could not be determined. |

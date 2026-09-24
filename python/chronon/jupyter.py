@@ -54,6 +54,7 @@ except ImportError:
                 "duration": None,
                 "interval": 100,
                 "opcodes": False,
+                "subinterpreters": False,
                 "mode": "wall",
                 "output": None,
             },
@@ -107,6 +108,7 @@ if HAS_IPYTHON:
                 interval_us=args.interval,
                 mode=self._sampling_mode(args.mode),
                 opcodes=args.opcodes,
+                subinterpreters=args.subinterpreters,
             )
 
         def _execute_cell(self, cell: str, code_path: str) -> None:
@@ -163,6 +165,11 @@ if HAS_IPYTHON:
             type=int,
             default=100,
             help="Sample interval in microseconds (default: 100)",
+        )
+        @argument(
+            "--subinterpreters",
+            action="store_true",
+            help="Include Python subinterpreters",
         )
         @argument(
             "--opcodes",

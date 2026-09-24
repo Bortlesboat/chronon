@@ -31,6 +31,7 @@ impl Profiler {
     ///
     /// Args:
     ///     pid: Process ID to attach to.
+    ///     subinterpreters: Include interpreters other than the main interpreter.
     ///     native: Enable native (C/C++/Rust) stack unwinding.
     ///     mode: Sampling mode (`All`, `CpuOnly`, `GilOnly`, or `Exception`).
     ///     blocking: Enable blocking mode for atomic sampling.
@@ -43,11 +44,17 @@ impl Profiler {
     ///     `ValueError`: If target is not a Python process.
     ///     `RuntimeError`: If attachment fails.
     #[new]
-    #[pyo3(signature = (pid, native=false, mode=SamplingMode::All, blocking=false))]
-    fn new(pid: i32, native: bool, mode: SamplingMode, blocking: bool) -> PyResult<Self> {
+    #[pyo3(signature = (pid, native=false, mode=SamplingMode::All, blocking=false, subinterpreters=false))]
+    fn new(
+        pid: i32,
+        native: bool,
+        mode: SamplingMode,
+        blocking: bool,
+        subinterpreters: bool,
+    ) -> PyResult<Self> {
         validate_pid(pid)?;
         let options = chronon::SamplingOptions {
-            subinterpreters: false,
+            subinterpreters,
             mode: mode.into(),
             native,
             blocking,

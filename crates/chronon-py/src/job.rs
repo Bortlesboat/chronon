@@ -326,7 +326,7 @@ impl ProfileProcessJob {
 }
 
 #[pyfunction]
-#[pyo3(signature = (pid, output_path, duration_secs=5.0, sample_interval_us=1000, mode=SamplingMode::All, native=false, blocking=false, opcodes=false, compression=true))]
+#[pyo3(signature = (pid, output_path, duration_secs=5.0, sample_interval_us=1000, mode=SamplingMode::All, native=false, blocking=false, opcodes=false, compression=true, subinterpreters=false))]
 #[allow(clippy::too_many_arguments)]
 /// Start background profiling and write the captured profile to `output_path`.
 ///
@@ -337,6 +337,7 @@ impl ProfileProcessJob {
 ///         seconds; pass `None` to continue until cancelled or the target exits.
 ///     sample_interval_us: Sampling interval in microseconds.
 ///     mode: Sampling mode (`All`, `CpuOnly`, `GilOnly`, or `Exception`).
+///     subinterpreters: Include interpreters other than the main interpreter.
 ///     native: Enable native (C/C++/Rust) stack unwinding.
 ///     blocking: Enable blocking mode for atomic sampling.
 ///     opcodes: Record Python bytecode opcodes when available.
@@ -355,13 +356,14 @@ pub(crate) fn profile_process(
     blocking: bool,
     opcodes: bool,
     compression: bool,
+    subinterpreters: bool,
 ) -> PyResult<ProfileProcessJob> {
     validate_pid(pid)?;
     let duration = parse_capture_duration(duration_secs)?;
     let config = CaptureConfig::new(
         sample_interval_us,
         chronon::SamplingOptions {
-            subinterpreters: false,
+            subinterpreters,
             mode: mode.into(),
             native,
             blocking,

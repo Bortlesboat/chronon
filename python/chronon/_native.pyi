@@ -18,6 +18,7 @@ def profile_process(
     blocking: bool = False,
     opcodes: bool = False,
     compression: bool = True,
+    subinterpreters: bool = False,
 ) -> ProfileProcessJob: ...
 def stream_process(
     pid: int,
@@ -27,6 +28,7 @@ def stream_process(
     blocking: bool = False,
     opcodes: bool = False,
     duration_secs: float | None = None,
+    subinterpreters: bool = False,
 ) -> ProcessRecordStream: ...
 def is_python_process(pid: int) -> bool: ...
 def read_profile(path: PathLikeStr) -> Profile: ...

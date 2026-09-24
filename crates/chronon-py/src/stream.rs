@@ -122,13 +122,14 @@ impl Drop for ProcessRecordStream {
 }
 
 #[pyfunction]
-#[pyo3(signature = (pid, sample_interval_us=1000, mode=SamplingMode::All, native=false, blocking=false, opcodes=false, duration_secs=None))]
+#[pyo3(signature = (pid, sample_interval_us=1000, mode=SamplingMode::All, native=false, blocking=false, opcodes=false, duration_secs=None, subinterpreters=false))]
 /// Stream live samples from a process as `SampleRecord` values.
 ///
 /// Args:
 ///     pid: Process ID to attach to.
 ///     sample_interval_us: Sampling interval in microseconds.
 ///     mode: Sampling mode (`All`, `CpuOnly`, `GilOnly`, or `Exception`).
+///     subinterpreters: Include interpreters other than the main interpreter.
 ///     native: Enable native (C/C++/Rust) stack unwinding.
 ///     blocking: Enable blocking mode for atomic sampling.
 ///     opcodes: Record Python bytecode opcodes when available.
@@ -137,6 +138,7 @@ impl Drop for ProcessRecordStream {
 ///
 /// Returns:
 ///     A `ProcessRecordStream` iterator/context manager.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_process(
     pid: i32,
     sample_interval_us: u64,
@@ -145,12 +147,13 @@ pub(crate) fn stream_process(
     blocking: bool,
     opcodes: bool,
     duration_secs: Option<f64>,
+    subinterpreters: bool,
 ) -> PyResult<ProcessRecordStream> {
     validate_pid(pid)?;
     let config = CaptureConfig::new(
         sample_interval_us,
         chronon::SamplingOptions {
-            subinterpreters: false,
+            subinterpreters,
             mode: mode.into(),
             native,
             blocking,
