@@ -160,7 +160,15 @@ fn test_subinterpreter_stack_trace() {
     let (_responses, _streams) = accept_ready_connections(&listener, &["ready:main", "ready:sub"]);
 
     // WHEN
-    let trace = get_stack_trace_with_retry(fixture.pid()).expect("Failed to get stack trace");
+    let mut config = UnwinderConfig::default();
+    config.python.subinterpreters = true;
+    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+        .unwrap()
+        .init(chronon::ThreadSelection::AllThreads)
+        .unwrap();
+    let trace = unwinder
+        .get_stack_trace()
+        .expect("Failed to get stack trace");
 
     // THEN
     assert!(
@@ -177,6 +185,27 @@ fn test_subinterpreter_stack_trace() {
         .expect("Subinterpreter should be present");
     assert_interpreter_has_func(main_interp, &["main_worker"], "Main interpreter");
     assert_interpreter_has_func(sub_interp, &["sub_worker", "nested_func"], "Subinterpreter");
+}
+
+#[test]
+fn main_thread_selection_uses_the_main_interpreter() {
+    if !supports_concurrent_interpreters() {
+        return;
+    }
+    let (listener, port) = create_server_socket_ephemeral();
+    let fixture = PythonFixture::spawn_script(&single_subinterp_script(port));
+    let (_responses, _streams) = accept_ready_connections(&listener, &["ready:main", "ready:sub"]);
+    let mut unwinder =
+        create_unwinder_with_config_and_retry(fixture.pid(), UnwinderConfig::default())
+            .unwrap()
+            .init(chronon::ThreadSelection::MainThread)
+            .unwrap();
+    let trace = unwinder.get_stack_trace().unwrap();
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0].interpreter_id, 0);
+    assert_eq!(trace[0].threads.len(), 1);
+    #[cfg(target_os = "linux")]
+    assert_eq!(trace[0].threads[0].thread_id.as_u64(), fixture.pid() as u64);
 }
 
 /// Generate a subinterpreter worker script with two threads connecting back on the given port.
@@ -291,7 +320,15 @@ fn test_multiple_subinterpreters_with_threads() {
     );
 
     // WHEN
-    let trace = get_stack_trace_with_retry(fixture.pid()).expect("Failed to get stack trace");
+    let mut config = UnwinderConfig::default();
+    config.python.subinterpreters = true;
+    let mut unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+        .unwrap()
+        .init(chronon::ThreadSelection::AllThreads)
+        .unwrap();
+    let trace = unwinder
+        .get_stack_trace()
+        .expect("Failed to get stack trace");
 
     // THEN
     let interpreter_ids: std::collections::HashSet<_> =

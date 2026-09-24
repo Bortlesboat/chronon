@@ -23,7 +23,7 @@ use super::super::{
 impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Get native thread ID from thread state address if the Python thread state
     /// is fully initialized and carries a usable native tid.
-    pub(super) fn get_thread_id_for_tstate(
+    pub(in crate::unwinder::process_impl) fn get_thread_id_for_tstate(
         &self,
         tstate_addr: ThreadStateAddr,
     ) -> Result<Option<NativeThreadId>> {

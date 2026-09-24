@@ -32,18 +32,45 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         thread_snapshot: Option<ThreadStateSnapshot>,
         options: CaptureOptions,
     ) -> Result<ThreadUnwindOutcome> {
+        let suspended = self.needs_thread_suspension();
+        self.capture_thread(
+            ctx.tstate_addr,
+            options,
+            |unwinder, cpu_state, skip_walk| {
+                threads::unwind_stack_for_thread(
+                    &mut unwinder.state,
+                    ctx,
+                    cpu_state,
+                    if suspended { None } else { thread_snapshot },
+                    options.collect_locals,
+                    skip_walk,
+                )
+            },
+        )
+    }
+
+    /// Own one OS-thread stop around all Python reads, then merge its native stack once.
+    pub(super) fn capture_thread(
+        &mut self,
+        tstate_addr: chronon_python_engine::ThreadStateAddr,
+        options: CaptureOptions,
+        read_python: impl FnOnce(
+            &mut Self,
+            Option<chronon_process::state::CpuState>,
+            bool,
+        ) -> Result<threads::ThreadUnwindResult>,
+    ) -> Result<ThreadUnwindOutcome> {
         if !self.needs_thread_suspension() {
-            return self.unwind_running_thread(ctx, thread_snapshot, options.collect_locals);
+            return self.unwind_running_thread(tstate_addr, read_python);
         }
 
         #[cfg(target_os = "linux")]
         let cpu_state = (!self.state.profiling_config.capture_syscalls)
-            .then(|| self.precompute_cpu_state(ctx.tstate_addr))
+            .then(|| self.precompute_cpu_state(tstate_addr))
             .flatten();
         #[cfg(target_os = "macos")]
-        let cpu_state = self.precompute_cpu_state(ctx.tstate_addr);
-        let mut state =
-            self.prepare_thread_for_unwind(ctx.tstate_addr, options.observe_stop_state)?;
+        let cpu_state = self.precompute_cpu_state(tstate_addr);
+        let mut state = self.prepare_thread_for_unwind(tstate_addr, options.observe_stop_state)?;
         let stop_state = state.stop.state();
         #[cfg(target_os = "linux")]
         let cpu_state = state
@@ -58,7 +85,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             && matches!(state.stop, SamplingThreadStop::Unavailable)
         {
             return Err(Error::BlockingThreadNotStopped {
-                tstate: ctx.tstate_addr.as_usize(),
+                tstate: tstate_addr.as_usize(),
             });
         }
 
@@ -66,13 +93,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let unwind_result = time_phase!(
             self.state.collect_stats,
             self.state.stats.phase_timing.python_unwind,
-            threads::unwind_stack_for_thread(
-                &mut self.state,
-                ctx,
+            read_python(
+                self,
                 cpu_state,
-                None,
-                options.collect_locals,
-                options.pending_python.skip_walk(stop_state),
+                options.pending_python.skip_walk(stop_state)
             )
         );
         // The Python thread-state read may refer to a different native thread.
@@ -108,13 +132,16 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// if its thread ID matches the Python result.
     fn unwind_running_thread(
         &mut self,
-        ctx: threads::ThreadSampleContext,
-        thread_snapshot: Option<ThreadStateSnapshot>,
-        collect_locals: bool,
+        _tstate_addr: chronon_python_engine::ThreadStateAddr,
+        read_python: impl FnOnce(
+            &mut Self,
+            Option<chronon_process::state::CpuState>,
+            bool,
+        ) -> Result<threads::ThreadUnwindResult>,
     ) -> Result<ThreadUnwindOutcome> {
         #[cfg(target_os = "linux")]
         let observation = if self.state.syscall_sampler.is_some() {
-            self.get_thread_id_for_tstate(ctx.tstate_addr)?
+            self.get_thread_id_for_tstate(_tstate_addr)?
                 .and_then(|tid| self.observe_syscall(tid))
         } else {
             None
@@ -137,14 +164,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let mut result = time_phase!(
             self.state.collect_stats,
             self.state.stats.phase_timing.python_unwind,
-            threads::unwind_stack_for_thread(
-                &mut self.state,
-                ctx,
-                cpu_state,
-                thread_snapshot,
-                collect_locals,
-                false,
-            )
+            read_python(self, cpu_state, false)
         )?;
         #[cfg(target_os = "linux")]
         if let Some((tid, syscall)) = syscall {
@@ -237,7 +257,11 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     where
         F: FnMut(ThreadSample<'_>) -> Result<()>,
     {
-        self.capture_threads(CaptureOptions::default(), &mut |event| {
+        let options = CaptureOptions {
+            subinterpreters: self.state.python_config.subinterpreters,
+            ..CaptureOptions::default()
+        };
+        self.capture_threads(options, &mut |event| {
             let ThreadSampleEvent::Thread(sample) = event else {
                 return Ok(());
             };
@@ -252,7 +276,11 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         reuse: crate::native::CapturedSampleBatch,
     ) -> (crate::native::CapturedSampleBatch, u32, Result<()>) {
         let mut batch = reuse;
-        let outcome = self.capture_threads(CaptureOptions::default(), &mut |event| {
+        let options = CaptureOptions {
+            subinterpreters: self.state.python_config.subinterpreters,
+            ..CaptureOptions::default()
+        };
+        let outcome = self.capture_threads(options, &mut |event| {
             let ThreadSampleEvent::Thread(mut sample) = event else {
                 return Ok(());
             };

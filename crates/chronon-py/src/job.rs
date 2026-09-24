@@ -361,6 +361,7 @@ pub(crate) fn profile_process(
     let config = CaptureConfig::new(
         sample_interval_us,
         chronon::SamplingOptions {
+            subinterpreters: false,
             mode: mode.into(),
             native,
             blocking,

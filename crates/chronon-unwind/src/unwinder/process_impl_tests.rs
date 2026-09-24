@@ -53,10 +53,15 @@ fn successful_sampling_releases_unselected_stops() {
     assert!(controller.has_outstanding_stop(tid));
 
     let offsets = chronon_python_engine::offsets::test_support::debug_offsets();
-    let process = Process::Linux(chronon_process::LinuxProcess::new(pid).unwrap());
+    // The empty runtime lives in this process; the controller owns the fixture's stop.
+    let process =
+        Process::Linux(chronon_process::LinuxProcess::new(std::process::id() as i32).unwrap());
+    let runtime = vec![0u8; offsets.runtime_state.interpreters_head.as_usize() + 8];
     let mut unwinder = RemoteUnwinder::new_for_test(process, offsets)
         .unwrap()
         .into_initialized();
+    unwinder.state.runtime_start_address =
+        chronon_process::RemoteAddress::new(runtime.as_ptr() as usize);
     unwinder.state.interpreter_addr = InterpreterStateAddr::NULL;
     unwinder.state.process_controller = Some(controller);
 
@@ -72,6 +77,37 @@ fn successful_sampling_releases_unselected_stops() {
         .as_ref()
         .expect("controller should remain attached")
         .has_outstanding_stop(tid));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn main_interpreter_capture_uses_the_cached_address() {
+    let offsets = chronon_python_engine::offsets::test_support::interpreter_thread_debug_offsets();
+    let process =
+        Process::Linux(chronon_process::LinuxProcess::new(std::process::id() as i32).unwrap());
+    let mut unwinder = RemoteUnwinder::new_for_test(process, offsets)
+        .unwrap()
+        .into_initialized();
+    let read_size = RemoteInterpreterStateReadSpec::new(&offsets, unwinder.state.runtime, false)
+        .unwrap()
+        .byte_len();
+    let mut interpreter = vec![0u8; read_size];
+    interpreter[..8].copy_from_slice(&1u64.to_ne_bytes());
+    unwinder.state.interpreter_addr = InterpreterStateAddr::new(interpreter.as_ptr() as usize);
+    unwinder.state.runtime_start_address = chronon_process::RemoteAddress::NULL;
+
+    // Neither the runtime list nor its next interpreter is readable. An empty
+    // main interpreter must also ignore a main-thread address left by finalization.
+    for tstate in [ThreadStateAddr::NULL, ThreadStateAddr::new(1)] {
+        unwinder.state.tstate_addr = tstate;
+        assert!(unwinder.get_stack_trace().unwrap().is_empty());
+    }
+
+    interpreter[8..16].copy_from_slice(&17i64.to_ne_bytes());
+    let error = unwinder.get_stack_trace().unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("main interpreter changed identity"));
 }
 
 #[test]

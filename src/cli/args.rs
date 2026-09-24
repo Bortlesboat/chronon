@@ -168,6 +168,10 @@ pub(crate) struct RunCaptureArgs {
     #[command(flatten)]
     pub(super) tuning: NativeTuningArgs,
 
+    /// Include subinterpreters (by default only the main interpreter is sampled)
+    #[arg(long, conflicts_with = "native_only", help_heading = "Stack Unwinding")]
+    pub(super) subinterpreters: bool,
+
     /// Sample all OS threads, not just Python ones (requires --native)
     #[arg(long, requires = "native", help_heading = "Stack Unwinding")]
     pub(super) native_all_threads: bool,
@@ -187,6 +191,7 @@ pub(crate) struct RunCaptureArgs {
             "native_symbols",
             "no_gc",
             "no_cache",
+            "subinterpreters",
             "opcodes",
             "native_max_frames",
             "syscalls",

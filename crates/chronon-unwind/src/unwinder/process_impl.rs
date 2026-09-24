@@ -3,6 +3,7 @@
 //! This module contains the implementation of `RemoteUnwinder` for the `Process` type,
 //! providing methods like `init()` and `get_stack_trace()`.
 
+mod interpreter_threads;
 mod sampling_backend;
 
 use std::time::Instant;
@@ -113,6 +114,8 @@ enum SamplingThreadStop {
 /// scheduler-state reads.
 #[derive(Clone, Copy, Default)]
 struct CaptureOptions {
+    /// Include every interpreter in this capture, regardless of profiling scope.
+    subinterpreters: bool,
     /// Read local variables if local-variable capture is configured.
     collect_locals: bool,
     /// Read or skip Python frames while the stop is pending.
@@ -163,7 +166,9 @@ fn starting_tstate<P: ProcessMemory>(
     state: RemoteInterpreterState,
     unwinder_state: &RemoteUnwinderState<P>,
 ) -> Option<ThreadStateAddr> {
-    if matches!(unwinder_state.thread_selection, ThreadSelection::OnlyActive) {
+    if matches!(unwinder_state.thread_selection, ThreadSelection::OnlyActive)
+        && !unwinder_state.runtime.is_free_threaded()
+    {
         state.gil_locked.then_some(state.gil_holder)
     } else if unwinder_state.tstate_addr.is_null() {
         Some(state.threads_head)
@@ -177,6 +182,8 @@ fn thread_sample_context(
     tstate_addr: ThreadStateAddr,
 ) -> threads::ThreadSampleContext {
     threads::ThreadSampleContext {
+        filter_thread: true,
+        track_entry_frames: false,
         tstate_addr,
         gil_holder_tstate: state.gil_holder,
         gc_frame: state.gc_frame,
@@ -340,9 +347,18 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
         }
 
         if self.state.frame_cache_offsets().is_some() {
+            let first = if self.state.python_config.subinterpreters {
+                chronon_python_engine::read_interpreters_head(
+                    &self.state.handle,
+                    runtime_start_address,
+                    &self.state.debug_offsets,
+                )?
+            } else {
+                self.state.interpreter_addr
+            };
             chronon_python_engine::clear_last_profiled_frames(
                 &self.state.handle,
-                self.state.interpreter_addr,
+                first,
                 &self.state.debug_offsets,
             )?;
         }
@@ -472,6 +488,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     pub fn get_stack_trace(&mut self) -> Result<Vec<InterpreterResult>> {
         self.collect_stack_trace(
             CaptureOptions {
+                subinterpreters: self.state.python_config.subinterpreters,
                 collect_locals: true,
                 ..CaptureOptions::default()
             },
@@ -483,7 +500,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         )
     }
 
-    /// Collect thread stacks and stop issues for one dump attempt.
+    /// Collect thread stacks and stop issues across all interpreters for one dump attempt.
     ///
     /// Reads Python frames even if a stop is pending. Resumes stopped threads
     /// before returning, including on error.
@@ -494,6 +511,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     pub fn get_dump_stack_trace(&mut self) -> Result<Vec<DumpInterpreterResult>> {
         self.collect_stack_trace(
             CaptureOptions {
+                subinterpreters: true,
                 collect_locals: true,
                 pending_python: PendingPythonRead::Read,
                 observe_stop_state: true,
@@ -518,27 +536,40 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         mut push_thread: impl FnMut(&mut T, OwnedThreadSample),
     ) -> Result<Vec<T>> {
         let mut results = Vec::new();
-        let mut current_interpreter_id = None;
+        let mut interpreter_ids = Vec::new();
+        let subinterpreters = options.subinterpreters;
         self.capture_threads(options, &mut |event| {
             match event {
                 ThreadSampleEvent::BeginInterpreter(interpreter_id) => {
-                    current_interpreter_id = Some(interpreter_id);
+                    if subinterpreters {
+                        interpreter_ids.push(interpreter_id);
+                    }
                     results.push(new_interpreter(interpreter_id));
                 }
                 ThreadSampleEvent::Thread(sample) => match sample.interpreter_id {
                     None => {
                         if results.is_empty() {
+                            if subinterpreters {
+                                interpreter_ids.push(NATIVE_ONLY_INTERPRETER_ID);
+                            }
                             results.push(new_interpreter(NATIVE_ONLY_INTERPRETER_ID));
                         }
                         push_thread(&mut results[0], sample);
                     }
                     Some(interpreter_id) => {
-                        let result = results.last_mut().ok_or_else(|| {
+                        let result = if subinterpreters {
+                            interpreter_ids
+                                .iter()
+                                .position(|id| *id == interpreter_id)
+                                .and_then(|index| results.get_mut(index))
+                        } else {
+                            results.first_mut()
+                        }
+                        .ok_or_else(|| {
                             Error::InvalidData(
-                                "thread sample arrived before its interpreter event".to_string(),
+                                "thread sample arrived before its interpreter event".into(),
                             )
                         })?;
-                        debug_assert_eq!(current_interpreter_id, Some(interpreter_id));
                         push_thread(result, sample);
                     }
                 },
@@ -583,43 +614,29 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         #[cfg(target_os = "macos")]
         self.maybe_refresh_native_modules()?;
         self.state.caches.begin_sample();
-        if self.native_enabled() && self.state.include_native_threads {
-            self.state.seen_threads.clear();
-        }
-        let mut interpreter_walk = std::mem::take(&mut self.state.interpreter_walk);
-        interpreter_walk.reset();
+        self.state.seen_threads.clear();
         let result = (|| {
-            self.state.seen_interpreters.clear();
-
-            let mut current_interpreter = self.state.interpreter_addr;
-            // Only track the seen set when sweeping every interpreter; targeted
-            // single-thread profiling visits one and would otherwise prune the rest.
-            let full_sweep = self.state.tstate_addr.is_null();
-
-            while let Some(interpreter_addr) =
-                interpreter_walk
-                    .visit(current_interpreter)
-                    .map_err(|source| Error::InvalidPythonStructure {
-                        structure: "Python interpreter list",
-                        source: Box::new(source),
-                    })?
-            {
-                if full_sweep {
-                    self.state.seen_interpreters.insert(interpreter_addr);
+            if options.subinterpreters {
+                self.capture_all_interpreters(options, sink)?;
+            } else if !self.state.interpreter_addr.is_null() {
+                // Init resolves ID zero. CPython keeps the main interpreter in
+                // static runtime storage, even when subinterpreters come and go.
+                let mut read = self.read_interpreter_for_sample(self.state.interpreter_addr)?;
+                if read.state.interpreter_id != 0 {
+                    return Err(Error::InvalidData(
+                        "main interpreter changed identity during sampling".into(),
+                    ));
                 }
-                let (next_interp, should_break) =
-                    self.capture_single_interpreter(interpreter_addr, options, sink)?;
-
-                if should_break {
-                    break;
+                if read.state.threads_head.is_null() {
+                    // Finalization clears the thread list before unlinking the
+                    // interpreter. Do not follow a cached main-thread address.
+                    self.state.seen_interpreters.clear();
+                    self.state
+                        .caches
+                        .prune_interpreters(&self.state.seen_interpreters);
+                } else {
+                    self.capture_single_interpreter(&mut read, options, sink)?;
                 }
-                current_interpreter = next_interp;
-            }
-
-            if full_sweep {
-                self.state
-                    .caches
-                    .prune_interpreters(&self.state.seen_interpreters);
             }
 
             if self.native_enabled() && self.state.include_native_threads {
@@ -628,8 +645,6 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
             Ok(())
         })();
-        self.state.interpreter_walk = interpreter_walk;
-
         // A completed deferred stop can belong to a thread omitted from the
         // Python walk. Resume every stop the controller still owns before
         // reporting success. A resume failure turns the sample into an error,
@@ -645,24 +660,24 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         result
     }
 
+    // Borrow the prefetched snapshot so this handoff does not copy its thread-state buffer.
+    #[inline(always)]
     fn capture_single_interpreter<F>(
         &mut self,
-        interp_addr: InterpreterStateAddr,
+        read: &mut InterpreterRead,
         options: CaptureOptions,
         sink: &mut F,
-    ) -> Result<(InterpreterStateAddr, bool)>
+    ) -> Result<()>
     where
         F: FnMut(ThreadSampleEvent) -> Result<()>,
     {
-        let InterpreterRead {
-            state,
-            mut thread_snapshot,
-        } = self.read_interpreter_for_sample(interp_addr)?;
+        let state = read.state;
+        let thread_snapshot = &mut read.thread_snapshot;
         self.update_caches_from_interpreter(state);
 
         let Some(starting_tstate) = starting_tstate(state, &self.state) else {
             self.forget_tstate_for_interpreter(state.address);
-            return Ok((state.next, false));
+            return Ok(());
         };
         self.remember_tstate_for_interpreter(state.address, starting_tstate);
         sink(ThreadSampleEvent::BeginInterpreter(state.interpreter_id))?;
@@ -675,8 +690,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 .visit(current_tstate)
                 .map_err(|error| self.thread_list_error(error))?
             {
-                let thread_snapshot =
-                    take_matching_thread_snapshot(&mut thread_snapshot, tstate_addr);
+                let thread_snapshot = take_matching_thread_snapshot(thread_snapshot, tstate_addr);
                 let ThreadUnwindOutcome {
                     python:
                         threads::ThreadUnwindResult {
@@ -711,7 +725,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
                 current_tstate = next_tstate;
                 if !self.state.tstate_addr.is_null()
-                    || matches!(self.state.thread_selection, ThreadSelection::OnlyActive)
+                    || (matches!(self.state.thread_selection, ThreadSelection::OnlyActive)
+                        && !self.state.runtime.is_free_threaded())
                 {
                     // A single-thread walk still validates the next link for a
                     // cycle or limit violation before it stops.
@@ -722,13 +737,13 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 }
             }
 
-            let should_break = !self.state.tstate_addr.is_null();
-            Ok((state.next, should_break))
+            Ok(())
         })();
         self.state.thread_walk = thread_walk;
         result
     }
 
+    // Forcing this reader inline introduces extra moves of the large snapshot.
     fn read_interpreter_for_sample(
         &mut self,
         addr: InterpreterStateAddr,

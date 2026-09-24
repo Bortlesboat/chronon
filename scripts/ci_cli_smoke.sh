@@ -108,6 +108,7 @@ assert_surface run "
 --show-stats
 --startup-timeout
 --stats-format
+--subinterpreters
 --subprocesses
 --syscalls
 --version
@@ -195,7 +196,7 @@ chronon run --pid "$PID" -d 250ms -f gecko --gecko-skip-idle \
   -o "$TMPDIR/profile.gecko.json"
 chronon run --pid "$PID" -d 250ms -f speedscope -o "$TMPDIR/profile.speedscope.json"
 chronon run --pid "$PID" -d 250ms -f chrometrace -o "$TMPDIR/profile.trace.json"
-chronon run --pid "$PID" -d 250ms -f stackcollapse --opcodes \
+chronon run --pid "$PID" -d 250ms -f stackcollapse --opcodes --subinterpreters \
   -o "$TMPDIR/profile.folded"
 chronon run --pid "$PID" -d 250ms -f binary --binary-compression true \
   -o "$TMPDIR/profile.bin"

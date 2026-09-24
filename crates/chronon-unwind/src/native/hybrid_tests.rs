@@ -280,6 +280,55 @@ fn multiple_groups_keep_native_frames_between_activations() {
 }
 
 #[test]
+fn nested_interpreter_labels_follow_the_native_frames_of_their_segment() {
+    let native = complete_stack(
+        vec![
+            python_runtime_frame("inner_slot"),
+            native_frame("inner_extension"),
+            python_runtime_frame("middle_slot"),
+            native_frame("middle_extension"),
+            python_runtime_frame("outer_slot"),
+            native_frame("native_caller"),
+        ],
+        vec![0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000],
+    );
+
+    let result = merge_test(
+        vec![
+            python_frame("inner", false),
+            FrameInfo::synthetic("<interpreter 2>"),
+            python_frame("middle", true),
+            FrameInfo::synthetic("<interpreter 1>"),
+            python_frame("outer", true),
+            FrameInfo::synthetic("<interpreter 0>"),
+        ],
+        native,
+        &[
+            FrameAddr::new(0x1800),
+            FrameAddr::new(0x3800),
+            FrameAddr::new(0x5800),
+        ],
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(
+        names(result),
+        [
+            "inner",
+            "inner_extension",
+            "<interpreter 2>",
+            "middle",
+            "middle_extension",
+            "<interpreter 1>",
+            "outer",
+            "<interpreter 0>",
+            "native_caller",
+        ]
+    );
+}
+
+#[test]
 fn adjacent_mapped_activations_share_an_insertion_boundary() {
     let native = complete_stack(
         vec![

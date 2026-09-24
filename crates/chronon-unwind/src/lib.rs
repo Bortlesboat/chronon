@@ -393,7 +393,8 @@ pub struct IncompleteFrameWalkReason {
 /// are not registered with a Python interpreter carry `None`; they also have no
 /// frame-walk incompleteness reason.
 pub struct ThreadSample<'a> {
-    /// Owning Python interpreter, or `None` for a native-only thread.
+    /// Interpreter owning the innermost Python segment, or `None` for a native-only thread.
+    /// With subinterpreters enabled, boundary frames identify outer interpreter segments.
     pub interpreter_id: Option<i64>,
     /// Native OS thread ID.
     pub thread_id: NativeThreadId,

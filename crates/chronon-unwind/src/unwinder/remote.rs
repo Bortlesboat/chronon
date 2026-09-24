@@ -116,6 +116,7 @@ pub(crate) struct RemoteUnwinderState<P: ProcessMemory> {
 #[derive(Clone, Copy)]
 /// Runtime features that affect Python frame and object reads.
 pub(crate) struct PythonRuntimeConfig {
+    pub(crate) subinterpreters: bool,
     pub(crate) gc: bool,
     pub(crate) opcodes: bool,
     pub(crate) locals: Option<chronon_python_engine::LocalRenderMode>,
@@ -125,6 +126,7 @@ pub(crate) struct PythonRuntimeConfig {
 impl From<super::config::PythonUnwindConfig> for PythonRuntimeConfig {
     fn from(config: super::config::PythonUnwindConfig) -> Self {
         let super::config::PythonUnwindConfig {
+            subinterpreters,
             gc,
             opcodes,
             frame_cache: _,
@@ -132,6 +134,7 @@ impl From<super::config::PythonUnwindConfig> for PythonRuntimeConfig {
             track_imports,
         } = config;
         Self {
+            subinterpreters,
             gc,
             opcodes,
             locals,
@@ -210,6 +213,13 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
             ))]
             r_debug_reader: None,
         })
+    }
+
+    pub(crate) fn should_skip_python_thread(&self, status: crate::ThreadStatus) -> bool {
+        (self.thread_selection == ThreadSelection::OnlyActive
+            && !status.contains(crate::ThreadStatus::HAS_GIL))
+            || (self.profiling_config.skip_non_matching_threads
+                && status.should_skip(self.profiling_config.mode))
     }
 
     #[inline]

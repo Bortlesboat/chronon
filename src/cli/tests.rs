@@ -9,6 +9,76 @@ use super::enums::LocalsDisplayMode;
 use super::{CaptureOptions, Cli, Commands, OutputFormat, ProfileMode, StatsFormat};
 
 #[test]
+fn subinterpreters_are_opt_in_and_forwarded_to_children() {
+    for enabled in [false, true] {
+        let mut argv = vec!["chronon", "run", "--pid", "1234"];
+        if enabled {
+            argv.push("--subinterpreters");
+        }
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let Commands::Run(args) = cli.command else {
+            unreachable!();
+        };
+        let capture = args.resolve().config.opts.capture;
+        assert_eq!(
+            capture
+                .to_unwinder_config(chronon::ProfilingMode::Wall)
+                .python
+                .subinterpreters,
+            enabled
+        );
+        let mut child = std::process::Command::new("chronon");
+        capture.append_run_flags(&mut child);
+        assert_eq!(
+            child.get_args().any(|arg| arg == "--subinterpreters"),
+            enabled
+        );
+    }
+    assert!(Cli::try_parse_from([
+        "chronon",
+        "run",
+        "--pid",
+        "1234",
+        "--native-only",
+        "--subinterpreters"
+    ])
+    .is_err());
+    #[cfg(target_os = "linux")]
+    assert!(Cli::try_parse_from([
+        "chronon",
+        "run",
+        "--pid",
+        "1234",
+        "--perf",
+        "--subinterpreters"
+    ])
+    .is_err());
+}
+
+#[test]
+fn dump_always_includes_all_interpreters() {
+    for target in [
+        vec!["--pid", "1234"],
+        vec!["1234", "--subprocesses"],
+        vec!["--core", "python.core"],
+    ] {
+        let cli = Cli::try_parse_from(["chronon", "dump"].into_iter().chain(target)).unwrap();
+        let Commands::Dump(args) = cli.command else {
+            unreachable!();
+        };
+        assert!(
+            args.resolve()
+                .options
+                .capture
+                .to_unwinder_config(chronon::ProfilingMode::All)
+                .python
+                .subinterpreters
+        );
+    }
+    assert!(Cli::try_parse_from(["chronon", "dump", "1234", "--subinterpreters"]).is_err());
+}
+
+#[test]
 fn native_only_marks_native_unwinding_enabled() {
     let mut capture = CaptureOptions::default();
     capture.enable_native_only();

@@ -47,6 +47,7 @@ impl Profiler {
     fn new(pid: i32, native: bool, mode: SamplingMode, blocking: bool) -> PyResult<Self> {
         validate_pid(pid)?;
         let options = chronon::SamplingOptions {
+            subinterpreters: false,
             mode: mode.into(),
             native,
             blocking,

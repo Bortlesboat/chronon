@@ -169,7 +169,7 @@ Examples:
     )]
     Run(RunArgs),
 
-    /// One-shot stack dump with source context
+    /// One-shot stack dump of all Python interpreters with source context
     #[command(after_help = "\
 Examples:
   chronon dump 1234                       Dump all threads (PID can be positional)

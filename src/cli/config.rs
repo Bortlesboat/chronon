@@ -368,6 +368,7 @@ impl CaptureOptions {
             ..Default::default()
         };
         chronon::SamplingOptions {
+            subinterpreters: args.subinterpreters,
             mode: profiling_mode,
             native: false,
             blocking: args.base.blocking,
@@ -401,6 +402,7 @@ impl CaptureOptions {
                 base,
                 python,
                 tuning,
+                subinterpreters: true,
                 native_all_threads,
                 #[cfg(target_os = "linux")]
                 perf: false,
@@ -477,6 +479,9 @@ impl CaptureOptions {
         }
         if self.show_python_runtime() {
             cmd.arg("--show-python-runtime");
+        }
+        if self.unwinder.python.subinterpreters {
+            cmd.arg("--subinterpreters");
         }
         if self.no_gc() {
             cmd.arg("--no-gc");

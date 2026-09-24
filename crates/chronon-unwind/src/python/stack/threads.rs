@@ -24,6 +24,9 @@ use chronon_python_engine::{
 
 /// Context for sampling a thread's stack. All fields public for struct literal construction.
 pub(crate) struct ThreadSampleContext {
+    /// Apply selection and mode filters here, or after combining interpreter segments.
+    pub(crate) filter_thread: bool,
+    pub(crate) track_entry_frames: bool,
     pub(crate) tstate_addr: ThreadStateAddr,
     pub(crate) gil_holder_tstate: ThreadStateAddr,
     pub(crate) gc_frame: FrameAddr,
@@ -82,6 +85,15 @@ pub(crate) fn populate_initial_state_data<P: ProcessMemory>(
         )));
     }
 
+    let interpreter_state = if !all_threads || !unwinder_state.python_config.subinterpreters {
+        chronon_python_engine::find_main_interpreter(
+            &unwinder_state.handle,
+            interpreter_state,
+            &unwinder_state.debug_offsets,
+        )?
+    } else {
+        interpreter_state
+    };
     if all_threads {
         return Ok((interpreter_state, ThreadStateAddr::NULL));
     }
@@ -487,6 +499,16 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
         frame_snapshot,
     } = read_thread_state_for_sample(unwinder_state, current_tstate, thread_snapshot)?;
 
+    // A shared GIL may name a holder from another interpreter. Never walk that
+    // state using this interpreter's GC, cache, or ownership context.
+    if ts.interp()? != ctx.interp_addr {
+        return Ok(ThreadUnwindResult {
+            thread_info: None,
+            traversed_thread_id: None,
+            next_tstate: ThreadStateAddr::NULL,
+        });
+    }
+
     // Per-thread gc_frame (3.12 fork) takes priority over per-interpreter gc_frame
     let per_thread_gc_frame = ts.gc_frame()?;
     let gc_frame = if !per_thread_gc_frame.is_null() {
@@ -521,23 +543,14 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
         status
     );
 
-    let should_skip = if unwinder_state.profiling_config.skip_non_matching_threads {
-        let skip = status.should_skip(unwinder_state.profiling_config.mode);
-        if skip {
-            debug_log!(
-                "Thread skipped",
-                "unwind_stack_for_thread: skipping thread {} (mode {:?}, status {:?})",
-                tid,
-                unwinder_state.profiling_config.mode,
-                status
-            );
-        }
-        skip
-    } else {
-        false
-    };
-
-    if should_skip {
+    if ctx.filter_thread && unwinder_state.should_skip_python_thread(status) {
+        debug_log!(
+            "Thread skipped",
+            "unwind_stack_for_thread: skipping thread {} (mode {:?}, status {:?})",
+            tid,
+            unwinder_state.profiling_config.mode,
+            status
+        );
         return Ok(ThreadUnwindResult {
             thread_info: None,
             traversed_thread_id: Some(tid),
@@ -579,6 +592,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
     let collected_frames = collect_frames(
         unwinder_state,
         FrameWalkContext {
+            track_entry_frames: ctx.track_entry_frames || unwinder_state.native_enabled(),
             initial_frame: frame_addr,
             base_frame: base_frame_addr,
             gc_frame,

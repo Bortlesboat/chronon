@@ -41,7 +41,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         top_frame_snapshot: Option<FrameSnapshot>,
     ) -> Self {
         let imports = ImportTracker::new(state.python_config.track_imports);
-        let track_entry_frames = state.native_enabled();
+        let track_entry_frames = ctx.track_entry_frames;
         // Move the reusable Vec headers into the walker. Borrowing this buffer
         // through `state` would conflict with the walker's mutable state
         // access; moving it allocates nothing.

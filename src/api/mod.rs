@@ -18,6 +18,8 @@ use crate::{HybridUnwinder, ProfilingMode, PythonUnwinder, UnwinderConfig};
 /// Options applied when a [`Sampler`] attaches to a process.
 #[derive(Clone, Copy, Default)]
 pub struct SamplingOptions {
+    /// Include subinterpreters as well as the main interpreter.
+    pub subinterpreters: bool,
     /// Select which thread states produce samples.
     pub mode: ProfilingMode,
     /// Include native frames around Python frames.
@@ -42,6 +44,7 @@ impl SamplingOptions {
         config.profiling.blocking = self.blocking;
         config.native.enabled = self.native;
         config.python.opcodes = self.opcodes;
+        config.python.subinterpreters = self.subinterpreters;
     }
 }
 
@@ -146,6 +149,7 @@ mod tests {
         let config = SamplingOptions::default().unwinder_config();
 
         assert!(!config.native.enabled);
+        assert!(!config.python.subinterpreters);
         assert!(config.python.frame_cache.is_some());
         assert!(!config.profiling.skip_non_matching_threads);
     }
@@ -153,6 +157,7 @@ mod tests {
     #[test]
     fn sampling_options_preserve_custom_unwinder_settings() {
         let options = SamplingOptions {
+            subinterpreters: true,
             mode: ProfilingMode::Cpu,
             native: true,
             blocking: true,
@@ -169,6 +174,7 @@ mod tests {
         expected.profiling.blocking = true;
         expected.native.enabled = true;
         expected.python.opcodes = true;
+        expected.python.subinterpreters = true;
         options.apply_to(&mut customized);
         assert_eq!(customized, expected);
     }

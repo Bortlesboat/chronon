@@ -81,6 +81,7 @@ For hybrid Python + native stack behavior and trade-offs, see
 |--------|---------|-------------|
 | `--native` | off | Capture hybrid Python + native (C/C++/Rust) stacks |
 | `--native-only` | off | Profile as a native binary, skip Python detection |
+| `--subinterpreters` | off | Include all Python interpreters; by default only the main interpreter is sampled |
 | `--native-all-threads` | off | Sample all OS threads, not just Python ones (requires `--native`) |
 | `--native-symbols <LEVEL>` | `full` | Native symbol detail: `dynsym` reads only exported ELF dynamic symbols without debug files, `functions` resolves all available function names without DWARF, and `full` adds source lines and inline frames; unresolved frames use module+offset |
 | `--with-gsym` | off | Linux only. Generate missing GSYM files in the background and imply `--native-symbols full`; existing GSYM files are read without this option |
@@ -132,6 +133,17 @@ For hybrid Python + native stack behavior and trade-offs, see
     `--native-stack-size`. If only kernel stacks are blocked, retry with
     `--kernel false` for user-space stacks only.
 
+
+`chronon run` selects interpreter ID 0 by default. Add `--subinterpreters`
+to include other interpreters. Nested interpreters on one OS thread produce one
+stack and one sample weight, with `<interpreter N>` markers identifying their
+Python stack segments. Sleeping threads that have released the GIL remain visible
+in wall mode.
+
+`--subinterpreters` cannot be combined with `--native-only` or `--perf`. Perf uses
+its own sampling path and does not apply interpreter selection. With
+`--native --native-all-threads`, excluded interpreter threads can still appear as
+native stacks; `--subinterpreters` controls which Python frames are included.
 
 ### Output options
 
@@ -333,7 +345,8 @@ printf 'stop\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
 
 ## `chronon dump`
 
-Capture a single-shot stack trace from a live process or core file.
+Capture a single-shot stack trace from a live process or core file. Python stack
+dumps always include all interpreters.
 
 ```
 chronon dump <PID> [OPTIONS]

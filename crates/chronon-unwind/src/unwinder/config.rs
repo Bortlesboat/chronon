@@ -18,7 +18,6 @@ pub enum ThreadSelection {
     /// Profile all threads in the process.
     AllThreads,
     /// Profile only the main thread.
-    /// Profile the first interpreter's main thread.
     MainThread,
     /// Profile each locked interpreter's current GIL holder.
     OnlyActive,
@@ -130,6 +129,8 @@ impl Default for NativeStackSize {
 /// Python-specific unwinding options.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct PythonUnwindConfig {
+    /// Include all interpreters. By default only interpreter ID zero is sampled.
+    pub subinterpreters: bool,
     /// Include GC frames in stack traces.
     pub gc: bool,
     /// Include bytecode opcode information.
@@ -306,6 +307,7 @@ mod tests {
                 frame_cache: None,
                 locals: None,
                 track_imports: false,
+                subinterpreters: false,
             },
             collect_stats: true,
         };
