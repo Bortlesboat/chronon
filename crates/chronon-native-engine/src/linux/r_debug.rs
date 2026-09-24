@@ -133,8 +133,7 @@ impl<P: ProcessMemory> RDebugReader<P> {
         Ok(link_map.l_next)
     }
 
-    fn read_link_map_image_inner(&self, addr: u64) -> Result<LinkMapImage> {
-        let link_map: LinkMap = self.read_struct(addr)?;
+    fn read_link_map_image_inner(&self, link_map: &LinkMap) -> Result<LinkMapImage> {
         let mut name = smallvec::SmallVec::new();
         if link_map.l_name != 0 {
             while name.len() < 4096 {
@@ -373,13 +372,12 @@ impl<P: ProcessMemory> LinkMapReader for RDebugReader<P> {
             .map_err(crate::Error::from)
     }
 
-    fn read_link_map_next(&self, addr: u64) -> crate::Result<u64> {
-        self.read_link_map_next_inner(addr)
-            .map_err(crate::Error::from)
+    fn read_link_map(&self, addr: u64) -> crate::Result<LinkMap> {
+        self.read_struct(addr).map_err(crate::Error::from)
     }
 
-    fn read_link_map_image(&self, addr: u64) -> crate::Result<LinkMapImage> {
-        self.read_link_map_image_inner(addr)
+    fn read_link_map_image(&self, link_map: &LinkMap) -> crate::Result<LinkMapImage> {
+        self.read_link_map_image_inner(link_map)
             .map_err(crate::Error::from)
     }
 

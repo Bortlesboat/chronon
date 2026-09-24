@@ -14,6 +14,7 @@ use crate::SymModule;
 use crate::{
     path_to_name, JitSymbol, ModuleImageBase, ModuleSource, NativeUnwinderCore, RawNativeStack,
 };
+use chronon_process::elf::LinkMap;
 #[cfg(test)]
 use chronon_process::proc_maps::parse_proc_maps_line;
 use chronon_process::proc_maps::{proc_maps_entries_iter, ProcMapEntry};
@@ -91,8 +92,8 @@ pub struct EnsureUnwindModulesResult {
 pub(super) trait LinkMapReader {
     /// Return whether the dynamic linker permits a stable traversal now.
     fn is_consistent(&self) -> Result<bool>;
-    fn read_link_map_next(&self, addr: u64) -> Result<u64>;
-    fn read_link_map_image(&self, addr: u64) -> Result<LinkMapImage>;
+    fn read_link_map(&self, addr: u64) -> Result<LinkMap>;
+    fn read_link_map_image(&self, link_map: &LinkMap) -> Result<LinkMapImage>;
     fn link_map_tail(&self) -> Result<u64>;
 }
 
@@ -279,13 +280,16 @@ impl ModuleManager {
         if self.last_link_map_tail == 0 {
             if let Ok(tail) = reader.link_map_tail() {
                 self.last_link_map_tail = tail;
-                self.last_link_map_image = reader.read_link_map_image(tail).ok();
+                self.last_link_map_image = reader
+                    .read_link_map(tail)
+                    .and_then(|link_map| reader.read_link_map_image(&link_map))
+                    .ok();
             }
             return false;
         }
 
-        match reader.read_link_map_next(self.last_link_map_tail) {
-            Ok(0) => match reader.read_link_map_image(self.last_link_map_tail) {
+        match reader.read_link_map(self.last_link_map_tail) {
+            Ok(link_map) if link_map.l_next == 0 => match reader.read_link_map_image(&link_map) {
                 Ok(image) if self.last_link_map_image.as_ref() == Some(&image) => false,
                 Ok(_) => {
                     self.refresh_pending = true;
@@ -341,7 +345,10 @@ impl ModuleManager {
         match reader.link_map_tail() {
             Ok(tail) => {
                 self.last_link_map_tail = tail;
-                self.last_link_map_image = reader.read_link_map_image(tail).ok();
+                self.last_link_map_image = reader
+                    .read_link_map(tail)
+                    .and_then(|link_map| reader.read_link_map_image(&link_map))
+                    .ok();
                 self.refresh_pending = false;
                 self.refresh_failed = false;
             }

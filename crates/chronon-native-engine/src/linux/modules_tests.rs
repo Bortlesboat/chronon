@@ -586,12 +586,18 @@ impl LinkMapReader for MockLinkMapReader {
         Ok(self.consistent)
     }
 
-    fn read_link_map_next(&self, _addr: u64) -> Result<u64> {
+    fn read_link_map(&self, _addr: u64) -> Result<LinkMap> {
         if self.next_read_succeeds {
-            self.next_for_tail.ok_or_else(|| crate::Error::ModuleState {
-                operation: "read link-map next",
-                detail: "missing mock value".to_string(),
-            })
+            self.next_for_tail
+                .map(|next| {
+                    let mut link_map = <LinkMap as bytemuck::Zeroable>::zeroed();
+                    link_map.l_next = next;
+                    link_map
+                })
+                .ok_or_else(|| crate::Error::ModuleState {
+                    operation: "read link map",
+                    detail: "missing mock value".to_string(),
+                })
         } else {
             Err(crate::Error::ModuleState {
                 operation: "read link-map next",
@@ -600,7 +606,7 @@ impl LinkMapReader for MockLinkMapReader {
         }
     }
 
-    fn read_link_map_image(&self, _addr: u64) -> Result<LinkMapImage> {
+    fn read_link_map_image(&self, _link_map: &LinkMap) -> Result<LinkMapImage> {
         Ok(LinkMapImage {
             load_bias: 0,
             name: SmallVec::new(),
@@ -625,11 +631,11 @@ impl LinkMapReader for UnreadableConsistencyReader {
         })
     }
 
-    fn read_link_map_next(&self, _addr: u64) -> Result<u64> {
+    fn read_link_map(&self, _addr: u64) -> Result<LinkMap> {
         unreachable!()
     }
 
-    fn read_link_map_image(&self, _addr: u64) -> Result<LinkMapImage> {
+    fn read_link_map_image(&self, _link_map: &LinkMap) -> Result<LinkMapImage> {
         unreachable!()
     }
 
@@ -666,14 +672,13 @@ fn test_check_for_changes_reanchors_after_old_tail_read_error() {
     };
     assert!(mgr.check_for_changes_with(&unreadable_tail_reader));
 
-    mgr.update_link_map_tail_with(&unreadable_tail_reader);
-
     let stabilized_reader = MockLinkMapReader {
         consistent: true,
         tail: Some(0x2000),
         next_for_tail: Some(0),
         next_read_succeeds: true,
     };
+    mgr.update_link_map_tail_with(&stabilized_reader);
     assert!(!mgr.check_for_changes_with(&stabilized_reader));
 }
 
