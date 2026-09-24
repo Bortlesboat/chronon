@@ -204,6 +204,8 @@ pub struct NativeSampleProcessor {
     hide_python_runtime: bool,
     native_stats: NativeUnwinderStats,
     strings: Vec<Rc<str>>,
+    python_frames: Vec<FrameInfo>,
+    insertion_boundaries: Vec<usize>,
     merge_errors: FxHashMap<crate::SampleErrorKind, u64>,
     collect_stats: bool,
     symbolization_time: Duration,
@@ -241,6 +243,8 @@ impl NativeSampleProcessor {
             hide_python_runtime,
             native_stats: NativeUnwinderStats::default(),
             strings: Vec::new(),
+            python_frames: Vec::new(),
+            insertion_boundaries: Vec::new(),
             merge_errors: FxHashMap::default(),
             collect_stats: setup.collect_stats,
             symbolization_time: Duration::ZERO,
@@ -260,7 +264,8 @@ impl NativeSampleProcessor {
         self.prepare_batch(&mut batch);
         let mut failed = false;
         for thread in &mut batch.threads {
-            let mut python_frames = Vec::with_capacity(thread.frames.len());
+            let mut python_frames = std::mem::take(&mut self.python_frames);
+            python_frames.reserve(thread.frames.len());
             for frame in &batch.frames[thread.frames.clone()] {
                 python_frames.push(FrameInfo {
                     file_name: Rc::clone(&self.strings[frame.file]),
@@ -271,11 +276,14 @@ impl NativeSampleProcessor {
                     basename_start: frame.basename_start,
                 });
             }
-            let Some(frames) = self.process(
-                python_frames,
+            let frames = self.process(
+                &mut python_frames,
                 thread.raw_native.take(),
                 thread.fatal_native_truncation,
-            ) else {
+            );
+            python_frames.clear();
+            self.python_frames = python_frames;
+            let Some(frames) = frames else {
                 failed = true;
                 break;
             };
@@ -320,14 +328,13 @@ impl NativeSampleProcessor {
 
     fn process(
         &mut self,
-        python_frames: Vec<FrameInfo>,
+        python_frames: &mut Vec<FrameInfo>,
         raw_native: Option<RawNativeStack>,
         fatal_native_truncation: crate::FatalNativeTruncation,
     ) -> Option<FrameList> {
         let Some(raw_native) = raw_native else {
-            let mut python_frames = python_frames;
-            super::hybrid::clear_entry_frames(&mut python_frames);
-            return Some(FrameList::owned(python_frames));
+            super::hybrid::clear_entry_frames(python_frames);
+            return Some(FrameList::owned(std::mem::take(python_frames)));
         };
 
         let stop_reason = raw_native.stop_reason();
@@ -347,15 +354,21 @@ impl NativeSampleProcessor {
         let prepared = crate::time_phase!(
             self.collect_stats,
             self.merge_time,
-            super::hybrid::prepare_hybrid_merge(
+            super::hybrid::plan_hybrid_merge(
                 python_frames,
                 raw_native,
                 self.hide_python_runtime,
+                &mut self.insertion_boundaries,
             )
         );
         let (native_frames, mut sink) = match prepared {
-            Ok(prepared) => prepared,
-            Err((error, _)) => {
+            Ok((native_frames, truncated)) => super::hybrid::prepared_merge(
+                python_frames.drain(..),
+                native_frames,
+                self.insertion_boundaries.drain(..),
+                truncated,
+            ),
+            Err(error) => {
                 // A truncated native walk can fail alignment as an expected
                 // consequence. Do not count that as an ordinary merge error.
                 if !native_truncated {

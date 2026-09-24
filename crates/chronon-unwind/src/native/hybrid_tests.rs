@@ -84,12 +84,29 @@ fn merge_test(
 ) -> Result<Vec<HybridFrame>, (MergeAlignmentCause, Vec<FrameInfo>)> {
     bind_entry_frames(&mut python_frames, entry_addresses);
     let TestNativeStack { raw, symbolized } = native_stack;
-    let (native_frames, mut sink) = prepare_hybrid_merge(python_frames, raw, hide_python_runtime)?;
+    let mut boundaries = Vec::new();
+    let (native_frames, truncated) = match plan_hybrid_merge(
+        &mut python_frames,
+        raw,
+        hide_python_runtime,
+        &mut boundaries,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => return Err((error, python_frames)),
+    };
+    let (native_frames, mut sink) = prepared_merge(
+        python_frames.drain(..),
+        native_frames,
+        boundaries.drain(..),
+        truncated,
+    );
     sink.reserve_frames(native_frames.len());
     for (input_index, frame) in native_frames.into_iter().enumerate() {
         sink.push_frame(input_index, symbolized[frame.pc() as usize - 1].clone());
     }
     let frames = sink.finish();
+    assert!(python_frames.is_empty());
+    assert!(boundaries.is_empty());
     assert!(frames.iter().all(|frame| {
         matches!(frame, HybridFrame::Native(_))
             || matches!(frame, HybridFrame::Python(frame) if frame.entry_frame == EntryFrameState::NONE)

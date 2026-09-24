@@ -49,26 +49,20 @@ fn trim_native_bootstrap_suffix(frames: &mut Vec<HybridFrame>) {
 }
 
 /// Native frame indices selected by Python entry addresses.
-struct EntryFrameMapping {
-    mapped_frame_indices: Vec<usize>,
+struct EntryFrameMapping<'a> {
+    mapped_frame_indices: &'a mut Vec<usize>,
     truncated: bool,
 }
 
-/// Python insertion boundaries after mapped native activations are removed.
-struct HybridMergePlan {
-    insertion_boundaries: Vec<usize>,
-    truncated_tail: bool,
-}
-
-impl EntryFrameMapping {
+impl<'a> EntryFrameMapping<'a> {
     fn compact_native_frames(
         self,
         native_frames: &mut Vec<RawNativeFrame>,
         hide_python_runtime: bool,
-    ) -> HybridMergePlan {
+    ) -> bool {
         // Removing mapped activations changes later insertion indices. Rewrite
         // each boundary to the number of native frames retained before it.
-        let mut insertion_boundaries = self.mapped_frame_indices;
+        let insertion_boundaries = self.mapped_frame_indices;
         let mut mapped_index = 0;
         let mut input_index = 0;
         let mut retained_count = 0;
@@ -90,10 +84,7 @@ impl EntryFrameMapping {
         });
         debug_assert_eq!(mapped_index, insertion_boundaries.len());
 
-        HybridMergePlan {
-            insertion_boundaries,
-            truncated_tail: self.truncated,
-        }
+        self.truncated
     }
 }
 
@@ -174,15 +165,16 @@ impl<I: Iterator<Item = FrameAddr>> Iterator for EntryFrameSlotIter<'_, I> {
     }
 }
 
-fn validate_entry_frame_mapping(
+fn validate_entry_frame_mapping<'a>(
     native_stack: &RawNativeStack,
     python_frames: &[FrameInfo],
-) -> std::result::Result<EntryFrameMapping, FrameAddr> {
+    mapped_frame_indices: &'a mut Vec<usize>,
+) -> std::result::Result<EntryFrameMapping<'a>, FrameAddr> {
     let entry_addresses = python_frames
         .iter()
         .filter_map(|frame| frame.entry_frame.address())
         .map(|address| FrameAddr::new(address.as_usize()));
-    let mut mapped_frame_indices = Vec::new();
+    mapped_frame_indices.clear();
     for slot in EntryFrameSlotIter::new(native_stack.frames(), entry_addresses) {
         match slot {
             EntryFrameSlot::Mapped(frame_index) => {
@@ -206,24 +198,32 @@ fn validate_entry_frame_mapping(
     })
 }
 
-pub(crate) struct HybridMergeSink {
-    python_frames: std::iter::Peekable<std::vec::IntoIter<FrameInfo>>,
-    insertion_boundaries: std::iter::Peekable<std::vec::IntoIter<usize>>,
+pub(crate) struct HybridMergeSink<P = std::vec::IntoIter<FrameInfo>, B = std::vec::IntoIter<usize>>
+where
+    P: ExactSizeIterator<Item = FrameInfo>,
+    B: Iterator<Item = usize>,
+{
+    python_frames: std::iter::Peekable<P>,
+    insertion_boundaries: std::iter::Peekable<B>,
     frames: Vec<HybridFrame>,
     truncated_tail: bool,
     input_frame_count: usize,
 }
 
-fn prepared_merge(
-    python_frames: Vec<FrameInfo>,
+pub(crate) fn prepared_merge<P, B>(
+    python_frames: P,
     native_frames: Vec<RawNativeFrame>,
-    insertion_boundaries: Vec<usize>,
+    insertion_boundaries: B,
     truncated_tail: bool,
-) -> (Vec<RawNativeFrame>, HybridMergeSink) {
+) -> (Vec<RawNativeFrame>, HybridMergeSink<P, B>)
+where
+    P: ExactSizeIterator<Item = FrameInfo>,
+    B: Iterator<Item = usize>,
+{
     let input_frame_count = native_frames.len();
     let sink = HybridMergeSink {
-        python_frames: python_frames.into_iter().peekable(),
-        insertion_boundaries: insertion_boundaries.into_iter().peekable(),
+        python_frames: python_frames.peekable(),
+        insertion_boundaries: insertion_boundaries.peekable(),
         frames: Vec::new(),
         truncated_tail,
         input_frame_count,
@@ -231,7 +231,7 @@ fn prepared_merge(
     (native_frames, sink)
 }
 
-impl HybridMergeSink {
+impl<P: ExactSizeIterator<Item = FrameInfo>, B: Iterator<Item = usize>> HybridMergeSink<P, B> {
     fn push_groups_at(&mut self, input_index: usize) {
         // Symbolization can expand one raw frame into several output frames.
         // Insert by raw input index so expansion does not move the boundary.
@@ -269,7 +269,9 @@ impl HybridMergeSink {
     }
 }
 
-impl SymbolizedNativeFrameSink for HybridMergeSink {
+impl<P: ExactSizeIterator<Item = FrameInfo>, B: Iterator<Item = usize>> SymbolizedNativeFrameSink
+    for HybridMergeSink<P, B>
+{
     fn reserve_frames(&mut self, frame_count: usize) {
         self.frames
             .reserve(frame_count + self.python_frames.len() + usize::from(self.truncated_tail));
@@ -287,18 +289,37 @@ pub(crate) fn prepare_hybrid_merge(
     native_stack: RawNativeStack,
     hide_python_runtime: bool,
 ) -> Result<(Vec<RawNativeFrame>, HybridMergeSink), (MergeAlignmentCause, Vec<FrameInfo>)> {
+    let mut boundaries = Vec::new();
+    match plan_hybrid_merge(
+        &mut python_frames,
+        native_stack,
+        hide_python_runtime,
+        &mut boundaries,
+    ) {
+        Ok((native_frames, truncated)) => Ok(prepared_merge(
+            python_frames.into_iter(),
+            native_frames,
+            boundaries.into_iter(),
+            truncated,
+        )),
+        Err(error) => Err((error, python_frames)),
+    }
+}
+
+pub(crate) fn plan_hybrid_merge(
+    python_frames: &mut Vec<FrameInfo>,
+    native_stack: RawNativeStack,
+    hide_python_runtime: bool,
+    boundaries: &mut Vec<usize>,
+) -> Result<(Vec<RawNativeFrame>, bool), MergeAlignmentCause> {
+    boundaries.clear();
     // Native unwinding represents the runtime activation that owns the GC
     // marker, so the Python-only synthetic marker is not merged.
     python_frames.retain(|frame| !(frame.is_synthetic() && frame.is_func("<GC>")));
 
     if native_stack.is_empty() {
         let native_frames = native_stack.into_frames();
-        return Ok(prepared_merge(
-            python_frames,
-            native_frames,
-            Vec::new(),
-            false,
-        ));
+        return Ok((native_frames, false));
     }
 
     let first_real_frame = python_frames.iter().find(|frame| !frame.is_synthetic());
@@ -311,10 +332,11 @@ pub(crate) fn prepare_hybrid_merge(
             target: "chronon::unwinder::native",
             "Python group is missing entry-frame metadata"
         );
-        return Err((MergeAlignmentCause::MissingEntryFrame, python_frames));
+        return Err(MergeAlignmentCause::MissingEntryFrame);
     }
 
-    let entry_mapping = match validate_entry_frame_mapping(&native_stack, &python_frames) {
+    let entry_mapping = match validate_entry_frame_mapping(&native_stack, python_frames, boundaries)
+    {
         Ok(mapping) => mapping,
         Err(entry_frame_addr) => {
             tracing::trace!(
@@ -323,26 +345,16 @@ pub(crate) fn prepare_hybrid_merge(
                 native_frames = ?native_stack.frames(),
                 "entry frame is outside the captured native stack"
             );
-            return Err((
-                MergeAlignmentCause::UnmappedEntryFrame {
-                    address: entry_frame_addr.as_usize(),
-                },
-                python_frames,
-            ));
+            return Err(MergeAlignmentCause::UnmappedEntryFrame {
+                address: entry_frame_addr.as_usize(),
+            });
         }
     };
     let mut native_frames = native_stack.into_frames();
-    let HybridMergePlan {
-        insertion_boundaries,
-        truncated_tail,
-    } = entry_mapping.compact_native_frames(&mut native_frames, hide_python_runtime);
+    let truncated_tail =
+        entry_mapping.compact_native_frames(&mut native_frames, hide_python_runtime);
 
-    Ok(prepared_merge(
-        python_frames,
-        native_frames,
-        insertion_boundaries,
-        truncated_tail,
-    ))
+    Ok((native_frames, truncated_tail))
 }
 
 #[cfg(test)]

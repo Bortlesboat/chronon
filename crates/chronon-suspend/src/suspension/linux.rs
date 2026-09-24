@@ -128,6 +128,7 @@ pub struct ProcessController {
     next_stop_generation: u64,
     pid: i32,
     threads: BTreeMap<i32, ThreadState>,
+    poll_tids: Vec<i32>,
     next_thread_discovery: Option<Instant>,
     root_process_exit: Option<ProcessExit>,
     #[cfg(test)]
@@ -149,6 +150,7 @@ impl ProcessController {
             next_stop_generation: 1,
             pid,
             threads: BTreeMap::new(),
+            poll_tids: Vec::new(),
             next_thread_discovery: None,
             root_process_exit: None,
             #[cfg(test)]
@@ -670,14 +672,17 @@ impl ProcessController {
         // other ProcessController instances sharing the same tracer process
         // (e.g. parallel tests). Using waitpid(-pgid) can consume ptrace stops
         // belonging to a different controller and resume threads it shouldn't.
-        let tids: Vec<i32> = self.threads.keys().copied().collect();
+        let mut tids = std::mem::take(&mut self.poll_tids);
+        tids.extend(self.threads.keys().copied());
         let mut first_error = None;
-        for tid in tids {
+        for &tid in &tids {
             if let Err(error) = self.drain_one_thread(tid) {
                 first_error.get_or_insert(error);
             }
         }
 
+        tids.clear();
+        self.poll_tids = tids;
         first_error.map_or(Ok(()), Err)
     }
 
