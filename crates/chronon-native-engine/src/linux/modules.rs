@@ -124,6 +124,8 @@ impl ModuleManager {
         for module in modules {
             let mut symbol_module =
                 SymModule::from_live_module(module, &self.process, captured.last());
+            // A library can be replaced after the module snapshot was taken.
+            // Check its mapping on both sides of the symbol read.
             if symbol_module.needs_memory_symbol_capture() && self.mapping_still_current(module) {
                 if let Some(symbols) = module
                     .image_base
@@ -149,17 +151,26 @@ impl ModuleManager {
             return false;
         };
         let maps_path = format!("/proc/{}/maps", self.process.pid());
-        std::fs::read_to_string(maps_path)
-            .ok()
-            .and_then(|maps| Self::parse_maps(&maps).ok())
-            .is_some_and(|maps| {
-                maps.iter().any(|current| {
-                    current.avma_range == module.avma_range
-                        && current.file_identity == Some(identity)
-                        && current.backing == module.backing
-                        && current.path == module.path
-                })
-            })
+        let Ok(maps) = std::fs::read_to_string(maps_path) else {
+            return false;
+        };
+        let mut found = false;
+        // Validate every line even after a match, as parse_maps does.
+        for entry in proc_maps_entries_iter(&maps) {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let range = entry.address_range.start as u64..entry.address_range.end as u64;
+            if found || range != module.avma_range {
+                continue;
+            }
+            found = Self::module_from_map(entry).is_some_and(|current| {
+                current.file_identity == Some(identity)
+                    && current.backing == module.backing
+                    && current.path == module.path
+            });
+        }
+        found
     }
 
     /// Create a new module manager for the given process.
