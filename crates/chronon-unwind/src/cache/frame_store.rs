@@ -297,6 +297,17 @@ impl FrameCache {
         &self.stats
     }
 
+    /// Exchange cached contents while keeping each cache's cumulative statistics.
+    pub(crate) fn swap_contents(&mut self, other: &mut Self) {
+        std::mem::swap(self, other);
+        std::mem::swap(&mut self.stats, &mut other.stats);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+        self.last_hit.set(0);
+    }
+
     /// Advance slot ages once per sample.
     pub(crate) fn begin_sweep(&mut self) {
         self.epoch += 1;

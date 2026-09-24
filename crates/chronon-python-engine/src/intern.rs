@@ -242,6 +242,12 @@ impl CodeTable {
         Some(id.owner()) == self.owner.0 && id.index() < self.metas.len()
     }
 
+    /// Exchange cached contents while keeping each cache's cumulative statistics.
+    pub fn swap_contents(&mut self, other: &mut Self) {
+        std::mem::swap(self, other);
+        std::mem::swap(&mut self.stats, &mut other.stats);
+    }
+
     /// Flush address-keyed state and reclaim code metadata if CPython's
     /// generation counter moved.
     pub fn check_generation(&mut self, new_generation: u64) {
@@ -249,6 +255,11 @@ impl CodeTable {
             return;
         }
         self.generation = new_generation;
+        self.invalidate();
+    }
+
+    /// Forget address-derived metadata when the owning interpreter changes.
+    pub fn invalidate(&mut self) {
         self.owner = OwnerId::default();
         self.by_addr.clear();
         self.location_cache.clear();

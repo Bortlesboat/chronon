@@ -619,7 +619,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             if full_sweep {
                 self.state
                     .caches
-                    .prune_tstates(&self.state.seen_interpreters);
+                    .prune_interpreters(&self.state.seen_interpreters);
             }
 
             if self.native_enabled() && self.state.include_native_threads {
@@ -902,6 +902,9 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 
     /// Update code object and TLBC caches based on available generation counters.
     fn update_caches_from_interpreter(&mut self, state: RemoteInterpreterState) {
+        self.state
+            .caches
+            .select_interpreter(state.address, state.interpreter_id);
         if let Some(code_gen) = state.code_object_generation {
             self.state.caches.check_code_object_generation(code_gen);
         }

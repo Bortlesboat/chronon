@@ -92,10 +92,20 @@ impl TLBCCache {
             false
         } else {
             self.generation = new_generation;
-            self.entries.clear();
-            self.stats.invalidations += 1;
+            self.clear();
             true
         }
+    }
+
+    /// Exchange cached contents while keeping each cache's cumulative statistics.
+    pub(crate) fn swap_contents(&mut self, other: &mut Self) {
+        std::mem::swap(self, other);
+        std::mem::swap(&mut self.stats, &mut other.stats);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.stats.invalidations += 1;
     }
 
     /// Looks up cached TLBC array, removing stale entries (generation mismatch).
