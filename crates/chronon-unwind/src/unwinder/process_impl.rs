@@ -3,7 +3,7 @@
 //! This module contains the implementation of `RemoteUnwinder` for the `Process` type,
 //! providing methods like `init()` and `get_stack_trace()`.
 
-mod interpreter_threads;
+pub(crate) mod interpreter_threads;
 mod sampling_backend;
 
 use std::time::Instant;

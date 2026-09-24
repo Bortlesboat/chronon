@@ -5,7 +5,7 @@ use chronon_process::{state::CpuState, NativeThreadId, Process};
 use chronon_python_engine::{
     InterpreterStateAddr, InterpreterStateWalk, ThreadStateAddr, ThreadStateWalk,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     thread_sample_context, threads, CaptureOptions, Initialized, InterpreterRead,
@@ -23,6 +23,17 @@ struct ThreadGroup {
     id: NativeThreadId,
     states: Vec<ThreadState>,
     has_active_state: bool,
+}
+
+/// Capacity retained between samples; identities are rediscovered every time.
+#[derive(Default)]
+pub(crate) struct InterpreterScratch {
+    groups: Vec<ThreadGroup>,
+    by_tid: FxHashMap<NativeThreadId, usize>,
+    live_ids: FxHashSet<i64>,
+    threads: ThreadStateWalk,
+    segments: Vec<(i64, ThreadInfo)>,
+    markers: FxHashMap<i64, FrameInfo>,
 }
 
 impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
@@ -50,10 +61,13 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 self.state.seen_interpreters.insert(address);
                 let mut read = self.read_interpreter_for_sample(address)?;
                 if read.state.next.is_null() {
+                    self.state.interpreter_threads = None;
                     self.capture_single_interpreter(&mut read, options, sink)?;
                 } else {
                     self.capture_interpreter_threads(read, &mut walk, options, sink)?;
                 }
+            } else {
+                self.state.interpreter_threads = None;
             }
             self.state
                 .caches
@@ -71,13 +85,31 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         options: CaptureOptions,
         sink: &mut impl FnMut(ThreadSampleEvent) -> Result<()>,
     ) -> Result<()> {
-        let groups = self.discover_thread_groups(read, walk, sink)?;
+        let mut scratch = self.state.interpreter_threads.take().unwrap_or_default();
+        let result = self.capture_interpreter_groups(read, walk, options, sink, &mut scratch);
+        scratch.segments.clear();
+        self.state.interpreter_threads = Some(scratch);
+        result
+    }
+
+    fn capture_interpreter_groups(
+        &mut self,
+        read: InterpreterRead,
+        walk: &mut InterpreterStateWalk,
+        options: CaptureOptions,
+        sink: &mut impl FnMut(ThreadSampleEvent) -> Result<()>,
+        scratch: &mut InterpreterScratch,
+    ) -> Result<()> {
+        self.discover_thread_groups(read, walk, sink, scratch)?;
+        scratch
+            .markers
+            .retain(|id, _| scratch.live_ids.contains(id));
         let main_tid = if self.state.tstate_addr.is_null() {
             None
         } else {
             self.get_thread_id_for_tstate(self.state.tstate_addr)?
         };
-        for group in groups {
+        for group in &scratch.groups {
             let selected = match self.state.thread_selection {
                 ThreadSelection::AllThreads => true,
                 ThreadSelection::MainThread => main_tid == Some(group.id),
@@ -90,7 +122,14 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             let mut interpreter_id = group.states[0].interpreter_id;
             let outcome =
                 self.capture_thread(group.states[0].address, options, |unwinder, cpu, skip| {
-                    let segment = unwinder.read_thread_group(&group, cpu, skip, options)?;
+                    let segment = unwinder.read_thread_group(
+                        group,
+                        cpu,
+                        skip,
+                        options,
+                        &mut scratch.segments,
+                        &mut scratch.markers,
+                    )?;
                     let traversed_thread_id = segment.as_ref().map(|(_, thread)| thread.thread_id);
                     let thread_info = segment
                         .map(|(owner, thread)| {
@@ -125,16 +164,26 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         mut read: InterpreterRead,
         walk: &mut InterpreterStateWalk,
         sink: &mut impl FnMut(ThreadSampleEvent) -> Result<()>,
-    ) -> Result<Vec<ThreadGroup>> {
-        let mut groups: Vec<ThreadGroup> = Vec::new();
-        let mut by_tid = FxHashMap::default();
+        scratch: &mut InterpreterScratch,
+    ) -> Result<()> {
+        let InterpreterScratch {
+            groups,
+            by_tid,
+            live_ids,
+            threads,
+            ..
+        } = scratch;
+        by_tid.clear();
+        live_ids.clear();
+        let mut group_count = 0;
         loop {
             let interpreter = read.state;
+            live_ids.insert(interpreter.interpreter_id);
             self.state.seen_interpreters.insert(interpreter.address);
             sink(ThreadSampleEvent::BeginInterpreter(
                 interpreter.interpreter_id,
             ))?;
-            let mut threads = ThreadStateWalk::default();
+            threads.reset();
             let mut next = interpreter.threads_head;
             while let Some(address) = threads
                 .visit(next)
@@ -154,12 +203,20 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     continue;
                 };
                 let index = *by_tid.entry(id).or_insert_with(|| {
-                    groups.push(ThreadGroup {
-                        id,
-                        states: Vec::new(),
-                        has_active_state: false,
-                    });
-                    groups.len() - 1
+                    if group_count == groups.len() {
+                        groups.push(ThreadGroup {
+                            id,
+                            states: Vec::new(),
+                            has_active_state: false,
+                        });
+                    }
+                    let group = &mut groups[group_count];
+                    group.id = id;
+                    group.states.clear();
+                    group.has_active_state = false;
+                    let index = group_count;
+                    group_count += 1;
+                    index
                 });
                 groups[index].states.push(ThreadState {
                     interpreter: interpreter.address,
@@ -186,7 +243,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             read = self.read_interpreter_for_sample(next)?;
         }
 
-        Ok(groups)
+        groups.truncate(group_count);
+        Ok(())
     }
 
     fn read_thread_group(
@@ -195,8 +253,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         cpu: Option<CpuState>,
         skip: bool,
         options: CaptureOptions,
+        segments: &mut Vec<(i64, ThreadInfo)>,
+        markers: &mut FxHashMap<i64, FrameInfo>,
     ) -> Result<Option<(i64, ThreadInfo)>> {
-        let mut segments = Vec::new();
+        segments.clear();
         for candidate in &group.states {
             let read = self.read_interpreter_for_sample(candidate.interpreter)?;
             if read.state.interpreter_id != candidate.interpreter_id {
@@ -223,13 +283,28 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 segments.push((candidate.interpreter_id, thread));
             }
         }
-        combine_segments(segments)
+        combine_segments_with_markers(segments, |id| {
+            markers
+                .entry(id)
+                .or_insert_with(|| FrameInfo::synthetic(&format!("<interpreter {id}>")))
+                .clone()
+        })
     }
 }
 
 /// Entry shims are on the C stack. Increasing addresses order segments from
 /// innermost to outermost on the architectures supported by the native merger.
+#[cfg(test)]
 fn combine_segments(mut segments: Vec<(i64, ThreadInfo)>) -> Result<Option<(i64, ThreadInfo)>> {
+    combine_segments_with_markers(&mut segments, |id| {
+        FrameInfo::synthetic(&format!("<interpreter {id}>"))
+    })
+}
+
+fn combine_segments_with_markers(
+    segments: &mut Vec<(i64, ThreadInfo)>,
+    mut marker: impl FnMut(i64) -> FrameInfo,
+) -> Result<Option<(i64, ThreadInfo)>> {
     let incomplete_reason = segments
         .iter()
         .find_map(|(_, thread)| thread.incomplete_reason);
@@ -257,7 +332,7 @@ fn combine_segments(mut segments: Vec<(i64, ThreadInfo)>) -> Result<Option<(i64,
         }
         segments.sort_by_key(|(_, thread)| anchor(thread));
         let mut previous = None;
-        for (_, thread) in &segments {
+        for (_, thread) in segments.iter() {
             for address in thread
                 .stack
                 .iter()
@@ -273,19 +348,22 @@ fn combine_segments(mut segments: Vec<(i64, ThreadInfo)>) -> Result<Option<(i64,
         }
     }
     let multiple = segments.len() > 1;
-    let mut segments = segments.into_iter();
+    let frame_count = segments
+        .iter()
+        .map(|(_, thread)| thread.stack.len() + 1)
+        .sum::<usize>();
+    let mut segments = segments.drain(..);
     let Some((owner, mut result)) = segments.next() else {
         return Ok(None);
     };
     result.status = status;
     if multiple && has_frames {
         let mut frames = std::mem::take(&mut result.stack).into_vec();
-        frames.push(FrameInfo::synthetic(&format!("<interpreter {owner}>")));
+        frames.reserve(frame_count - frames.len());
+        frames.push(marker(owner));
         for (interpreter, mut thread) in segments {
             frames.extend(thread.stack.into_vec());
-            frames.push(FrameInfo::synthetic(&format!(
-                "<interpreter {interpreter}>"
-            )));
+            frames.push(marker(interpreter));
             result.incomplete_reason = result.incomplete_reason.or(thread.incomplete_reason);
             if let (Some(locals), Some(more)) = (
                 &mut result.python_frame_locals,
@@ -446,6 +524,83 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
+    fn single_and_empty_discovery_release_retired_interpreter_scratch() {
+        for empty in [false, true] {
+            let mut fixture = GroupFixture::new();
+            fixture.interpreter[16..24].fill(0);
+            let offset = fixture
+                .unwinder
+                .state
+                .debug_offsets
+                .runtime_state
+                .interpreters_head
+                .as_usize();
+            let mut runtime = vec![0u8; offset + 8];
+            if !empty {
+                runtime[offset..offset + 8]
+                    .copy_from_slice(&(fixture.interpreter.as_ptr() as usize).to_ne_bytes());
+            }
+            fixture.unwinder.state.runtime_start_address =
+                chronon_process::RemoteAddress::new(runtime.as_ptr() as usize);
+            let mut scratch = Box::<InterpreterScratch>::default();
+            scratch
+                .markers
+                .insert(999, FrameInfo::synthetic("<interpreter 999>"));
+            fixture.unwinder.state.interpreter_threads = Some(scratch);
+            fixture
+                .unwinder
+                .capture_all_interpreters(CaptureOptions::default(), &mut |_| Ok(()))
+                .unwrap();
+            assert!(fixture.unwinder.state.interpreter_threads.is_none());
+            // A target that stays single/empty must not create new scratch.
+            fixture
+                .unwinder
+                .capture_all_interpreters(CaptureOptions::default(), &mut |_| Ok(()))
+                .unwrap();
+            assert!(fixture.unwinder.state.interpreter_threads.is_none());
+            if !empty {
+                fixture.unwinder.state.interpreter_threads = Some(Box::default());
+                let result = fixture
+                    .unwinder
+                    .capture_all_interpreters(CaptureOptions::default(), &mut |_| {
+                        Err(Error::InvalidData("callback failed".into()))
+                    });
+                assert!(result.is_err());
+                assert!(fixture.unwinder.state.interpreter_threads.is_none());
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn marker_pruning_keeps_live_interpreters_even_when_threads_are_filtered() {
+        let mut fixture = GroupFixture::new();
+        fixture.unwinder.state.thread_selection = ThreadSelection::OnlyActive;
+        let mut scratch = Box::<InterpreterScratch>::default();
+        for id in [1, 999] {
+            scratch
+                .markers
+                .insert(id, FrameInfo::synthetic(&format!("<interpreter {id}>")));
+        }
+        fixture.unwinder.state.interpreter_threads = Some(scratch);
+        let read = fixture.read();
+        fixture
+            .unwinder
+            .capture_interpreter_threads(
+                read,
+                &mut InterpreterStateWalk::default(),
+                CaptureOptions::default(),
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+        let scratch = fixture.unwinder.state.interpreter_threads.as_ref().unwrap();
+        assert_eq!(scratch.markers.len(), 1);
+        assert!(scratch.markers.contains_key(&1));
+        assert!(scratch.live_ids.contains(&1));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn missing_main_thread_id_does_not_select_other_threads() {
         let mut fixture = GroupFixture::new();
         let mut main = vec![0u8; 1024];
@@ -522,11 +677,17 @@ mod tests {
         for mutation in 0..4 {
             let mut fixture = GroupFixture::new();
             let read = fixture.read();
-            let groups = fixture
+            let mut scratch = InterpreterScratch::default();
+            fixture
                 .unwinder
-                .discover_thread_groups(read, &mut InterpreterStateWalk::default(), &mut |_| Ok(()))
+                .discover_thread_groups(
+                    read,
+                    &mut InterpreterStateWalk::default(),
+                    &mut |_| Ok(()),
+                    &mut scratch,
+                )
                 .unwrap();
-            assert_eq!(groups.len(), 1);
+            assert_eq!(scratch.groups.len(), 1);
             match mutation {
                 0 => fixture.state[8..12].copy_from_slice(&(1u32 << 2).to_ne_bytes()),
                 1 => fixture.state[16..24].fill(0),
@@ -535,7 +696,14 @@ mod tests {
             }
             assert!(fixture
                 .unwinder
-                .read_thread_group(&groups[0], None, true, CaptureOptions::default())
+                .read_thread_group(
+                    &scratch.groups[0],
+                    None,
+                    true,
+                    CaptureOptions::default(),
+                    &mut scratch.segments,
+                    &mut scratch.markers
+                )
                 .unwrap()
                 .is_none());
         }
