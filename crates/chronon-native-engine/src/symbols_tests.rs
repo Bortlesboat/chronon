@@ -1407,6 +1407,46 @@ fn check_published_cache_entry(initial_generation: u64) {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn replaced_linked_image_does_not_queue_gsym_build() {
+    use gsym_cache::Cache;
+    use std::num::NonZeroUsize;
+    use std::os::unix::fs::MetadataExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let image_path = root.path().join("image.so");
+    let replacement_path = root.path().join("replacement.so");
+    std::fs::write(&image_path, b"original image").unwrap();
+    let original = std::fs::metadata(&image_path).unwrap();
+    std::fs::write(&replacement_path, b"replacement image").unwrap();
+    std::fs::rename(replacement_path, &image_path).unwrap();
+
+    let cache = Cache::open(root.path().join("cache"), 1_u32.into()).unwrap();
+    let (session, queue) = GsymCacheSession::new(cache, NonZeroUsize::new(2).unwrap());
+    let mut symbolizer =
+        SymbolizerWrapper::new_with_config(0, NativeSymbolizationMode::Full).unwrap();
+    symbolizer.local_debug_dirs = Box::default();
+    symbolizer.set_gsym_cache_session(session);
+    let mut image = linked_resolved_image(&image_path, ModuleImageBase::new(0, 0));
+    image.file_identity = Some(stackpulse_jit::FileIdentity {
+        device: original.dev(),
+        inode: original.ino(),
+    });
+    image.captured_build_id = CapturedBuildId::Present {
+        bytes: Arc::from([0x12, 0x34]),
+        little_endian: true,
+    };
+
+    assert!(!symbolizer.ensure_gsym_map_loaded(&image));
+    symbolizer.gsym_client.request_pending_builds();
+    drop(symbolizer);
+    assert!(
+        queue.recv().is_err(),
+        "replacement path was queued for GSYM conversion"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn full_symbolization_reads_llvm_gsym() {
     let Some(gsymutil) = llvm_gsymutil() else {
         return;
