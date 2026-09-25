@@ -79,6 +79,26 @@ impl ProcessExitWatcher {
         Self::interpret_revents(self.pidfd.as_raw_fd(), rc, fds.revents)
     }
 
+    pub(super) fn kill(&self) -> crate::Result<()> {
+        // SAFETY: pidfd identifies the process opened by try_new. The signal
+        // cannot be redirected to a later process that reuses its numeric PID.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal as libc::c_long,
+                self.pidfd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if rc < 0 {
+            Err(crate::Error::Io(std::io::Error::last_os_error())
+                .with_context("pidfd_send_signal failed"))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Map a successful `poll()` return on the pidfd to an exit state.
     fn interpret_revents(
         pidfd: i32,

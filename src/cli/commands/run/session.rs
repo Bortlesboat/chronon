@@ -17,7 +17,7 @@ use chronon_formats::collectors::FrameFilters;
 use crate::cli::commands::replay::{run_merge_from_bundle, MergeBundleOutcome};
 use crate::cli::control_transport::{self as control, ControlCommand};
 use crate::cli::output::{
-    fatal_with, internal_subprocess_profiler_active, output_write_error_diagnostic,
+    internal_subprocess_profiler_active, output_write_error_diagnostic,
     pyroscope_upload_error_diagnostic, symbols, target_error_diagnostic, warn_with,
     write_profile_summary, write_status_line, write_summary_line, CliDiagnostic,
 };
@@ -48,6 +48,12 @@ pub(super) struct ProfilingSession<'a> {
     pid: i32,
     running: Arc<AtomicBool>,
     config: &'a RunConfig,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum SessionCompletion {
+    Finished,
+    ExecTransition,
 }
 
 impl<'a> ProfilingSession<'a> {
@@ -97,7 +103,7 @@ pub(super) fn print_profiling_banner(duration: Option<Duration>, target_rate: Sa
 pub(super) fn run_profiling_session(
     unwinder: &mut InitializedAnyUnwinder,
     session: &ProfilingSession<'_>,
-) -> Result<(), CliDiagnostic> {
+) -> Result<SessionCompletion, CliDiagnostic> {
     let merge_root = session
         .config
         .bundle
@@ -113,7 +119,7 @@ pub(super) fn run_profiling_session(
     }
 
     let mut tracker_handle = if session.config.subprocesses {
-        start_subprocess_tracker(session.pid, session.running.clone(), session.config)
+        start_subprocess_tracker(session.pid, session.running.clone(), session.config)?
     } else {
         None
     };
@@ -124,13 +130,13 @@ pub(super) fn run_profiling_session(
     if session.config.control.is_some() && session.config.subprocesses {
         let _ = std::fs::remove_dir_all(crate::subprocess_tracker::child_control_dir());
     }
-    result?;
+    let completion = result?;
 
     if let Some(bundle) = merge_root {
         finalize_merged_output(session, bundle)?;
     }
 
-    Ok(())
+    Ok(completion)
 }
 
 /// Build a collector, run the sampling loop, finalize output, and optionally
@@ -145,7 +151,7 @@ fn run_profiling_loop(
     unwinder: &mut InitializedAnyUnwinder,
     session: &ProfilingSession<'_>,
     tracker: Option<&mut super::lifecycle::TrackerGuard>,
-) -> Result<(), CliDiagnostic> {
+) -> Result<SessionCompletion, CliDiagnostic> {
     let output_plan = profiler_session::SessionOutputPlan::new(
         session.pid,
         &session.config.output,
@@ -200,7 +206,7 @@ fn run_profiling_loop(
             .cause(source.to_string()));
         }
         Err(profiler_session::PrepareRunCollectorError::Collector(source)) => {
-            fatal_with(collector_creation_diagnostic(source, collector_format))
+            return Err(collector_creation_diagnostic(source, collector_format));
         }
     };
 
@@ -241,23 +247,26 @@ fn run_profiling_loop(
             }
         })?;
 
-    let mut control_channel = session.config.control.as_ref().map(|spec| {
-        let channel = control::parse_control_spec(spec).unwrap_or_else(|err| {
-            fatal_with(
+    let mut control_channel = session
+        .config
+        .control
+        .as_ref()
+        .map(|spec| -> Result<_, CliDiagnostic> {
+            let channel = control::parse_control_spec(spec).map_err(|err| {
                 CliDiagnostic::error("Chronon couldn't create the control channel.")
                     .cause(err.to_string())
-                    .fix("Check the control-channel path/spec and make sure the directory exists."),
-            )
-        });
-        if !internal_subprocess_profiler_active() {
-            write_status_line(format_args!(
-                "{} Control channel listening on {}",
-                symbols::BULLET.cyan(),
-                channel.path().display()
-            ));
-        }
-        channel
-    });
+                    .fix("Check the control-channel path/spec and make sure the directory exists.")
+            })?;
+            if !internal_subprocess_profiler_active() {
+                write_status_line(format_args!(
+                    "{} Control channel listening on {}",
+                    symbols::BULLET.cyan(),
+                    channel.path().display()
+                ));
+            }
+            Ok(channel)
+        })
+        .transpose()?;
 
     // Each subprocess profiler exposes a socket here for snapshot fan-out.
     let child_control_dir = (session.config.control.is_some() && session.config.subprocesses)
@@ -385,7 +394,11 @@ fn run_profiling_loop(
         }
     }
 
-    Ok(())
+    Ok(if result.exec_transition {
+        SessionCompletion::ExecTransition
+    } else {
+        SessionCompletion::Finished
+    })
 }
 
 fn collector_creation_diagnostic(source: std::io::Error, format: OutputFormat) -> CliDiagnostic {

@@ -205,6 +205,15 @@ impl ChildGuard {
             .arg("30")
             .spawn()
             .expect("failed to spawn sleep fixture");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_link(format!("/proc/{}/exe", child.id()))
+            .ok()
+            .is_none_or(|path| path.file_name() != Some(std::ffi::OsStr::new("sleep")))
+        {
+            assert!(Instant::now() < deadline, "sleep fixture did not exec");
+            std::thread::yield_now();
+        }
+        wait_for_task_state(i32::try_from(child.id()).unwrap(), b'S');
         Self { child }
     }
 
@@ -384,12 +393,9 @@ fn deferred_stop_reuses_the_queued_interrupt() {
     assert_eq!(controller.next_stop_generation, 2);
 
     controller.test_stop_delay.remove(&pid);
-    let DeferredThreadStop::Stopped(stopped) = controller
-        .stop_thread_deferred(native_tid(pid))
-        .expect("late stop should become ready")
-    else {
-        panic!("late stop was still pending");
-    };
+    let stopped = controller
+        .stop_thread(native_tid(pid))
+        .expect("late stop should become ready");
     assert_eq!(stopped.stop_id(), 1);
     controller
         .continue_thread(stopped, None)

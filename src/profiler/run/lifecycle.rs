@@ -3,12 +3,13 @@
 use std::process::Child;
 use std::time::{Duration, Instant};
 
+use chronon_process::state::kill_process;
 use chronon_process::state::{
-    confirm_exit_immediate, kill_process, process_image_changed,
-    process_image_identity_with_options, process_liveness, ProcessExitState, ProcessExitWatcher,
-    ProcessImageIdentity, ProcessLiveness,
+    confirm_exit_immediate, process_image_changed, process_image_identity_with_options,
+    process_liveness, ProcessExitState, ProcessExitWatcher, ProcessImageIdentity, ProcessLiveness,
 };
-use chronon_process::{Error as ProcessError, Pid};
+use chronon_process::Error as ProcessError;
+use chronon_process::Pid;
 use chronon_suspend::ProcessExit;
 
 pub const PROCESS_GONE_PROBE_INTERVAL: Duration = Duration::from_millis(100);
@@ -340,30 +341,64 @@ pub fn check_early_child_exit(child: &mut Child) -> Result<(), EarlyChildExitErr
         Err(error) => return Err(EarlyChildExitError::Inspect(error)),
     }
 
-    let status = match child.try_wait() {
-        Ok(status) => status,
-        Err(error) => {
-            reap_child(child);
-            return Err(EarlyChildExitError::Wait(error));
-        }
-    };
+    let status = try_reap_spawned_child(child).map_err(EarlyChildExitError::Wait)?;
     let exit = status.map(ProcessExit::from_exit_status);
     reap_child(child);
     Err(EarlyChildExitError::Exited { status, exit })
 }
 
+/// Reap a finished target after stopping its group, before releasing the root PID.
+/// The child must have been started by `SpawnRequest` in its own process group.
+pub(super) fn try_reap_spawned_child(
+    child: &mut Child,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    match chronon_process::state::child_has_exited_without_reaping(child) {
+        Ok(false) => return Ok(None),
+        Ok(true) => kill_group_best_effort(child.id() as i32),
+        // A previous call may have reaped the child. Child retains its status.
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
+        Err(error) => return Err(error),
+    }
+    child.try_wait()
+}
+
+pub(super) fn kill_spawned_group(child: &Child) {
+    #[cfg(target_os = "linux")]
+    if let Ok(pid) = child_pid(child) {
+        kill_group_best_effort(pid);
+    }
+    // Do not signal by group ID after the root has been reaped.
+    #[cfg(target_os = "macos")]
+    match chronon_process::state::child_has_exited_without_reaping(child) {
+        Ok(_) => kill_group_best_effort(child.id() as i32),
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {}
+        Err(error) => {
+            tracing::debug!(target: "chronon::session", %error, "could not check spawned process group ownership")
+        }
+    }
+}
+
+/// Stop a target created in its own process group by `SpawnRequest`.
+pub(super) fn kill_spawned_child(child: &mut Child) {
+    kill_spawned_group(child);
+    kill_and_reap_child(child);
+}
+
 pub fn kill_child(child: &mut Child) {
     if let Ok(pid) = child_pid(child) {
+        #[cfg(target_os = "linux")]
+        kill_group_best_effort(pid);
+        #[cfg(not(target_os = "linux"))]
         kill_descendants(pid);
     }
+    kill_and_reap_child(child);
+}
+
+fn kill_and_reap_child(child: &mut Child) {
     if let Err(error) = child.kill() {
         tracing::debug!(target: "chronon::session", pid = child.id(), %error, "failed to kill child during cleanup");
     }
     reap_child(child);
-}
-
-pub fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) -> Option<ProcessExit> {
-    shutdown_profiled_child_with_reaped_root_exit(child, profiled_pid, None)
 }
 
 /// Stop a spawned target tree and return the root exit if it is available.
@@ -374,6 +409,7 @@ pub fn shutdown_profiled_child(child: &mut Child, profiled_pid: i32) -> Option<P
 pub fn shutdown_profiled_child_with_reaped_root_exit(
     child: &mut Child,
     profiled_pid: i32,
+    profiled_watcher: Option<&ProcessExitWatcher>,
     reaped_root_exit: Option<ProcessExit>,
 ) -> Option<ProcessExit> {
     let root_pid = match child_pid(child) {
@@ -389,6 +425,8 @@ pub fn shutdown_profiled_child_with_reaped_root_exit(
             return None;
         }
     };
+    #[cfg(target_os = "macos")]
+    let _ = profiled_watcher;
     let following_forked_child = root_pid != profiled_pid;
     let mut exit_status = if following_forked_child {
         None
@@ -399,7 +437,7 @@ pub fn shutdown_profiled_child_with_reaped_root_exit(
     'shutdown: {
         // Let normal program shutdown win before sending any signal. This also
         // preserves a root exit already reaped through ptrace.
-        if let Ok(waited_exit) = wait_for_child_exit(child, CHILD_EXIT_GRACE_PERIOD) {
+        if let Ok(waited_exit) = wait_for_spawned_child_exit(child, CHILD_EXIT_GRACE_PERIOD) {
             exit_status = waited_exit.or(exit_status);
             break 'shutdown;
         }
@@ -412,22 +450,70 @@ pub fn shutdown_profiled_child_with_reaped_root_exit(
                 "wrapper outlived grace period; killing its direct children so it can reap them and exit"
             );
             kill_direct_children_best_effort(root_pid);
-            if wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT).is_ok() {
-                break 'shutdown;
+            #[cfg(target_os = "linux")]
+            let exited = child_exited_without_reaping(root_pid, FORCED_CHILD_EXIT_TIMEOUT);
+            #[cfg(not(target_os = "linux"))]
+            let exited = true;
+            if exited {
+                #[cfg(target_os = "linux")]
+                {
+                    kill_group_best_effort(root_pid);
+                    let waited_exit = wait_for_spawned_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT)
+                        .ok()
+                        .flatten();
+                    exit_status = waited_exit.or(exit_status);
+                    break 'shutdown;
+                }
+                #[cfg(not(target_os = "linux"))]
+                if let Ok(waited_exit) =
+                    wait_for_spawned_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT)
+                {
+                    exit_status = waited_exit.or(exit_status);
+                    break 'shutdown;
+                }
             }
         } else {
             tracing::debug!(
                 target: "chronon::session",
                 root_pid,
-                "profiled child outlived grace period; killing descendant tree before forced kill"
+                "profiled child outlived grace period; stopping its children before forced kill"
             );
-            kill_descendants(root_pid);
+            #[cfg(target_os = "linux")]
+            {
+                kill_direct_children_best_effort(root_pid);
+                // Keep the root unreaped while giving it time to react to
+                // child exits. Its PID pins the process group until killpg.
+                let root_exited = child_exited_without_reaping(root_pid, FORCED_CHILD_EXIT_TIMEOUT);
+                kill_group_best_effort(root_pid);
+                if let Ok(waited_exit) =
+                    wait_for_spawned_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT)
+                {
+                    if root_exited || matches!(waited_exit, Some(ProcessExit::Exited(_))) {
+                        exit_status = waited_exit.or(exit_status);
+                    }
+                    break 'shutdown;
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                kill_descendants(root_pid);
+                if let Ok(waited_exit) =
+                    wait_for_spawned_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT)
+                {
+                    exit_status = waited_exit.or(exit_status);
+                    break 'shutdown;
+                }
+            }
         }
 
+        #[cfg(target_os = "linux")]
+        kill_group_best_effort(root_pid);
+        #[cfg(target_os = "macos")]
+        kill_spawned_group(child);
         if let Err(error) = child.kill() {
             tracing::debug!(target: "chronon::session", %error, "failed to kill profiled child");
         }
-        if wait_for_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT).is_err() {
+        if wait_for_spawned_child_exit(child, FORCED_CHILD_EXIT_TIMEOUT).is_err() {
             tracing::warn!(
                 target: "chronon::session",
                 pid = root_pid,
@@ -435,18 +521,20 @@ pub fn shutdown_profiled_child_with_reaped_root_exit(
             );
         }
     }
-    if following_forked_child
-        && !matches!(
-            process_liveness(Pid::from_raw(profiled_pid)),
-            Ok(ProcessLiveness::Gone)
-        )
-    {
+    #[cfg(target_os = "linux")]
+    if following_forked_child {
         tracing::debug!(
             target: "chronon::session",
             profiled_pid,
-            "wrapper exited but promoted Python child still alive; killing directly"
+            has_process_watcher = profiled_watcher.is_some(),
+            "wrapper exited; signaling the promoted Python child"
         );
-        kill_pid_best_effort(profiled_pid);
+        #[cfg(target_os = "linux")]
+        if let Some(watcher) = profiled_watcher {
+            if let Err(error) = watcher.kill() {
+                tracing::debug!(target: "chronon::session", profiled_pid, %error, "could not signal promoted Python child");
+            }
+        }
     }
     exit_status
 }
@@ -459,8 +547,62 @@ pub fn kill_direct_children_best_effort(root_pid: i32) {
             return;
         }
     };
+    #[cfg(target_os = "linux")]
+    {
+        // Open every pidfd before checking the parent list again. If a PID was
+        // reused between discovery and open, it must still be a child of this
+        // live root to qualify for signaling.
+        let handles: Vec<_> = children
+            .into_iter()
+            .filter_map(|pid| {
+                ProcessExitWatcher::try_new(pid)
+                    .ok()
+                    .map(|watcher| (pid, watcher))
+            })
+            .collect();
+        let current = chronon_process::children::discover_children(Pid::from_raw(root_pid))
+            .unwrap_or_default();
+        for (pid, watcher) in handles {
+            if current.binary_search(&pid).is_ok() {
+                if let Err(error) = watcher.kill() {
+                    tracing::debug!(target: "chronon::session", pid = pid.as_raw(), %error, "failed to kill direct child");
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
     for child_pid in children {
         kill_pid_best_effort(child_pid.as_raw());
+    }
+}
+
+pub(super) fn kill_group_best_effort(root_pid: i32) {
+    if let Err(error) =
+        nix::sys::signal::killpg(Pid::from_raw(root_pid), nix::sys::signal::Signal::SIGKILL)
+    {
+        if error != nix::errno::Errno::ESRCH {
+            tracing::debug!(target: "chronon::session", root_pid, %error, "failed to kill spawned process group");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn child_exited_without_reaping(root_pid: i32, timeout: Duration) -> bool {
+    use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match waitid(
+            Id::Pid(Pid::from_raw(root_pid)),
+            WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+        ) {
+            Ok(WaitStatus::StillAlive) if Instant::now() < deadline => {
+                std::thread::sleep(CHILD_EXIT_POLL_INTERVAL);
+            }
+            Err(nix::errno::Errno::EINTR) => continue,
+            Ok(WaitStatus::StillAlive) | Err(_) => return false,
+            Ok(_) => return true,
+        }
     }
 }
 
@@ -487,9 +629,23 @@ pub fn wait_for_child_exit(
     child: &mut Child,
     timeout: Duration,
 ) -> std::io::Result<Option<ProcessExit>> {
+    wait_for_exit(timeout, || child.try_wait())
+}
+
+fn wait_for_spawned_child_exit(
+    child: &mut Child,
+    timeout: Duration,
+) -> std::io::Result<Option<ProcessExit>> {
+    wait_for_exit(timeout, || try_reap_spawned_child(child))
+}
+
+fn wait_for_exit(
+    timeout: Duration,
+    mut try_reap: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+) -> std::io::Result<Option<ProcessExit>> {
     let deadline = Instant::now() + timeout;
     loop {
-        match child.try_wait() {
+        match try_reap() {
             Ok(Some(status)) => return Ok(Some(ProcessExit::from_exit_status(status))),
             Err(error) if is_benign_child_cleanup_error(&error) => return Ok(None),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(CHILD_EXIT_POLL_INTERVAL),

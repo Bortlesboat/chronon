@@ -2432,6 +2432,7 @@ mod run_spawn_process {
     const SNAPSHOT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
     const BINARY_CONTROL_DURATION_SECS: &str = "600";
     const BINARY_CONTROL_TARGET_SLEEP_SECS: u64 = 600;
+    const EXEC_REPLACEMENT_SETUP: &str = "os.setpgid(0,0); null=os.open(os.devnull,os.O_WRONLY); os.dup2(null,1); os.dup2(null,2); os.close(null);";
 
     fn spawn_pipe_reader<R>(mut handle: Option<R>) -> JoinHandle<std::io::Result<Vec<u8>>>
     where
@@ -2859,7 +2860,7 @@ mod run_spawn_process {
         super::assert_binary_output_has_function(output_path, PROFILED_FUNC_NAME);
     }
 
-    fn assert_post_init_exec_failure(
+    fn assert_post_init_exec_finalizes_profile(
         build_inline_code: impl FnOnce(u16) -> String,
         connect_context: &str,
         ready_context: &str,
@@ -2880,17 +2881,11 @@ mod run_spawn_process {
             .wait_with_output()
             .expect("Failed to wait for chronon");
 
-        assert!(
-            !output.status.success(),
-            "Run should fail when target execs after initialization.\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_output_contains_any(
+        assert_chronon_success(
             &output,
-            &["changed process image during profiling", "exec transition"],
-            "stderr should explain exec transition failure",
+            "Run should finish the profile when the target execs",
         );
+        assert_svg_output(&output_path);
     }
 
     fn run_spawn_test(
@@ -3577,43 +3572,76 @@ profiled_sleep()
     }
 
     #[test]
-    fn test_run_spawn_fails_if_target_execs_after_init() {
+    fn test_run_spawn_finalizes_if_target_execs_after_init() {
+        let marker_dir = TempDir::new().expect("marker directory");
+        let marker = marker_dir.path().join("replacement-completed");
+        let release = marker_dir.path().join("release-replacement");
         let (sleeper, _temp_dir) = build_native_program(
             "sleeper.c",
-            "#include <unistd.h>\nint main(void) { for (;;) pause(); }\n",
+            "#include <stdio.h>\n#include <unistd.h>\nint main(int argc, char **argv) { for (int i = 0; i < 1500 && access(argv[1], F_OK); i++) usleep(10000); if (access(argv[1], F_OK)) return 2; FILE *f = fopen(argv[2], \"w\"); if (!f) return 1; fclose(f); return 0; }\n",
         );
         let sleeper = escape_single_quoted_literal(&sleeper.to_string_lossy());
+        let release_arg = escape_single_quoted_literal(&release.to_string_lossy());
+        let marker_arg = escape_single_quoted_literal(&marker.to_string_lossy());
+        let setup = EXEC_REPLACEMENT_SETUP;
 
-        assert_post_init_exec_failure(
+        assert_post_init_exec_finalizes_profile(
             |port| {
                 format!(
                     "import os,socket; \
                      s=socket.socket(); s.connect(('127.0.0.1',{port})); s.sendall(b'ready\\n'); \
                      s.recv(1); import time; time.sleep(1); \
-                     os.execv('{sleeper}', ['{sleeper}'])"
+                     {setup} os.execv('{sleeper}', ['{sleeper}', '{release_arg}', '{marker_arg}'])"
                 )
             },
             "Python process did not connect",
             "Python process did not send ready",
+        );
+        std::fs::write(&release, b"").expect("release replacement executable");
+        common::wait_for_path(
+            &marker,
+            std::time::Duration::from_secs(5),
+            "replacement executable was stopped after exec",
         );
     }
 
     #[test]
-    fn test_run_spawn_fails_if_target_reexecs_same_executable_after_init() {
+    fn test_run_spawn_finalizes_if_target_reexecs_same_executable_after_init() {
+        let marker_dir = TempDir::new().expect("marker directory");
+        let marker = marker_dir.path().join("replacement-completed");
+        let release = marker_dir.path().join("release-replacement");
+        let replacement_script = marker_dir.path().join("replacement.py");
+        let release_arg = escape_single_quoted_literal(&release.to_string_lossy());
+        let marker_arg = escape_single_quoted_literal(&marker.to_string_lossy());
+        std::fs::write(
+            &replacement_script,
+            format!(
+                "import pathlib, time\nrelease = pathlib.Path('{release_arg}')\nfor _ in range(1500):\n    if release.exists():\n        pathlib.Path('{marker_arg}').touch()\n        break\n    time.sleep(0.01)\n"
+            ),
+        )
+        .expect("write replacement Python script");
+        let script_arg = escape_single_quoted_literal(&replacement_script.to_string_lossy());
         let python = common::python_path();
         let python_escaped = escape_single_quoted_literal(&python);
+        let setup = EXEC_REPLACEMENT_SETUP;
 
-        assert_post_init_exec_failure(
+        assert_post_init_exec_finalizes_profile(
             |port| {
                 format!(
                     "import os,socket; \
                      s=socket.socket(); s.connect(('127.0.0.1',{port})); s.sendall(b'ready\\n'); \
                      s.recv(1); import time; time.sleep(1); \
-                     os.execv('{python_escaped}', ['{python_escaped}', '-c', 'import time; time.sleep(30)'])"
+                     {setup} os.execv('{python_escaped}', ['{python_escaped}', '{script_arg}'])"
                 )
             },
             "Python process did not connect",
             "Python process did not send ready",
+        );
+        std::fs::write(&release, b"").expect("release replacement Python");
+        common::wait_for_path(
+            &marker,
+            std::time::Duration::from_secs(5),
+            "replacement Python did not run after exec",
         );
     }
 }

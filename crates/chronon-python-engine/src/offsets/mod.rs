@@ -232,6 +232,16 @@ pub mod test_support {
     }
 
     #[must_use]
+    pub fn thread_debug_offsets() -> PyDebugOffsets {
+        let mut wire = wire_offsets();
+        wire.thread_state.next = 8;
+        wire.thread_state.native_thread_id = 16;
+        wire.thread_state.datastack_chunk = 24;
+        wire.thread_state.interp = 32;
+        wire.to_canonical().expect("valid test thread offsets")
+    }
+
+    #[must_use]
     pub fn free_threaded_debug_offsets() -> PyDebugOffsets {
         let mut wire = wire_offsets();
         wire.free_threaded = 1;

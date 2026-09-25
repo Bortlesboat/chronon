@@ -2,17 +2,61 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import warnings
+import weakref
 from importlib.metadata import PackageNotFoundError, version
 from os import PathLike
 from typing import Any
 
 from . import types
-from ._native import is_python_process, profile_process, read_profile, stream_process
+from ._native import is_python_process, read_profile, stream_process
+from ._native import profile_process as _profile_process
 
 _PROFILE_SELF_WAIT_TIMEOUT_SECS = 10.0
 _PROFILE_SELF_DURATION_GRACE_SECS = 5.0
+_live_jobs: weakref.WeakSet[types.ProfileProcessJob] = weakref.WeakSet()
+os.register_at_fork(after_in_child=_live_jobs.clear)
+
+
+@atexit.register
+def _finish_live_jobs() -> None:
+    for job in list(_live_jobs):
+        try:
+            if not job.done:
+                job.cancel()
+            job.wait(timeout=_PROFILE_SELF_WAIT_TIMEOUT_SECS)
+        except Exception as exc:
+            warnings.warn(f"chronon: profile job cleanup failed: {exc}", RuntimeWarning)
+
+
+def profile_process(
+    pid: int,
+    output_path: str | PathLike[str],
+    duration_secs: float | None = 5.0,
+    sample_interval_us: int = 1000,
+    mode: types.SamplingMode = types.SamplingMode.All,
+    native: bool = False,
+    blocking: bool = False,
+    opcodes: bool = False,
+    compression: bool = True,
+    subinterpreters: bool = False,
+) -> types.ProfileProcessJob:
+    job = _profile_process(
+        pid,
+        output_path,
+        duration_secs,
+        sample_interval_us,
+        mode,
+        native,
+        blocking,
+        opcodes,
+        compression,
+        subinterpreters,
+    )
+    _live_jobs.add(job)
+    return job
 
 
 def open(path: str | PathLike[str]) -> types.Profile:

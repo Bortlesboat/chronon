@@ -4,9 +4,9 @@
 //! CPython's generation counter changes, when code metadata and cached locations
 //! are cleared because code-object addresses can be reused.
 
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU128, NonZeroU32, NonZeroU64};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::{Error, Result};
 use chronon_process::RemoteAddress;
@@ -15,9 +15,10 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 use crate::types::address::CodeObjectAddr;
 use chronon_process::LocationInfo;
 
-// Handles store the owner in the high 32 bits and a one-based index in the
-// low 32 bits. Rotating the owner invalidates every handle from an old table.
+// String handles store a 32-bit owner and index. Code metadata churns much
+// faster, so its handles use a 64-bit owner and index.
 static NEXT_OWNER_ID: AtomicU32 = AtomicU32::new(1);
+static NEXT_CODE_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct OwnerId(Option<u32>);
@@ -36,6 +37,25 @@ impl OwnerId {
 fn allocate_owner_id(next: &AtomicU32) -> Result<u32> {
     next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| Error::InvalidData("intern table identity space exhausted".into()))
+}
+
+#[derive(Default)]
+struct CodeOwnerId(Option<u64>);
+
+impl CodeOwnerId {
+    fn get(&mut self) -> Result<u64> {
+        if let Some(id) = self.0 {
+            return Ok(id);
+        }
+        let id = allocate_code_owner_id(&NEXT_CODE_OWNER_ID)?;
+        self.0 = Some(id);
+        Ok(id)
+    }
+}
+
+fn allocate_code_owner_id(next: &AtomicU64) -> Result<u64> {
+    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| Error::InvalidData("code table identity space exhausted".into()))
 }
 
 #[inline]
@@ -73,28 +93,35 @@ impl Sym {
     }
 }
 
-/// Handle to interned code-object metadata. The private high bits identify
+/// Handle to interned code-object metadata. The private high 64 bits identify
 /// the owning [`CodeTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(transparent)]
-pub struct CodeId(NonZeroU64);
+pub struct CodeId(NonZeroU128);
 
 impl CodeId {
     #[inline]
-    fn from_index(owner: &mut OwnerId, index: usize) -> Result<Self> {
-        handle_from_index(owner, index).map(Self)
+    fn from_index(owner: &mut CodeOwnerId, index: usize) -> Result<Self> {
+        let one_based = u64::try_from(index)
+            .ok()
+            .and_then(|index| index.checked_add(1))
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| Error::InvalidData("code table index space exhausted".into()))?;
+        Ok(Self(
+            NonZeroU128::from(one_based) | (u128::from(owner.get()?) << 64),
+        ))
     }
 
     #[inline]
     #[must_use]
-    fn owner(self) -> u32 {
-        (self.0.get() >> 32) as u32
+    fn owner(self) -> u64 {
+        (self.0.get() >> 64) as u64
     }
 
     #[inline]
     #[must_use]
     fn index(self) -> usize {
-        (self.0.get() as u32) as usize - 1
+        (self.0.get() as u64) as usize - 1
     }
 }
 
@@ -180,7 +207,7 @@ pub struct CodeTableStats {
 
 /// Code-object metadata keyed by remote address.
 pub struct CodeTable {
-    owner: OwnerId,
+    owner: CodeOwnerId,
     metas: Vec<CodeMeta>,
     by_addr: FxHashMap<CodeObjectAddr, CodeId>,
     location_cache: FxHashMap<(CodeId, usize), LocationInfo>,
@@ -198,7 +225,7 @@ impl CodeTable {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            owner: OwnerId::default(),
+            owner: CodeOwnerId::default(),
             metas: Vec::with_capacity(1024),
             by_addr: FxHashMap::with_capacity_and_hasher(1024, FxBuildHasher),
             location_cache: FxHashMap::with_capacity_and_hasher(1024, FxBuildHasher),
@@ -261,7 +288,7 @@ impl CodeTable {
 
     /// Forget address-derived metadata when the owning interpreter changes.
     pub fn invalidate(&mut self) {
-        self.owner = OwnerId::default();
+        self.owner = CodeOwnerId::default();
         self.by_addr.clear();
         self.location_cache.clear();
         self.metas.clear();
@@ -305,6 +332,21 @@ mod tests {
         for _ in 0..2 {
             assert!(allocate_owner_id(&next).is_err());
             assert_eq!(next.load(Ordering::Relaxed), u32::MAX);
+        }
+    }
+
+    #[test]
+    fn code_owner_ids_cross_the_old_u32_limit() {
+        let next = AtomicU64::new(u64::from(u32::MAX) - 1);
+        for expected in [
+            u64::from(u32::MAX) - 1,
+            u64::from(u32::MAX),
+            u64::from(u32::MAX) + 1,
+        ] {
+            let mut owner = CodeOwnerId(Some(allocate_code_owner_id(&next).unwrap()));
+            let id = CodeId::from_index(&mut owner, 3).unwrap();
+            assert_eq!(id.owner(), expected);
+            assert_eq!(id.index(), 3);
         }
     }
 

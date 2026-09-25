@@ -20,7 +20,8 @@ pub(super) use chronon_python_engine::startup::macos::{
 };
 
 use super::super::lifecycle::{
-    is_benign_child_cleanup_error, kill_descendants, wait_for_child_exit, FORCED_CHILD_EXIT_TIMEOUT,
+    is_benign_child_cleanup_error, kill_spawned_group, try_reap_spawned_child, wait_for_child_exit,
+    FORCED_CHILD_EXIT_TIMEOUT,
 };
 use super::error::StartupError;
 use super::types::StartupResult;
@@ -179,13 +180,12 @@ pub(super) fn program_display_name(executable: &str) -> String {
 
 pub(super) fn cleanup_failed_spawn_startup_child(
     child: &mut Child,
-    pid: i32,
     error: StartupError,
 ) -> StartupError {
-    if matches!(child.try_wait(), Ok(Some(_))) {
+    if matches!(try_reap_spawned_child(child), Ok(Some(_))) {
         return error;
     }
-    kill_descendants(pid);
+    kill_spawned_group(child);
     if let Err(source) = child.kill() {
         if !is_benign_child_cleanup_error(&source) {
             return error.with_cleanup(source);

@@ -12,7 +12,6 @@ use crate::profiler::run::DeferredSamples;
 use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 
 use super::control::SessionControl;
-use super::lifecycle::ProcessWatchError;
 use super::native_pipeline::{
     NativePipeline, NativePipelineError, NativePipelineProgress, NativePipelineStats,
 };
@@ -36,6 +35,8 @@ pub struct SampleLoopResult {
     /// Capture work plus deferred processing time, in seconds.
     pub total_work_time_secs: f64,
     pub stop_via_control: bool,
+    /// The target replaced its Python image; the collected profile is complete.
+    pub exec_transition: bool,
     /// Attempts skipped because the deferred processor queue was full.
     pub dropped_iterations: u64,
 }
@@ -76,8 +77,6 @@ pub enum SamplingError {
     ElapsedTimeOverflow,
     #[error("the profiling timestamp exceeded the supported range")]
     TimestampOverflow,
-    #[error(transparent)]
-    ProcessWatch(#[from] ProcessWatchError),
     #[error("could not reset native state after the target exec'd: {0}")]
     ExecReset(#[source] chronon::Error),
     #[error("native sample processing failed: {0}")]

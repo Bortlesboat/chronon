@@ -841,6 +841,10 @@ The simplest approach is to run with `sudo`:
 sudo chronon run --pid 12345
 ```
 
+On macOS, stop native profiling with Ctrl-C or SIGTERM. If Chronon is
+SIGKILLed while a target thread is suspended, Mach does not release that
+thread's suspend count when Chronon exits, and the thread can remain stopped.
+
 ---
 
 ## How to use the control channel for runtime commands

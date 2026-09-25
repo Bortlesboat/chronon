@@ -19,7 +19,8 @@ use crate::python::stack::prefetch::{
 };
 use crate::python::stack::threads;
 #[cfg(test)]
-use crate::stats::{sample_error_for_framehop, SampleErrorKind};
+use crate::stats::sample_error_for_framehop;
+use crate::stats::SampleErrorKind;
 use crate::ThreadSelection;
 use crate::{
     DumpInterpreterResult, DumpThreadResult, Error, ErrorContext, InterpreterResult, ProcessMemory,
@@ -686,10 +687,19 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let mut thread_walk = std::mem::take(&mut self.state.thread_walk);
         thread_walk.reset();
         let result = (|| {
-            while let Some(tstate_addr) = thread_walk
-                .visit(current_tstate)
-                .map_err(|error| self.thread_list_error(error))?
-            {
+            loop {
+                let tstate_addr = match thread_walk.visit(current_tstate) {
+                    Ok(Some(addr)) => addr,
+                    Ok(None) => break,
+                    Err(chronon_python_engine::LinkedListWalkError::Cycle { .. })
+                        if self.state.tstate_addr.is_null() =>
+                    {
+                        self.state
+                            .record_sample_error(SampleErrorKind::ThreadListCycle);
+                        break;
+                    }
+                    Err(error) => return Err(self.thread_list_error(error)),
+                };
                 let thread_snapshot = take_matching_thread_snapshot(thread_snapshot, tstate_addr);
                 let ThreadUnwindOutcome {
                     python:

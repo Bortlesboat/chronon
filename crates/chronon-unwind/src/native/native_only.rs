@@ -260,6 +260,24 @@ impl NativeOnlyUnwinder {
             self.native_unwinder.reset_after_exec()?;
             self.setup_r_debug_reader();
         }
+        #[cfg(target_os = "macos")]
+        {
+            let task_port =
+                std::sync::Arc::new(chronon_process::process::macos::get_task_for_pid(self.pid)?);
+            let task = task_port.raw();
+            let mut controller = ProcessController::new(self.pid, task);
+            controller.seize_all_threads()?;
+            self.native_unwinder.reset_after_exec(task)?;
+
+            // Keep the old task port alive while its controller releases its
+            // thread rights. The new controller is ready before the swap.
+            let old_task_port = std::mem::replace(&mut self._task_port, task_port);
+            let mut old_controller = std::mem::replace(&mut self.controller, controller);
+            self.capture.reset_after_exec(task);
+            self.sample_count = 0;
+            old_controller.detach_and_take_root_process_exit()?;
+            drop(old_task_port);
+        }
         Ok(())
     }
 }

@@ -21,7 +21,7 @@ use crate::subprocess_tracker;
 use super::RunConfig;
 
 #[cfg(all(test, target_os = "linux"))]
-use crate::profiler::run::lifecycle::shutdown_profiled_child;
+use crate::profiler::run::lifecycle::shutdown_profiled_child_with_reaped_root_exit;
 use crate::profiler::run::lifecycle::EarlyChildExitError;
 #[cfg(test)]
 use crate::profiler::run::lifecycle::{
@@ -91,16 +91,15 @@ impl Drop for TrackerGuard {
 ///
 /// Returns a [`TrackerGuard`] that shuts down the tracker and waits for
 /// child processes on drop. Returns `None` if the tracker thread fails to start.
-#[must_use]
 pub(super) fn start_subprocess_tracker(
     pid: i32,
     running: Arc<AtomicBool>,
     config: &RunConfig,
-) -> Option<TrackerGuard> {
+) -> Result<Option<TrackerGuard>, CliDiagnostic> {
     if let Some(bundle) = config.bundle.as_ref() {
         if let Err(err) = ensure_bundle_dir(bundle.bundle_dir()) {
             if bundle.is_merge_root() {
-                crate::cli::output::fatal_with(bundle_dir_create_error(err));
+                return Err(bundle_dir_create_error(err));
             } else {
                 warn_with(
                     CliDiagnostic::warning(
@@ -109,7 +108,7 @@ pub(super) fn start_subprocess_tracker(
                     .cause(err.to_string())
                     .fix("Profiling will continue without subprocess merge artifacts."),
                 );
-                return None;
+                return Ok(None);
             }
         }
     }
@@ -168,14 +167,14 @@ pub(super) fn start_subprocess_tracker(
 
     let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
     match subprocess_tracker::spawn_tracker(pid, running, shutdown_rx, sub_config) {
-        Ok(handle) => Some(TrackerGuard::new(pid, handle, shutdown_tx)),
+        Ok(handle) => Ok(Some(TrackerGuard::new(pid, handle, shutdown_tx))),
         Err(err) => {
             warn_with(
                 CliDiagnostic::warning("Chronon could not start subprocess tracking.")
                     .cause(err.to_string())
                     .fix("Profiling will continue for the main process only."),
             );
-            None
+            Ok(None)
         }
     }
 }

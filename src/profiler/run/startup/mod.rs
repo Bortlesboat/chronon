@@ -22,7 +22,7 @@ pub use error::StartupError;
 pub use probe::{mode_name, mode_requires_python};
 pub use types::{ForkedChildPolicy, StartupCapture, StartupProbeContext, StartupTarget};
 
-use super::lifecycle::child_pid;
+use super::lifecycle::{child_pid, try_reap_spawned_child};
 use discovery::cleanup_failed_spawn_startup_child;
 use probe::run_startup_loop;
 use types::StartupResult;
@@ -33,14 +33,14 @@ pub fn run_spawn_startup(
 ) -> StartupResult<StartupTarget> {
     let pid = child_pid(child)
         .map_err(|source| StartupError::operation("validate spawned process ID", source))?;
-    run_startup_loop(pid, context, || match child.try_wait() {
+    run_startup_loop(pid, context, || match try_reap_spawned_child(child) {
         Ok(Some(status)) => Err(StartupError::process_gone(ProcessExit::from_exit_status(
             status,
         ))),
         Ok(None) => Ok(()),
         Err(source) => Err(StartupError::ChildStatus { source }),
     })
-    .map_err(|error| cleanup_failed_spawn_startup_child(child, pid, error))
+    .map_err(|error| cleanup_failed_spawn_startup_child(child, error))
 }
 
 pub fn run_attached_pid_startup_raw(

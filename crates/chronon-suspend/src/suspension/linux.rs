@@ -7,8 +7,8 @@
 //! explicitly seized at a bounded cadence while sampling.
 //!
 //! Group-stops (from SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) require `PTRACE_LISTEN`
-//! instead of `PTRACE_CONT` for seized threads. We detect them via `getsiginfo`
-//! returning `EINVAL` (per ptrace(2): group-stop has no siginfo).
+//! instead of `PTRACE_CONT` for seized threads. The wait status distinguishes
+//! their `PTRACE_EVENT_STOP` from signal-delivery stops.
 
 mod detach;
 mod ptrace_wait;
@@ -17,7 +17,7 @@ mod reap;
 pub use reap::{reap_process, ReapProcessOutcome};
 
 use ptrace_wait::{
-    is_group_stop, map_proc_task_read_error, ptrace_error, ptrace_listen, thread_is_terminal,
+    map_proc_task_read_error, ptrace_error, ptrace_listen, thread_is_terminal, thread_is_zombie,
     waitpid_tid_only,
 };
 
@@ -319,11 +319,13 @@ impl ProcessController {
     /// Thread creation can race with the scan, so this repeats the scan until
     /// it finds no new threads. Later sampling calls also scan at a fixed rate.
     pub fn seize_all_threads(&mut self) -> Result<()> {
-        if self.threads.is_empty() && matches!(self.seize_one_thread(self.pid)?, SeizeOutcome::Gone)
-        {
-            return Err(chronon_process::Error::ProcessNotFound { pid: self.pid }.into());
+        if self.threads.is_empty() {
+            self.seize_one_thread(self.pid)?;
         }
         self.seize_untracked_threads(ThreadScan::Initial)?;
+        if self.threads.is_empty() {
+            return Err(chronon_process::Error::ProcessNotFound { pid: self.pid }.into());
+        }
         self.next_thread_discovery = Some(Instant::now() + THREAD_DISCOVERY_INTERVAL);
         debug!(
             target: "chronon::ptrace::attach",
@@ -347,7 +349,7 @@ impl ProcessController {
 
         let nix_tid = Pid::from_raw(tid);
 
-        match ptrace::seize(nix_tid, ptrace::Options::empty()) {
+        match ptrace::seize(nix_tid, ptrace::Options::PTRACE_O_TRACEEXEC) {
             Ok(()) => {
                 debug!(target: "chronon::ptrace::thread", tid, "seize successful");
             }
@@ -680,6 +682,13 @@ impl ProcessController {
                 first_error.get_or_insert(error);
             }
         }
+        // A non-leader exec reports its event under the leader TID even if
+        // that leader was no longer tracked when the worker entered execve.
+        if !self.threads.contains_key(&self.pid) {
+            if let Err(error) = self.drain_one_thread(self.pid) {
+                first_error.get_or_insert(error);
+            }
+        }
 
         tids.clear();
         self.poll_tids = tids;
@@ -731,6 +740,7 @@ impl ProcessController {
     }
 
     fn dispatch_drain_status(&mut self, tid: i32, status: WaitStatus) -> Result<()> {
+        self.observe_exec_event(tid, status)?;
         let pending_generation = self.pending_stop_generation(tid);
 
         match self.classify_wait_status(tid, status) {
@@ -755,6 +765,35 @@ impl ProcessController {
             }
             WaitStatusKind::Ignored => Ok(()),
         }
+    }
+
+    fn observe_exec_event(&mut self, waited_tid: i32, status: WaitStatus) -> Result<()> {
+        let WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) = status else {
+            return Ok(());
+        };
+        if pid.as_raw() != waited_tid {
+            return Ok(());
+        }
+        let old_tid = ptrace::getevent(pid)
+            .map_err(|error| ptrace_error(format!("read exec event for thread {pid}"), error))?;
+        let old_tid =
+            i32::try_from(old_tid).map_err(|_| Error::IntegerOverflow("exec thread ID"))?;
+        if old_tid != pid.as_raw() {
+            self.threads.remove(&old_tid);
+        }
+        if !matches!(
+            self.threads.get(&pid.as_raw()),
+            Some(ThreadState::Running { .. } | ThreadState::PendingStop { .. })
+        ) {
+            let generation = self.next_stop_generation;
+            self.next_stop_generation = generation
+                .checked_add(1)
+                .ok_or(Error::IntegerOverflow("thread stop generation"))?;
+            self.threads
+                .insert(pid.as_raw(), ThreadState::Running { generation });
+        }
+        debug!(target: "chronon::ptrace::thread", pid = pid.as_raw(), old_tid, "thread exec transition");
+        Ok(())
     }
 
     fn reconcile_resume_esrch(&mut self, tid: i32, generation: u64) -> Result<ResumeAfterEsrch> {
@@ -829,7 +868,7 @@ impl ProcessController {
             },
             WaitStatus::Stopped(pid, sig) => WaitStatusKind::Stop {
                 pid,
-                reason: self.classify_stop(tid, sig),
+                reason: self.classify_stop(sig),
             },
             WaitStatus::PtraceEvent(pid, _, _) => WaitStatusKind::Stop {
                 pid,
@@ -859,9 +898,14 @@ impl ProcessController {
                         if timeout.is_zero() {
                             return Ok(DeferredThreadStop::Pending(generation));
                         }
-                        // A zombie may still have an uncollected exit status.
-                        // Keep it tracked until waitpid reports a terminal status
-                        // or ECHILD, so later drains can finish reaping it.
+                        // A delayed-zombie leader cannot report the requested
+                        // stop while other threads remain alive.
+                        if thread_is_zombie(self.pid, target) {
+                            self.threads.remove(&target);
+                            return Err(Error::ThreadNotFound {
+                                tid: NativeThreadId::try_from(target)?,
+                            });
+                        }
                         if chronon_process::state::process_liveness(nix::unistd::Pid::from_raw(
                             self.pid,
                         ))? == chronon_process::state::ProcessLiveness::Gone
@@ -900,6 +944,7 @@ impl ProcessController {
                 }
             };
 
+            self.observe_exec_event(target, status)?;
             match self.classify_wait_status(target, status) {
                 WaitStatusKind::Stop { reason, .. } => {
                     return self
@@ -939,21 +984,22 @@ impl ProcessController {
         if sig == Signal::SIGTRAP {
             return StopReason::Interrupted;
         }
-
-        self.classify_stop(tid, sig)
+        if matches!(
+            sig,
+            Signal::SIGSTOP | Signal::SIGTSTP | Signal::SIGTTIN | Signal::SIGTTOU
+        ) {
+            trace!(target: "chronon::ptrace::event", tid, ?sig, "group-stop detected");
+            return StopReason::GroupStop;
+        }
+        StopReason::Signal(sig)
     }
 
-    fn classify_stop(&self, tid: i32, sig: Signal) -> StopReason {
+    fn classify_stop(&self, sig: Signal) -> StopReason {
         if sig == Signal::SIGTRAP {
             // PTRACE_SEIZE suppresses the legacy exec trap. Interrupts and
             // other ptrace events are classified separately, so an ordinary
             // SIGTRAP stop must reach the tracee, including breakpoint traps.
             return StopReason::Signal(sig);
-        }
-
-        if is_group_stop(tid, sig) {
-            trace!(target: "chronon::ptrace::event", tid, ?sig, "group-stop detected");
-            return StopReason::GroupStop;
         }
 
         StopReason::Signal(sig)

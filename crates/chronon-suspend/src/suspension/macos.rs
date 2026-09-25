@@ -8,8 +8,9 @@
 
 use crate::{Error, Result};
 use chronon_process::NativeThreadId;
-use mach2::kern_return::{KERN_SUCCESS, KERN_TERMINATED};
+use mach2::kern_return::{KERN_FAILURE, KERN_INVALID_ARGUMENT, KERN_SUCCESS, KERN_TERMINATED};
 use mach2::mach_types::thread_act_t;
+use mach2::message::MACH_SEND_INVALID_DEST;
 use mach2::port::mach_port_t;
 use mach2::task::task_threads;
 use mach2::thread_act::{thread_resume, thread_suspend};
@@ -156,6 +157,12 @@ impl ProcessController {
             Some(state) if *state == (ThreadState::Stopped { generation }) => {
                 trace!(target: "chronon::mach::thread", tid, "resuming thread");
                 let kr = resume(tid);
+                if kr == KERN_FAILURE {
+                    // Another debugger may have consumed our suspension while
+                    // running this thread. There is no stop left to own.
+                    *state = ThreadState::Running;
+                    return Ok(());
+                }
                 if kr != KERN_SUCCESS {
                     return Err(Error::NativeOperationFailed {
                         operation: "thread_resume",
@@ -233,7 +240,7 @@ impl ProcessController {
                     Ok(()) => {}
                     Err(Error::NativeOperationFailed {
                         operation: "thread_resume",
-                        code: KERN_TERMINATED,
+                        code: KERN_TERMINATED | KERN_INVALID_ARGUMENT | MACH_SEND_INVALID_DEST,
                         ..
                     }) => {}
                     Err(error) => {
@@ -426,14 +433,14 @@ mod tests {
         let stopped = ThreadStopped::new(tid, generation, controller.controller_id);
 
         let error = controller
-            .continue_thread_with(stopped, |_| 5)
+            .continue_thread_with(stopped, |_| KERN_INVALID_ARGUMENT)
             .expect_err("failed resume must be reported");
         assert!(matches!(
             error,
             Error::NativeOperationFailed {
                 operation: "thread_resume",
                 target: Some(42),
-                code: 5,
+                code: KERN_INVALID_ARGUMENT,
             }
         ));
         assert!(matches!(
@@ -448,6 +455,23 @@ mod tests {
             controller.threads.get(&tid),
             Some(ThreadState::Running)
         ));
+        controller.threads.clear();
+    }
+
+    #[test]
+    fn resume_after_foreign_resume_clears_stopped_state() {
+        let tid = 42;
+        let generation = 7;
+        let mut controller = ProcessController::new(std::process::id() as i32, MACH_PORT_NULL);
+        controller
+            .threads
+            .insert(tid, ThreadState::Stopped { generation });
+        let stopped = ThreadStopped::new(tid, generation, controller.controller_id);
+
+        controller
+            .continue_thread_with(stopped, |_| KERN_FAILURE)
+            .unwrap();
+        assert_eq!(controller.threads.get(&tid), Some(&ThreadState::Running));
         controller.threads.clear();
     }
 
@@ -499,41 +523,44 @@ mod tests {
     }
 
     #[test]
-    fn detach_ignores_only_terminated_thread_resumes() {
+    fn detach_ignores_dead_thread_resumes() {
         let mut controller = ProcessController::new(std::process::id() as i32, MACH_PORT_NULL);
-        controller
-            .threads
-            .insert(42, ThreadState::Stopped { generation: 7 });
         let mut released = Vec::new();
-
-        controller
-            .detach_all_with(
-                |_| KERN_TERMINATED,
-                |port| {
-                    released.push(port);
-                    KERN_SUCCESS
-                },
-            )
-            .expect("terminated thread should already be detached");
-
-        assert_eq!(released, vec![42]);
-        assert!(controller.threads.is_empty());
+        for (tid, code) in [
+            (42, KERN_TERMINATED),
+            (43, KERN_INVALID_ARGUMENT),
+            (44, MACH_SEND_INVALID_DEST),
+        ] {
+            controller
+                .threads
+                .insert(tid, ThreadState::Stopped { generation: 7 });
+            controller
+                .detach_all_with(
+                    |_| code,
+                    |port| {
+                        released.push(port);
+                        KERN_SUCCESS
+                    },
+                )
+                .expect("dead thread should already be detached");
+        }
+        assert_eq!(released, vec![42, 43, 44]);
 
         controller
             .threads
-            .insert(43, ThreadState::Stopped { generation: 8 });
+            .insert(45, ThreadState::Stopped { generation: 8 });
         let error = controller
-            .detach_all_with(|_| 5, |_| panic!("failed resume must retain the port"))
+            .detach_all_with(|_| 6, |_| panic!("failed resume must retain the port"))
             .expect_err("other resume failures must remain visible");
         assert!(matches!(
             error,
             Error::NativeOperationFailed {
                 operation: "thread_resume",
-                target: Some(43),
-                code: 5,
+                target: Some(45),
+                code: 6,
             }
         ));
-        assert!(controller.threads.contains_key(&43));
+        assert!(controller.threads.contains_key(&45));
         controller.threads.clear();
     }
 }

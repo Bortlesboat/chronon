@@ -93,6 +93,24 @@ enum FrameStructureError {
     InvalidInitialFrame { address: usize },
 }
 
+/// A running thread can free its frame memory between reads. Other failures
+/// must reach the caller, including structural errors that may also be races.
+pub(super) fn is_unmapped_frame_read(error: &Error) -> bool {
+    chronon_process::error_chain(error).any(|source| match source.downcast_ref() {
+        Some(chronon_process::Error::MemoryUnmapped {
+            operation: chronon_process::MemoryOperation::Read,
+            ..
+        }) => true,
+        Some(chronon_process::Error::MemoryRead { source, .. }) => {
+            // Linux /proc/<pid>/mem reports EIO for an unmapped address;
+            // process_vm_readv and the Mach reader report EFAULT.
+            source.raw_os_error() == Some(libc::EFAULT)
+                || (cfg!(target_os = "linux") && source.raw_os_error() == Some(libc::EIO))
+        }
+        _ => false,
+    })
+}
+
 fn invalid_frame_structure(source: FrameStructureError) -> Error {
     Error::InvalidPythonStructure {
         structure: "frame stack",

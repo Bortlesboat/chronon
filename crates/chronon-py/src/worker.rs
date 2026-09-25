@@ -14,6 +14,7 @@ use std::thread::JoinHandle;
 pub(crate) struct BackgroundWorker {
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    creator_pid: u32,
 }
 
 impl BackgroundWorker {
@@ -21,11 +22,28 @@ impl BackgroundWorker {
         Self {
             cancel,
             handle: Some(handle),
+            creator_pid: std::process::id(),
         }
+    }
+
+    pub(crate) fn check_process(&self) -> PyResult<()> {
+        if !self.is_creator_process() {
+            return Err(PyRuntimeError::new_err(
+                "background profiling handles cannot be used after fork",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_creator_process(&self) -> bool {
+        self.creator_pid == std::process::id()
     }
 
     pub(crate) fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(handle) = &self.handle {
+            handle.thread().unpark();
+        }
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -33,6 +51,7 @@ impl BackgroundWorker {
     }
 
     pub(crate) fn join(&mut self, py: Python<'_>, panic_message: &'static str) -> PyResult<()> {
+        self.check_process()?;
         if let Some(handle) = self.handle.take() {
             py.detach(move || handle.join())
                 .map_err(|_| PyRuntimeError::new_err(panic_message))?;
@@ -43,6 +62,9 @@ impl BackgroundWorker {
 
 impl Drop for BackgroundWorker {
     fn drop(&mut self) {
+        if !self.is_creator_process() {
+            return;
+        }
         self.cancel();
         if let Some(handle) = self.handle.take() {
             // If the reaper is unavailable or the send fails, dropping the

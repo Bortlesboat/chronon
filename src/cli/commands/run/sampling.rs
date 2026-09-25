@@ -25,7 +25,6 @@ use crate::cli::output::{
 use crate::profiler::unwinder::InitializedAnyUnwinder;
 
 use crate::profiler::run::control::{SessionCommand, SessionControl};
-use crate::profiler::run::lifecycle::ProcessWatchError;
 #[cfg(test)]
 use crate::profiler::run::sampling::advance_sample_deadline;
 pub(super) use crate::profiler::run::sampling::{SampleLoopResult, SampleTiming};
@@ -370,6 +369,12 @@ impl SamplingFrontend for CliSamplingFrontend<'_> {
                 "{} Stopped via control channel",
                 symbols::BULLET.cyan()
             )),
+            LoopEvent::ExecTransition { pid, previous, current } => warn_with(
+                CliDiagnostic::warning(format!(
+                    "Target process {pid} changed process image; writing the profile collected before exec."
+                ))
+                .detail(format!("'{previous}' -> '{current}'")),
+            ),
             LoopEvent::SnapshotUnsupported => warn_with(
                 CliDiagnostic::warning(
                     "Chronon can't create local snapshots for Pyroscope streaming output.",
@@ -513,17 +518,6 @@ fn sampling_error_diagnostic(error: SamplingError) -> CliDiagnostic {
         SamplingError::TimestampOverflow => {
             CliDiagnostic::error("The profiling timestamp exceeded the supported range.")
         }
-        SamplingError::ProcessWatch(ProcessWatchError::ExecTransition {
-            pid,
-            previous,
-            current,
-        }) => CliDiagnostic::error(format!(
-            "Target process {pid} changed process image during profiling."
-        ))
-        .cause(format!(
-            "The process executed a new image: '{previous}' -> '{current}'."
-        ))
-        .fix("Start a new profiling session for the replacement process image."),
         SamplingError::ExecReset(cause) => {
             CliDiagnostic::error("Chronon couldn't reset native state after the target exec'd.")
                 .cause(cause.to_string())

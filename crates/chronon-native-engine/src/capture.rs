@@ -261,6 +261,14 @@ mod macos_live {
             }
         }
 
+        /// Bind capture to the replacement Mach task after an exec.
+        /// Thread ports and mapped-memory caches belong to the old task.
+        pub fn reset_after_exec(&mut self, task: mach_port_t) {
+            self.task = task;
+            self.foreign_memory_by_thread.get_mut().clear();
+            self.active_threads_scratch.get_mut().clear();
+        }
+
         fn take_stack_buffer(&self) -> Vec<u8> {
             let mut buffer = std::mem::take(&mut *self.stack_buffer.borrow_mut());
             if buffer.capacity() < self.stack_size {

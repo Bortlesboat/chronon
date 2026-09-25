@@ -369,6 +369,26 @@ impl NativeUnwinder {
         self.refresh_modules()
     }
 
+    #[cfg(target_os = "macos")]
+    /// Clear pre-exec native metadata and bind the replacement task.
+    ///
+    /// # Errors
+    /// Returns an error if the replacement image list cannot be read.
+    pub fn reset_after_exec(&mut self, task: mach_port_t) -> Result<()> {
+        let mut modules = DyldModuleManager::new(task, self.processor_pid, None);
+        modules.refresh()?;
+
+        self.image_epoch = self.image_epoch.wrapping_add(1);
+        self.module_manager = modules;
+        self.core.replace_framehop_modules(Vec::new());
+        if let Some(symbolizer) = &mut self.symbolizer {
+            symbolizer.reset_symbol_modules(Vec::new());
+        }
+        self.sync_macos_module_snapshot();
+        self.core.record_module_refresh();
+        Ok(())
+    }
+
     /// Resources a deferred processor needs to symbolize this unwinder's raw stacks.
     pub fn processor_setup(&self, collect_stats: bool) -> NativeProcessorSetup {
         debug_assert!(self.symbolizer.is_none());

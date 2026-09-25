@@ -195,7 +195,7 @@ impl Drop for JobCompletionGuard {
     }
 }
 
-#[pyclass(module = "chronon.types", unsendable)]
+#[pyclass(module = "chronon.types", weakref)]
 /// Handle for a background profiling job writing to a file.
 pub(crate) struct ProfileProcessJob {
     worker: BackgroundWorker,
@@ -219,18 +219,22 @@ impl ProfileProcessJob {
     }
 
     #[getter]
-    fn done(&self) -> bool {
-        self.shared.state().is_terminal()
+    fn done(&self) -> PyResult<bool> {
+        self.worker.check_process()?;
+        Ok(self.shared.state().is_terminal())
     }
 
     /// Return the current job state without blocking.
-    fn poll(&self) -> JobState {
-        self.shared.state()
+    fn poll(&self) -> PyResult<JobState> {
+        self.worker.check_process()?;
+        Ok(self.shared.state())
     }
 
     /// Request cooperative cancellation of the background profiling job.
-    fn cancel(&self) {
+    fn cancel(&self) -> PyResult<()> {
+        self.worker.check_process()?;
         self.worker.cancel();
+        Ok(())
     }
 
     /// Write a point-in-time snapshot of the profile data collected so far.
@@ -251,6 +255,7 @@ impl ProfileProcessJob {
     ///     ``RuntimeError``: If the profiling job is no longer running.
     #[pyo3(signature = (output=None))]
     fn snapshot(&self, py: Python<'_>, output: Option<PathBuf>) -> PyResult<PathBuf> {
+        self.worker.check_process()?;
         if self.shared.state().is_terminal() {
             return Err(PyRuntimeError::new_err(
                 "cannot snapshot: profiling job is no longer running",
@@ -300,6 +305,7 @@ impl ProfileProcessJob {
     ///         job fails.
     #[pyo3(signature = (timeout=None))]
     fn wait(&mut self, py: Python<'_>, timeout: Option<f64>) -> PyResult<ProfileRunResult> {
+        self.worker.check_process()?;
         let timeout = parse_wait_timeout(timeout)?;
         let shared = Arc::clone(&self.shared);
         let data = py.detach(move || shared.wait_terminal(timeout))?;

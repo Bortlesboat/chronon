@@ -10,7 +10,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use super::control::{SessionCommand, SessionControl};
-use super::lifecycle::ProcessWatch;
+use super::lifecycle::{ProcessWatch, ProcessWatchError};
 use super::native_pipeline::NativePipelineProgress;
 use super::sampling::{
     self, ProbeError, SampleCollection, SampleLoopResult, SampleTiming, SamplingCollector,
@@ -21,13 +21,18 @@ use crate::profiler::unwinder::{InitUnwinder, InitializedAnyUnwinder};
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 /// State changes a frontend may want to report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoopEvent {
     Interrupted,
     Resumed,
     Paused,
     StoppedViaControl,
     SnapshotUnsupported,
+    ExecTransition {
+        pid: i32,
+        previous: String,
+        current: String,
+    },
 }
 
 /// How the loop spaces capture attempts `timing.sample_interval` apart.
@@ -329,7 +334,10 @@ fn run<S: CaptureSink>(
             }
             Pacing::SleepAfterSample => {
                 if let Some(interval) = timing.sample_interval.filter(|_| needs_sleep) {
-                    std::thread::sleep(interval);
+                    std::thread::park_timeout(interval);
+                    if frontend.interrupted() {
+                        break;
+                    }
                 }
                 needs_sleep = true;
             }
@@ -348,8 +356,22 @@ fn run<S: CaptureSink>(
         }
 
         if let TargetState::Watch(watch) = &mut target {
-            if watch.check_exec_transition().map_err(SamplingError::from)? {
-                collector.handle_exec_transition(unwinder)?;
+            match watch.check_exec_transition() {
+                Ok(true) => collector.handle_exec_transition(unwinder)?,
+                Ok(false) => {}
+                Err(ProcessWatchError::ExecTransition {
+                    pid,
+                    previous,
+                    current,
+                }) => {
+                    frontend.event(LoopEvent::ExecTransition {
+                        pid,
+                        previous,
+                        current,
+                    });
+                    result.exec_transition = true;
+                    break;
+                }
             }
         }
         collector.check_health(unwinder)?;

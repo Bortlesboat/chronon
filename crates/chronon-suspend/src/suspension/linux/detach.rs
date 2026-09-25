@@ -8,8 +8,8 @@ use super::*;
 impl ProcessController {
     /// Update tracking after one ptrace detach attempt.
     ///
-    /// ESRCH is final only when a terminal wait or ECHILD confirms that
-    /// ownership ended. A zombie may still need its exit status collected.
+    /// ESRCH is final when a terminal wait, ECHILD, or a delayed-zombie
+    /// leader confirms that this thread cannot be detached.
     fn handle_detach_result(&mut self, tid: i32, result: nix::Result<()>) -> bool {
         match result {
             Ok(()) | Err(nix::errno::Errno::ECHILD) => {
@@ -17,7 +17,7 @@ impl ProcessController {
                 true
             }
             Err(nix::errno::Errno::ESRCH) => {
-                if self.reap_detach_race(tid) {
+                if self.reap_detach_race(tid) || thread_is_zombie(self.pid, tid) {
                     self.threads.remove(&tid);
                     true
                 } else {
@@ -105,8 +105,13 @@ impl ProcessController {
         let mut first_error = self.drain_events_internal().err();
         let mut made_progress = self.threads.len() != before_drain;
 
-        let tids: Vec<i32> = self.threads.keys().copied().collect();
+        // A worker can exec into the leader's TID. Keep the leader traced
+        // until every worker has detached so the new image remains reachable.
+        let tids: Vec<i32> = self.threads.keys().rev().copied().collect();
         for tid in tids {
+            if tid == self.pid && self.threads.len() > 1 {
+                continue;
+            }
             match self.detach_unobserved_stop(tid) {
                 Ok(detached) => made_progress |= detached,
                 Err(error) => {

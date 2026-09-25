@@ -14,6 +14,8 @@ use chronon_native_engine::capture_contract::{CapturedThreadIdentity, ThreadCapt
 use chronon_process::state::ProcessExitWatcher;
 use chronon_process::{LibprocThreadHandle, Pid};
 use chronon_suspend::ProcessController;
+use mach2::kern_return::KERN_TERMINATED;
+use mach2::message::MACH_SEND_INVALID_DEST;
 use std::time::Instant;
 
 impl NativeOnlyUnwinder {
@@ -73,18 +75,32 @@ impl NativeOnlyUnwinder {
     fn enumerate_threads_with_acts(
         &self,
     ) -> Result<Vec<(u32, NativeThreadId, LibprocThreadHandle)>> {
-        self.controller
-            .enumerate_threads()?
-            .into_iter()
-            .map(|thread_act| {
-                let info = crate::get_thread_identifier(thread_act).map_err(|source| {
-                    crate::Error::NativeUnwind {
-                        source: Box::new(source),
-                    }
-                })?;
-                Ok((thread_act, info.thread_id, info.thread_handle))
-            })
-            .collect()
+        let thread_acts = self.controller.enumerate_threads()?;
+        let mut threads = Vec::with_capacity(thread_acts.len());
+        for thread_act in thread_acts {
+            match crate::get_thread_identifier(thread_act) {
+                Ok(info) => threads.push((thread_act, info.thread_id, info.thread_handle)),
+                Err(
+                    error @ chronon_native_engine::Error::MachKernel {
+                        code: KERN_TERMINATED | MACH_SEND_INVALID_DEST,
+                        ..
+                    },
+                ) => {
+                    tracing::debug!(
+                        target: "chronon::mach::thread",
+                        thread_act,
+                        %error,
+                        "thread exited during enumeration"
+                    );
+                }
+                Err(error) => {
+                    return Err(crate::Error::NativeUnwind {
+                        source: Box::new(error),
+                    });
+                }
+            }
+        }
+        Ok(threads)
     }
 
     fn get_thread_cpu_status(&self, thread_handle: LibprocThreadHandle) -> ThreadStatus {

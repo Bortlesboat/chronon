@@ -12,7 +12,7 @@ use super::config::ensure_native_only_mode_valid;
 use super::lifecycle::{
     early_child_exit_failure, exception_detection_unsupported_diagnostic, BootstrapFailure,
 };
-use super::session::{run_profiling_session, ProfilingSession};
+use super::session::{run_profiling_session, ProfilingSession, SessionCompletion};
 use super::startup::{self, ForkedChildPolicy};
 use super::RunConfig;
 use crate::cli::output::{
@@ -105,6 +105,16 @@ pub(super) fn run_spawn(
     let session = ProfilingSession::new(target.pid(), running, config);
     let result = run_profiling_session(target.unwinder_mut(), &session);
 
+    if matches!(&result, Ok(SessionCompletion::ExecTransition)) {
+        target.detach_after_exec().unwrap_or_else(|error| {
+            fatal_with(
+                CliDiagnostic::error("Chronon couldn't detach from the replacement process image.")
+                    .cause(error.to_string()),
+            )
+        });
+        return ExitCode::SUCCESS;
+    }
+
     let exit_status = target.finish_and_reap_child().unwrap_or_else(|error| {
         fatal_with(
             CliDiagnostic::error("Chronon couldn't detach from the profiled process.")
@@ -185,6 +195,13 @@ fn bootstrap_failure(request: &SpawnRequest<'_>, error: SpawnBootstrapError) -> 
                 request.executable(),
             ),
             exit,
+        ),
+        #[cfg(target_os = "linux")]
+        SpawnBootstrapError::FollowWatcher { pid, source } => BootstrapFailure::new(
+            CliDiagnostic::error(format!(
+                "Chronon couldn't safely follow Python child {pid}."
+            ))
+            .cause(source.to_string()),
         ),
         SpawnBootstrapError::InitializeAfterExit { status, .. } => {
             BootstrapFailure::with_exit(
