@@ -9,21 +9,55 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+## 0.15.0 - 2026-09-25
+
+### Added
+
+- Use `--subinterpreters` to include Python subinterpreters in a recording.
+  The option is also available in the Python API and Jupyter `%%profile`.
+  Recordings still capture only the main interpreter by default.
+- On 64-bit Linux, native profiles and stack dumps can show JIT-compiled
+  functions from supported runtimes, including Numba code compiled with
+  `NUMBA_DEBUGINFO=1`. Perf recordings and core-file dumps can also recover
+  these frames when the required debug information is available.
+- An experimental interface lets LLM agents investigate Chronon binary
+  profiles. The `chronon-query` command returns bounded JSON answers and
+  suggested follow-up queries about hot frames, call paths, and changes over
+  time. The command is available when building from source.
+
 ### Changed
 
-- Chrometrace output uses Prost encoding to reduce build and replay work.
-  Protobuf fields may appear in a different order in the file; decoded contents
-  and Perfetto behavior are preserved.
-- `--native-only` profiling now reports per-thread CPU state only in `cpu` and
-  `all` modes, like Python profiling. In `wall` mode samples no longer carry an
-  `on_cpu` flag, and on macOS each thread's scheduler state is no longer read on
-  every sample. A thread whose CPU state cannot be read is reported as unknown
-  only in `cpu` mode.
+- Native-only profiles report per-thread CPU state in `cpu` and `all` modes.
+  Wall-mode samples no longer set the `on_cpu` flag.
 
 ### Fixed
 
-- Native-only unwinding now honours `ProfilingConfig::skip_non_matching_threads`
-  instead of always filtering by mode.
+- Large Python functions now retain source line numbers in profiles.
+- Free-threaded Python profiles now retain correct source lines when another
+  thread starts running previously sampled code.
+- Replacing Python code no longer leaves old or missing source lines in a
+  profile.
+- Native samples retain the correct function names when a library is replaced
+  or removed before the samples are processed.
+- Brief library replacements no longer cause native samples to be attributed
+  to an earlier version of the library.
+- Native profiles retain function names when a library file becomes
+  unreadable or disappears before its samples are processed.
+- On macOS, native profiles remain accurate while libraries load and unload.
+- Binary profiles remain readable after an output failure, including a partial
+  write or failed snapshot. Successfully saved samples remain available.
+- Profiling continues when threads exit during collection.
+- On Linux, stopping `chronon run` now cleans up child processes even if the
+  launched command has already exited, while preserving its exit status.
+- Chronon more reliably resumes target threads that were paused when a
+  recording stops.
+- Native-only recordings made through the Rust API now respect the configured
+  thread filter.
+
+### Performance
+
+- Profiler overhead is lower during repeated Python and native stack sampling
+  and library checks.
 
 ## 0.14.3 - 2026-09-15
 
