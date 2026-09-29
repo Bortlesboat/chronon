@@ -921,9 +921,9 @@ dependencies = [
 
 [[package]]
 name = "framehop-stackpulse"
-version = "0.17.1"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7bc6e2558d160fe96be0ab11380241957d9850c78cfe9e2cf45d8954cf5dbb2"
+checksum = "cfd308955d5cca6a5b4fe220bb9d9475e8356a9197dcf0154dd2ceb0f9b2bef0"
 dependencies = [
  "arrayvec",
  "cfg-if",
@@ -2024,9 +2024,9 @@ dependencies = [
 
 [[package]]
 name = "perf-event-open-sys"
-version = "6.0.0"
+version = "7.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5f8d1487a4ffa23c80a1c355dd27235f9b66fb71ba0f261eb417e4fe8451347"
+checksum = "dd6029c3b5907384c19f62177e0fd435dfc30088e28f80dd87ae7bb62d5fc534"
 dependencies = [
  "libc",
 ]
@@ -3016,9 +3016,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stackpulse"
-version = "0.12.1"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae06be9b41ec0f9b8584d2ae1b2bf46995af88101af1b5594a531777cfd5c76c"
+checksum = "cb932900f441c019a1e27a30d5758c3786f660fbc0f3380b7cea137b58a4c277"
 dependencies = [
  "bitflags",
  "framehop-stackpulse",
@@ -3041,14 +3041,15 @@ dependencies = [
 
 [[package]]
 name = "stackpulse-jit"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24834ed76312214339c668660fc2258730242c28479c88e2c6085b9a52beeb25"
+checksum = "dccc127699f0f00f20d1332d49fee38bd34124a1c9c46067b133154bf52401ea"
 dependencies = [
  "framehop-stackpulse",
  "gimli 0.34.0",
  "goblin",
  "libc",
+ "memchr",
  "memmap2",
  "rustc-hash",
  "thiserror 2.0.20",
