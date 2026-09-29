@@ -644,6 +644,12 @@ impl LinkMapReader for UnreadableConsistencyReader {
     }
 }
 
+/// The first check requests a refresh; adopting its snapshot sets the baseline.
+fn seed_link_map_baseline(mgr: &mut ModuleManager, reader: &MockLinkMapReader) {
+    assert!(mgr.check_for_changes_with(reader));
+    mgr.update_link_map_tail_with();
+}
+
 #[test]
 fn test_check_for_changes_ignores_transient_consistency_read_error() {
     let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(123), None);
@@ -655,14 +661,13 @@ fn test_check_for_changes_ignores_transient_consistency_read_error() {
 fn test_check_for_changes_reanchors_after_old_tail_read_error() {
     let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(123), None);
 
-    // First call seeds the initial tail baseline.
     let seed_reader = MockLinkMapReader {
         consistent: true,
         tail: Some(0x1000),
         next_for_tail: Some(0),
         next_read_succeeds: true,
     };
-    assert!(!mgr.check_for_changes_with(&seed_reader));
+    seed_link_map_baseline(&mut mgr, &seed_reader);
 
     let unreadable_tail_reader = MockLinkMapReader {
         consistent: true,
@@ -672,14 +677,9 @@ fn test_check_for_changes_reanchors_after_old_tail_read_error() {
     };
     assert!(mgr.check_for_changes_with(&unreadable_tail_reader));
 
-    let stabilized_reader = MockLinkMapReader {
-        consistent: true,
-        tail: Some(0x2000),
-        next_for_tail: Some(0),
-        next_read_succeeds: true,
-    };
-    mgr.update_link_map_tail_with(&stabilized_reader);
-    assert!(!mgr.check_for_changes_with(&stabilized_reader));
+    mgr.update_link_map_tail_with();
+    assert_eq!(mgr.last_link_map_tail, 0x2000);
+    assert!(!mgr.refresh_pending);
 }
 
 #[test]
@@ -691,7 +691,7 @@ fn test_check_for_changes_ignores_transient_old_tail_read_error() {
         next_for_tail: Some(0),
         next_read_succeeds: true,
     };
-    assert!(!mgr.check_for_changes_with(&seed_reader));
+    seed_link_map_baseline(&mut mgr, &seed_reader);
 
     let unreadable_tail_reader = MockLinkMapReader {
         consistent: true,
@@ -711,7 +711,7 @@ fn test_check_for_changes_retries_refresh_for_fully_unreadable_chain() {
         next_for_tail: Some(0),
         next_read_succeeds: true,
     };
-    assert!(!mgr.check_for_changes_with(&seed_reader));
+    seed_link_map_baseline(&mut mgr, &seed_reader);
 
     let unreadable_chain_reader = MockLinkMapReader {
         consistent: true,
@@ -721,7 +721,7 @@ fn test_check_for_changes_retries_refresh_for_fully_unreadable_chain() {
     };
     assert!(mgr.check_for_changes_with(&unreadable_chain_reader));
 
-    mgr.update_link_map_tail_with(&unreadable_chain_reader);
+    mgr.update_link_map_tail_with();
 
     let reseed_reader = MockLinkMapReader {
         consistent: true,
@@ -732,7 +732,7 @@ fn test_check_for_changes_retries_refresh_for_fully_unreadable_chain() {
     assert!(!mgr.check_for_changes_with(&reseed_reader));
     mgr.last_maps_refresh = Instant::now() - MAPS_REVALIDATION_INTERVAL;
     assert!(mgr.check_for_changes_with(&reseed_reader));
-    mgr.update_link_map_tail_with(&reseed_reader);
+    mgr.update_link_map_tail_with();
     mgr.last_maps_refresh = Instant::now();
     assert!(!mgr.check_for_changes_with(&reseed_reader));
 }
@@ -746,7 +746,7 @@ fn test_check_for_changes_detects_append_when_old_tail_has_next() {
         next_for_tail: Some(0),
         next_read_succeeds: true,
     };
-    assert!(!mgr.check_for_changes_with(&seed_reader));
+    seed_link_map_baseline(&mut mgr, &seed_reader);
 
     let append_reader = MockLinkMapReader {
         consistent: true,
@@ -758,6 +758,38 @@ fn test_check_for_changes_detects_append_when_old_tail_has_next() {
 }
 
 #[test]
+fn test_link_map_baseline_is_read_before_the_maps_refresh() {
+    let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(123), None);
+    let before_load = MockLinkMapReader {
+        consistent: true,
+        tail: Some(0x1000),
+        next_for_tail: Some(0),
+        next_read_succeeds: true,
+    };
+    assert!(mgr.check_for_changes_with(&before_load));
+
+    // A dlopen appends 0x2000 after refresh() has read the maps.
+    let after_load = MockLinkMapReader {
+        tail: Some(0x2000),
+        next_for_tail: Some(0x2000),
+        ..before_load
+    };
+    mgr.update_link_map_tail_with();
+    assert_eq!(mgr.last_link_map_tail, 0x1000);
+    assert!(mgr.check_for_changes_with(&after_load));
+
+    // Another load after the next maps read must also remain detectable.
+    let after_second_load = MockLinkMapReader {
+        tail: Some(0x3000),
+        next_for_tail: Some(0x3000),
+        ..after_load
+    };
+    mgr.update_link_map_tail_with();
+    assert_eq!(mgr.last_link_map_tail, 0x2000);
+    assert!(mgr.check_for_changes_with(&after_second_load));
+}
+
+#[test]
 fn test_check_for_changes_retries_until_successful_refresh_reanchors_tail() {
     let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(123), None);
     let seed_reader = MockLinkMapReader {
@@ -766,23 +798,16 @@ fn test_check_for_changes_retries_until_successful_refresh_reanchors_tail() {
         next_for_tail: Some(0),
         next_read_succeeds: true,
     };
-    assert!(!mgr.check_for_changes_with(&seed_reader));
+    seed_link_map_baseline(&mut mgr, &seed_reader);
 
-    let append_reader = MockLinkMapReader {
+    let append_with_unreadable_tail_reader = MockLinkMapReader {
         consistent: true,
-        tail: Some(0x3000),
+        tail: None,
         next_for_tail: Some(0x2000),
         next_read_succeeds: true,
     };
-    assert!(mgr.check_for_changes_with(&append_reader));
-
-    let unreadable_tail_reader = MockLinkMapReader {
-        consistent: true,
-        tail: None,
-        next_for_tail: Some(0),
-        next_read_succeeds: true,
-    };
-    mgr.update_link_map_tail_with(&unreadable_tail_reader);
+    assert!(mgr.check_for_changes_with(&append_with_unreadable_tail_reader));
+    mgr.update_link_map_tail_with();
 
     let stabilized_reader = MockLinkMapReader {
         consistent: true,
@@ -794,7 +819,7 @@ fn test_check_for_changes_retries_until_successful_refresh_reanchors_tail() {
     mgr.last_maps_refresh = Instant::now() - MAPS_REVALIDATION_INTERVAL;
     assert!(mgr.check_for_changes_with(&stabilized_reader));
 
-    mgr.update_link_map_tail_with(&stabilized_reader);
+    mgr.update_link_map_tail_with();
     mgr.last_maps_refresh = Instant::now();
     assert!(!mgr.check_for_changes_with(&stabilized_reader));
 }
@@ -835,7 +860,7 @@ fn periodic_maps_refresh_detects_replacement_despite_an_unchanged_link_map_tail(
         next_for_tail: Some(0),
         next_read_succeeds: true,
     };
-    assert!(!mgr.check_for_changes_with(&reader));
+    seed_link_map_baseline(&mut mgr, &reader);
 
     // Represent the previously loaded image; the real maps no longer contain it.
     let old =
@@ -850,7 +875,7 @@ fn periodic_maps_refresh_detects_replacement_despite_an_unchanged_link_map_tail(
     assert!(mgr.check_for_changes_with(&reader));
     let stale = mgr.refresh().unwrap();
     assert_eq!(mgr.last_link_map_tail, 0);
-    mgr.update_link_map_tail_with(&reader);
+    mgr.update_link_map_tail_with();
     assert_eq!(mgr.last_link_map_tail, 0x1000);
     assert!(stale.contains(Path::new("/removed-library.so")));
     assert!(!mgr
@@ -866,25 +891,32 @@ fn periodic_maps_refresh_detects_replacement_despite_an_unchanged_link_map_tail(
     mgr.last_maps_refresh = Instant::now() - MAPS_REVALIDATION_INTERVAL;
     assert!(mgr.check_for_changes_with(&reader));
     assert!(mgr.refresh().unwrap().is_empty());
-    mgr.update_link_map_tail_with(&UnreadableConsistencyReader);
+    mgr.update_link_map_tail_with();
     assert_eq!(mgr.last_link_map_tail, 0x1000);
+    assert!(mgr.pending_link_map.is_none());
     assert_eq!(mgr.generation(), 1);
     assert_eq!(mgr.last_maps_fingerprint, accepted_fingerprint);
 
     // A failed baseline update still needs a retry after unchanged maps succeed.
     mgr.last_link_map_tail = 0;
+    mgr.last_maps_refresh = Instant::now() - MAPS_REVALIDATION_INTERVAL;
     let unreadable_tail = MockLinkMapReader {
         tail: None,
         ..reader
     };
-    mgr.update_link_map_tail_with(&unreadable_tail);
-    assert!(mgr.refresh_pending);
+    assert!(mgr.check_for_changes_with(&unreadable_tail));
     assert!(mgr.refresh().unwrap().is_empty());
+    mgr.update_link_map_tail_with();
     assert!(mgr.refresh_pending);
-    mgr.update_link_map_tail_with(&MockLinkMapReader {
+    let recovered_tail = MockLinkMapReader {
         tail: Some(0x2000),
         ..unreadable_tail
-    });
+    };
+    assert!(!mgr.check_for_changes_with(&recovered_tail));
+    mgr.last_maps_refresh = Instant::now() - MAPS_REVALIDATION_INTERVAL;
+    assert!(mgr.check_for_changes_with(&recovered_tail));
+    mgr.refresh().unwrap();
+    mgr.update_link_map_tail_with();
     assert_eq!(mgr.last_link_map_tail, 0x2000);
     assert!(!mgr.refresh_pending);
     mgr.reset_after_exec();
@@ -912,7 +944,7 @@ fn pending_linker_signal_cannot_bypass_failed_maps_attempt_backoff() {
         next_for_tail: Some(0x2000),
         next_read_succeeds: true,
     };
-    assert!(!mgr.check_for_changes_with(&reader));
+    seed_link_map_baseline(&mut mgr, &reader);
     assert!(mgr.check_for_changes_with(&reader));
     assert!(mgr.refresh().is_err());
     assert!(mgr.refresh_pending);

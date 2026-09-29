@@ -65,6 +65,10 @@ pub struct ModuleManager {
     /// so its `l_next` becomes non-NULL. That is how we detect changes.
     last_link_map_tail: u64,
     last_link_map_image: Option<LinkMapImage>,
+    /// Tail and image read before the requested maps refresh. The baseline
+    /// must predate the maps it describes, or a library loaded in between
+    /// would be absorbed into it. `None` if the tail was unreadable.
+    pending_link_map: Option<(u64, Option<LinkMapImage>)>,
 
     /// Whether we've detected a change that still needs a successful
     /// `/proc/<pid>/maps` refresh before we can safely clear the signal.
@@ -193,6 +197,7 @@ impl ModuleManager {
             jit_reader,
             last_link_map_tail: 0,
             last_link_map_image: None,
+            pending_link_map: None,
             refresh_pending: false,
             last_maps_refresh: Instant::now(),
             last_maps_fingerprint: None,
@@ -225,6 +230,7 @@ impl ModuleManager {
         }
         self.last_link_map_tail = 0;
         self.last_link_map_image = None;
+        self.pending_link_map = None;
         self.refresh_pending = false;
         self.last_maps_refresh = Instant::now();
         self.last_maps_fingerprint = None;
@@ -242,9 +248,12 @@ impl ModuleManager {
     /// Returns `false` if no change is detected or the linker state cannot be
     /// read consistently. Transient read failures are retried on later polls.
     ///
-    /// The first successful poll records a baseline. An inconsistent or
-    /// unreadable linker state returns `false`; a pending refresh stays pending
-    /// until mappings and the new tail have both been read successfully.
+    /// Before returning `true`, the current tail is snapshotted so the next
+    /// baseline is read before the maps refresh it describes. Without a
+    /// baseline, a readable tail is snapshotted and a refresh requested, so the
+    /// maps are re-read after it. An inconsistent or unreadable linker state
+    /// returns `false`; a pending refresh stays pending until mappings have
+    /// been read successfully after a readable tail.
     pub fn check_for_changes<P: ProcessMemory>(
         &mut self,
         r_debug_reader: Option<&RDebugReader<P>>,
@@ -285,21 +294,17 @@ impl ModuleManager {
             return false;
         }
         if self.refresh_pending || revalidation_due {
+            self.snapshot_link_map(reader);
             return true;
         }
 
         if self.last_link_map_tail == 0 {
-            if let Ok(tail) = reader.link_map_tail() {
-                self.last_link_map_tail = tail;
-                self.last_link_map_image = reader
-                    .read_link_map(tail)
-                    .and_then(|link_map| reader.read_link_map_image(&link_map))
-                    .ok();
-            }
-            return false;
+            // The maps were read before this tail. Re-read them after it.
+            self.snapshot_link_map(reader);
+            return self.pending_link_map.is_some();
         }
 
-        match reader.read_link_map(self.last_link_map_tail) {
+        let changed = match reader.read_link_map(self.last_link_map_tail) {
             Ok(link_map) if link_map.l_next == 0 => match reader.read_link_map_image(&link_map) {
                 Ok(image) if self.last_link_map_image.as_ref() == Some(&image) => false,
                 Ok(_) => {
@@ -329,18 +334,40 @@ impl ModuleManager {
                     true
                 }
             },
+        };
+        if changed {
+            self.snapshot_link_map(reader);
         }
+        changed
+    }
+
+    fn snapshot_link_map<R: LinkMapReader>(&mut self, reader: &R) {
+        let tail = reader.link_map_tail().inspect_err(|error| {
+            tracing::trace!(
+                target: "chronon::native::modules",
+                error = %crate::error::ErrorChain(error),
+                "link-map tail unreadable before refresh"
+            );
+        });
+        self.pending_link_map = tail.ok().map(|tail| {
+            let image = reader
+                .read_link_map(tail)
+                .and_then(|link_map| reader.read_link_map_image(&link_map))
+                .ok();
+            (tail, image)
+        });
     }
 
     /// Update the cached tail pointer after a successful refresh.
     ///
-    /// Call this after `refresh()` to update the change detection baseline.
+    /// Call this after `refresh()` to adopt the tail snapshotted by
+    /// `check_for_changes()` before the maps were read.
     pub fn update_link_map_tail<P: ProcessMemory>(
         &mut self,
         r_debug_reader: Option<&RDebugReader<P>>,
     ) {
         match r_debug_reader {
-            Some(reader) => self.update_link_map_tail_with(reader),
+            Some(_) => self.update_link_map_tail_with(),
             None => {
                 self.last_link_map_tail = 0;
                 self.last_link_map_image = None;
@@ -349,25 +376,22 @@ impl ModuleManager {
         }
     }
 
-    fn update_link_map_tail_with<R: LinkMapReader>(&mut self, reader: &R) {
+    fn update_link_map_tail_with(&mut self) {
+        let pending = self.pending_link_map.take();
         if self.last_link_map_tail != 0 && !self.refresh_pending {
             return;
         }
-        match reader.link_map_tail() {
-            Ok(tail) => {
+        match pending {
+            Some((tail, image)) => {
                 self.last_link_map_tail = tail;
-                self.last_link_map_image = reader
-                    .read_link_map(tail)
-                    .and_then(|link_map| reader.read_link_map_image(&link_map))
-                    .ok();
+                self.last_link_map_image = image;
                 self.refresh_pending = false;
                 self.refresh_failed = false;
             }
-            Err(error) => {
+            None => {
                 tracing::trace!(
                     target: "chronon::native::modules",
-                    error = %crate::error::ErrorChain(&error),
-                    "link-map tail unreadable after refresh; keeping refresh pending"
+                    "link-map tail unreadable before refresh; keeping refresh pending"
                 );
                 self.refresh_pending = true;
                 self.refresh_failed = true;
