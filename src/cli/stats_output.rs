@@ -681,7 +681,25 @@ impl UnwinderStatsSummary {
             }
         });
 
-        let mut sections = Vec::with_capacity(4);
+        let mut sections = Vec::with_capacity(5);
+        sections.push(UnwinderStatSection {
+            key: "walk_retries",
+            title: "Python Walk Retries:",
+            rows: stat_rows![
+                count(
+                    "retries",
+                    "Extra walks after failures:",
+                    stats.python_walk_retries,
+                    Yellow
+                ),
+                count(
+                    "recoveries",
+                    "Samples recovered by a retry:",
+                    stats.python_walk_retry_recoveries,
+                    Green
+                ),
+            ],
+        });
         if let Some(interner) = unwinder.interner_stats() {
             sections.push(UnwinderStatSection {
                 key: "interner",

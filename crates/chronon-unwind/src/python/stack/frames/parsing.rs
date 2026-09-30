@@ -114,7 +114,8 @@ fn parse_frame_object<P: ProcessMemory>(
         address.as_usize()
     );
 
-    let frame = RemoteInterpreterFrame::read(&state.handle, address, &state.debug_offsets)?;
+    let frame = RemoteInterpreterFrame::read(&state.handle, address, &state.debug_offsets)
+        .inspect_err(|_| state.record_sample_error(SampleErrorKind::FrameReadFailure))?;
 
     state.record_memory_reads(1, RemoteInterpreterFrame::buffer_size() as u64);
 

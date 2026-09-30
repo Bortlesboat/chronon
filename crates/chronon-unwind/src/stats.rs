@@ -109,6 +109,8 @@ sample_error_kinds! {
         FrameUnknownOwner = 10 => "Unknown frame owner",
         /// Initial frame was owned by a frame object (e.g. sys._getframe() keeping it alive)
         FrameInitialFrameObjectOwned = 13 => "Initial frame: held by frame object (sys._getframe)",
+        /// Failed to read an interpreter frame from remote memory
+        FrameReadFailure = 14 => "Frame read failure",
     }
 
     "Frame Chain" {
@@ -221,6 +223,23 @@ impl SampleErrorStats {
         self.counts[kind as usize].load(Ordering::Relaxed)
     }
 
+    /// Add every count to `target` and reset this instance.
+    pub(crate) fn drain_into(&mut self, target: &SampleErrorStats) {
+        for (count, target) in self.counts.iter_mut().zip(&target.counts) {
+            let value = std::mem::take(count.get_mut());
+            if value != 0 {
+                target.fetch_add(value, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Reset every count to zero.
+    pub(crate) fn clear(&mut self) {
+        for count in &mut self.counts {
+            *count.get_mut() = 0;
+        }
+    }
+
     /// Total errors across all categories.
     pub fn total(&self) -> u64 {
         self.counts.iter().map(|c| c.load(Ordering::Relaxed)).sum()
@@ -300,6 +319,29 @@ mod tests {
         assert_eq!(stats.get(SampleErrorKind::StackChunkReadFailure), 1);
         assert_eq!(stats.get(SampleErrorKind::FrameUnknownOwner), 0);
         assert_eq!(stats.total(), 3);
+    }
+
+    #[test]
+    fn test_drain_into_moves_counts_and_resets() {
+        let mut pending = SampleErrorStats::default();
+        let total = SampleErrorStats::default();
+        total.record(SampleErrorKind::FrameChainIncomplete);
+
+        pending.record(SampleErrorKind::FrameChainIncomplete);
+        pending.record(SampleErrorKind::FrameReadFailure);
+        pending.drain_into(&total);
+
+        assert_eq!(total.get(SampleErrorKind::FrameChainIncomplete), 2);
+        assert_eq!(total.get(SampleErrorKind::FrameReadFailure), 1);
+        assert_eq!(pending.total(), 0);
+    }
+
+    #[test]
+    fn test_clear_resets_counts() {
+        let mut stats = SampleErrorStats::default();
+        stats.record(SampleErrorKind::CodeObjectReadFailure);
+        stats.clear();
+        assert_eq!(stats.total(), 0);
     }
 
     #[test]

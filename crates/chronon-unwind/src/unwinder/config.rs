@@ -254,6 +254,10 @@ pub struct UnwinderStats {
     pub phase_timing: PhaseTimingStats,
     /// Number of TLBC lookups that failed (free-threaded Python only).
     pub tlbc_lookup_failures: u64,
+    /// Extra Python walks started after a retryable acquisition failure.
+    pub python_walk_retries: u64,
+    /// Samples whose Python walk only succeeded on a retry.
+    pub python_walk_retry_recoveries: u64,
     /// Detailed error statistics by error type.
     pub error_stats: SampleErrorStats,
 }

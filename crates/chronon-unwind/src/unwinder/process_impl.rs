@@ -707,6 +707,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                             thread_info,
                             traversed_thread_id,
                             next_tstate,
+                            ..
                         },
                     stop_state,
                     observed_uninterruptible,

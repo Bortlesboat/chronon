@@ -5,7 +5,7 @@ use crate::cache::{
     CodeTableStats, FrameCache, FrameCacheStats, PythonCaches, TLBCCache, TLBCCacheStats,
 };
 use crate::python::stack::bookmark::BookmarkOffsets;
-use crate::stats::SampleErrorKind;
+use crate::stats::{SampleErrorKind, SampleErrorStats};
 use crate::ProcessMemory;
 use crate::{Error, ErrorContext, Result};
 use chronon_native_engine::capture_contract::ThreadCapture;
@@ -69,6 +69,10 @@ pub(crate) struct RemoteUnwinderState<P: ProcessMemory> {
     pub(crate) collect_stats: bool,
 
     pub(crate) stats: UnwinderStats,
+    /// While a walk may be retried, errors go here so that only the final
+    /// attempt's errors reach `stats`. The retry policy also reads them.
+    pub(crate) defer_sample_errors: bool,
+    pub(crate) deferred_sample_errors: SampleErrorStats,
 
     #[cfg(target_os = "macos")]
     pub(crate) python_to_libproc_offset: Option<u64>,
@@ -194,6 +198,8 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
             python_config: config.python.into(),
             collect_stats: config.collect_stats,
             stats: UnwinderStats::default(),
+            defer_sample_errors: false,
+            deferred_sample_errors: SampleErrorStats::default(),
             #[cfg(target_os = "macos")]
             python_to_libproc_offset: None,
             native_enabled: false,
@@ -229,7 +235,9 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
 
     #[inline]
     pub(crate) fn record_sample_error(&self, kind: SampleErrorKind) {
-        if self.collect_stats {
+        if self.defer_sample_errors {
+            self.deferred_sample_errors.record(kind);
+        } else if self.collect_stats {
             self.stats.error_stats.record(kind);
         }
     }

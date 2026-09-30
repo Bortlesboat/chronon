@@ -5,19 +5,66 @@ mod native;
 mod native_only;
 
 use chronon_native_engine::capture_contract::ThreadCapture;
+use chronon_process::state::CpuState;
 use chronon_process::Process;
 use chronon_python_engine::LinkedListWalkError;
 
 use crate::python::stack::prefetch::ThreadStateSnapshot;
 use crate::python::stack::threads;
-use crate::stats::SampleErrorKind;
+use crate::stats::{SampleErrorKind, SampleErrorStats};
 use crate::time_phase;
 use crate::{Error, Result, ThreadSample};
 
 use super::{
-    emit_nonempty_thread_sample, CaptureOptions, CapturedNativeState, Initialized, RemoteUnwinder,
-    SamplingThreadStop, ThreadSampleEvent, ThreadUnwindOutcome,
+    emit_nonempty_thread_sample, take_matching_thread_snapshot, CaptureOptions,
+    CapturedNativeState, Initialized, RemoteUnwinder, SamplingThreadStop, ThreadSampleEvent,
+    ThreadUnwindOutcome,
 };
+
+/// Total Python walks per running thread state and sampling tick.
+const MAX_RUNNING_WALK_ATTEMPTS: u32 = 8;
+
+/// Acquisition failures that a thread running on can cause for one walk and
+/// not the next.
+const RETRYABLE_WALK_ERRORS: [SampleErrorKind; 3] = [
+    SampleErrorKind::FrameUnknownOwner,
+    SampleErrorKind::FrameReadFailure,
+    SampleErrorKind::CodeObjectReadFailure,
+];
+
+/// Whether a returned thread has an incomplete frame walk. Skipped threads do not.
+fn has_incomplete_walk(result: &threads::ThreadUnwindResult) -> bool {
+    result
+        .thread_info
+        .as_ref()
+        .is_some_and(|thread| thread.incomplete_reason.is_some())
+}
+
+/// Whether a fresh walk could plausibly avoid this attempt's failure.
+/// Terminal failures, such as the target exiting or access being denied,
+/// are never retried.
+fn should_retry_walk(
+    result: &Result<threads::ThreadUnwindResult>,
+    attempt_errors: &SampleErrorStats,
+) -> bool {
+    match result {
+        Ok(result) => {
+            has_incomplete_walk(result)
+                || (result.skipped_unmapped_read && has_retryable_walk_error(attempt_errors))
+        }
+        Err(error) => {
+            !error.is_process_gone()
+                && !error.is_permission_denied()
+                && has_retryable_walk_error(attempt_errors)
+        }
+    }
+}
+
+fn has_retryable_walk_error(errors: &SampleErrorStats) -> bool {
+    RETRYABLE_WALK_ERRORS
+        .iter()
+        .any(|&kind| errors.get(kind) > 0)
+}
 
 impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Capture one thread and resume it before slower native processing.
@@ -37,9 +84,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             ctx.tstate_addr,
             options,
             |unwinder, cpu_state, skip_walk| {
-                threads::unwind_stack_for_thread(
-                    &mut unwinder.state,
-                    ctx,
+                unwinder.unwind_python_for_capture(
+                    &ctx,
                     cpu_state,
                     if suspended { None } else { thread_snapshot },
                     options.collect_locals,
@@ -182,6 +228,100 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         })
     }
 
+    /// Walk a Python stack for a capture, retrying only live, nonblocking reads.
+    ///
+    /// Captures requiring thread suspension and core files use a single walk.
+    ///
+    /// While the thread runs, a generator can detach its caller chain, and a
+    /// frame or code object can be freed between reads. A fresh walk moments
+    /// later can succeed. Each retry obtains fresh thread and frame snapshots
+    /// and rereads interpreter state to refresh code-object and TLBC generations.
+    /// The sampling context and CPU observation stay fixed, and caches remain
+    /// usable when their generations match. At most one result is returned,
+    /// and only its errors are recorded.
+    pub(super) fn unwind_python_for_capture(
+        &mut self,
+        ctx: &threads::ThreadSampleContext,
+        cpu_state: Option<CpuState>,
+        mut thread_snapshot: Option<ThreadStateSnapshot>,
+        collect_locals: bool,
+        skip_frame_walk: bool,
+    ) -> Result<threads::ThreadUnwindResult> {
+        if self.needs_thread_suspension() || self.is_core_file() {
+            return threads::unwind_stack_for_thread(
+                &mut self.state,
+                ctx,
+                cpu_state,
+                thread_snapshot,
+                collect_locals,
+                skip_frame_walk,
+            );
+        }
+        self.state.defer_sample_errors = true;
+        self.state.deferred_sample_errors.clear();
+        let mut attempts = 0;
+        let result = loop {
+            let result = threads::unwind_stack_for_thread(
+                &mut self.state,
+                ctx,
+                cpu_state,
+                thread_snapshot.take(),
+                collect_locals,
+                false,
+            );
+            attempts += 1;
+            if attempts == MAX_RUNNING_WALK_ATTEMPTS
+                || !should_retry_walk(&result, &self.state.deferred_sample_errors)
+            {
+                break result;
+            }
+            // Refresh metadata generations before discarding this attempt's
+            // errors: if the refresh fails, this attempt is the final one.
+            match self.refresh_before_walk_retry(ctx) {
+                Ok(snapshot) => thread_snapshot = snapshot,
+                Err(_) => break result,
+            }
+            self.state.deferred_sample_errors.clear();
+            if self.state.collect_stats {
+                self.state.stats.python_walk_retries += 1;
+            }
+        };
+        self.state.defer_sample_errors = false;
+        if self.state.collect_stats {
+            self.state
+                .deferred_sample_errors
+                .drain_into(&self.state.stats.error_stats);
+            if attempts > 1
+                && result.as_ref().is_ok_and(|result| {
+                    result.thread_info.as_ref().is_some_and(|thread| {
+                        thread.incomplete_reason.is_none() && !thread.stack.is_empty()
+                    })
+                })
+            {
+                self.state.stats.python_walk_retry_recoveries += 1;
+            }
+        } else {
+            self.state.deferred_sample_errors.clear();
+        }
+        result
+    }
+
+    /// Reread interpreter state so the retry sees current code-object and
+    /// TLBC generations, flushing metadata cached under an older one. The same
+    /// batched read may carry a fresh thread state for the retry.
+    fn refresh_before_walk_retry(
+        &mut self,
+        ctx: &threads::ThreadSampleContext,
+    ) -> Result<Option<ThreadStateSnapshot>> {
+        let read = self.read_interpreter_for_sample(ctx.interp_addr)?;
+        self.update_caches_from_interpreter(read.state);
+        let mut snapshot = read.thread_snapshot;
+        Ok(take_matching_thread_snapshot(
+            &mut snapshot,
+            ctx.tstate_addr,
+        ))
+    }
+
     /// Process native frames after the captured thread has resumed.
     ///
     /// Keeps raw native frames if processing will run later. Otherwise, merges
@@ -310,5 +450,129 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         self.update_deferred_batch(state, &mut batch);
         let thread_count = batch.thread_count();
         (batch, thread_count, outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chronon_process::NativeThreadId;
+    use chronon_python_engine::ThreadStateAddr;
+
+    fn memory_error(errno: i32) -> chronon_process::Error {
+        chronon_process::Error::MemoryRead {
+            address: 0x1234,
+            size: 8,
+            source: std::io::Error::from_raw_os_error(errno),
+        }
+    }
+
+    fn thread_result(
+        incomplete_reason: Option<crate::IncompleteFrameWalkReason>,
+    ) -> threads::ThreadUnwindResult {
+        let tid = NativeThreadId::try_from(42_u64).unwrap();
+        threads::ThreadUnwindResult {
+            skipped_unmapped_read: false,
+            thread_info: Some(threads::ThreadInfo {
+                thread_id: tid,
+                status: threads::ThreadStatus::empty(),
+                stack: chronon_process::FrameList::default(),
+                incomplete_reason,
+                python_frame_locals: None,
+                #[cfg(target_os = "linux")]
+                syscall: None,
+            }),
+            traversed_thread_id: Some(tid),
+            next_tstate: ThreadStateAddr::NULL,
+        }
+    }
+
+    #[test]
+    fn retry_policy_accepts_recorded_acquisition_errors() {
+        let cases = [
+            (
+                SampleErrorKind::FrameUnknownOwner,
+                Error::InvalidData("unknown frame owner".into()),
+            ),
+            (
+                SampleErrorKind::FrameReadFailure,
+                memory_error(libc::EFAULT).into(),
+            ),
+            (
+                SampleErrorKind::CodeObjectReadFailure,
+                memory_error(libc::EIO).into(),
+            ),
+        ];
+        for (kind, error) in cases {
+            let errors = SampleErrorStats::default();
+            errors.record(kind);
+            assert!(should_retry_walk(&Err(error), &errors), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn retry_policy_rejects_terminal_errors_with_acquisition_diagnostics() {
+        let errors = SampleErrorStats::default();
+        errors.record(SampleErrorKind::FrameReadFailure);
+        for errno in [libc::ESRCH, libc::EPERM, libc::EACCES] {
+            let error = memory_error(errno).into();
+            assert!(!should_retry_walk(&Err(error), &errors), "errno {errno}");
+
+            let error = Error::from(chronon_python_engine::Error::from(memory_error(errno)))
+                .with_context("reading a frame")
+                .with_context("sampling a thread");
+            assert!(
+                !should_retry_walk(&Err(error), &errors),
+                "wrapped errno {errno}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_policy_requires_acquisition_diagnostics_for_errors() {
+        for recorded in [
+            None,
+            Some(SampleErrorKind::ThreadStateReadFailure),
+            Some(SampleErrorKind::FrameChainBroken),
+        ] {
+            let errors = SampleErrorStats::default();
+            if let Some(kind) = recorded {
+                errors.record(kind);
+            }
+            let error = Error::InvalidData("FrameReadFailure".into());
+            assert!(!should_retry_walk(&Err(error), &errors), "{recorded:?}");
+            assert!(!should_retry_walk(
+                &Err(memory_error(libc::EFAULT).into()),
+                &errors
+            ));
+        }
+    }
+
+    #[test]
+    fn retry_policy_retries_incomplete_walks_only() {
+        let errors = SampleErrorStats::default();
+        let incomplete = thread_result(Some(crate::IncompleteFrameWalkReason {
+            expected_base: 0x1234,
+            actual: 0,
+        }));
+        assert!(has_incomplete_walk(&incomplete));
+        assert!(should_retry_walk(&Ok(incomplete), &errors));
+
+        // A successful walk can retain diagnostics from an internal read fallback.
+        errors.record(SampleErrorKind::CodeObjectReadFailure);
+        let complete = thread_result(None);
+        assert!(!has_incomplete_walk(&complete));
+        assert!(!should_retry_walk(&Ok(complete), &errors));
+
+        for tid in [None, Some(NativeThreadId::try_from(42_u64).unwrap())] {
+            let skipped = threads::ThreadUnwindResult {
+                skipped_unmapped_read: false,
+                thread_info: None,
+                traversed_thread_id: tid,
+                next_tstate: ThreadStateAddr::NULL,
+            };
+            assert!(!has_incomplete_walk(&skipped));
+            assert!(!should_retry_walk(&Ok(skipped), &errors));
+        }
     }
 }

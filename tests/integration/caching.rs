@@ -1494,6 +1494,85 @@ sock.recv(16)
     );
 }
 
+#[test]
+fn test_nested_generator_walks_retry_within_sample() {
+    let script = r#"
+import socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def convert(obj):
+    if isinstance(obj, list):
+        return b"".join(convert(x) for x in obj)
+    return b"x"
+
+obj = 1
+for _ in range(7):
+    obj = [obj, obj, obj]
+
+sock.sendall(b"ready\n")
+sock.recv(16)
+while True:
+    convert(obj)
+"#;
+    let (fixture, mut stream) = spawn_ready_python_fixture(script, b"ready\n")
+        .expect("nested generator worker never became ready");
+    let config = UnwinderConfig {
+        collect_stats: true,
+        ..cached_unwinder_config()
+    };
+    let unwinder = create_unwinder_with_config_and_retry(fixture.pid(), config)
+        .expect("attach to nested generator worker");
+    if lacks_frame_cache(&unwinder) {
+        return;
+    }
+    let mut unwinder = unwinder
+        .init(chronon::ThreadSelection::AllThreads)
+        .expect("initialize nested generator sampler");
+    stream.write_all(b"go").expect("release generator worker");
+
+    const SWEEPS: u64 = 2_000;
+    let mut complete = 0;
+    for _ in 0..SWEEPS {
+        let Ok(trace) = unwinder.get_stack_trace() else {
+            continue;
+        };
+        for interp in &trace {
+            for thread in &interp.threads {
+                assert!(thread.incomplete_reason.is_none() || thread.stack.is_empty());
+                if thread.stack.is_empty() {
+                    continue;
+                }
+                let names = func_names(&thread.stack);
+                assert_eq!(names.last(), Some(&"<module>"), "{names:?}");
+                complete += 1;
+            }
+        }
+    }
+
+    let cache_stats = unwinder.frame_cache_stats().expect("frame cache enabled");
+    assert!(cache_stats.cause(chronon::MissCause::WalkIncomplete) > 0);
+    let stats = unwinder.get_stats().expect("statistics enabled");
+    let retries = stats.python_walk_retries;
+    let recoveries = stats.python_walk_retry_recoveries;
+    assert!(retries > 0, "no failed walk was retried");
+    assert!(retries <= 7 * SWEEPS, "retry limit exceeded: {retries}");
+    assert!(recoveries > 0, "no failed walk was recovered");
+    assert!(
+        recoveries <= retries,
+        "more recoveries than retries: {recoveries} recoveries, {retries} retries"
+    );
+    assert!(complete > 10, "too few complete stacks: {complete}");
+    let incomplete = stats
+        .error_stats
+        .get(chronon::SampleErrorKind::FrameChainIncomplete);
+    assert!(
+        incomplete + complete <= SWEEPS,
+        "recovered walks counted as failed samples: {incomplete} failures, {complete} complete"
+    );
+}
+
 /// Script for the exec()/code-churn test: a steady worker thread spins in a
 /// three-deep call tree while the main thread compiles and runs thousands of
 /// fresh throwaway code objects, forcing code-object-generation flushes.

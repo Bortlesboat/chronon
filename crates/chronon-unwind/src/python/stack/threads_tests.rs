@@ -64,7 +64,7 @@ fn unwinder() -> RemoteUnwinder<FailingStackRead, NoNativeCapture> {
 fn sample(state: &mut RemoteUnwinderState<FailingStackRead>) -> Result<ThreadUnwindResult> {
     unwind_stack_for_thread(
         state,
-        ThreadSampleContext {
+        &ThreadSampleContext {
             filter_thread: true,
             track_entry_frames: false,
             tstate_addr: ThreadStateAddr::new(TSTATE),

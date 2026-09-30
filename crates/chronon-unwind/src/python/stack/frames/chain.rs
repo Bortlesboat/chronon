@@ -135,10 +135,14 @@ const MAX_WALK_FRAMES: usize = 1024 + 512;
 impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
     /// Continue from `caller` without resetting emitted frames, accounting,
     /// import tracking, or pending hybrid metadata.
-    pub(super) fn continue_from(&mut self, caller: FrameAddr) -> Result<WalkOutcome> {
+    pub(super) fn continue_from(
+        &mut self,
+        caller: FrameAddr,
+        last_frame: FrameAddr,
+    ) -> Result<WalkOutcome> {
         if caller.is_null() {
             self.imports.flush(&mut self.buffer);
-            return Ok(WalkOutcome::ReachedStackBase);
+            return Ok(self.determine_outcome(None, last_frame));
         }
         self.walk_until(caller, None)
     }

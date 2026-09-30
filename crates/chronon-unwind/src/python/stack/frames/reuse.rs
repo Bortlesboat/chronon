@@ -130,7 +130,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
             // Fresh A did not point to saved B, the bookmark or top changed, or
             // the reread failed.
             // Keep fresh [A] and continue from A's caller so A is not read twice.
-            let outcome = self.continue_after_rejected_tail(caller)?;
+            let outcome = self.continue_after_rejected_tail(caller, bookmark.frame)?;
             let output = self.finish_cache_miss(outcome, cause);
             self.clear_bookmark_or_disable_cache(site);
             return output;
@@ -189,7 +189,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
             // Fresh A did not point to saved B, the bookmark or top changed, or
             // the reread failed.
             // Keep fresh [X, A] and continue from A's live caller.
-            let outcome = self.continue_after_rejected_tail(caller)?;
+            let outcome = self.continue_after_rejected_tail(caller, old_bookmark.frame)?;
             let output = self.finish_cache_miss(outcome, cause);
             self.clear_bookmark_or_disable_cache(site);
             return output;
@@ -389,12 +389,18 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
 
     // The saved tail was rejected. Keep fresh [X, A] and continue from A's live
     // caller so A is not read twice.
-    fn continue_after_rejected_tail(&mut self, caller: FrameAddr) -> Result<WalkOutcome> {
+    fn continue_after_rejected_tail(
+        &mut self,
+        caller: FrameAddr,
+        last_frame: FrameAddr,
+    ) -> Result<WalkOutcome> {
         if caller.is_null() {
-            return self.continue_from(caller);
+            // A detached generator can end before the expected base even though
+            // the requested stop frame was reached. Validate that last frame.
+            return self.continue_from(caller, last_frame);
         }
         self.snapshot_chunks_if_needed();
-        self.continue_from(caller)
+        self.continue_from(caller, last_frame)
     }
 
     // Return a full fallback walk and count the miss. If the thread state said

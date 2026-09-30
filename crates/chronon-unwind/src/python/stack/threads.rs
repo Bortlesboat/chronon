@@ -300,6 +300,9 @@ pub struct ThreadInfo {
 
 /// Result of unwinding a thread's stack.
 pub(crate) struct ThreadUnwindResult {
+    /// Frame collection stopped at an unmapped read, rather than a thread filter.
+    /// The retry policy can inspect the acquisition diagnostics before skipping.
+    pub(crate) skipped_unmapped_read: bool,
     /// Thread information (None if thread was skipped).
     pub(crate) thread_info: Option<ThreadInfo>,
     /// Valid native thread ID, including for threads filtered before frame walking.
@@ -480,7 +483,7 @@ fn frame_reuse_input_for_thread_state<P: ProcessMemory>(
 /// Returns an error if reading thread or frame state from remote memory fails.
 pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
     unwinder_state: &mut RemoteUnwinderState<P>,
-    ctx: ThreadSampleContext,
+    ctx: &ThreadSampleContext,
     cpu_state_override: Option<CpuState>,
     thread_snapshot: Option<ThreadStateSnapshot>,
     collect_locals: bool,
@@ -503,6 +506,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
     // state using this interpreter's GC, cache, or ownership context.
     if ts.interp()? != ctx.interp_addr {
         return Ok(ThreadUnwindResult {
+            skipped_unmapped_read: false,
             thread_info: None,
             traversed_thread_id: None,
             next_tstate: ThreadStateAddr::NULL,
@@ -525,6 +529,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
             "skipping thread without a native tid"
         );
         return Ok(ThreadUnwindResult {
+            skipped_unmapped_read: false,
             thread_info: None,
             traversed_thread_id: None,
             next_tstate,
@@ -535,7 +540,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
     // Decide whether this thread belongs in the sample before touching its
     // frame chain.
     // Filtered threads must not trigger frame-memory reads.
-    let status = detect_thread_status(unwinder_state, &ts, &ctx, tid, cpu_state_override)?;
+    let status = detect_thread_status(unwinder_state, &ts, ctx, tid, cpu_state_override)?;
 
     debug_log!(
         "Thread status",
@@ -552,6 +557,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
             status
         );
         return Ok(ThreadUnwindResult {
+            skipped_unmapped_read: false,
             thread_info: None,
             traversed_thread_id: Some(tid),
             next_tstate,
@@ -560,6 +566,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
 
     if skip_frame_walk {
         return Ok(ThreadUnwindResult {
+            skipped_unmapped_read: false,
             thread_info: Some(ThreadInfo {
                 thread_id: tid,
                 status,
@@ -614,6 +621,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
                 "skipping thread after unmapped frame read"
             );
             return Ok(ThreadUnwindResult {
+                skipped_unmapped_read: true,
                 thread_info: None,
                 traversed_thread_id: Some(tid),
                 next_tstate,
@@ -666,6 +674,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
     };
 
     Ok(ThreadUnwindResult {
+        skipped_unmapped_read: false,
         thread_info: Some(thread_info),
         traversed_thread_id: Some(tid),
         next_tstate,

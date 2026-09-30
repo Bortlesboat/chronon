@@ -138,6 +138,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         })
                         .filter(|thread| !unwinder.state.should_skip_python_thread(thread.status));
                     Ok(threads::ThreadUnwindResult {
+                        skipped_unmapped_read: false,
                         thread_info,
                         traversed_thread_id,
                         next_tstate: ThreadStateAddr::NULL,
@@ -266,14 +267,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             let mut context = thread_sample_context(read.state, candidate.address);
             context.filter_thread = false;
             context.track_entry_frames = true;
-            let result = threads::unwind_stack_for_thread(
-                &mut self.state,
-                context,
-                cpu,
-                None,
-                options.collect_locals,
-                skip,
-            )?;
+            let result =
+                self.unwind_python_for_capture(&context, cpu, None, options.collect_locals, skip)?;
             if result.traversed_thread_id != Some(group.id) {
                 // A retired or reused state invalidates this group's snapshot,
                 // but other OS threads can still contribute to the sample.
