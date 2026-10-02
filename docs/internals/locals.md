@@ -701,6 +701,10 @@ joining `_raw_paths` with the platform-appropriate separator if
 `_str` is unset. The output looks like the normal Python repr:
 `PosixPath('/etc/hosts')`.
 
+When the path is shortened, its omitted-character count stays inside the
+call, for example `PosixPath('/etc/ho'...(+3))`. A containing list or object
+gets its own marker for omitted items or attributes.
+
 The special rendering code lives in `renderer/printers.rs`. Adding a
 similar shortcut for another type (a `datetime`, a `Decimal`, or a
 domain-specific class) requires a bounded classifier and renderer,

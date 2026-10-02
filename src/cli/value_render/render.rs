@@ -22,7 +22,6 @@ use super::style::{
 const MIN_ANY_CHILD_BUDGET: usize = 6;
 const MIN_CONTAINER_CHILD_BUDGET: usize = 8;
 const EDGE_SEP: &str = ", ";
-const ELLIPSIS_LEN: usize = 3;
 
 /// A rendered value: the ANSI-styled text and its *visible* width (excluding
 /// escape codes), so callers can budget without stripping ANSI.
@@ -219,13 +218,13 @@ fn render_scalar(s: &ScalarPreview, budget: usize) -> Rendered {
                 Escape::Str,
                 &Affixes {
                     quote: Some('\''),
-                    call: Some(type_name.clone()),
+                    call: Some(type_name),
                     ..Affixes::default()
                 },
                 inner.omitted,
                 budget,
             );
-            // Body is `Type('…')`; color it like a string scalar.
+            // Keep the path's marker inside `Type(...)`, after its quoted string.
             style_fitted(&fitted, style_string)
         }
         ScalarPreview::Addr { type_name, addr } => render_addr(type_name, *addr, budget),
@@ -284,6 +283,9 @@ fn style_fitted(fitted: &FittedScalar, body_style: fn(&str) -> String) -> Render
     }
     if !fitted.marker.is_empty() {
         styled.push_str(&style_truncation(&fitted.marker));
+    }
+    if !fitted.suffix.is_empty() {
+        styled.push_str(&body_style(fitted.suffix));
     }
     Rendered {
         styled,
@@ -423,9 +425,27 @@ fn render_composite(
         }
         let edge_budget = remaining - comma_len;
 
-        let piece = render_edge(edge, edge_budget, b.kv_separator);
+        let mut piece = render_edge(edge, edge_budget, b.kv_separator);
         if piece.is_empty() || piece.width > edge_budget {
             break;
+        }
+
+        // Less than `, ...` cannot fit another child. Shorten this one only
+        // when a separate marker is needed, then stop rendering children.
+        let tail_marker = if edge_budget - piece.width < EDGE_SEP.len() + ELLIPSIS.len() {
+            marker_text(
+                planner_omitted.combine(total - shown - 1),
+                edge_budget.saturating_sub(EDGE_SEP.len()),
+            )
+        } else {
+            None
+        };
+        if let Some(marker) = &tail_marker {
+            let child_budget = edge_budget.saturating_sub(EDGE_SEP.len() + chars_count(marker));
+            piece = render_edge(edge, child_budget, b.kv_separator);
+            if piece.is_empty() {
+                break;
+            }
         }
 
         if !first {
@@ -437,22 +457,23 @@ fn render_composite(
         remaining = remaining.saturating_sub(comma_len + piece.width);
         first = false;
         shown += 1;
+        if tail_marker.is_some() {
+            break;
+        }
     }
 
     // Merge planner-omitted children with any dropped for budget.
     let dropped_for_budget = total - shown;
     let displayed = planner_omitted.combine(dropped_for_budget);
 
-    if displayed.is_some() && remaining >= ELLIPSIS_LEN {
-        if let Some(m) = marker_text(displayed, remaining) {
-            let m_width = chars_count(&m);
-            if !first && remaining >= chars_count(EDGE_SEP) + m_width {
-                inner.push_str(&style_separator(EDGE_SEP));
-                inner_width += chars_count(EDGE_SEP);
-            }
-            inner.push_str(&style_truncation(&m));
-            inner_width += m_width;
+    let marker_budget = remaining.saturating_sub(if first { 0 } else { EDGE_SEP.len() });
+    if let Some(marker) = marker_text(displayed, marker_budget) {
+        if !first {
+            inner.push_str(&style_separator(EDGE_SEP));
+            inner_width += EDGE_SEP.len();
         }
+        inner.push_str(&style_truncation(&marker));
+        inner_width += chars_count(&marker);
     } else if b.trailing_comma_singleton && shown == 1 && !displayed.is_some() && remaining >= 1 {
         inner.push_str(&style_separator(","));
         inner_width += 1;
@@ -491,6 +512,7 @@ fn fit_prefix(b: &Brackets, kind: NodeKind, budget: usize) -> (String, usize) {
         body,
         marker,
         width,
+        ..
     } = fit_scalar(
         &BodyUnits::Text(&b.prefix),
         Escape::Str,

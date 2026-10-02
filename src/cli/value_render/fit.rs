@@ -30,18 +30,18 @@ pub(super) enum Escape {
 /// The affixes wrapped around a fitted body, whose fixed width is reserved out
 /// of the budget and re-applied after the body is cut.
 #[derive(Default)]
-pub(super) struct Affixes {
+pub(super) struct Affixes<'a> {
     /// Quote char (`'` or `"`) wrapping the body, if any.
     pub(super) quote: Option<char>,
     /// Emit a `b` before the opening quote (Python `bytes` literal).
     pub(super) byte_prefix: bool,
     /// A `Name(…)` call wrapper (pathlib repr).
-    pub(super) call: Option<String>,
+    pub(super) call: Option<&'a str>,
     /// Wrap the (quoted) body in `[…]` (non-identifier attribute names).
     pub(super) brackets: bool,
 }
 
-impl Affixes {
+impl Affixes<'_> {
     /// Fixed rendered width the affixes add around the inner body.
     fn width(&self) -> usize {
         (if self.quote.is_some() { 2 } else { 0 })
@@ -51,16 +51,18 @@ impl Affixes {
     }
 }
 
-/// A fitted scalar: the escaped, affixed body (without the marker) plus the
-/// separated marker text, and the total rendered width. Keeping the marker
+/// A fitted scalar: the escaped, affixed body, the separated marker text,
+/// a closing wrapper, and the total rendered width. Keeping the marker
 /// separate lets the caller style it distinctly from the body.
 pub(super) struct FittedScalar {
     /// The affixed, escaped body, e.g. `"hello`, `b"\xff`, `PosixPath('/tm`.
     /// Includes the opening (and, when it fits, closing) affixes.
     pub(super) body: String,
-    /// The trailing marker (`...` / `...(+N)`), or empty.
+    /// The marker (`...` / `...(+N)`), or empty.
     pub(super) marker: String,
-    /// Total rendered width of `body + marker`.
+    /// Close a repr call after its inner string's marker.
+    pub(super) suffix: &'static str,
+    /// Total rendered width of `body + marker + suffix`.
     pub(super) width: usize,
 }
 
@@ -72,7 +74,7 @@ pub(super) struct FittedScalar {
 pub(super) fn fit_scalar(
     body: &BodyUnits<'_>,
     escape: Escape,
-    affixes: &Affixes,
+    affixes: &Affixes<'_>,
     source: Omitted,
     budget: usize,
 ) -> FittedScalar {
@@ -96,6 +98,7 @@ pub(super) fn fit_scalar(
         return FittedScalar {
             body: String::new(),
             marker,
+            suffix: "",
             width,
         };
     }
@@ -109,8 +112,8 @@ pub(super) fn fit_scalar(
 }
 
 /// Apply the outer affixes to an already-escaped inner body + marker, returning
-/// the fitted parts. The marker sits *after* the closing quote/wrappers.
-fn finish(inner: String, marker: String, affixes: &Affixes) -> FittedScalar {
+/// the fitted parts. The marker follows the quote but stays inside repr calls.
+fn finish(inner: String, marker: String, affixes: &Affixes<'_>) -> FittedScalar {
     let mut body = String::new();
     if let Some(name) = &affixes.call {
         body.push_str(name);
@@ -132,13 +135,16 @@ fn finish(inner: String, marker: String, affixes: &Affixes) -> FittedScalar {
     if affixes.brackets {
         body.push(']');
     }
-    if affixes.call.is_some() {
-        body.push(')');
+    let mut suffix = if affixes.call.is_some() { ")" } else { "" };
+    if marker.is_empty() {
+        body.push_str(suffix);
+        suffix = "";
     }
-    let width = chars_count(&body) + chars_count(&marker);
+    let width = chars_count(&body) + chars_count(&marker) + suffix.len();
     FittedScalar {
         body,
         marker,
+        suffix,
         width,
     }
 }

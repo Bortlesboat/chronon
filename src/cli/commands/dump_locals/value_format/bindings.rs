@@ -408,6 +408,50 @@ mod tests {
     }
 
     #[test]
+    fn nested_path_argument_keeps_list_omission_visible() {
+        let path = generic(
+            "Path",
+            &[(
+                "_wrapped",
+                Preview::Scalar(ScalarPreview::ReprCall {
+                    type_name: "PosixPath".to_string(),
+                    inner: Bounded::complete(
+                        "/tmp/example/workspaces01/demo/notebooks/release_20260101-000000/environment/upstream/venv/bin/python".to_string(),
+                    ),
+                }),
+            )],
+            Omitted::None,
+        );
+        let args = list(
+            vec![
+                path,
+                string("-c", Omitted::None),
+                string(
+                    "from importlib.metadata import version; print(version('jupyterlab'))",
+                    Omitted::None,
+                ),
+            ],
+            Omitted::None,
+        );
+        let popen = generic(
+            "Popen",
+            &[("args", args.clone()), ("pid", num(201387))],
+            Omitted::None,
+        );
+        let nested = strip_ansi_lines(binding_lines(
+            &binding("self", popen, NodeKind::Generic),
+            120,
+        ));
+        let args_line = nested.iter().find(|line| line.contains("args=")).unwrap();
+        assert!(args_line.contains("))>, ...(+2)]"), "{args_line}");
+        assert!(args_line.chars().count() <= 120, "{args_line}");
+
+        let direct = strip_ansi_lines(binding_lines(&binding("args", args, NodeKind::List), 120));
+        assert!(direct[1].ends_with("...(+36))>,"), "{direct:?}");
+        assert_eq!(direct[2], "                 \"-c\",");
+    }
+
+    #[test]
     fn binding_name_control_bytes_are_escaped() {
         // A name carrying an ESC byte must not reach the terminal raw: it is
         // escaped the same way nested attribute labels are. Strip ANSI first so
