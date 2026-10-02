@@ -1114,9 +1114,9 @@ dependencies = [
 
 [[package]]
 name = "gsym-cache"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12688df7e91b8f6e68deb64f9eec18f7c61f5ab55a209749a413a8ce20d069da"
+checksum = "f1089ab440b95df752a3a2c0ff2f935bc52c41d2b43fc4d45794ffeda7c53ae1"
 dependencies = [
  "gsym-rs",
  "rustix 1.1.4",
@@ -1126,9 +1126,9 @@ dependencies = [
 
 [[package]]
 name = "gsym-rs"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f0a51419a159a1fa9e9022dc7035d336d865dd2a273bf7597aa27158b2291c2"
+checksum = "6a9564c8266c7238f590964ea02b14237b809bd9d202572fd540bcf3cd3063bd"
 dependencies = [
  "crc32fast",
  "debuginfod",
@@ -1136,6 +1136,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "hex",
  "lzma-rs",
+ "memchr",
  "memmap2",
  "object 0.40.0",
  "smallvec",
