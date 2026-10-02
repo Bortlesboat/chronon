@@ -221,8 +221,8 @@ pub(super) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo>
         path: path.to_path_buf(),
         source,
     };
-    let header = Elf::parse_header(bytes).map_err(&parse_err)?;
-    let mut elf = Elf::lazy_parse(header).map_err(&parse_err)?;
+    let header = Elf::parse_header(bytes).map_err(parse_err)?;
+    let mut elf = Elf::lazy_parse(header).map_err(parse_err)?;
 
     let container = if elf.is_64 {
         Container::Big
@@ -238,10 +238,10 @@ pub(super) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo>
 
     elf.program_headers =
         ProgramHeader::parse(bytes, header.e_phoff as usize, header.e_phnum as usize, ctx)
-            .map_err(&parse_err)?;
+            .map_err(parse_err)?;
     elf.section_headers =
         SectionHeader::parse(bytes, header.e_shoff as usize, header.e_shnum as usize, ctx)
-            .map_err(&parse_err)?;
+            .map_err(parse_err)?;
 
     // Resolve the section-name string table, handling the SHN_XINDEX overflow case.
     let mut strtab_idx = header.e_shstrndx as usize;

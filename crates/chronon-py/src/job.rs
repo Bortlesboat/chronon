@@ -1,5 +1,10 @@
 //! Background file capture jobs and snapshot requests.
 
+#![allow(
+    clippy::clone_on_copy,
+    reason = "PyO3 generates Clone-based extraction for Copy enums in this module."
+)]
+
 use crate::capture::{
     parse_capture_duration, parse_wait_timeout, validate_pid, CaptureConfig, SamplingMode,
 };
@@ -267,7 +272,7 @@ impl ProfileProcessJob {
         } else {
             let seq = self
                 .snapshot_seq
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |seq| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |seq| {
                     seq.checked_add(1)
                 })
                 .map_err(|_| PyRuntimeError::new_err("snapshot sequence exhausted"))?;

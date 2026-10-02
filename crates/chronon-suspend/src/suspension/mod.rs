@@ -10,7 +10,7 @@ static NEXT_CONTROLLER_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_controller_id() -> u64 {
     match NEXT_CONTROLLER_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
     {
         Ok(id) => id,
         Err(_) => std::process::abort(),

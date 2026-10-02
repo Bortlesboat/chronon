@@ -35,7 +35,7 @@ impl OwnerId {
 }
 
 fn allocate_owner_id(next: &AtomicU32) -> Result<u32> {
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| Error::InvalidData("intern table identity space exhausted".into()))
 }
 
@@ -54,7 +54,7 @@ impl CodeOwnerId {
 }
 
 fn allocate_code_owner_id(next: &AtomicU64) -> Result<u64> {
-    next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+    next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| Error::InvalidData("code table identity space exhausted".into()))
 }
 

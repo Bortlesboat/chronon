@@ -268,7 +268,6 @@ impl FrameList {
     /// Returns `FrameRef` enum to distinguish Python from native frames.
     /// Python-only stacks yield Python frames; native-only stacks yield native frames.
     #[inline]
-    #[must_use]
     pub fn iter_all(&self) -> impl DoubleEndedIterator<Item = FrameRef<'_>> + FusedIterator + '_ {
         match &self.inner {
             FrameListInner::Owned(v) => FrameListAllStackIter::Owned(v.iter()),

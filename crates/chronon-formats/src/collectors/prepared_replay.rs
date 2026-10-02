@@ -22,7 +22,7 @@ struct ReplayId(NonZeroU64);
 impl ReplayId {
     fn fresh(next: &AtomicU64) -> Result<Self, PreparedReplayError> {
         let id = next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| PreparedReplayError::IdentityExhausted)?;
         NonZeroU64::new(id)
             .map(Self)

@@ -99,11 +99,11 @@ pub(super) fn parse_prstatus(data: &[u8], endian: Endian) -> Result<CoreThreadSt
     let invalid = |source| Error::CoreThreadStateParse { source };
     let tid: i32 = data
         .pread_with(PRSTATUS_PR_PID_OFFSET, endian)
-        .map_err(&invalid)?;
+        .map_err(invalid)?;
     let tid = native_thread_id(tid)?;
     let read_reg = |register: usize| {
         data.pread_with(PRSTATUS_PR_REG_OFFSET + register * 8, endian)
-            .map_err(&invalid)
+            .map_err(invalid)
     };
     Ok(CoreThreadState {
         tid,
@@ -141,20 +141,20 @@ pub(super) fn parse_prstatus(data: &[u8], endian: Endian) -> Result<CoreThreadSt
     let invalid = |source| Error::CoreThreadStateParse { source };
     let raw_tid = data
         .pread_with(PRSTATUS_PR_PID_OFFSET, endian)
-        .map_err(&invalid)?;
+        .map_err(invalid)?;
     let tid = native_thread_id(raw_tid)?;
     let fp = data
         .pread_with(PRSTATUS_PR_REG_OFFSET + AARCH64_REG_FP * 8, endian)
-        .map_err(&invalid)?;
+        .map_err(invalid)?;
     let lr = data
         .pread_with(PRSTATUS_PR_REG_OFFSET + AARCH64_REG_LR * 8, endian)
-        .map_err(&invalid)?;
+        .map_err(invalid)?;
     let sp = data
         .pread_with(PRSTATUS_PR_REG_OFFSET + AARCH64_REG_SP * 8, endian)
-        .map_err(&invalid)?;
+        .map_err(invalid)?;
     let pc = data
         .pread_with(PRSTATUS_PR_REG_OFFSET + AARCH64_REG_PC * 8, endian)
-        .map_err(&invalid)?;
+        .map_err(invalid)?;
     Ok(CoreThreadState {
         tid,
         regs: CapturedRegs::Aarch64(Aarch64Regs::new(pc, sp, fp, lr)),

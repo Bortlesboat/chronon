@@ -1,5 +1,10 @@
 //! Validation and mapping of Python capture options.
 
+#![allow(
+    clippy::clone_on_copy,
+    reason = "PyO3 generates Clone-based extraction for Copy enums in this module."
+)]
+
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use std::num::NonZeroU64;
