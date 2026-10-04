@@ -18,9 +18,13 @@ use chronon_process::proc_maps::{proc_maps_entries_iter, ProcMapEntry};
 pub fn classify_process_executable(
     pid: i32,
 ) -> Result<ExecutableKind, ExecutableClassificationError> {
-    let path = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .map_err(|source| ExecutableClassificationError::ProcessExecutable { pid, source })?;
-    classify_executable_path(path.as_path())
+    let path = format!("/proc/{pid}/exe");
+    classify_executable_path(Path::new(&path)).map_err(|error| match error {
+        ExecutableClassificationError::Open { source, .. } => {
+            ExecutableClassificationError::ProcessExecutable { pid, source }
+        }
+        error => error,
+    })
 }
 
 /// Best-effort check for a loaded `libpython` mapping in `/proc/{pid}/maps`.
@@ -127,7 +131,9 @@ mod tests {
 
     #[test]
     fn invalid_pid_checks_return_errors() {
-        assert!(classify_process_executable(-1).is_err());
+        assert!(classify_process_executable(-1)
+            .unwrap_err()
+            .is_process_snapshot_unavailable());
         assert!(process_has_loaded_libpython(-1).is_err());
     }
 }

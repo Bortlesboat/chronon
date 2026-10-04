@@ -140,10 +140,17 @@ fn detect_live_python_version_linux(pid: i32) -> Option<DetectedPythonVersion> {
             continue;
         }
         if seen.insert(path) {
-            python_binaries.push(path);
+            if let Ok(file) = chronon_process::proc_maps::open_mapped_file(
+                pid,
+                Path::new(path),
+                entry.address_range.start as u64..entry.address_range.end as u64,
+                (entry.device, entry.inode),
+            ) {
+                python_binaries.push((path, file));
+            }
         }
     }
-    python_binaries.sort_by_key(|path| !lib_name_matches_libpython(module_basename(path)));
+    python_binaries.sort_by_key(|(path, _)| !lib_name_matches_libpython(module_basename(path)));
 
     if let Ok(process) = chronon_process::process::attach(chronon_process::Pid::from_raw(pid)) {
         if let Some(version) = scan_live_version(&process, &ranges) {
@@ -152,14 +159,24 @@ fn detect_live_python_version_linux(pid: i32) -> Option<DetectedPythonVersion> {
     }
 
     // Scan each python binary on disk.
-    for path in &python_binaries {
-        if let Some(version) = detect_python_version_from_binary(path) {
+    for (_, file) in &python_binaries {
+        use std::os::fd::AsRawFd;
+        if let Some(version) =
+            detect_python_version_from_binary(&format!("/proc/self/fd/{}", file.as_raw_fd()))
+        {
             return Some(version);
         }
     }
 
     // Last resort: /proc/{pid}/exe
-    detect_python_version_from_executable(exe.to_string_lossy().as_ref())
+    let exe = format!("/proc/{pid}/exe");
+    let name = std::fs::read_link(&exe).ok()?;
+    let name = name.to_string_lossy();
+    let basename = module_basename(normalize_deleted_path_for_probe(&name));
+    if !is_python_executable_name(basename) {
+        return None;
+    }
+    detect_python_version_from_binary(&exe).or_else(|| parse_version_from_module_name(basename))
 }
 
 #[cfg(target_os = "macos")]
@@ -471,6 +488,15 @@ fn parse_version_after_prefix(name: &str, prefix: &str) -> Option<DetectedPython
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn native_executable_versions_are_not_python_versions() {
+        std::hint::black_box(b"\x002.53.0\x00");
+        let executable = std::env::current_exe().unwrap();
+        assert!(detect_python_version_from_binary(executable.to_str().unwrap()).is_some());
+        assert!(detect_live_python_version(std::process::id() as i32).is_none());
+    }
 
     #[test]
     fn accepts_legacy_banners_and_rejects_partial_matches() {

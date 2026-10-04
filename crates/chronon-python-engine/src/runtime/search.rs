@@ -445,7 +445,7 @@ fn search_process_maps(pid: i32, process: &chronon_process::LinuxProcess) -> Res
             .and_then(|path| path.file_name()?.to_str())
             .is_none_or(|name| !python_runtime_name_hint(name))
     });
-    let mut section_offset_by_path: std::collections::HashMap<&Path, Option<usize>> =
+    let mut section_offsets: std::collections::HashMap<_, Option<usize>> =
         std::collections::HashMap::new();
 
     for entry in &entries {
@@ -458,27 +458,27 @@ fn search_process_maps(pid: i32, process: &chronon_process::LinuxProcess) -> Res
         };
         candidates_examined += 1;
 
-        let candidate = match section_offset_by_path.get(path) {
+        let image = (entry.device, entry.inode, path);
+        let candidate = match section_offsets.get(&image) {
             Some(Some(offset)) => entry.address_range.start + offset,
             Some(None) => continue,
-            None => match elf_section_load_offset(PY_RUNTIME_SECTION, path) {
+            None => match elf_section_load_offset(PY_RUNTIME_SECTION, pid, entry) {
                 Ok(computed) => {
-                    section_offset_by_path.insert(path, computed);
+                    section_offsets.insert(image, computed);
                     match computed {
                         Some(offset) => entry.address_range.start + offset,
                         None => continue,
                     }
                 }
-                // Deleted image: section headers are unavailable, so scan the
-                // writable mapping for the runtime cookie.
-                Err(_) if entry.is_deleted() || !path.exists() => {
+                // Verify mapped ELF bytes before scanning an inaccessible image.
+                Err(_) if mapped_image_has_elf_header(process, &entries, entry) => {
                     match scan_mapping_for_pyruntime_cookie(process, entry) {
                         Some(address) => address,
                         None => continue,
                     }
                 }
                 Err(e) => {
-                    section_offset_by_path.insert(path, None);
+                    section_offsets.insert(image, None);
                     unusable_candidates += 1;
                     tracing::debug!(
                         target: "chronon::runtime::search",
@@ -568,9 +568,40 @@ fn search_process_maps(pid: i32, process: &chronon_process::LinuxProcess) -> Res
 /// Compute the load-relative offset of `secname` inside an ELF file, or
 /// `None` if the section is absent.
 #[cfg(target_os = "linux")]
-fn elf_section_load_offset(secname: &str, elf_file: &Path) -> Result<Option<usize>> {
-    let mmap = map_file_readonly(elf_file, "ELF file")?;
-    find_section_in_elf(&mmap, secname, elf_file)
+fn elf_section_load_offset(secname: &str, pid: i32, entry: &ProcMapEntry) -> Result<Option<usize>> {
+    let path = entry.path().expect("file-backed mapping");
+    let file = chronon_process::proc_maps::open_mapped_file(
+        pid,
+        path,
+        entry.address_range.start as u64..entry.address_range.end as u64,
+        (entry.device, entry.inode),
+    )?;
+    // SAFETY: loaded images are immutable while their read-only mapping is used.
+    let mmap = unsafe { Mmap::map(&file) }?;
+    find_section_in_elf(&mmap, secname, path)
+}
+
+#[cfg(target_os = "linux")]
+fn mapped_image_has_elf_header<P: chronon_process::ProcessMemory>(
+    process: &P,
+    maps: &[ProcMapEntry],
+    candidate: &ProcMapEntry,
+) -> bool {
+    candidate.inode != 0
+        && candidate.path().is_some()
+        && maps.iter().any(|entry| {
+            entry.path() == candidate.path()
+                && entry.device == candidate.device
+                && entry.inode == candidate.inode
+                && entry.file_offset == 0
+                && entry.permissions.is_readable()
+                && process
+                    .read_memory(
+                        chronon_process::RemoteAddress::new(entry.address_range.start),
+                        4,
+                    )
+                    .is_ok_and(|bytes| bytes == b"\x7fELF")
+        })
 }
 
 /// Recover `_PyRuntime` by scanning a writable mapping for the `b"xdebugpy"`
@@ -932,6 +963,19 @@ fn find_section_in_macho(secname: &str, base: usize, macho: &goblin::mach::MachO
 #[cfg(target_os = "linux")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_fallback_requires_matching_elf_header() {
+        let process = chronon_test_support::MockProcess::new(1);
+        let header = proc_maps_entries("1000-2000 r--p 0 08:01 42 /python").unwrap();
+        let data = proc_maps_entries("2000-3000 rw-p 1000 08:01 42 /python").unwrap();
+        process.set_memory(0x1000, b"data");
+        assert!(!mapped_image_has_elf_header(&process, &header, &data[0]));
+        process.set_memory(0x1000, b"\x7fELF");
+        assert!(mapped_image_has_elf_header(&process, &header, &data[0]));
+        let other = proc_maps_entries("2000-3000 rw-p 1000 08:01 42 /other").unwrap();
+        assert!(!mapped_image_has_elf_header(&process, &header, &other[0]));
+    }
 
     #[test]
     #[cfg(target_os = "linux")]
