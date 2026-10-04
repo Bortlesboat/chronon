@@ -460,22 +460,16 @@ fn search_process_maps(pid: i32, process: &chronon_process::LinuxProcess) -> Res
 
         let image = (entry.device, entry.inode, path);
         let candidate = match section_offsets.get(&image) {
-            Some(Some(offset)) => entry.address_range.start + offset,
+            Some(Some(offset)) => entry.address_range.start.checked_add(*offset),
             Some(None) => continue,
             None => match elf_section_load_offset(PY_RUNTIME_SECTION, pid, entry) {
                 Ok(computed) => {
                     section_offsets.insert(image, computed);
-                    match computed {
-                        Some(offset) => entry.address_range.start + offset,
-                        None => continue,
-                    }
+                    computed.and_then(|offset| entry.address_range.start.checked_add(offset))
                 }
                 // Verify mapped ELF bytes before scanning an inaccessible image.
                 Err(_) if mapped_image_has_elf_header(process, &entries, entry) => {
-                    match scan_mapping_for_pyruntime_cookie(process, entry) {
-                        Some(address) => address,
-                        None => continue,
-                    }
+                    scan_mapping_for_pyruntime_cookie(process, entry)
                 }
                 Err(e) => {
                     section_offsets.insert(image, None);
@@ -489,6 +483,9 @@ fn search_process_maps(pid: i32, process: &chronon_process::LinuxProcess) -> Res
                     continue;
                 }
             },
+        };
+        let Some(candidate) = candidate else {
+            continue;
         };
         let addr = RemoteAddress::new(candidate);
         let offsets = match probe_debug_offsets(process, addr) {
@@ -730,11 +727,9 @@ fn find_section_in_elf(data: &[u8], secname: &str, elf_file: &Path) -> Result<Op
         )));
     };
 
-    let elf_load_addr = load_segment.p_vaddr - (load_segment.p_vaddr % load_segment.p_align);
+    let elf_load_addr = load_segment.p_vaddr - (load_segment.p_vaddr % load_segment.p_align.max(1));
     // 64-bit only target: ELF u64 addresses fit in usize
-    let result = section.sh_addr as usize - elf_load_addr as usize;
-
-    Ok(Some(result))
+    Ok((section.sh_addr as usize).checked_sub(elf_load_addr as usize))
 }
 
 /// Wrap a macOS permission failure with the
@@ -963,6 +958,39 @@ fn find_section_in_macho(secname: &str, base: usize, macho: &goblin::mach::MachO
 #[cfg(target_os = "linux")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elf_section_offset_handles_zero_alignment_and_underflow() {
+        use goblin::elf::{program_header::PT_LOAD, Elf};
+        let path = std::env::current_exe().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let elf = Elf::parse(&bytes).unwrap();
+        assert!(elf.is_64);
+        let load = elf
+            .program_headers
+            .iter()
+            .position(|p| p.p_type == PT_LOAD)
+            .unwrap();
+        let section = elf
+            .section_headers
+            .iter()
+            .position(|s| elf.shdr_strtab.get_at(s.sh_name) == Some(".text"))
+            .unwrap();
+        let expected = elf.section_headers[section].sh_addr - elf.program_headers[load].p_vaddr;
+        let ph = elf.header.e_phoff as usize + load * elf.header.e_phentsize as usize;
+        let sh = elf.header.e_shoff as usize + section * elf.header.e_shentsize as usize;
+        // ELF64 field offsets: p_align=48, p_vaddr=16, sh_addr=16.
+        bytes[ph + 48..ph + 56].fill(0);
+        assert_eq!(
+            find_section_in_elf(&bytes, "text", &path).unwrap(),
+            Some(expected as usize)
+        );
+        // Limit e_phnum to the first load segment, excluding dynamic-table address lookups.
+        bytes[56..58].copy_from_slice(&((load + 1) as u16).to_ne_bytes());
+        bytes[ph + 16..ph + 24].copy_from_slice(&1_u64.to_ne_bytes());
+        bytes[sh + 16..sh + 24].fill(0);
+        assert_eq!(find_section_in_elf(&bytes, "text", &path).unwrap(), None);
+    }
 
     #[test]
     fn mapped_fallback_requires_matching_elf_header() {
