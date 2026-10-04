@@ -152,6 +152,8 @@ fn linked_image_source_allows_two_loads_of_one_file() {
             header_avma: Some(0x7f00_0000_0000),
         }
     );
+    let different_image = maps.replacen("08:01 1", "08:01 2", 1);
+    assert!(elf_section_source("/tmp/libsame.so", &different_image).is_err());
 }
 
 #[test]

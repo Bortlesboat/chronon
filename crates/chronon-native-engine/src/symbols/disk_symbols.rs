@@ -10,7 +10,10 @@ impl SymbolizerWrapper {
         lookup_address: LookupAddress,
     ) -> Option<Vec<NativeSymbol>> {
         if !self.symbol_map_attempted(image.path) {
-            let image_path = image.image_path()?;
+            let Some(image_path) = image.image_path() else {
+                self.update_image_state(image.path, |state| state.symbol_map = LoadState::Failed);
+                return None;
+            };
             self.ensure_symbol_map_loaded(image.path, image_path, image.logical_path_allowed());
         }
         let symbol_map = Rc::clone(self.image_states.get(image.path)?.symbol_map.get()?);

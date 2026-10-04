@@ -206,12 +206,16 @@ impl<'a> ElfImageLayout<'a> {
 
 /// Map one ELF image and retain the unwind sections used by framehop.
 pub(super) fn load_elf_sections_from_path(path: &Path) -> Result<ElfSectionInfo> {
-    use std::fs::File;
+    load_elf_sections_from_file(path, &std::fs::File::open(path)?)
+}
 
-    let file = File::open(path)?;
+pub(super) fn load_elf_sections_from_file(
+    path: &Path,
+    file: &std::fs::File,
+) -> Result<ElfSectionInfo> {
     // SAFETY: section values retain the read-only map. Callers require the
     // object file to remain unchanged while its unwind data is in use.
-    let mmap = Arc::new(unsafe { Mmap::map(&file) }?);
+    let mmap = Arc::new(unsafe { Mmap::map(file) }?);
     let bytes = &mmap[..];
 
     // Use lazy parsing rather than Elf::parse to avoid reading symbol tables

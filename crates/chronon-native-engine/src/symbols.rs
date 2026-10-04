@@ -56,6 +56,8 @@ use crate::{
     ModuleImageBase, NativeModule, NativeModuleRef, NativeSymbol, NativeSymbolRef,
     NativeSymbolizationMode, SourceLocation,
 };
+#[cfg(target_os = "linux")]
+use chronon_process::ProcessMemory;
 use chronon_process::{NativeModuleBase, NativeSymbolPath};
 
 #[cfg(target_os = "linux")]
@@ -556,6 +558,9 @@ pub struct SymbolizerWrapper {
     /// Profiled process, for memory recovery of deleted modules.
     #[cfg(target_os = "linux")]
     process: chronon_process::LinuxProcess,
+    /// Filesystem compatibility captured before deferred lookup can outlive the target.
+    #[cfg(target_os = "linux")]
+    shares_filesystem: bool,
 
     /// Optional cross-process cache of loaded symbol maps. When several
     /// symbolizers profile processes running the same binaries, this keeps one
@@ -858,26 +863,43 @@ enum ResolvedImageSource<'a> {
     ExactPath(&'a Path),
     #[cfg(target_os = "linux")]
     ProcessMemory,
+    #[cfg(target_os = "linux")]
+    Deferred(&'a dyn Fn() -> ResolvedImageSource<'a>),
 }
 
-impl ResolvedImage<'_> {
+impl<'a> ResolvedImage<'a> {
+    fn source(&self) -> ResolvedImageSource<'a> {
+        #[cfg(target_os = "linux")]
+        if let ResolvedImageSource::Deferred(resolve) = self.source {
+            return resolve();
+        }
+        self.source
+    }
+
     fn image_path(&self) -> Option<&Path> {
-        match self.source {
+        match self.source() {
             ResolvedImageSource::LogicalPath => Some(self.path),
             ResolvedImageSource::ExactPath(path) => Some(path),
             #[cfg(target_os = "linux")]
             ResolvedImageSource::ProcessMemory => None,
+            #[cfg(target_os = "linux")]
+            ResolvedImageSource::Deferred(_) => unreachable!("source must be resolved"),
         }
     }
 
     fn logical_path_allowed(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            *self.logical_path_allowed.get_or_init(|| match self.source {
-                ResolvedImageSource::LogicalPath => true,
-                ResolvedImageSource::ExactPath(path) => paths_refer_to_same_file(self.path, path),
-                ResolvedImageSource::ProcessMemory => false,
-            })
+            *self
+                .logical_path_allowed
+                .get_or_init(|| match self.source() {
+                    ResolvedImageSource::LogicalPath => true,
+                    ResolvedImageSource::ExactPath(path) => {
+                        paths_refer_to_same_file(self.path, path)
+                    }
+                    ResolvedImageSource::ProcessMemory => false,
+                    ResolvedImageSource::Deferred(_) => unreachable!("source must be resolved"),
+                })
         }
         #[cfg(target_os = "macos")]
         {
@@ -887,18 +909,20 @@ impl ResolvedImage<'_> {
 
     #[cfg(target_os = "linux")]
     fn process_memory_allowed(&self) -> bool {
-        !matches!(self.source, ResolvedImageSource::ExactPath(_))
+        !matches!(self.source(), ResolvedImageSource::ExactPath(_))
     }
 
     #[cfg(target_os = "linux")]
     fn disk_path_allowed(&self) -> bool {
-        use std::os::unix::fs::MetadataExt;
+        !matches!(self.source(), ResolvedImageSource::LogicalPath)
+            || Self::path_matches_identity(self.path, self.file_identity)
+    }
 
-        if !matches!(self.source, ResolvedImageSource::LogicalPath) {
-            return true;
-        }
-        self.file_identity.is_none_or(|identity| {
-            std::fs::metadata(self.path).ok().is_some_and(|metadata| {
+    #[cfg(target_os = "linux")]
+    fn path_matches_identity(path: &Path, identity: Option<stackpulse_jit::FileIdentity>) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        identity.is_none_or(|identity| {
+            std::fs::metadata(path).ok().is_some_and(|metadata| {
                 metadata.dev() == identity.device && metadata.ino() == identity.inode
             })
         })
@@ -1054,6 +1078,9 @@ impl SymbolizerWrapper {
             symbol_generation: 0,
             symbol_manager,
             runtime,
+            shares_filesystem: chronon_process::proc_maps::shares_filesystem(
+                process.pid().as_raw(),
+            ),
             process,
             shared_symbol_maps: None,
         }
@@ -1628,8 +1655,48 @@ impl SymbolizerWrapper {
         };
         self.select_image_state(&path, ImageStateOwner::Ordinary);
 
+        #[cfg(target_os = "linux")]
+        let (target_file, source) = (OnceCell::new(), OnceCell::new());
+        #[cfg(target_os = "linux")]
+        let shares_filesystem = self.shares_filesystem;
+        #[cfg(target_os = "linux")]
+        let (pid, range) = (
+            self.process.pid().as_raw(),
+            self.modules[mapping.0].avma_range.clone(),
+        );
+        #[cfg(target_os = "linux")]
+        let resolve_source = || {
+            *source.get_or_init(|| {
+                if ResolvedImage::path_matches_identity(&path, file_identity) {
+                    return ResolvedImageSource::LogicalPath;
+                }
+                let file = target_file.get_or_init(|| {
+                    use std::os::fd::AsRawFd;
+                    let identity = file_identity?;
+                    let file = chronon_process::proc_maps::open_mapped_file(
+                        pid,
+                        &path,
+                        range.clone(),
+                        (identity.device, identity.inode),
+                    )
+                    .ok()?;
+                    let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+                    Some((file, fd_path))
+                });
+                if let Some((_, path)) = file {
+                    ResolvedImageSource::ExactPath(path)
+                } else if backing == MappingBacking::Linked && shares_filesystem {
+                    ResolvedImageSource::LogicalPath
+                } else {
+                    ResolvedImageSource::ProcessMemory
+                }
+            })
+        };
         let image = ResolvedImage {
             path: path.as_ref(),
+            #[cfg(target_os = "linux")]
+            source: ResolvedImageSource::Deferred(&resolve_source),
+            #[cfg(target_os = "macos")]
             source: ResolvedImageSource::LogicalPath,
             #[cfg(target_os = "linux")]
             logical_path_allowed: OnceCell::new(),

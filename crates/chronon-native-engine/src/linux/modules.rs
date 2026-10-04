@@ -588,7 +588,30 @@ impl ModuleManager {
                 self.load_elf_sections_from_memory(path, header_avma)?
             }
             ElfSectionSource::File { header_avma } => {
-                match super::elf_loader::load_elf_sections_from_path(path) {
+                let module = self
+                    .modules
+                    .iter()
+                    .find(|module| module.path == path)
+                    .unwrap();
+                let file = match module.file_identity {
+                    Some(identity)
+                        if !chronon_process::proc_maps::shares_filesystem(
+                            self.process.pid().as_raw(),
+                        ) =>
+                    {
+                        chronon_process::proc_maps::open_mapped_file(
+                            self.process.pid().as_raw(),
+                            path,
+                            module.avma_range.clone(),
+                            (identity.device, identity.inode),
+                        )
+                    }
+                    _ => chronon_process::proc_maps::open_regular(path),
+                };
+                let loaded = file
+                    .map_err(Error::Io)
+                    .and_then(|file| super::elf_loader::load_elf_sections_from_file(path, &file));
+                match loaded {
                     Ok(info) => info,
                     Err(file_err) => match header_avma {
                         Some(header_avma) => {
@@ -618,12 +641,19 @@ impl ModuleManager {
 
     fn elf_section_source(&self, path: &Path) -> Result<ElfSectionSource> {
         let mut backing = None;
+        let mut identity = None;
         let mut header_avma = None;
         let multiple_images = || Error::ModuleState {
             operation: "ELF unwind metadata loading",
             detail: format!("multiple mapped images share {}", path.display()),
         };
         for module in self.modules.iter().filter(|module| module.path == path) {
+            if identity
+                .replace(module.file_identity)
+                .is_some_and(|previous| previous != module.file_identity)
+            {
+                return Err(multiple_images());
+            }
             if backing
                 .replace(module.backing)
                 .is_some_and(|previous| previous != module.backing)

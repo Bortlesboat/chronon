@@ -416,6 +416,13 @@ fn lazy_lookup_loads_only_addressed_image_and_reuses_map() -> crate::Result<()> 
         .expect("loaded map should remain cached");
     assert!(Rc::ptr_eq(&first_map, retry_map));
     assert!(!symbolizer.symbol_map_attempted(&unused));
+    #[cfg(target_os = "linux")]
+    {
+        let resolve = || panic!("cached symbol loaders reopened the image");
+        let mut image = linked_resolved_image(&used, ModuleImageBase::new(0, 0));
+        image.source = ResolvedImageSource::Deferred(&resolve);
+        let _ = PlatformBackend::resolve(&mut symbolizer, &image);
+    }
     Ok(())
 }
 
@@ -2372,15 +2379,18 @@ fn mapped_build_id_is_cached_and_evicted_with_image_state() {
 fn deleted_mapping_never_reads_replacement_path() -> crate::Result<()> {
     let path = std::env::current_exe().unwrap();
     let mut symbolizer =
-        SymbolizerWrapper::new_with_config(i32::MAX as u32, NativeSymbolizationMode::Functions)?;
+        SymbolizerWrapper::new_with_config(std::process::id(), NativeSymbolizationMode::Full)?;
     symbolizer.set_modules(vec![SymModule {
         path: path.clone(),
         avma_range: 1..0x1000,
         image_base: Some(ModuleImageBase::new(1, 0)),
         is_executable: true,
         backing: MappingBacking::Deleted,
-        file_identity: None,
-        captured_build_id: CapturedBuildId::Uncaptured,
+        file_identity: Some(stackpulse_jit::FileIdentity {
+            device: u64::MAX,
+            inode: 0,
+        }),
+        captured_build_id: CapturedBuildId::Missing,
         captured_memory_symbols: None,
         is_python_runtime: false,
     }]);
@@ -2392,6 +2402,19 @@ fn deleted_mapping_never_reads_replacement_path() -> crate::Result<()> {
     assert!(state.function_symbols.is_attempted());
     assert!(state.function_symbols.get().is_none());
     assert!(!state.debug_file.is_attempted());
+    assert!(state.symbol_map.is_attempted());
+    let resolve = || panic!("failed image lookup was retried");
+    let mut image = linked_resolved_image(&path, ModuleImageBase::new(1, 0));
+    image.source = ResolvedImageSource::Deferred(&resolve);
+    let _ = PlatformBackend::resolve(&mut symbolizer, &image);
+
+    // Deferred lookup can run after the process and its procfs entries disappear.
+    symbolizer.process = chronon_process::LinuxProcess::without_liveness_check(i32::MAX);
+    let mut linked = symbolizer.modules[0].clone();
+    linked.backing = MappingBacking::Linked;
+    symbolizer.set_modules(vec![linked]);
+    symbolizer.symbolize_batch_into(&[3], &mut results);
+    assert!(symbolizer.image_states[&path].symbol_map.get().is_some());
     Ok(())
 }
 
@@ -2438,6 +2461,10 @@ fn dynsym_mode_does_not_attempt_debug_files() -> crate::Result<()> {
     assert!(state.function_symbols.is_attempted());
     assert!(!state.debug_file.is_attempted());
     assert!(!state.symbol_map.is_attempted());
+    let resolve = || panic!("cached function table reopened the image");
+    let mut image = linked_resolved_image(&path, ModuleImageBase::new(0, 0));
+    image.source = ResolvedImageSource::Deferred(&resolve);
+    let _ = PlatformBackend::resolve(&mut symbolizer, &image);
     Ok(())
 }
 
