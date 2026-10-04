@@ -366,7 +366,7 @@ bundles that are not co-located with the binary.
 
 **System libraries** on modern macOS (Monterey and later) present a
 special challenge. Apple ships system frameworks inside the **dyld
-shared cache**, a single large file that contains all system libraries
+shared cache**, a root file and subcaches that contain system libraries
 pre-linked together. Individual `.dylib` files no longer exist on disk;
 `/usr/lib/libSystem.B.dylib` is a virtual path that the dynamic linker
 resolves from the cache at runtime. This means wholesym cannot simply
@@ -375,12 +375,12 @@ open the library file by path.
 Chronon handles this by loading the dyld shared cache directly. It
 locates the cache file (trying architecture-specific variants like
 `dyld_shared_cache_arm64e` on Apple Silicon or `dyld_shared_cache_x86_64h`
-on Intel), memory-maps the root file and its numbered subcache files
-(`.1`, `.2`, etc.), and parses the cache structure to find the image
-matching the module path. From the cache image, it builds a local
+on Intel), memory-maps the root file and the subcaches declared in its
+header, and parses the cache structure to find the image matching the
+module path. Modern suffixes include `.dylddata` and `.dyldlinkedit`. From the cache image, it builds a local
 symbol table with function start addresses and names. Subcache files
-and the optional `.symbols` file are loaded alongside the root cache to
-ensure complete coverage.
+and the optional `.symbols` file are loaded alongside the root cache.
+Function-start data comes from the subcache that contains `__LINKEDIT`.
 
 For non-system libraries, Chronon uses wholesym directly. For system
 libraries where wholesym cannot open the file (because it only exists

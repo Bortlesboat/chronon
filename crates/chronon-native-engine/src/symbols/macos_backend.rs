@@ -7,7 +7,7 @@ use super::{
 use crate::macos::map_file_readonly;
 use crate::{NativeSymbolizationMode, SourceLocation};
 use memmap2::Mmap;
-use object::Object;
+use object::{Object, ObjectSegment};
 use rustc_hash::FxHashSet as HashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -34,9 +34,11 @@ pub(super) struct DyldSharedCacheData {
 
 impl DyldSharedCacheData {
     fn load(path: PathBuf) -> Option<Self> {
+        let root = map_file_readonly(&path).ok()?;
+        let subcaches = load_dyld_subcaches(&path, &root)?;
         Some(Self {
-            root: map_file_readonly(&path).ok()?,
-            subcaches: load_dyld_subcaches(&path),
+            root,
+            subcaches,
             path,
         })
     }
@@ -53,11 +55,18 @@ impl DyldSharedCacheData {
             .find(|image| image.path() == Ok(module_path))?;
         let object = image.parse_object().ok()?;
         let (data, header_offset) = image.image_data_and_offset().ok()?;
+        let linkedit = object
+            .segments()
+            .find(|segment| segment.name() == Ok(Some("__LINKEDIT")))?;
+        let (linkedit_data, _) = cache.data_and_offset_for_address(linkedit.address())?;
         let image_base = get_image_base(&object);
         let sym_table = build_symbol_table(
             &object,
             image_base,
-            MachOData::new(data, header_offset, object.is_64()),
+            MachOData {
+                linkedit_data,
+                ..MachOData::new(data, header_offset, object.is_64())
+            },
         );
         (!sym_table.symbols.is_empty()).then_some(sym_table)
     }
@@ -104,15 +113,17 @@ impl SymbolEntry {
 }
 
 struct MachOData<'a> {
-    data: &'a [u8],
+    header_data: &'a [u8],
+    linkedit_data: &'a [u8],
     header_offset: u64,
     is_64: bool,
 }
 
 impl<'a> MachOData<'a> {
-    fn new(data: &'a [u8], header_offset: u64, is_64: bool) -> Self {
+    fn new(header_data: &'a [u8], header_offset: u64, is_64: bool) -> Self {
         Self {
-            data,
+            header_data,
+            linkedit_data: header_data,
             header_offset,
             is_64,
         }
@@ -144,31 +155,46 @@ impl<'a> MachOData<'a> {
         use object::Endianness;
 
         if self.is_64 {
-            let header = MachHeader64::<Endianness>::parse(self.data, self.header_offset).ok()?;
-            extract_linkedit_section(header, self.data, self.header_offset)
+            let header =
+                MachHeader64::<Endianness>::parse(self.header_data, self.header_offset).ok()?;
+            extract_function_start_data(
+                header,
+                self.header_data,
+                self.header_offset,
+                self.linkedit_data,
+            )
         } else {
-            let header = MachHeader32::<Endianness>::parse(self.data, self.header_offset).ok()?;
-            extract_linkedit_section(header, self.data, self.header_offset)
+            let header =
+                MachHeader32::<Endianness>::parse(self.header_data, self.header_offset).ok()?;
+            extract_function_start_data(
+                header,
+                self.header_data,
+                self.header_offset,
+                self.linkedit_data,
+            )
         }
     }
 }
 
-fn extract_linkedit_section<'a, H: object::read::macho::MachHeader>(
+fn extract_function_start_data<'a, H: object::read::macho::MachHeader>(
     header: &H,
-    data: &'a [u8],
+    header_data: &'a [u8],
     header_offset: u64,
+    linkedit_data: &'a [u8],
 ) -> Option<&'a [u8]> {
     use object::macho::{LinkeditDataCommand, LC_FUNCTION_STARTS};
 
     let endian = header.endian().ok()?;
-    let mut commands = header.load_commands(endian, data, header_offset).ok()?;
+    let mut commands = header
+        .load_commands(endian, header_data, header_offset)
+        .ok()?;
     while let Ok(Some(command)) = commands.next() {
         if command.cmd() == LC_FUNCTION_STARTS {
             let command: &LinkeditDataCommand<_> = command.data().ok()?;
             let offset: u64 = command.dataoff.get(endian).into();
             let size: u64 = command.datasize.get(endian).into();
             let end = offset.checked_add(size)?;
-            return data.get(offset as usize..end as usize);
+            return linkedit_data.get(offset as usize..end as usize);
         }
     }
     None
@@ -259,28 +285,17 @@ fn dyld_shared_cache_candidate_paths() -> impl Iterator<Item = PathBuf> {
     })
 }
 
-fn load_dyld_subcaches(root_path: &Path) -> Box<[Mmap]> {
-    let mut subcaches = Vec::with_capacity(8);
-
-    // Numbered subcaches are contiguous. The first gap ends the sequence.
-    for index in 1.. {
-        let plain = with_path_suffix(root_path, &format!(".{index}"));
-        let padded = with_path_suffix(root_path, &format!(".{index:02}"));
-        if let Some(mmap) = map_file_readonly(&plain)
-            .ok()
-            .or_else(|| map_file_readonly(&padded).ok())
-        {
-            subcaches.push(mmap);
-        } else {
-            break;
-        }
-    }
-
-    if let Ok(symbols_cache) = map_file_readonly(&with_path_suffix(root_path, ".symbols")) {
-        subcaches.push(symbols_cache);
-    }
-
-    subcaches.into_boxed_slice()
+fn load_dyld_subcaches(root_path: &Path, root: &[u8]) -> Option<Box<[Mmap]>> {
+    // Modern caches declare suffixes such as .02.dylddata and .04.dyldlinkedit.
+    // Read the header rather than guessing numbered filenames. The parser also
+    // requires every subcache in its declared order, including .symbols if used.
+    let suffixes =
+        object::read::macho::DyldCache::<object::Endianness, _>::subcache_suffixes(root).ok()?;
+    suffixes
+        .iter()
+        .map(|suffix| map_file_readonly(&with_path_suffix(root_path, suffix)).ok())
+        .collect::<Option<Vec<_>>>()
+        .map(Vec::into_boxed_slice)
 }
 
 fn load_symbols_from_dyld_shared_cache(
@@ -553,5 +568,72 @@ impl SymbolizationBackend for PlatformBackend {
                 .into()
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CStr;
+
+    #[test]
+    fn function_starts_come_from_the_linkedit_subcache() {
+        let mut header = vec![0u8; 96];
+        for (offset, value) in [
+            (0, object::macho::MH_MAGIC_64),
+            (16, 1),
+            (20, 16),
+            (32, object::macho::LC_FUNCTION_STARTS.0),
+            (36, 16),
+            (40, 64),
+            (44, 3),
+        ] {
+            header[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        header[64..67].copy_from_slice(&[32, 32, 0]);
+        let mut linkedit = vec![0u8; 96];
+        linkedit[64..67].copy_from_slice(&[4, 8, 0]);
+        let macho = MachOData {
+            linkedit_data: &linkedit,
+            ..MachOData::new(&header, 0, true)
+        };
+        assert_eq!(&*macho.get_function_starts().unwrap(), &[4, 12]);
+    }
+
+    #[test]
+    fn system_symbols_match_loaded_functions() {
+        let mut symbolizer = SymbolizerWrapper::new(std::process::id()).unwrap();
+        for name in [
+            c"__semwait_signal",
+            c"write",
+            c"nanosleep",
+            c"usleep",
+            c"mach_vm_protect",
+            c"__psynch_mutexwait",
+            c"pthread_attr_setguardsize",
+            c"pthread_mutex_lock",
+        ] {
+            // SAFETY: these exported functions are looked up but never called.
+            // dladdr initializes info for a valid address in a loaded image.
+            let (address, info) = unsafe {
+                let address = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+                assert!(!address.is_null(), "missing {name:?}");
+                let mut info = std::mem::zeroed::<libc::Dl_info>();
+                assert_ne!(libc::dladdr(address, &mut info), 0);
+                (address as u64, info)
+            };
+            // SAFETY: successful dladdr provides a NUL-terminated image path.
+            let path = unsafe { CStr::from_ptr(info.dli_fname) }.to_str().unwrap();
+            let table = symbolizer.load_symbol_table_for_module(Path::new(path));
+            let offset = address - info.dli_fbase as u64;
+            let expected = name.to_str().unwrap();
+            assert_eq!(table.lookup(offset), Some(expected), "{path}+{offset:#x}");
+            assert_eq!(
+                table.lookup(offset + 4),
+                Some(expected),
+                "{path}+{:#x}",
+                offset + 4
+            );
+        }
     }
 }
