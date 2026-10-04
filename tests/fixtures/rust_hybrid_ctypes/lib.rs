@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 unsafe extern "C" {
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
-    fn poll(fds: *mut c_void, count: usize, timeout: c_int) -> c_int;
+    fn pause() -> c_int;
 }
 
 /// Callback invoked from the Rust portion of a hybrid stack.
@@ -79,10 +79,11 @@ pub extern "C" fn rust_native_leaf(ready_fd: c_int) -> ! {
     send_ready_signal(ready_fd, READY_NATIVE_ONLY);
 
     loop {
-        // SAFETY: a null array with count zero is valid. A negative timeout
-        // blocks until a signal interrupts the fixture thread.
+        // SAFETY: pause takes no arguments and blocks until a signal arrives.
+        // Unlike poll, this wait keeps its syscall identity across Linux
+        // profiler interrupts instead of entering restart_syscall.
         unsafe {
-            poll(std::ptr::null_mut(), 0, -1); // line_marker:rust_native_leaf_loop_start
+            pause(); // line_marker:rust_native_leaf_loop_start
         }
         black_box(()); // line_marker:rust_native_leaf_loop_end
     }
