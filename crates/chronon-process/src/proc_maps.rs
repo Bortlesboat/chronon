@@ -1,7 +1,97 @@
 //! Typed parsing for Linux `/proc/<pid>/maps` entries.
 
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::ops::Range;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
+
+/// Open a regular file with absolute symlinks resolved inside the target root.
+pub fn open_in_root(root: &Path, path: &Path) -> io::Result<File> {
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
+        .open(root)?;
+    let pinned = openat2(
+        &root,
+        path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    )?;
+    read_regular(File::from(pinned))
+}
+
+/// Open a regular file without first reading a device or blocking on a FIFO.
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    read_regular(
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(path)?,
+    )
+}
+
+/// Whether target paths use the reader's root and mount namespace.
+pub fn shares_filesystem(pid: i32) -> bool {
+    let same_file = |suffix: &str, reader: &str| {
+        std::fs::metadata(format!("/proc/{pid}/{suffix}"))
+            .ok()
+            .zip(std::fs::metadata(reader).ok())
+            .is_some_and(|(target, reader)| {
+                (target.dev(), target.ino()) == (reader.dev(), reader.ino())
+            })
+    };
+    same_file("root", "/") && same_file("ns/mnt", "/proc/self/ns/mnt")
+}
+
+fn read_regular(pinned: File) -> io::Result<File> {
+    // Inspect the inode before a read-open can block on a FIFO or invoke a device.
+    if !pinned.metadata()?.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    File::open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))
+}
+
+/// Resolve a mapped image without accepting a same-named replacement or host file.
+pub fn open_mapped_file(
+    pid: i32,
+    path: &Path,
+    range: Range<u64>,
+    identity: (u64, u64),
+) -> io::Result<File> {
+    let root = std::path::PathBuf::from(format!("/proc/{pid}/root"));
+    let map_file = std::path::PathBuf::from(format!(
+        "/proc/{pid}/map_files/{:x}-{:x}",
+        range.start, range.end
+    ));
+    let rooted = root.join(path.strip_prefix("/").unwrap_or(path));
+    let mut error = io::Error::from(io::ErrorKind::NotFound);
+    for candidate in [&map_file, &rooted, path] {
+        let file = if candidate == rooted {
+            open_in_root(&root, path).or_else(|error| match error.raw_os_error() {
+                Some(libc::ENOSYS | libc::EPERM) => open_regular(candidate),
+                _ => Err(error),
+            })
+        } else {
+            open_regular(candidate)
+        };
+        let verified = file.and_then(|file| {
+            let metadata = file.metadata()?;
+            if (metadata.dev(), metadata.ino()) != identity {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            Ok(file)
+        });
+        match verified {
+            Ok(file) => return Ok(file),
+            Err(failure) => error = failure,
+        }
+    }
+    Err(error)
+}
 
 /// Access permissions for a mapping.
 pub struct ProcMapPermissions {
@@ -257,6 +347,29 @@ fn parse_device(value: &str) -> Result<u64, ProcMapLineParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_files_preserve_root_and_mapping_identity() {
+        use std::io::Read;
+        let root = tempfile::tempdir().unwrap();
+        let image = root.path().join("image");
+        std::fs::write(&image, b"target bytes").unwrap();
+        std::os::unix::fs::symlink("/image", root.path().join("alias")).unwrap();
+        let mut contents = String::new();
+        open_in_root(root.path(), Path::new("/alias"))
+            .unwrap()
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert_eq!(contents, "target bytes");
+        assert!(open_in_root(Path::new("/"), Path::new("/dev/zero")).is_err());
+        let metadata = image.metadata().unwrap();
+        let identity = (metadata.dev(), metadata.ino());
+        let pid = std::process::id() as i32;
+        assert!(open_mapped_file(pid, &image, 0..1, identity).is_ok());
+        std::fs::rename(&image, root.path().join("old")).unwrap();
+        std::fs::write(&image, b"replacement").unwrap();
+        assert!(open_mapped_file(pid, &image, 0..1, identity).is_err());
+    }
 
     #[test]
     fn preserves_spaces_and_deleted_state() {
