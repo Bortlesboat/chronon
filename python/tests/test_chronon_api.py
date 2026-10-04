@@ -17,6 +17,7 @@ from chronon import (
 from chronon.types import Profiler, SamplingMode
 
 from .helpers import (
+    build_native_sleep_fixture,
     managed_subprocess,
 )
 
@@ -160,11 +161,13 @@ class TestIsPythonProcess:
 
         assert result is False
 
-    def test_non_python_process(self) -> None:
+    def test_non_python_process(self, tmp_path: Path) -> None:
         """Test that non-Python process returns False."""
         # GIVEN
 
-        with managed_subprocess(["sleep", "10"]) as proc:
+        with managed_subprocess(
+            [str(build_native_sleep_fixture(tmp_path)), "30"]
+        ) as proc:
             # WHEN
 
             result = is_python_process(proc.pid)
@@ -286,11 +289,13 @@ class TestProfiler:
         with pytest.raises(RuntimeError, match="failed to attach to target process"):
             Profiler(999999999)
 
-    def test_profiler_non_python_pid(self) -> None:
+    def test_profiler_non_python_pid(self, tmp_path: Path) -> None:
         """Test that profiler raises exception for non-Python process."""
         # GIVEN
 
-        with managed_subprocess(["sleep", "10"]) as proc:
+        with managed_subprocess(
+            [str(build_native_sleep_fixture(tmp_path)), "30"]
+        ) as proc:
             # WHEN/THEN
 
             try:

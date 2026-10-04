@@ -821,6 +821,26 @@ def _marker_line(text: str, marker: str) -> int:
     raise AssertionError(f"Expected marker {marker!r} not found in fixture text")
 
 
+def build_native_sleep_fixture(tmp_path: Path) -> Path:
+    """Build an inspectable native target, avoiding SIP-protected macOS sleep."""
+    if sys.platform != "darwin":
+        sleep = shutil.which("sleep")
+        assert sleep is not None, "sleep is required for native process tests"
+        return Path(sleep)
+    cc = shutil.which("cc")
+    if cc is None:
+        pytest.skip("cc is required for native process tests")
+    binary = tmp_path / "native_sleep"
+    subprocess.run(
+        [cc, "-x", "c", "-o", str(binary), "-"],
+        input="#include <unistd.h>\nint main(void) { sleep(30); return 0; }\n",
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    return binary
+
+
 def build_rust_hybrid_fixture(
     tmp_path: Path,
     port: int,

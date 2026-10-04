@@ -130,10 +130,13 @@ pub(crate) fn is_python_process(pid: i32) -> PyResult<bool> {
     validate_pid(pid)?;
     match chronon::is_python_process(pid) {
         Ok(is_python) => Ok(is_python),
-        Err(error) if error.is_permission_denied() => Err(PyPermissionError::new_err(
-            "Permission denied - cannot read process memory map. \
-             Try running with elevated privileges or check /proc/sys/kernel/yama/ptrace_scope",
-        )),
+        Err(error) if error.is_permission_denied() => {
+            #[cfg(target_os = "linux")]
+            let message = "Permission denied - cannot read process memory map. Try running with elevated privileges or check /proc/sys/kernel/yama/ptrace_scope";
+            #[cfg(target_os = "macos")]
+            let message = "Permission denied: cannot inspect the process. Check debugger signing and privileges; SIP-protected processes cannot be attached";
+            Err(PyPermissionError::new_err(message))
+        }
         Err(_) => Ok(false),
     }
 }
