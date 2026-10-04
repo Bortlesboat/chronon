@@ -352,8 +352,6 @@ fn spawn_and_profile(bin_path: &Path, native_only: bool) -> (Vec<Frame>, Vec<Vec
             "speedscope",
             "-o",
             &output_path,
-            "-d",
-            "3",
             "--",
             bin_path.to_str().unwrap(),
         ]);
@@ -551,6 +549,33 @@ void compute(void) {
 }
 
 int main(void) {
+    printf("ready\n");
+    fflush(stdout);
+    compute();
+    return 0;
+}
+"#;
+
+// Let the workload define its lifetime after it reaches main. A profiler
+// deadline starting before main can expire in dyld initialization under load.
+const C_SPAWN_UNTIL_EXIT: &str = r#"
+#include <signal.h>
+#include <stdio.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t keep_running = 1;
+static void stop_work(int signum) {
+    (void)signum;
+    keep_running = 0;
+}
+void inner_loop(void) {
+    volatile unsigned x = 0;
+    while (keep_running) { x++; }
+}
+void compute(void) { inner_loop(); }
+int main(void) {
+    signal(SIGALRM, stop_work);
+    alarm(3);
     printf("ready\n");
     fflush(stdout);
     compute();
@@ -957,7 +982,7 @@ mod spawn_fallback {
     fn test_spawn_native_binary_with_symbols() {
         // GIVEN
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
-        let bin_path = compile_c_fixture(temp_dir.path(), "spawn_fixture", C_SINGLE_THREAD);
+        let bin_path = compile_c_fixture(temp_dir.path(), "spawn_fixture", C_SPAWN_UNTIL_EXIT);
 
         // WHEN
         let (frames, samples, logical_samples) = spawn_and_profile(&bin_path, true);
