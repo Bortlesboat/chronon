@@ -540,7 +540,13 @@ impl DyldModuleManager {
                 load_macho_sections_from_path(path)?
             }
         };
-        load_debug_frame_if_needed(&mut section_info, || load_debug_frame_from_path(path))?;
+        // The live image is authoritative. Optional disk debug data must not
+        // invalidate its address ranges when the file is absent or unreadable.
+        if let Err(error) =
+            load_debug_frame_if_needed(&mut section_info, || load_debug_frame_from_path(path))
+        {
+            tracing::debug!(path = %path.display(), %error, "Optional debug-frame data unavailable");
+        }
         self.macho_cache.insert(cache_key, section_info.clone());
         Ok(section_info)
     }
@@ -1161,5 +1167,65 @@ mod tests {
         // while the read-only mapping exists.
         let mmap = unsafe { Mmap::map(&file) }.expect("map current executable");
         Mach::parse(&mmap).expect("parse current executable as Mach-O");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn live_module_covers_dlopen() {
+        // SAFETY: look up the function without calling it. The current task
+        // port is valid for reading our own loaded image headers and sections.
+        let (address, task) = unsafe {
+            (
+                libc::dlsym(libc::RTLD_DEFAULT, c"dlopen".as_ptr()) as u64,
+                mach2::traps::mach_task_self(),
+            )
+        };
+        assert_ne!(address, 0);
+        let mut manager = DyldModuleManager::new(task, std::process::id() as i32, None);
+        manager.refresh().unwrap();
+        manager.build_framehop_modules();
+        assert!(
+            manager.modules().iter().any(|module| {
+                module.path.ends_with("libdyld.dylib") && module.avma_range.contains(&address)
+            }),
+            "Loaded libdyld function is missing from the module address ranges"
+        );
+    }
+
+    #[test]
+    fn missing_optional_disk_debug_data_preserves_live_text() {
+        // A valid live text segment with no unwind sections forces the optional
+        // disk lookup. The disk path is absent, independently of the host SDK.
+        let mut header = RemoteMachHeader64::zeroed();
+        header.magic = MH_MAGIC_64.to_le();
+        header.ncmds = 1u32.to_le();
+        header.sizeofcmds = (std::mem::size_of::<RemoteSegmentCommand64>() as u32).to_le();
+        let mut segment = RemoteSegmentCommand64::zeroed();
+        segment.cmd = LC_SEGMENT_64.0.to_le();
+        segment.cmdsize = (std::mem::size_of::<RemoteSegmentCommand64>() as u32).to_le();
+        segment.segname[..6].copy_from_slice(b"__TEXT");
+        segment.vmsize = 4096u64.to_le();
+        segment.filesize = 4096u64.to_le();
+        let mut image = vec![0u8; 4096];
+        let header_size = std::mem::size_of::<RemoteMachHeader64>();
+        let segment_size = std::mem::size_of::<RemoteSegmentCommand64>();
+        image[..header_size].copy_from_slice(bytemuck::bytes_of(&header));
+        image[header_size..header_size + segment_size]
+            .copy_from_slice(bytemuck::bytes_of(&segment));
+        let task =
+            chronon_process::process::macos::get_task_for_pid(std::process::id() as i32).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let missing_path = directory.path().join("missing.dylib");
+        assert!(!missing_path.exists());
+        let mut manager = DyldModuleManager::new(task.raw(), std::process::id() as i32, None);
+        let sections = manager
+            .load_macho_sections(&missing_path, image.as_ptr() as u64)
+            .expect("optional disk failure must preserve the valid live text segment");
+        assert_eq!(sections.base_svma, 0);
+        assert_eq!(sections.text_segment_svma, Some(0..4096));
+        assert_eq!(sections.text_segment.as_ref().unwrap().as_ref(), &*image);
+        assert!(sections.unwind_info.is_none());
+        assert!(sections.eh_frame.is_none());
+        assert!(sections.debug_frame.is_none());
     }
 }
