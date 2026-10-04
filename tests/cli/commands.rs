@@ -2822,11 +2822,14 @@ mod run_spawn_process {
         output_path: &std::path::Path,
         context: &str,
     ) {
+        let readiness_started = std::time::Instant::now();
         let child =
             child.wait_for_path_or_panic(control_path, NATIVE_CONTROL_WAIT_TIMEOUT, context);
-
-        let mut stream =
-            std::os::unix::net::UnixStream::connect(control_path).expect("connect control");
+        let mut stream = common::connect_unix_with_retry(
+            control_path,
+            NATIVE_CONTROL_WAIT_TIMEOUT.saturating_sub(readiness_started.elapsed()),
+            context,
+        );
         stream
             .set_read_timeout(Some(CONTROL_POLL_INTERVAL))
             .expect("set control read timeout");
