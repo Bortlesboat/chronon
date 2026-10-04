@@ -356,6 +356,7 @@ fn python_only_render_hides_native_omissions() {
         results,
         &dump_opts_from_flags(PythonAwareArgs::default()),
         None,
+        0,
     );
 
     // THEN

@@ -11,18 +11,30 @@ use std::io::{BufRead, BufReader};
 /// Missing files are not cached, so a later frame can retry the read.
 pub(super) struct SourceProvider {
     cache: HashMap<String, Vec<String>>,
+    #[cfg(target_os = "linux")]
+    pid: Option<i32>,
 }
 
 impl SourceProvider {
     pub(super) fn new() -> Self {
         Self {
             cache: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            pid: None,
+        }
+    }
+
+    pub(super) fn for_process(_pid: i32) -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            pid: (_pid > 0).then_some(_pid),
+            ..Self::new()
         }
     }
 
     fn get_lines(&mut self, file_path: &str) -> Option<&[String]> {
         if !self.cache.contains_key(file_path) {
-            let lines = Self::read_file(file_path)?;
+            let lines = self.read_file(file_path)?;
             self.cache.insert(file_path.to_string(), lines);
         }
 
@@ -70,7 +82,32 @@ impl SourceProvider {
         Some(rendered)
     }
 
-    fn read_file(path: &str) -> Option<Vec<String>> {
+    fn read_file(&self, path: &str) -> Option<Vec<String>> {
+        #[cfg(target_os = "linux")]
+        let file = if let Some(pid) = self.pid {
+            let root = std::path::PathBuf::from(format!("/proc/{pid}/root"));
+            let mut path = std::path::PathBuf::from(path);
+            if path.is_relative() {
+                let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+                let prefix = std::fs::read_link(&root).ok()?;
+                path = std::path::Path::new("/")
+                    .join(cwd.strip_prefix(prefix).ok()?)
+                    .join(path);
+            }
+            chronon_process::proc_maps::open_in_root(&root, &path)
+                .or_else(|error| {
+                    if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM))
+                        && chronon_process::proc_maps::shares_filesystem(pid)
+                    {
+                        return chronon_process::proc_maps::open_regular(&path);
+                    }
+                    Err(error)
+                })
+                .ok()?
+        } else {
+            File::open(path).ok()?
+        };
+        #[cfg(not(target_os = "linux"))]
         let file = File::open(path).ok()?;
         let reader = BufReader::new(file);
         Some(reader.lines().map_while(Result::ok).collect())
@@ -163,5 +200,16 @@ mod tests {
             provider.get_lines(path).unwrap(),
             ["print('created later')"]
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn inaccessible_target_does_not_use_host_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host.py");
+        fs::write(&path, "host source").unwrap();
+        assert!(SourceProvider::for_process(i32::MAX)
+            .get_lines(path.to_str().unwrap())
+            .is_none());
     }
 }

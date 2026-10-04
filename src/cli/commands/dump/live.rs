@@ -444,7 +444,7 @@ pub(super) fn finish_dump_report(
         DumpStacks::Python {
             interpreters,
             version,
-        } => render_python_results(interpreters, opts, version),
+        } => render_python_results(interpreters, opts, version, pid),
         DumpStacks::Native(rendered) => rendered,
     };
     if let Some(syscalls) = syscalls.as_ref() {

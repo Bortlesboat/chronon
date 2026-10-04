@@ -60,7 +60,7 @@ fn collect_native_only_threads<U: InitUnwinder>(
     unwinder: &mut U,
     opts: &DumpOptions,
 ) -> chronon::Result<RenderedDump> {
-    let mut source_provider = SourceProvider::new();
+    let mut source_provider = SourceProvider::for_process(unwinder.pid());
     let filters = display_filters(opts).for_native_only();
     let mut formatter = build_frame_formatter(opts, &mut source_provider, None);
     let mut threads = Vec::new();
@@ -107,9 +107,10 @@ pub(super) fn render_python_results(
     result: Vec<chronon_unwind::DumpInterpreterResult>,
     opts: &DumpOptions,
     python_version: Option<PythonVersion>,
+    pid: i32,
 ) -> RenderedDump {
     let filters = display_filters(opts);
-    let mut source_provider = SourceProvider::new();
+    let mut source_provider = SourceProvider::for_process(pid);
     let mut formatter = build_frame_formatter(opts, &mut source_provider, python_version);
     let interpreters = result
         .into_iter()
