@@ -570,7 +570,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
         });
     }
 
-    let tid = ts.native_thread_id()?;
+    let tid = unwinder_state.native_thread_id(&ts)?;
     if let Some(expected) = quiet_tid {
         // A thread can retire its Python state before its native task exits.
         // Its old interpreter pointer may remain, while `next` has already

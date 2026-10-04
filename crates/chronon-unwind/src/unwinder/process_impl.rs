@@ -409,6 +409,13 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
                 })?;
         }
 
+        #[cfg(target_os = "linux")]
+        if matches!(&self.state.handle, Process::Linux(_)) {
+            let status = std::fs::read(format!("/proc/{}/status", self.state.handle.pid()))?;
+            self.state.namespace_tids =
+                super::remote::namespace_thread_ids(&status).map(|_| Default::default());
+        }
+
         // Convert to Initialized state using the helper in remote.rs
         Ok(self.into_initialized())
     }
@@ -635,6 +642,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         self.state.caches.begin_sample();
         self.state.seen_threads.clear();
         let result = (|| {
+            #[cfg(target_os = "linux")]
+            self.state.begin_namespace_sample();
             if options.subinterpreters {
                 self.capture_all_interpreters(options, sink)?;
             } else if !self.state.interpreter_addr.is_null() {

@@ -203,7 +203,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         "thread changed interpreter during discovery".into(),
                     ));
                 }
-                let Some(id) = state.native_thread_id()? else {
+                let Some(id) = self.state.native_thread_id(&state)? else {
                     continue;
                 };
                 let index = *by_tid.entry(id).or_insert_with(|| {

@@ -56,6 +56,8 @@ pub(crate) struct RemoteUnwinderState<P: ProcessMemory> {
 
     pub(crate) seen_interpreters: FxHashSet<InterpreterStateAddr>,
     pub(crate) seen_threads: FxHashSet<NativeThreadId>,
+    #[cfg(target_os = "linux")]
+    pub(super) namespace_tids: Option<NamespaceThreadIds>,
     pub(crate) interpreter_walk: InterpreterStateWalk,
     pub(crate) thread_walk: ThreadStateWalk,
     pub(crate) interpreter_threads:
@@ -152,7 +154,104 @@ impl From<super::config::PythonUnwindConfig> for PythonRuntimeConfig {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(super) struct NamespaceThreadIds {
+    ids: rustc_hash::FxHashMap<NativeThreadId, (NativeThreadId, u64, bool)>,
+    scanned: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl NamespaceThreadIds {
+    fn resolve(
+        &mut self,
+        pid: chronon_process::Pid,
+        target: NativeThreadId,
+    ) -> Result<Option<NativeThreadId>> {
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        if let Some((reader, inode, validated)) = self.ids.get_mut(&target) {
+            // Revalidate the pathname once per capture: numeric TIDs can be reused.
+            if *validated
+                || std::fs::metadata(format!("/proc/{pid}/task/{reader}/status"))
+                    .is_ok_and(|metadata| metadata.ino() == *inode)
+            {
+                *validated = true;
+                return Ok(Some(*reader));
+            }
+            self.ids.remove(&target);
+        }
+        // Several missing or retiring Python states must not trigger repeated scans.
+        if !self.scanned {
+            let mut ids = std::mem::take(&mut self.ids);
+            ids.clear();
+            for entry in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+                let entry = entry?;
+                let read = || -> std::io::Result<_> {
+                    let mut file = std::fs::File::open(entry.path().join("status"))?;
+                    let inode = file.metadata()?.ino();
+                    let mut status = Vec::new();
+                    file.read_to_end(&mut status)?;
+                    Ok(namespace_thread_ids(&status)
+                        .map(|(reader, target)| (reader, target, inode)))
+                };
+                match read() {
+                    Ok(Some((reader, target, inode))) => {
+                        ids.insert(target, (reader, inode, true));
+                    }
+                    Ok(None) => {}
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            || error.raw_os_error() == Some(libc::ESRCH) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            self.ids = ids;
+            self.scanned = true;
+        }
+        Ok(self.ids.get(&target).map(|&(reader, _, _)| reader))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn namespace_thread_ids(status: &[u8]) -> Option<(NativeThreadId, NativeThreadId)> {
+    let status = String::from_utf8_lossy(status);
+    let mut ids = status
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))?
+        .split_whitespace();
+    let reader = ids.next()?.parse::<u64>().ok()?;
+    let target = ids.last()?.parse::<u64>().ok()?;
+    Some((
+        NativeThreadId::try_from(reader).ok()?,
+        NativeThreadId::try_from(target).ok()?,
+    ))
+}
+
 impl<P: ProcessMemory> RemoteUnwinderState<P> {
+    pub(crate) fn native_thread_id(
+        &mut self,
+        state: &chronon_python_engine::RemoteThreadState,
+    ) -> Result<Option<NativeThreadId>> {
+        let tid = state.native_thread_id()?;
+        #[cfg(target_os = "linux")]
+        if let (Some(ids), Some(tid)) = (&mut self.namespace_tids, tid) {
+            return ids.resolve(self.handle.pid(), tid);
+        }
+        Ok(tid)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn begin_namespace_sample(&mut self) {
+        if let Some(ids) = &mut self.namespace_tids {
+            for (_, _, validated) in ids.ids.values_mut() {
+                *validated = false;
+            }
+            ids.scanned = false;
+        }
+    }
+
     /// Whether the owning unwinder has a native unwinder.
     pub(crate) fn native_enabled(&self) -> bool {
         self.native_enabled
@@ -189,6 +288,8 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
             caches,
             seen_interpreters: FxHashSet::default(),
             seen_threads: FxHashSet::default(),
+            #[cfg(target_os = "linux")]
+            namespace_tids: None,
             interpreter_walk: InterpreterStateWalk::default(),
             thread_walk: ThreadStateWalk::default(),
             interpreter_threads: None,
@@ -1035,4 +1136,32 @@ impl<P: ProcessMemory> RemoteUnwinder<P, NoNativeCapture, Uninitialized> {
 
         Ok(Self::from_parts(state, NoNativeCapture, None))
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn namespace_tid_cache_checks_identity_and_retries_failed_scans() {
+    use std::os::unix::fs::MetadataExt;
+
+    let pid = chronon_process::Pid::this();
+    let reader = NativeThreadId::try_from(pid.as_raw()).unwrap();
+    let target = NativeThreadId::try_from(u64::MAX).unwrap();
+    let inode = std::fs::metadata(format!("/proc/{pid}/task/{pid}/status"))
+        .unwrap()
+        .ino();
+    let mut ids = NamespaceThreadIds::default();
+    ids.ids.insert(target, (reader, inode, false));
+    assert_eq!(ids.resolve(pid, target).unwrap(), Some(reader));
+    assert!(!ids.scanned);
+
+    ids.ids
+        .insert(target, (reader, inode.wrapping_add(1), false));
+    assert_eq!(ids.resolve(pid, target).unwrap(), None);
+    assert!(ids.scanned);
+
+    ids.scanned = false;
+    assert!(ids
+        .resolve(chronon_process::Pid::from_raw(-1), target)
+        .is_err());
+    assert!(!ids.scanned);
 }

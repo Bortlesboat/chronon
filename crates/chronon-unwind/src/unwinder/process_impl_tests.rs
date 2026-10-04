@@ -334,3 +334,22 @@ fn dump_omissions_require_both_pending_stop_and_matching_observation() {
         assert_eq!(result.thread_info.stack.len(), 1);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn namespace_thread_ids_use_outermost_and_innermost_ids() {
+    use super::super::remote::namespace_thread_ids;
+    let pair = |status| {
+        namespace_thread_ids(status).map(|(host, target)| (host.as_u64(), target.as_u64()))
+    };
+    assert_eq!(
+        pair(b"Name: python\nNSpid:\t8123\t42\t7\n"),
+        Some((8123, 7))
+    );
+    assert_eq!(
+        pair(b"Name: truncated\xc3\nNSpid:\t8123\t42\n"),
+        Some((8123, 42))
+    );
+    assert_eq!(pair(b"NSpid:\t42\t42\n"), Some((42, 42)));
+    assert_eq!(pair(b"NSpid:\t42\n"), None);
+}

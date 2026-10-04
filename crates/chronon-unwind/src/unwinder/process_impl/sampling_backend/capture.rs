@@ -24,7 +24,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Get native thread ID from thread state address if the Python thread state
     /// is fully initialized and carries a usable native tid.
     pub(in crate::unwinder::process_impl) fn get_thread_id_for_tstate(
-        &self,
+        &mut self,
         tstate_addr: ThreadStateAddr,
     ) -> Result<Option<NativeThreadId>> {
         let ts = chronon_python_engine::RemoteThreadState::read(
@@ -32,7 +32,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             tstate_addr,
             &self.state.debug_offsets,
         )?;
-        Ok(ts.native_thread_id()?)
+        self.state.native_thread_id(&ts)
     }
 
     /// Stop a thread using `ProcessController` (Linux) or `ThreadStopper` (macOS).
@@ -382,7 +382,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             &self.state.debug_offsets,
         )
         .ok()?;
-        let tid = ts.native_thread_id().ok().flatten()?;
+        let tid = self.state.native_thread_id(&ts).ok().flatten()?;
         let pthread_id = ts.thread_id().ok()?;
 
         // Use a single pre-stop scheduler read here. A second immediate read in
