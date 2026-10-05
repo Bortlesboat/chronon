@@ -1,8 +1,8 @@
 //! Best-effort Python version detection for unsupported-runtime diagnostics.
 //!
-//! Linux scans `.rodata`. macOS scans bounded initialized sections. Both look
-//! for a null-terminated `PY_VERSION` string such as `"3.11.15"`. Null-byte
-//! boundaries prevent matches inside strings such as `GLIBC_2.28`.
+//! Prefer the full `Py_GetVersion` banner in live writable mappings, including
+//! BSS, where it remains available after stripping. Binary strings and file
+//! names are fallbacks when the process cannot be read or is not running yet.
 
 use std::fmt;
 use std::path::Path;
@@ -26,6 +26,7 @@ const MAX_VERSION_SCAN_BYTES_PER_REGION: usize = 1024 * 1024;
 const MAX_VERSION_SCAN_REGIONS: usize = 8;
 
 /// Version text recovered from a Python executable image.
+#[derive(PartialEq, Eq)]
 pub struct DetectedPythonVersion {
     /// Major version component.
     pub major: u32,
@@ -102,10 +103,27 @@ pub fn detect_python_version_from_executable(executable: &str) -> Option<Detecte
 #[cfg(target_os = "linux")]
 fn detect_live_python_version_linux(pid: i32) -> Option<DetectedPythonVersion> {
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let mut ranges = Vec::new();
+    let mut previous_image_end = None;
     // Collect unique python module binary paths, libpython first.
     let mut seen = std::collections::HashSet::new();
     let mut python_binaries: Vec<String> = Vec::new();
     for entry in proc_maps_entries(&maps).ok()? {
+        let python_image = entry
+            .path()
+            .is_some_and(|path| path == exe || path.to_str().is_some_and(path_is_python_module));
+        // Large BSS sections extend into an adjacent anonymous mapping.
+        let bss_tail = entry.path().is_none()
+            && !entry.is_special()
+            && previous_image_end == Some(entry.address_range.start);
+        if (python_image || bss_tail)
+            && entry.permissions.is_readable()
+            && entry.permissions.is_writable()
+        {
+            ranges.push(entry.address_range.clone());
+        }
+        previous_image_end = python_image.then_some(entry.address_range.end);
         if entry.is_special() {
             continue;
         }
@@ -128,6 +146,12 @@ fn detect_live_python_version_linux(pid: i32) -> Option<DetectedPythonVersion> {
         }
     });
 
+    if let Ok(process) = chronon_process::process::attach(chronon_process::Pid::from_raw(pid)) {
+        if let Some(version) = scan_live_version(&process, &ranges) {
+            return Some(version);
+        }
+    }
+
     // Scan each python binary on disk.
     for path in &python_binaries {
         if let Some(version) = detect_python_version_from_binary(path) {
@@ -136,7 +160,6 @@ fn detect_live_python_version_linux(pid: i32) -> Option<DetectedPythonVersion> {
     }
 
     // Last resort: /proc/{pid}/exe
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     detect_python_version_from_executable(exe.to_string_lossy().as_ref())
 }
 
@@ -144,23 +167,79 @@ fn detect_live_python_version_linux(pid: i32) -> Option<DetectedPythonVersion> {
 fn detect_live_python_version_macos(pid: i32) -> Option<DetectedPythonVersion> {
     use std::ops::ControlFlow;
 
-    let task = chronon_process::process::macos::get_task_for_pid(pid).ok()?;
-    let mut fallback = None;
+    let process = chronon_process::process::attach(chronon_process::Pid::from_raw(pid)).ok()?;
+    let executable = chronon_process::process::macos::executable_path(pid)
+        .ok()
+        .flatten();
+    let mut binaries = Vec::new();
+    let mut ranges = Vec::new();
 
     // Best-effort: a region-enumeration failure just leaves no fallback
     // version; the runtime-search path produces the real diagnostic.
-    let _ = chronon_process::process::macos::for_each_mapped_region(pid, &task, |region| {
-        if !path_is_python_module(region.path) {
-            return ControlFlow::Continue(());
-        }
-        if let Some(version) = detect_python_version_from_binary(region.path) {
-            fallback = Some(version);
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    });
+    let _ = chronon_process::process::macos::for_each_mapped_region(
+        pid,
+        process.task_port(),
+        |region| {
+            if !path_is_python_module(region.path)
+                && executable.as_deref() != Some(Path::new(region.path))
+            {
+                return ControlFlow::Continue(());
+            }
+            binaries.push(region.path.to_owned());
+            if region.is_readable() && region.is_writable() {
+                let start = region.address as usize;
+                if let Some(end) = start.checked_add(region.size as usize) {
+                    ranges.push(start..end);
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        },
+    );
 
-    fallback
+    scan_live_version(&process, &ranges).or_else(|| {
+        binaries
+            .iter()
+            .find_map(|path| detect_python_version_from_binary(path))
+    })
+}
+
+fn scan_live_version(
+    process: &impl chronon_process::ProcessMemory,
+    ranges: &[std::ops::Range<usize>],
+) -> Option<DetectedPythonVersion> {
+    // Py_GetVersion uses a 250- or 300-byte static buffer. Allow vendor banners
+    // and overlap reads so a banner crossing a chunk boundary is still complete.
+    const OVERLAP: usize = 1024;
+    let mut budget = 64 * 1024 * 1024;
+    let mut ranges = ranges.iter().cloned().peekable();
+    while let Some(mut range) = ranges.next() {
+        while let Some(next) = ranges.next_if(|next| next.start == range.end) {
+            range.end = next.end;
+        }
+        let mut address = range.start;
+        while address < range.end && budget > 0 {
+            let len = (64 * 1024).min(range.end - address).min(budget);
+            budget -= len;
+            if let Ok(bytes) =
+                process.read_memory(chronon_process::RemoteAddress::new(address), len)
+            {
+                // Only the first chunk starts at a known mapping boundary.
+                let start = if address == range.start {
+                    0
+                } else {
+                    memchr::memchr(0, &bytes).map_or(bytes.len(), |index| index + 1)
+                };
+                if let Some(version) = scan_version_bytes(&bytes[start..]) {
+                    return Some(version);
+                }
+            }
+            if len <= OVERLAP || address + len == range.end {
+                break;
+            }
+            address += len - OVERLAP;
+        }
+    }
+    None
 }
 
 fn parse_capture_u32(captures: &regex::bytes::Captures<'_>, name: &str) -> Option<u32> {
@@ -175,16 +254,20 @@ fn parse_capture_string(captures: &regex::bytes::Captures<'_>, name: &str) -> Op
         .map(str::to_string)
 }
 
-/// Strict regex requiring the full `sys.version` format with parenthetical
-/// build info (e.g. `3.11.15+ (main, Oct 24 2022, ...)`). Used for on-disk
-/// sections where the full string may appear in `.rodata`.
+/// Require a complete banner, including compiler context, to avoid matching
+/// unrelated library versions. The buffer can follow a nonzero initialization
+/// flag; older CPython builds put a newline before `[GCC`.
 fn version_regex() -> Option<&'static Regex> {
     static VERSION_REGEX: OnceLock<Option<Regex>> = OnceLock::new();
     VERSION_REGEX
         .get_or_init(|| {
-            Regex::new(
-                r"((?P<major>2|3)\.(?P<minor>\d+)\.(?P<patch>\d{1,2}))(?P<release>(?:a|b|c|rc)\d{1,2})?(?P<build>\+(?:[A-Za-z0-9._-]+)?)?(?: (?:experimental )?free-threading build)? (\(.{1,64}\))",
-            )
+            Regex::new(concat!(
+                r"(?-u)(?:^|[\x00-\x1f\x7f-\xff])(?:Python )?(?P<major>[23])\.(?P<minor>0|[1-9][0-9]{0,2})\.",
+                r"(?P<patch>0|[1-9][0-9]{0,2})(?P<release>(?:a|b|rc|c)[0-9]{1,3})?",
+                r"(?P<build>\+[A-Za-z0-9._-]{0,64})? (?:\|[^|\x00\r\n]{1,128}\| )?",
+                r"(?:(?:experimental )?free-threading build )?",
+                r"\([^\x00\r\n]{1,160}\)[ \t\r\n]{1,4}\[[^\x00\r\n]{1,160}\]\x00"
+            ))
             .ok()
         })
         .as_ref()
@@ -221,7 +304,25 @@ fn scan_version_bytes(data: &[u8]) -> Option<DetectedPythonVersion> {
 }
 
 fn scan_rodata_version(data: &[u8]) -> Option<DetectedPythonVersion> {
-    version_from_captures(&rodata_version_regex()?.captures(data)?)
+    let regex = rodata_version_regex()?;
+    let mut found = None;
+    for string in data
+        .split_inclusive(|byte| *byte == 0)
+        .filter(|s| s.len() >= 6)
+    {
+        let Some(version) = regex
+            .captures(string)
+            .and_then(|captures| version_from_captures(&captures))
+        else {
+            continue;
+        };
+        // Bundled libraries can contribute their own bare version strings.
+        if found.as_ref().is_some_and(|previous| previous != &version) {
+            return None;
+        }
+        found = Some(version);
+    }
+    found
 }
 
 fn module_basename(path: &str) -> &str {
@@ -366,10 +467,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_legacy_banners_and_rejects_partial_matches() {
+        for (banner, expected) in [
+            ("2.7.18 (main) \n[GCC 9.3]\0", "2.7.18"),
+            ("\x013.12.7 (main) [Clang 18.1.8 ]\0", "3.12.7"),
+            ("3.6.15 (main) \n[GCC 10.2]\0", "3.6.15"),
+            (
+                "3.6.3 |Anaconda custom (64-bit)| (main) [GCC 7.2]\0",
+                "3.6.3",
+            ),
+        ] {
+            assert_eq!(
+                scan_version_bytes(banner.as_bytes()).unwrap().to_string(),
+                expected
+            );
+        }
+        for bytes in [
+            &b"03.6.15 (main) [GCC 10]\0"[..],
+            b"library 3.6.15 (main) [GCC 10]\0",
+            b"3.6.15 (unrelated package)\0",
+            b"3.6.15 (main) [GCC 10]",
+            b"3.6.15 (main) [GCC 10]trailing\0",
+        ] {
+            assert!(scan_version_bytes(bytes).is_none(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn scans_live_banners_across_chunks_and_adjacent_mappings() {
+        let process = chronon_test_support::MockProcess::new(0);
+        let base = 0x1000;
+        let boundary = 64 * 1024;
+        let mut bytes = vec![0; 2 * boundary];
+        let banner = b"3.6.15 (main) \n[GCC 10.2]\0";
+        let offset = boundary - 7;
+        bytes[offset..offset + banner.len()].copy_from_slice(banner);
+        process.set_memory(base, &bytes);
+        let ranges = [base..base + boundary, base + boundary..base + bytes.len()];
+        assert_eq!(
+            scan_live_version(&process, &ranges).unwrap().to_string(),
+            "3.6.15"
+        );
+    }
+
+    #[test]
     fn scans_py_spy_style_version_strings() {
-        let version =
-            scan_version_bytes(b"Python 3.10.0rc1 (tags/v3.10.0rc1, Aug 28 2021, 18:25:40)")
-                .expect("version should be detected");
+        let version = scan_version_bytes(
+            b"Python 3.10.0rc1 (tags/v3.10.0rc1, Aug 28 2021, 18:25:40) [GCC 10]\0",
+        )
+        .expect("version should be detected");
 
         assert_eq!(version.major, 3);
         assert_eq!(version.minor, 10);
@@ -379,8 +525,9 @@ mod tests {
 
     #[test]
     fn scans_pystack_free_threading_version_strings() {
-        let version = scan_version_bytes(b"3.13.0+ experimental free-threading build (Python)")
-            .expect("version should be detected");
+        let version =
+            scan_version_bytes(b"3.13.0+ experimental free-threading build (Python) [Clang 16]\0")
+                .expect("version should be detected");
 
         assert_eq!(version.major, 3);
         assert_eq!(version.minor, 13);
@@ -390,7 +537,7 @@ mod tests {
 
     #[test]
     fn scans_full_sys_version_in_binary_data() {
-        let data = b"\x00stuff\x0003.11.15+ (main, Oct 24 2022, 18:26:48) [GCC 12.2.0]\x00more";
+        let data = b"\x00stuff\x003.11.15+ (main, Oct 24 2022, 18:26:48) [GCC 12.2.0]\x00more";
         let version = scan_version_bytes(data).expect("full sys.version string should be detected");
 
         assert_eq!(version.major, 3);
@@ -444,6 +591,7 @@ mod tests {
 
     #[test]
     fn rodata_rejects_non_null_terminated_versions() {
+        assert!(scan_rodata_version(b"3.5.9\x003.14.8\0").is_none());
         // GLIBC_2.28 is not null-terminated at the version boundaries.
         assert!(scan_rodata_version(b"GLIBC_2.28\0").is_none());
         // protobuf 3.21.12 is embedded in a longer string.

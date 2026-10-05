@@ -337,6 +337,8 @@ pub struct MappedRegion<'a> {
     pub path: &'a str,
     /// Base address of the region.
     pub address: u64,
+    /// Size of the mapped region in bytes.
+    pub size: u64,
     /// Region protection flags (from `vm_region_basic_info_data_64_t`).
     protection: i32,
 }
@@ -351,6 +353,12 @@ impl MappedRegion<'_> {
     #[must_use]
     pub fn is_readable(&self) -> bool {
         (self.protection & mach2::vm_prot::VM_PROT_READ) != 0
+    }
+
+    /// Whether this region has write permission.
+    #[must_use]
+    pub fn is_writable(&self) -> bool {
+        (self.protection & mach2::vm_prot::VM_PROT_WRITE) != 0
     }
 
     /// Whether this region has execute permission.
@@ -433,6 +441,7 @@ pub fn for_each_mapped_region<T>(
                 let region = MappedRegion {
                     path: path_str,
                     address,
+                    size,
                     protection: region_info.protection,
                 };
                 if let ControlFlow::Break(value) = f(&region) {
