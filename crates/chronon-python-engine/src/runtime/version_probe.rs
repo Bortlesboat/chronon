@@ -25,6 +25,14 @@ const MAX_VERSION_SCAN_BYTES_PER_REGION: usize = 1024 * 1024;
 #[cfg(target_os = "macos")]
 const MAX_VERSION_SCAN_REGIONS: usize = 8;
 
+// Bound allocation per read and total work on large writable mappings.
+const LIVE_SCAN_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_LIVE_SCAN_BYTES: usize = 64 * 1024 * 1024;
+// CPython uses up to 300 bytes. Allow vendor text, including the boundary byte
+// and terminating NUL. The same bound defines the overlap between live reads.
+const MAX_VERSION_BANNER_BYTES: usize = 1024;
+const MIN_VERSION_STRING_BYTES: usize = b"2.0.0\0".len();
+
 /// Version text recovered from a Python executable image.
 #[derive(PartialEq, Eq)]
 pub struct DetectedPythonVersion {
@@ -103,13 +111,14 @@ pub fn detect_python_version_from_executable(executable: &str) -> Option<Detecte
 #[cfg(target_os = "linux")]
 fn detect_live_python_version_linux(pid: i32) -> Option<DetectedPythonVersion> {
     let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).ok()?;
+    let entries = proc_maps_entries(&maps).ok()?;
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let mut ranges = Vec::new();
     let mut previous_image_end = None;
     // Collect unique python module binary paths, libpython first.
     let mut seen = std::collections::HashSet::new();
-    let mut python_binaries: Vec<String> = Vec::new();
-    for entry in proc_maps_entries(&maps).ok()? {
+    let mut python_binaries = Vec::new();
+    for entry in &entries {
         let python_image = entry
             .path()
             .is_some_and(|path| path == exe || path.to_str().is_some_and(path_is_python_module));
@@ -124,27 +133,17 @@ fn detect_live_python_version_linux(pid: i32) -> Option<DetectedPythonVersion> {
             ranges.push(entry.address_range.clone());
         }
         previous_image_end = python_image.then_some(entry.address_range.end);
-        if entry.is_special() {
-            continue;
-        }
-        let Some(path) = entry.path().and_then(std::path::Path::to_str) else {
+        let Some(path) = entry.path().and_then(Path::to_str) else {
             continue;
         };
         if !path_is_python_module(path) {
             continue;
         }
-        let owned = path.to_string();
-        if seen.insert(owned.clone()) {
-            python_binaries.push(owned);
+        if seen.insert(path) {
+            python_binaries.push(path);
         }
     }
-    python_binaries.sort_by_key(|p| {
-        if lib_name_matches_libpython(module_basename(p)) {
-            0u8
-        } else {
-            1
-        }
-    });
+    python_binaries.sort_by_key(|path| !lib_name_matches_libpython(module_basename(path)));
 
     if let Ok(process) = chronon_process::process::attach(chronon_process::Pid::from_raw(pid)) {
         if let Some(version) = scan_live_version(&process, &ranges) {
@@ -168,6 +167,7 @@ fn detect_live_python_version_macos(pid: i32) -> Option<DetectedPythonVersion> {
     use std::ops::ControlFlow;
 
     let process = chronon_process::process::attach(chronon_process::Pid::from_raw(pid)).ok()?;
+    let task = process.task_port();
     let executable = chronon_process::process::macos::executable_path(pid)
         .ok()
         .flatten();
@@ -176,25 +176,23 @@ fn detect_live_python_version_macos(pid: i32) -> Option<DetectedPythonVersion> {
 
     // Best-effort: a region-enumeration failure just leaves no fallback
     // version; the runtime-search path produces the real diagnostic.
-    let _ = chronon_process::process::macos::for_each_mapped_region(
-        pid,
-        process.task_port(),
-        |region| {
-            if !path_is_python_module(region.path)
-                && executable.as_deref() != Some(Path::new(region.path))
-            {
-                return ControlFlow::Continue(());
-            }
+    let _ = chronon_process::process::macos::for_each_mapped_region(pid, task, |region| {
+        if !path_is_python_module(region.path)
+            && executable.as_deref() != Some(Path::new(region.path))
+        {
+            return ControlFlow::Continue(());
+        }
+        if !binaries.iter().any(|path| path == region.path) {
             binaries.push(region.path.to_owned());
-            if region.is_readable() && region.is_writable() {
-                let start = region.address as usize;
-                if let Some(end) = start.checked_add(region.size as usize) {
-                    ranges.push(start..end);
-                }
+        }
+        if region.is_readable() && region.is_writable() {
+            let start = region.address as usize;
+            if let Some(end) = start.checked_add(region.size as usize) {
+                ranges.push(start..end);
             }
-            ControlFlow::<()>::Continue(())
-        },
-    );
+        }
+        ControlFlow::<()>::Continue(())
+    });
 
     scan_live_version(&process, &ranges).or_else(|| {
         binaries
@@ -207,36 +205,39 @@ fn scan_live_version(
     process: &impl chronon_process::ProcessMemory,
     ranges: &[std::ops::Range<usize>],
 ) -> Option<DetectedPythonVersion> {
-    // Py_GetVersion uses a 250- or 300-byte static buffer. Allow vendor banners
-    // and overlap reads so a banner crossing a chunk boundary is still complete.
-    const OVERLAP: usize = 1024;
-    let mut budget = 64 * 1024 * 1024;
+    let mut remaining_bytes = MAX_LIVE_SCAN_BYTES;
     let mut ranges = ranges.iter().cloned().peekable();
     while let Some(mut range) = ranges.next() {
         while let Some(next) = ranges.next_if(|next| next.start == range.end) {
             range.end = next.end;
         }
         let mut address = range.start;
-        while address < range.end && budget > 0 {
-            let len = (64 * 1024).min(range.end - address).min(budget);
-            budget -= len;
+        while address < range.end && remaining_bytes > 0 {
+            let len = LIVE_SCAN_CHUNK_BYTES
+                .min(range.end - address)
+                .min(remaining_bytes);
+            remaining_bytes -= len;
             if let Ok(bytes) =
                 process.read_memory(chronon_process::RemoteAddress::new(address), len)
             {
-                // Only the first chunk starts at a known mapping boundary.
+                // Later reads may start inside text. Retain the first boundary
+                // accepted by version_regex, including a nonzero CPython flag.
                 let start = if address == range.start {
                     0
                 } else {
-                    memchr::memchr(0, &bytes).map_or(bytes.len(), |index| index + 1)
+                    bytes
+                        .iter()
+                        .position(|byte| byte.is_ascii_control() || !byte.is_ascii())
+                        .unwrap_or(bytes.len())
                 };
                 if let Some(version) = scan_version_bytes(&bytes[start..]) {
                     return Some(version);
                 }
             }
-            if len <= OVERLAP || address + len == range.end {
+            if len <= MAX_VERSION_BANNER_BYTES || address + len == range.end {
                 break;
             }
-            address += len - OVERLAP;
+            address += len - MAX_VERSION_BANNER_BYTES;
         }
     }
     None
@@ -262,11 +263,11 @@ fn version_regex() -> Option<&'static Regex> {
     VERSION_REGEX
         .get_or_init(|| {
             Regex::new(concat!(
-                r"(?-u)(?:^|[\x00-\x1f\x7f-\xff])(?:Python )?(?P<major>[23])\.(?P<minor>0|[1-9][0-9]{0,2})\.",
-                r"(?P<patch>0|[1-9][0-9]{0,2})(?P<release>(?:a|b|rc|c)[0-9]{1,3})?",
-                r"(?P<build>\+[A-Za-z0-9._-]{0,64})? (?:\|[^|\x00\r\n]{1,128}\| )?",
+                r"(?-u)(?:^|[\x00-\x1f\x7f-\xff])(?:Python )?(?P<major>[23])\.(?P<minor>0|[1-9][0-9]*)\.",
+                r"(?P<patch>0|[1-9][0-9]*)(?P<release>(?:a|b|rc|c)[0-9]+)?",
+                r"(?P<build>\+[A-Za-z0-9._-]*)? (?:\|[^|\x00\r\n]+\| )?",
                 r"(?:(?:experimental )?free-threading build )?",
-                r"\([^\x00\r\n]{1,160}\)[ \t\r\n]{1,4}\[[^\x00\r\n]{1,160}\]\x00"
+                r"\([^\x00\r\n]+\)[ \t\r\n]+\[[^\x00\r\n]+\]\x00"
             ))
             .ok()
         })
@@ -293,14 +294,19 @@ fn version_from_captures(captures: &regex::bytes::Captures<'_>) -> Option<Detect
     Some(DetectedPythonVersion {
         major: parse_capture_u32(captures, "major")?,
         minor: parse_capture_u32(captures, "minor")?,
-        patch: parse_capture_u32(captures, "patch"),
+        patch: Some(parse_capture_u32(captures, "patch")?),
         release_flags: parse_capture_string(captures, "release"),
         build_suffix: parse_capture_string(captures, "build"),
     })
 }
 
 fn scan_version_bytes(data: &[u8]) -> Option<DetectedPythonVersion> {
-    version_from_captures(&version_regex()?.captures(data)?)
+    let regex = version_regex()?;
+    data.split_inclusive(|byte| *byte == 0)
+        .filter(|string| string.len() >= MIN_VERSION_STRING_BYTES)
+        .filter_map(|string| regex.captures(string))
+        .filter(|captures| captures[0].len() <= MAX_VERSION_BANNER_BYTES)
+        .find_map(|captures| version_from_captures(&captures))
 }
 
 fn scan_rodata_version(data: &[u8]) -> Option<DetectedPythonVersion> {
@@ -308,7 +314,7 @@ fn scan_rodata_version(data: &[u8]) -> Option<DetectedPythonVersion> {
     let mut found = None;
     for string in data
         .split_inclusive(|byte| *byte == 0)
-        .filter(|s| s.len() >= 6)
+        .filter(|string| string.len() >= MIN_VERSION_STRING_BYTES)
     {
         let Some(version) = regex
             .captures(string)
@@ -488,26 +494,41 @@ mod tests {
             b"3.6.15 (unrelated package)\0",
             b"3.6.15 (main) [GCC 10]",
             b"3.6.15 (main) [GCC 10]trailing\0",
+            b"3.6.4294967296 (main) [GCC 10]\0",
         ] {
             assert!(scan_version_bytes(bytes).is_none(), "{bytes:?}");
         }
+        let mut oversized = format!(
+            "3.6.15 ({}) [GCC 10]\0",
+            "x".repeat(MAX_VERSION_BANNER_BYTES)
+        );
+        assert!(scan_version_bytes(oversized.as_bytes()).is_none());
+        oversized.push_str("2.7.18 (main) [GCC 10]\0");
+        assert_eq!(
+            scan_version_bytes(oversized.as_bytes())
+                .unwrap()
+                .to_string(),
+            "2.7.18"
+        );
     }
 
     #[test]
     fn scans_live_banners_across_chunks_and_adjacent_mappings() {
         let process = chronon_test_support::MockProcess::new(0);
         let base = 0x1000;
-        let boundary = 64 * 1024;
-        let mut bytes = vec![0; 2 * boundary];
-        let banner = b"3.6.15 (main) \n[GCC 10.2]\0";
-        let offset = boundary - 7;
-        bytes[offset..offset + banner.len()].copy_from_slice(banner);
-        process.set_memory(base, &bytes);
-        let ranges = [base..base + boundary, base + boundary..base + bytes.len()];
-        assert_eq!(
-            scan_live_version(&process, &ranges).unwrap().to_string(),
-            "3.6.15"
-        );
+        let boundary = LIVE_SCAN_CHUNK_BYTES;
+        let banner = b"\x013.6.15 (main) \n[GCC 10.2]\0";
+        let offset = boundary - banner.len() / 2;
+        for padding in [0, b'x'] {
+            let mut bytes = vec![padding; 2 * boundary];
+            bytes[offset..offset + banner.len()].copy_from_slice(banner);
+            process.set_memory(base, &bytes);
+            let ranges = [base..base + boundary, base + boundary..base + bytes.len()];
+            assert_eq!(
+                scan_live_version(&process, &ranges).unwrap().to_string(),
+                "3.6.15"
+            );
+        }
     }
 
     #[test]
