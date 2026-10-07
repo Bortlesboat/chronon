@@ -3245,6 +3245,72 @@ profiled_sleep()
         );
     }
 
+    fn assert_subprocess_followed_through_shell(orphan: bool, context: &str) {
+        let Some(shell) = require_executable("sh", context) else {
+            return;
+        };
+
+        let (listener, port) = create_server_socket_ephemeral();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let output_path = temp_dir.path().join("profile.svg");
+        let child_script_path = temp_dir.path().join("child_script.py");
+        write_script(
+            &child_script_path,
+            "import time\ndef profiled_sleep():\n    time.sleep(30)\nprofiled_sleep()\n",
+        );
+
+        let shell_tail = if orphan { "" } else { "wait \"$worker\"" };
+        let wait_for_launcher = if orphan { "launcher.wait()" } else { "" };
+        let root_script = format!(
+            r#"
+import os, shlex, socket, subprocess, sys, time
+
+os.setpgrp()
+command = shlex.join([sys.executable, {child_script:?}])
+command += ' & worker=$!; echo "$worker"; ' + {shell_tail:?}
+launcher = subprocess.Popen([{shell:?}, '-c', command], stdout=subprocess.PIPE)
+worker_pid = int(launcher.stdout.readline())
+{wait_for_launcher}
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('127.0.0.1', {port}))
+sock.sendall(f'ready:{{worker_pid}}\n'.encode())
+time.sleep(30)
+"#,
+            child_script = child_script_path.to_string_lossy(),
+            shell = shell.to_string_lossy(),
+        );
+        let root = PythonFixture::spawn_script(&root_script);
+        scopeguard::defer! { kill_process_group(root.pid() as u32); }
+        let python_pid = wait_for_ready_pid_or_panic(
+            &listener,
+            "Root process did not connect",
+            "Root process did not report the worker PID",
+        );
+
+        // In the orphan case the shell has been reaped before any discovery
+        // poll, so only the inherited process group can identify the worker.
+        let output_path_str = output_path.to_string_lossy().to_string();
+        let output = run_chronon(&[
+            "run",
+            "--pid",
+            &root.pid().to_string(),
+            "--subprocesses",
+            "--startup-timeout",
+            "10s",
+            "-o",
+            &output_path_str,
+            "-d",
+            "3",
+        ]);
+
+        assert_chronon_success(&output, context);
+        let subprocess_output = chronon_process::children::subprocess_output_path(
+            &output_path_str,
+            chronon_process::Pid::from_raw(python_pid),
+        );
+        super::assert_file_contains(&subprocess_output, PROFILED_FUNC_NAME, context);
+    }
+
     fn assert_subprocess_exits_before_attach(extra_run_args: &[&str], context: &str) {
         let Some(shell) = require_executable("sh", context) else {
             return;
@@ -3539,6 +3605,22 @@ profiled_sleep()
             "0.3",
             &["--subprocesses"],
             "Track shell wrapper subprocess that execs Python within grace window",
+        );
+    }
+
+    #[test]
+    fn test_run_subprocesses_follows_python_behind_waiting_shell() {
+        assert_subprocess_followed_through_shell(
+            false,
+            "Track Python whose parent is a shell that never becomes Python",
+        );
+    }
+
+    #[test]
+    fn test_run_subprocesses_follows_python_orphaned_by_exited_shell() {
+        assert_subprocess_followed_through_shell(
+            true,
+            "Track Python whose parent shell exited before a discovery poll",
         );
     }
 

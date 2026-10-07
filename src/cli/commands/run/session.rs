@@ -119,7 +119,7 @@ pub(super) fn run_profiling_session(
     }
 
     let mut tracker_handle = if session.config.subprocesses {
-        start_subprocess_tracker(session.pid, session.running.clone(), session.config)?
+        start_subprocess_tracker(session.pid, session.running.clone(), session.config)
     } else {
         None
     };
@@ -268,9 +268,8 @@ fn run_profiling_loop(
         })
         .transpose()?;
 
-    // Each subprocess profiler exposes a socket here for snapshot fan-out.
-    let child_control_dir = (session.config.control.is_some() && session.config.subprocesses)
-        .then(crate::subprocess_tracker::child_control_dir);
+    // All worker profilers expose their control sockets in the root's directory.
+    let child_control_dir = tracker.as_ref().and_then(|tracker| tracker.control_dir());
 
     // Keep these owners outside SampleLoopContext so the snapshot sink can borrow.
     let snap_spool = output_plan.snapshot_spool(session.pid);
@@ -300,7 +299,7 @@ fn run_profiling_loop(
             show_stats: session.config.stats_format.is_some(),
             control: control_channel.as_mut(),
             snapshot: snapshot_sink,
-            child_control_dir: child_control_dir.as_deref(),
+            child_control_dir,
             attach: session.config.opts.capture.attach_options(),
         },
     );

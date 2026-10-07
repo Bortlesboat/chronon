@@ -1,6 +1,6 @@
 //! Best-effort syslog telemetry for chronon CLI invocations.
 //!
-//! Subprocess profilers (recursive self-invocations under `--subprocesses`) are
+//! Worker profilers started by the root under `--subprocesses` are
 //! suppressed so each top-level chronon run produces exactly one invocation +
 //! completion pair instead of N copies.
 

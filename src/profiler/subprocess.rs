@@ -8,7 +8,7 @@ pub const SUBPROCESS_EXIT_TARGET_GONE: i32 = 40;
 pub const SUBPROCESS_EXIT_ATTACH_FAILED: i32 = 42;
 
 #[derive(Default)]
-/// Final counts from recursive subprocess profiling.
+/// Final counts from profiling a process tree.
 pub struct SubprocessSummary {
     pub discovered: usize,
     pub exited_before_attach: usize,
@@ -32,14 +32,14 @@ pub struct PendingPythonPollOutcome {
     pub timed_out: Vec<i32>,
 }
 
-/// Direct child waiting to expose a Python runtime.
+/// Descendant waiting to expose a Python runtime.
 struct PendingPythonSubprocess {
     pid: i32,
     first_seen_at: Instant,
 }
 
 #[derive(Default)]
-/// Deduplicated direct children still inside their Python readiness window.
+/// Deduplicated descendants still inside their Python readiness window.
 pub struct PendingPythonSubprocesses {
     subprocesses: Vec<PendingPythonSubprocess>,
 }
@@ -102,6 +102,15 @@ impl PendingPythonSubprocesses {
                     );
                     outcome.ready.push(pending.pid);
                     return false;
+                }
+                // Every `/bin/sh` on macOS refuses inspection, on each poll.
+                Err(error) if error.is_permission_denied() => {
+                    tracing::debug!(
+                        target: "chronon::subprocess",
+                        child_pid = pending.pid,
+                        error = %error,
+                        "not allowed to probe subprocess for Python readiness"
+                    );
                 }
                 Err(error) => {
                     tracing::warn!(

@@ -535,3 +535,194 @@ fn test_control_snapshot_merge_speedscope() {
         "[merge] chronon failed with status {status}"
     );
 }
+
+#[test]
+fn test_control_pause_resume_includes_workers_started_while_paused() {
+    let temp = TempDir::new().expect("temp dir");
+    let phase = temp.path().join("phase");
+    std::fs::write(&phase, "before_pause").unwrap();
+    let (listener, port) = common::create_server_socket_ephemeral();
+    let worker = format!(
+        r#"
+import pathlib, sys, time
+phase = pathlib.Path({phase:?})
+def before_pause():
+    time.sleep(0.01)
+def during_pause():
+    time.sleep(0.01)
+def after_resume():
+    time.sleep(0.01)
+def late_worker(work):
+    work()
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    work = globals().get(phase.read_text())
+    if work is not None:
+        if sys.argv[1] == 'late':
+            late_worker(work)
+        else:
+            work()
+"#,
+        phase = phase.to_str().unwrap(),
+    );
+    let script = format!(
+        r#"
+import os, socket, subprocess, sys
+# Isolate orphan discovery from fixtures running in parallel.
+os.setsid()
+children = []
+with socket.create_connection(('127.0.0.1', {port})) as sock:
+    with sock.makefile('r') as commands:
+        try:
+            for command in commands:
+                if command.strip() == 'quit':
+                    break
+                children.append(subprocess.Popen([sys.executable, '-c', {worker:?}, command.strip()]))
+                sock.sendall(b'spawned\n')
+        finally:
+            for child in children:
+                child.terminate()
+                child.wait()
+"#,
+    );
+    let fixture = guard(common::PythonFixture::spawn_script(&script), |fixture| {
+        chronon::capture::run::lifecycle::kill_direct_children_best_effort(fixture.pid());
+    });
+    let mut target = common::accept_with_timeout(&listener).unwrap();
+    let mut target_reader = BufReader::new(target.try_clone().unwrap());
+    let output = temp.path().join("profile.speedscope.json");
+    let control = temp.path().join("chronon.sock");
+    let mut chronon = guard(
+        Command::new(chronon_binary_path())
+            .args([
+                "run",
+                "--pid",
+                &fixture.pid().to_string(),
+                "--format",
+                "speedscope",
+                "--output",
+                output.to_str().unwrap(),
+                "--subprocesses",
+                "--merge",
+                "--poll-interval",
+                "20ms",
+                "--control",
+                &format!("unix:{}", control.display()),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        },
+    );
+    let mut stream = connect_unix_with_retry(&control, CONTROL_WAIT_TIMEOUT, "control path");
+    stream
+        .set_read_timeout(Some(CONTROL_POLL_INTERVAL))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut request = |command: &str| {
+        let deadline = Instant::now() + CONTROL_WAIT_TIMEOUT;
+        loop {
+            writeln!(stream, "{command}").unwrap();
+            let mut reply = String::new();
+            read_line_with_timeout(&mut reader, &mut reply, CONTROL_WAIT_TIMEOUT, command);
+            if reply.starts_with(&format!("ok {command}")) {
+                break reply;
+            }
+            assert!(
+                command == "snapshot" && reply.starts_with("err snapshot "),
+                "{reply}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "snapshot did not become ready: {reply}"
+            );
+            std::thread::sleep(CONTROL_POLL_INTERVAL);
+        }
+    };
+    let mut spawn_worker = |kind: &str| {
+        writeln!(target, "{kind}").unwrap();
+        let mut reply = String::new();
+        read_line_with_timeout(
+            &mut target_reader,
+            &mut reply,
+            CONTROL_WAIT_TIMEOUT,
+            "spawn worker",
+        );
+        assert_eq!(reply, "spawned\n");
+    };
+    let frame_names = |reply: &str| {
+        let path = reply.split_whitespace().nth(2).unwrap();
+        let snapshot = common::read_json_file(path);
+        snapshot["shared"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|frame| frame["name"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    spawn_worker("early");
+    let deadline = Instant::now() + CONTROL_WAIT_TIMEOUT;
+    loop {
+        let reply = request("snapshot");
+        if frame_names(&reply)
+            .iter()
+            .any(|name| name == "before_pause")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "worker did not collect samples");
+        std::thread::sleep(CONTROL_POLL_INTERVAL);
+    }
+    let reply = request("disable");
+    assert!(reply.contains("+1 subprocess"), "{reply}");
+    std::fs::write(&phase, "during_pause").unwrap();
+    spawn_worker("late");
+    let deadline = Instant::now() + CONTROL_WAIT_TIMEOUT;
+    loop {
+        let reply = request("snapshot");
+        let names = frame_names(&reply);
+        assert!(
+            !names.iter().any(|name| name == "during_pause"),
+            "paused worker collected samples"
+        );
+        assert!(
+            !names.iter().any(|name| name == "late_worker"),
+            "late worker started enabled"
+        );
+        if reply.contains("+2 subprocess") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "late worker did not attach");
+        std::thread::sleep(CONTROL_POLL_INTERVAL);
+    }
+    std::fs::write(&phase, "after_resume").unwrap();
+    let reply = request("enable");
+    assert!(reply.contains("+2 subprocess"), "{reply}");
+    let deadline = Instant::now() + CONTROL_WAIT_TIMEOUT;
+    loop {
+        let reply = request("snapshot");
+        let names = frame_names(&reply);
+        assert!(!names.iter().any(|name| name == "during_pause"));
+        if names.iter().any(|name| name == "after_resume")
+            && names.iter().any(|name| name == "late_worker")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workers did not resume collection"
+        );
+        std::thread::sleep(CONTROL_POLL_INTERVAL);
+    }
+    assert_eq!(request("stop"), "ok stop\n");
+    assert!(chronon
+        .wait_timeout(CONTROL_WAIT_TIMEOUT)
+        .unwrap()
+        .unwrap()
+        .success());
+    writeln!(target, "quit").unwrap();
+}

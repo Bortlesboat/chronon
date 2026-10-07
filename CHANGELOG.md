@@ -9,6 +9,28 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+### Changed
+
+- With `--subprocesses --control`, `enable` and `disable` now apply to all
+  attached worker profilers. Workers attached while collection is paused
+  start paused. Snapshot replies also report unreachable workers without
+  requiring `--merge`.
+
+- `chronon run --subprocesses` now follows the whole process tree instead
+  of only the direct children of each profiled process. A Python worker
+  started through a shell script or another non-Python launcher is
+  profiled, including one whose launcher exits right away
+  (`sh -c 'python3 worker.py &'`): Chronon recognises it by the process
+  group it inherited. A worker that also leaves the process group
+  (`setsid`, `start_new_session=True`) is still missed if its parent
+  exits before a discovery poll.
+
+### Fixed
+
+- With `chronon run --subprocesses`, a subprocess profile no longer stops
+  when the parent of that subprocess exits. Each subprocess is now
+  profiled until it exits itself or the run ends.
+
 ## 0.15.0 - 2026-09-25
 
 ### Added

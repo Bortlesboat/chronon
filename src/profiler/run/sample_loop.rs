@@ -486,6 +486,9 @@ fn handle_command<S: CaptureSink>(
             if collector.pause_collection(session_control) {
                 frontend.event(LoopEvent::Paused);
             }
+            // The reply may wait for worker profilers. Release target threads
+            // before the frontend can block on those workers.
+            collector.while_paused(unwinder)?;
             frontend.respond(command, Ok(None));
         }
         SessionCommand::Stop => {

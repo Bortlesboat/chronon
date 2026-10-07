@@ -10,11 +10,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
+use crate::cli::control_transport::{write_collection_state, ControlCommand};
 use crate::cli::output::{
     internal_subprocess_profiler_active, warn_with, write_status_line, CliDiagnostic,
 };
 use crate::cli::{OutputFormat, ProfileMode};
-use crate::profiler::bundle::ensure_bundle_dir;
 use crate::profiler::unwinder::InitializedAnyUnwinder;
 use crate::subprocess_tracker;
 
@@ -35,6 +35,7 @@ pub(super) struct TrackerGuard {
     root_pid: i32,
     handle: Option<std::thread::JoinHandle<subprocess_tracker::TrackerRun>>,
     shutdown_tx: Option<Sender<()>>,
+    control_dir: Option<std::path::PathBuf>,
 }
 
 impl TrackerGuard {
@@ -42,12 +43,18 @@ impl TrackerGuard {
         root_pid: i32,
         handle: std::thread::JoinHandle<subprocess_tracker::TrackerRun>,
         shutdown_tx: Sender<()>,
+        control_dir: Option<std::path::PathBuf>,
     ) -> Self {
         Self {
             root_pid,
             handle: Some(handle),
             shutdown_tx: Some(shutdown_tx),
+            control_dir,
         }
+    }
+
+    pub(super) fn control_dir(&self) -> Option<&std::path::Path> {
+        self.control_dir.as_deref()
     }
 
     pub(super) fn shutdown(&mut self) {
@@ -95,24 +102,7 @@ pub(super) fn start_subprocess_tracker(
     pid: i32,
     running: Arc<AtomicBool>,
     config: &RunConfig,
-) -> Result<Option<TrackerGuard>, CliDiagnostic> {
-    if let Some(bundle) = config.bundle.as_ref() {
-        if let Err(err) = ensure_bundle_dir(bundle.bundle_dir()) {
-            if bundle.is_merge_root() {
-                return Err(bundle_dir_create_error(err));
-            } else {
-                warn_with(
-                    CliDiagnostic::warning(
-                        "Chronon could not create the merged replay bundle directory.",
-                    )
-                    .cause(err.to_string())
-                    .fix("Profiling will continue without subprocess merge artifacts."),
-                );
-                return Ok(None);
-            }
-        }
-    }
-
+) -> Option<TrackerGuard> {
     let mut opts = config.opts.clone();
     if config.has_format(OutputFormat::Pyroscope) && opts.pyroscope.service_name.is_none() {
         opts.pyroscope.service_name = Some(
@@ -123,7 +113,9 @@ pub(super) fn start_subprocess_tracker(
     // Children bind their fan-out sockets, so create the directory before spawn.
     let control_dir = config.control.as_ref().and_then(|_| {
         let dir = subprocess_tracker::child_control_dir();
-        match std::fs::create_dir_all(&dir) {
+        match std::fs::create_dir_all(&dir)
+            .and_then(|()| write_collection_state(&dir, ControlCommand::Resume))
+        {
             Ok(()) => Some(dir),
             Err(err) => {
                 warn_with(
@@ -131,9 +123,7 @@ pub(super) fn start_subprocess_tracker(
                         "Chronon could not create the subprocess control directory.",
                     )
                     .cause(err.to_string())
-                    .fix(
-                        "`snapshot` will capture only the root process; subprocesses are excluded.",
-                    ),
+                    .fix("Runtime control will apply only to the root process."),
                 );
                 None
             }
@@ -152,7 +142,7 @@ pub(super) fn start_subprocess_tracker(
             .bundle
             .as_ref()
             .map(|bundle| bundle.bundle_dir().to_path_buf()),
-        control_dir,
+        control_dir: control_dir.clone(),
     };
 
     if !internal_subprocess_profiler_active() {
@@ -167,14 +157,14 @@ pub(super) fn start_subprocess_tracker(
 
     let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
     match subprocess_tracker::spawn_tracker(pid, running, shutdown_rx, sub_config) {
-        Ok(handle) => Ok(Some(TrackerGuard::new(pid, handle, shutdown_tx))),
+        Ok(handle) => Some(TrackerGuard::new(pid, handle, shutdown_tx, control_dir)),
         Err(err) => {
             warn_with(
                 CliDiagnostic::warning("Chronon could not start subprocess tracking.")
                     .cause(err.to_string())
                     .fix("Profiling will continue for the main process only."),
             );
-            Ok(None)
+            None
         }
     }
 }

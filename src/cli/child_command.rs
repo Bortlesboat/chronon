@@ -10,6 +10,7 @@ use colored::Colorize;
 use crate::cli::child_env::{
     encode_pyroscope_headers, INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV,
     PYROSCOPE_BASIC_AUTH_ENV, PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
+    SUBPROCESS_CONTROL_DIR_ENV,
 };
 use crate::cli::commands::run::RunOptions;
 use crate::cli::labels::LabelFromEnvArg;
@@ -48,7 +49,7 @@ pub(crate) struct SubprocessConfig {
     pub(crate) startup_timeout: Duration,
     /// Optional bundle directory for merged binary subprocess spools.
     pub(crate) bundle_dir: Option<std::path::PathBuf>,
-    /// Directory where children bind snapshot fan-out sockets.
+    /// Directory where workers bind their control sockets.
     pub(crate) control_dir: Option<std::path::PathBuf>,
 }
 
@@ -112,7 +113,8 @@ fn append_pyroscope_run_flags(opts: &PyroscopeOptions, cmd: &mut Command) {
         .arg(opts.max_retries.to_string());
 }
 
-/// Spawn a `chronon run --pid <child_pid> --subprocesses …` process.
+/// Spawn a `chronon run --pid <child_pid> …` process. The root tracker follows
+/// the whole tree, so the child profiler tracks nothing itself.
 pub(crate) fn build_profiler_command(
     chronon_exe: &Path,
     child_pid: i32,
@@ -138,11 +140,6 @@ pub(crate) fn build_profiler_command(
         .arg(output)
         .arg("--rate")
         .arg(config.rate.cli_value())
-        .arg("--subprocesses")
-        .arg("--poll-interval")
-        .arg(crate::cli::duration::format_for_round_trip(
-            config.poll_interval,
-        ))
         .arg("--startup-timeout")
         .arg(crate::cli::duration::format_for_round_trip(
             config.startup_timeout,
@@ -158,6 +155,9 @@ pub(crate) fn build_profiler_command(
         let socket = control_dir.join(format!("{child_pid}.sock"));
         cmd.arg("--control")
             .arg(format!("unix:{}", socket.display()));
+        cmd.env(SUBPROCESS_CONTROL_DIR_ENV, control_dir);
+    } else {
+        cmd.env_remove(SUBPROCESS_CONTROL_DIR_ENV);
     }
 
     if child_formats.contains(&OutputFormat::Binary) {

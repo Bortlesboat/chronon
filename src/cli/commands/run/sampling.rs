@@ -8,7 +8,6 @@ use chronon::capture::run::sample_loop::{
     CommandPoll, LoopEvent, LoopPolicy, Pacing, SamplingFrontend, TargetPolicy,
 };
 
-use std::borrow::Cow;
 use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,8 +58,6 @@ enum SnapshotError {
     Write(#[source] std::io::Error),
     #[error("no samples collected yet")]
     NoSamples,
-    #[error("incomplete: {0} subprocess(es) unreachable")]
-    SubprocessesUnreachable(usize),
     #[error("{0}")]
     Merge(String),
     #[error("snapshot sequence exhausted")]
@@ -202,13 +199,13 @@ fn write_timing_segment<W: Write>(
     Ok(())
 }
 
-fn snapshot_merge<'a>(
+fn snapshot_merge(
     collector: &mut SamplingCollector,
-    spool: &'a std::path::Path,
+    spool: &std::path::Path,
     root: Option<&MergeSnapshotter>,
     child_control_dir: Option<&std::path::Path>,
     session_control: &mut SessionControl,
-) -> Result<Cow<'a, str>, SnapshotError> {
+) -> Result<String, SnapshotError> {
     // The root clears stale spools before any process writes this generation.
     if let Some(snapshotter) = root {
         snapshotter.begin();
@@ -224,23 +221,15 @@ fn snapshot_merge<'a>(
         return Err(SnapshotError::Write(err));
     }
 
-    // Children refresh their own spools recursively.
-    let (acked, failed) = child_control_dir.map_or((0, 0), |dir| {
-        let bcast = control::broadcast_snapshot(dir);
-        report_broadcast_summary(&bcast);
-        (bcast.acked, bcast.failed)
-    });
-
     let Some(snapshotter) = root else {
-        if failed > 0 {
-            return Err(SnapshotError::SubprocessesUnreachable(failed));
-        }
-        return Ok(spool.to_string_lossy());
+        return Ok(spool.to_string_lossy().into_owned());
     };
+    let bcast = broadcast_command(child_control_dir, SessionCommand::Snapshot)
+        .map_err(SnapshotError::Write)?;
 
     // Keep a failed sequence available for retry. A successful prepare owns
     // the output path and commits the sequence when `finish` returns.
-    let snapshot_sequence = session_control.reserve_snapshot_unchecked();
+    let snapshot_sequence = reserve_snapshot_sequence(session_control)?;
     let mut progress = CliMergeProgress(None);
     let merged = match snapshotter.prepare(
         snapshot_sequence,
@@ -272,44 +261,55 @@ fn snapshot_merge<'a>(
         snapshot_sequence,
         merged
     ));
-    let mut detail = merged;
-    if acked > 0 {
-        detail = format!("{detail} +{acked} subprocess");
-    }
-    if failed > 0 {
-        detail = format!(
-            "{detail} ({})",
-            SnapshotError::SubprocessesUnreachable(failed)
-        );
-    }
-    Ok(detail.into())
+    Ok(broadcast_detail(merged, &bcast))
 }
 
-/// Emit broadcast status only when at least one child was contacted.
-fn report_broadcast_summary(bcast: &control::SnapshotBroadcast) {
-    if bcast.acked == 0 && bcast.failed == 0 {
-        return;
-    }
-    write_status_line(format_args!(
-        "{} Subprocess snapshot: {} ok, {} unreachable",
-        symbols::BULLET.cyan(),
-        bcast.acked,
-        bcast.failed
-    ));
-}
-
-/// Fan out `snapshot` to subprocesses and add acknowledged children to the reply.
-fn fan_out_snapshot(child_control_dir: Option<&std::path::Path>, reply_path: String) -> String {
-    let Some(dir) = child_control_dir else {
-        return reply_path;
-    };
-    let bcast = control::broadcast_snapshot(dir);
-    report_broadcast_summary(&bcast);
+fn broadcast_detail(mut detail: String, bcast: &control::CommandBroadcast) -> String {
     if bcast.acked > 0 {
-        format!("{reply_path} +{} subprocess", bcast.acked)
-    } else {
-        reply_path
+        if !detail.is_empty() {
+            detail.push(' ');
+        }
+        detail.push_str(&format!("+{} subprocess", bcast.acked));
     }
+    if bcast.failed > 0 {
+        if !detail.is_empty() {
+            detail.push(' ');
+        }
+        detail.push_str(&format!(
+            "(incomplete: {} subprocess(es) unreachable)",
+            bcast.failed
+        ));
+    }
+    detail
+}
+
+fn reserve_snapshot_sequence(control: &mut SessionControl) -> Result<u32, SnapshotError> {
+    control.reserve_snapshot_checked().ok_or_else(|| {
+        warn_with(CliDiagnostic::warning(
+            "Chronon exhausted the live snapshot sequence.",
+        ));
+        SnapshotError::SequenceExhausted
+    })
+}
+
+fn broadcast_command(
+    dir: Option<&std::path::Path>,
+    command: SessionCommand,
+) -> std::io::Result<control::CommandBroadcast> {
+    let bcast = dir.map_or_else(
+        || Ok(control::CommandBroadcast::default()),
+        |dir| control::broadcast_command(dir, command),
+    )?;
+    if bcast.acked > 0 || bcast.failed > 0 {
+        write_status_line(format_args!(
+            "{} Subprocess {}: {} ok, {} unreachable",
+            symbols::BULLET.cyan(),
+            command.as_str(),
+            bcast.acked,
+            bcast.failed
+        ));
+    }
+    Ok(bcast)
 }
 
 /// CLI state used by the shared sampling loop.
@@ -318,6 +318,7 @@ struct CliSamplingFrontend<'a> {
     next_control_poll: Option<Instant>,
     snapshot: SnapshotSink<'a>,
     child_control_dir: Option<&'a std::path::Path>,
+    initial_command: Option<SessionCommand>,
     interactive: bool,
     show_stats: bool,
     running: &'a AtomicBool,
@@ -341,7 +342,21 @@ impl SamplingFrontend for CliSamplingFrontend<'_> {
         if !control_poll_due(&mut self.next_control_poll, now) {
             return Ok(None);
         }
-        control.try_recv()
+        if let Some(command) = self.initial_command.take() {
+            // try_recv has not accepted a client yet, so this startup command
+            // cannot send an unsolicited reply.
+            return Ok(Some(command));
+        }
+        let command = control.try_recv()?;
+        if let Some(command @ (SessionCommand::Pause | SessionCommand::Resume)) = command {
+            if let Some(dir) = self.child_control_dir {
+                if let Err(error) = control::write_collection_state(dir, command) {
+                    control.respond_err(command, error);
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(command)
     }
 
     fn progress(&mut self, progress: SamplingProgress, timing: &SampleTiming) {
@@ -391,7 +406,6 @@ impl SamplingFrontend for CliSamplingFrontend<'_> {
     ) -> Result<String, String> {
         self.snapshot
             .write(control, collector, self.child_control_dir)
-            .map(Cow::into_owned)
             .map_err(|e| e.to_string())
     }
     fn respond(
@@ -399,11 +413,22 @@ impl SamplingFrontend for CliSamplingFrontend<'_> {
         command: SessionCommand,
         outcome: Result<Option<&str>, &dyn fmt::Display>,
     ) {
-        if let Some(control) = self.control.as_deref_mut() {
-            match outcome {
-                Ok(detail) => control.respond_ok(command, detail),
-                Err(error) => control.respond_err(command, error),
+        let Some(channel) = self.control.as_deref_mut() else {
+            return;
+        };
+        match (outcome, command, self.child_control_dir) {
+            (Ok(_), SessionCommand::Pause | SessionCommand::Resume, Some(dir)) => {
+                match broadcast_command(Some(dir), command) {
+                    Ok(bcast) => {
+                        let detail = broadcast_detail(String::new(), &bcast);
+                        channel
+                            .respond_ok(command, (!detail.is_empty()).then_some(detail.as_str()));
+                    }
+                    Err(error) => channel.respond_err(command, error),
+                }
             }
+            (Ok(detail), _, _) => channel.respond_ok(command, detail),
+            (Err(error), _, _) => channel.respond_err(command, error),
         }
     }
 }
@@ -414,17 +439,12 @@ impl SnapshotSink<'_> {
         session_control: &mut SessionControl,
         collector: &mut SamplingCollector,
         child_control_dir: Option<&std::path::Path>,
-    ) -> Result<Cow<'_, str>, SnapshotError> {
+    ) -> Result<String, SnapshotError> {
         match self {
             SnapshotSink::Direct { output_base } => {
                 // A failed or empty write releases its number for the next
                 // request. A successful write commits the number.
-                let sequence = session_control.reserve_snapshot_checked().ok_or_else(|| {
-                    warn_with(CliDiagnostic::warning(
-                        "Chronon exhausted the live snapshot sequence.",
-                    ));
-                    SnapshotError::SequenceExhausted
-                })?;
+                let sequence = reserve_snapshot_sequence(session_control)?;
                 let mut output = control::snapshot_filename(output_base, sequence);
                 write_status_line(format_args!(
                     "{} Snapshot #{} → {}",
@@ -450,7 +470,9 @@ impl SnapshotSink<'_> {
                         return Err(SnapshotError::NoSamples);
                     }
                 };
-                Ok(fan_out_snapshot(child_control_dir, reply_path).into())
+                let bcast = broadcast_command(child_control_dir, SessionCommand::Snapshot)
+                    .map_err(SnapshotError::Write)?;
+                Ok(broadcast_detail(reply_path, &bcast))
             }
             SnapshotSink::Merge { spool, root } => {
                 snapshot_merge(collector, spool, *root, child_control_dir, session_control)
@@ -481,11 +503,20 @@ pub(super) fn sample_loop(
         child_control_dir,
         attach,
     } = ctx;
+    let initial_command = if internal_subprocess_profiler_active() {
+        std::env::var_os(crate::cli::child_env::SUBPROCESS_CONTROL_DIR_ENV)
+            .map(|dir| control::read_collection_state(std::path::Path::new(&dir)))
+            .transpose()
+            .map_err(|error| sampling_error_diagnostic(SamplingError::Control(error)))?
+    } else {
+        None
+    };
     let mut frontend = CliSamplingFrontend {
         control,
         next_control_poll: None,
         snapshot,
         child_control_dir,
+        initial_command,
         interactive: std::io::stderr().is_terminal() && progress_ui_enabled(),
         show_stats,
         running,
@@ -636,6 +667,8 @@ fn maybe_print_progress(timing: &SampleTiming, progress: SamplingProgress, show_
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
     use super::{
@@ -650,6 +683,7 @@ mod tests {
             next_control_poll: None,
             snapshot: SnapshotSink::Direct { output_base: "" },
             child_control_dir: None,
+            initial_command: None,
             interactive: false,
             show_stats: false,
             running: &std::sync::atomic::AtomicBool::new(true),
@@ -657,6 +691,101 @@ mod tests {
 
         assert!(frontend.poll_command(Instant::now()).unwrap().is_none());
         assert!(frontend.next_control_poll.is_none());
+    }
+
+    #[test]
+    fn collection_state_write_failure_does_not_reach_sampling_loop() {
+        use super::{control, SessionCommand};
+
+        for (current, requested) in [
+            (SessionCommand::Resume, SessionCommand::Pause),
+            (SessionCommand::Pause, SessionCommand::Resume),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            control::write_collection_state(dir.path(), current).unwrap();
+            std::fs::create_dir(dir.path().join("collection.part")).unwrap();
+            let path = dir.path().join("control.sock");
+            let mut channel =
+                control::parse_control_spec(&format!("unix:{}", path.display())).unwrap();
+            let mut client = UnixStream::connect(path).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            writeln!(client, "{}", requested.as_str()).unwrap();
+            let mut frontend = CliSamplingFrontend {
+                control: Some(&mut channel),
+                next_control_poll: None,
+                snapshot: SnapshotSink::Direct { output_base: "" },
+                child_control_dir: Some(dir.path()),
+                initial_command: None,
+                interactive: false,
+                show_stats: false,
+                running: &std::sync::atomic::AtomicBool::new(true),
+            };
+
+            assert_eq!(frontend.poll_command(Instant::now()).unwrap(), None);
+            assert_eq!(control::read_collection_state(dir.path()).unwrap(), current);
+            let mut reply = String::new();
+            BufReader::new(&mut client).read_line(&mut reply).unwrap();
+            assert!(
+                reply.starts_with(&format!("err {} ", requested.as_str())),
+                "{reply}"
+            );
+
+            std::fs::remove_dir(dir.path().join("collection.part")).unwrap();
+            writeln!(client, "{}", requested.as_str()).unwrap();
+            assert_eq!(
+                frontend
+                    .poll_command(Instant::now() + CONTROL_POLL_INTERVAL)
+                    .unwrap(),
+                Some(requested)
+            );
+            assert_eq!(
+                control::read_collection_state(dir.path()).unwrap(),
+                requested
+            );
+        }
+    }
+
+    #[test]
+    fn collection_command_reply_reports_enumeration_failure() {
+        use super::{control, SessionCommand};
+
+        let dir = tempfile::tempdir().unwrap();
+        let workers = dir.path().join("workers");
+        std::fs::create_dir(&workers).unwrap();
+        let path = dir.path().join("control.sock");
+        let mut channel = control::parse_control_spec(&format!("unix:{}", path.display())).unwrap();
+        let mut client = UnixStream::connect(path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        writeln!(client, "disable").unwrap();
+        let mut frontend = CliSamplingFrontend {
+            control: Some(&mut channel),
+            next_control_poll: None,
+            snapshot: SnapshotSink::Direct { output_base: "" },
+            child_control_dir: Some(&workers),
+            initial_command: None,
+            interactive: false,
+            show_stats: false,
+            running: &std::sync::atomic::AtomicBool::new(true),
+        };
+        assert_eq!(
+            frontend.poll_command(Instant::now()).unwrap(),
+            Some(SessionCommand::Pause)
+        );
+        std::fs::remove_dir_all(&workers).unwrap();
+
+        frontend.respond(SessionCommand::Pause, Ok(None));
+
+        let mut reply = String::new();
+        BufReader::new(client).read_line(&mut reply).unwrap();
+        assert!(reply.starts_with("err disable "), "{reply}");
+        assert!(
+            reply.contains("failed to enumerate worker control sockets"),
+            "{reply}"
+        );
     }
 
     #[test]

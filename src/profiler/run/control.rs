@@ -83,7 +83,7 @@ mod tests {
         assert_eq!(sequence, 1);
         control.rollback_snapshot(sequence);
         assert_eq!(control.reserve_snapshot_checked(), Some(1));
-        assert_eq!(control.reserve_snapshot_unchecked(), 2);
+        assert_eq!(control.reserve_snapshot_checked(), Some(2));
     }
 
     #[test]

@@ -433,32 +433,43 @@ struct ContextualIoError {
 
 pub(crate) use chronon_formats::output::snapshot_filename;
 
-/// Per-socket fan-out timeout; a child replies only after its subtree finishes.
+/// Maximum time to wait for one worker's reply after connecting.
 const BROADCAST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Outcome of broadcasting `snapshot` to a tree of subprocess control sockets.
+/// Outcome of contacting the worker control sockets.
 #[derive(Default)]
-pub(crate) struct SnapshotBroadcast {
+pub(crate) struct CommandBroadcast {
     /// Sockets that acknowledged with `ok`.
     pub(crate) acked: usize,
     /// Sockets that were unreachable or replied with `err`.
     pub(crate) failed: usize,
 }
 
-/// Send `snapshot` to child control sockets, counting stale sockets as failures.
-///
-/// Requests run concurrently because each child may block on its own subtree.
-#[must_use]
-pub(crate) fn broadcast_snapshot(dir: &Path) -> SnapshotBroadcast {
-    let mut summary = SnapshotBroadcast::default();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return summary;
-    };
-    let pending: Vec<_> = entries
-        .flatten()
-        .map(|entry| entry.path())
+/// Contact workers concurrently so one slow worker does not delay the others.
+pub(crate) fn broadcast_command(
+    dir: &Path,
+    command: ControlCommand,
+) -> io::Result<CommandBroadcast> {
+    let mut summary = CommandBroadcast::default();
+    let paths = std::fs::read_dir(dir)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<io::Result<Vec<_>>>()
+        })
+        .map_err(|error| {
+            contextual_io_error(
+                error,
+                format!(
+                    "failed to enumerate worker control sockets in {}",
+                    dir.display()
+                ),
+            )
+        })?;
+    let pending: Vec<_> = paths
+        .into_iter()
         .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("sock"))
-        .map(|path| std::thread::spawn(move || request_command(&path, ControlCommand::Snapshot)))
+        .map(|path| std::thread::spawn(move || request_command(&path, command)))
         .collect();
 
     for handle in pending {
@@ -467,7 +478,37 @@ pub(crate) fn broadcast_snapshot(dir: &Path) -> SnapshotBroadcast {
             _ => summary.failed += 1,
         }
     }
-    summary
+    Ok(summary)
+}
+
+/// Persist collection state before broadcasting, including for workers whose
+/// sockets are not ready yet. Rename prevents readers observing a partial write.
+pub(crate) fn write_collection_state(dir: &Path, command: ControlCommand) -> io::Result<()> {
+    if !matches!(command, ControlCommand::Pause | ControlCommand::Resume) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid collection state",
+        ));
+    }
+    let path = dir.join("collection");
+    let temporary = path.with_extension("part");
+    std::fs::write(&temporary, command.as_str())?;
+    std::fs::rename(temporary, path)
+}
+
+/// Read after binding the worker socket. The root persists state before
+/// enumerating sockets, so a worker missed by a broadcast reads its new state.
+pub(crate) fn read_collection_state(dir: &Path) -> io::Result<ControlCommand> {
+    let command = std::fs::read_to_string(dir.join("collection"))?
+        .parse::<ControlCommand>()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if !matches!(command, ControlCommand::Pause | ControlCommand::Resume) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid collection state",
+        ));
+    }
+    Ok(command)
 }
 
 /// Send one control command and return the one-line Unix reply.
@@ -485,6 +526,77 @@ fn request_command(path: &Path, cmd: ControlCommand) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broadcast_contacts_all_workers_and_reports_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let workers: Vec<_> = ["one.sock", "two.sock"]
+            .into_iter()
+            .map(|name| {
+                let listener = UnixListener::bind(dir.path().join(name)).unwrap();
+                std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut command = String::new();
+                    BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut command)
+                        .unwrap();
+                    assert_eq!(command, "disable\n");
+                    stream.write_all(b"ok disable\n").unwrap();
+                })
+            })
+            .collect();
+        let stale = UnixListener::bind(dir.path().join("stale.sock")).unwrap();
+        drop(stale);
+        write_collection_state(dir.path(), ControlCommand::Pause).unwrap();
+
+        let result = broadcast_command(dir.path(), ControlCommand::Pause).unwrap();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(result.acked, 2);
+        assert_eq!(result.failed, 1);
+    }
+
+    #[test]
+    fn broadcast_reports_directory_enumeration_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let not_directory = dir.path().join("file");
+        std::fs::write(&not_directory, "").unwrap();
+
+        for path in [&missing, &not_directory] {
+            let expected = std::fs::read_dir(path).unwrap_err().kind();
+            let error = match broadcast_command(path, ControlCommand::Pause) {
+                Err(error) => error,
+                Ok(_) => panic!("enumeration failure was reported as success"),
+            };
+            assert_eq!(error.kind(), expected);
+            assert!(error
+                .to_string()
+                .contains("failed to enumerate worker control sockets"));
+        }
+    }
+
+    #[test]
+    fn late_worker_inherits_pause_and_follows_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        write_collection_state(dir.path(), ControlCommand::Pause).unwrap();
+        assert_eq!(
+            read_collection_state(dir.path()).unwrap(),
+            ControlCommand::Pause
+        );
+
+        write_collection_state(dir.path(), ControlCommand::Resume).unwrap();
+        assert_eq!(
+            read_collection_state(dir.path()).unwrap(),
+            ControlCommand::Resume
+        );
+        assert!(write_collection_state(dir.path(), ControlCommand::Stop).is_err());
+        assert_eq!(
+            read_collection_state(dir.path()).unwrap(),
+            ControlCommand::Resume
+        );
+    }
 
     #[test]
     fn failed_error_formatting_discards_partial_message() {

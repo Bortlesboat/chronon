@@ -5,12 +5,6 @@ use std::path::Path;
 
 use nix::unistd::Pid;
 
-#[cfg(target_os = "linux")]
-use crate::process::linux::pid_exists;
-
-/// Maximum number of child profilers to track simultaneously.
-const MAX_CHILD_PROFILERS: usize = 100;
-
 /// A snapshot of the descendants below one process.
 ///
 /// Child lists are sorted by PID, and each descendant appears exactly once.
@@ -94,13 +88,50 @@ fn discover_children_via_stat(pid: i32) -> crate::Result<Vec<i32>> {
 
 #[cfg(target_os = "linux")]
 fn process_parents() -> crate::Result<impl Iterator<Item = (i32, i32)>> {
+    Ok(process_stats()?.filter_map(|(pid, stat)| Some((pid, parse_parent_pid_from_stat(&stat)?))))
+}
+
+/// Read `/proc/<pid>/stat` of every process; see `proc_pid_stat(5)`.
+/// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>
+#[cfg(target_os = "linux")]
+fn process_stats() -> crate::Result<impl Iterator<Item = (i32, String)>> {
     let entries = std::fs::read_dir("/proc")?;
     Ok(entries.filter_map(|entry| {
         let entry = entry.ok()?;
         let pid = entry.file_name().to_str()?.parse().ok()?;
         let stat = std::fs::read_to_string(proc_pid_path(pid).join("stat")).ok()?;
-        Some((pid, parse_parent_pid_from_stat(&stat)?))
+        Some((pid, stat))
     }))
+}
+
+/// One row of a system-wide process snapshot.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ProcessEntry {
+    pid: i32,
+    parent: i32,
+    group: i32,
+    started: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn process_table() -> crate::Result<impl Iterator<Item = ProcessEntry>> {
+    Ok(process_stats()?.filter_map(|(pid, stat)| parse_process_entry(pid, &stat)))
+}
+
+#[cfg(target_os = "linux")]
+fn parse_process_entry(pid: i32, stat: &str) -> Option<ProcessEntry> {
+    // The comm field may contain spaces and parentheses: count from its end.
+    let after_comm = stat.rfind(')')?;
+    let mut fields = stat.get(after_comm + 2..)?.split_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    let group = fields.next()?.parse().ok()?;
+    let started = fields.nth(16)?.parse().ok()?;
+    Some(ProcessEntry {
+        pid,
+        parent,
+        group,
+        started,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -285,6 +316,74 @@ fn list_child_pids(ppid: i32) -> crate::Result<Vec<i32>> {
     Ok(buffer)
 }
 
+/// Snapshot every process via `sysctl(KERN_PROC_ALL)`; see `sysctl(3)`.
+///
+/// Unlike `proc_pidinfo`, this also reports zombies, which is how a child
+/// that exited before Chronon could attach is still noticed.
+#[cfg(target_os = "macos")]
+fn process_table() -> crate::Result<impl Iterator<Item = ProcessEntry>> {
+    // Layout of `struct kinfo_proc` in `<sys/sysctl.h>`, which libc does not
+    // define. It is the same on arm64 and x86-64.
+    const RECORD_SIZE: usize = 648;
+    const STARTED_SECONDS: usize = 0;
+    const STARTED_MICROSECONDS: usize = 8;
+    const PID: usize = 40;
+    const PARENT: usize = 560;
+    const GROUP: usize = 564;
+
+    let mut name = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_ALL];
+    let mut read_into = |buffer: &mut [u8]| {
+        let mut size = buffer.len();
+        let data = if buffer.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            buffer.as_mut_ptr().cast()
+        };
+        // SAFETY: `name` holds three integers and `data` is null or valid
+        // for `size` bytes of writes.
+        let rc = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                3,
+                data,
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(size)
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+    // Processes can start between the two calls: leave room for them.
+    let mut buffer = vec![0u8; read_into(&mut [])? + 64 * RECORD_SIZE];
+    let size = read_into(&mut buffer)?;
+    buffer.truncate(size);
+
+    let int_at = |record: &[u8; RECORD_SIZE], offset: usize| {
+        i32::from_ne_bytes(std::array::from_fn(|index| record[offset + index]))
+    };
+    let entries: Vec<ProcessEntry> = buffer
+        .as_chunks::<RECORD_SIZE>()
+        .0
+        .iter()
+        .map(|record| {
+            let seconds =
+                i64::from_ne_bytes(std::array::from_fn(|index| record[STARTED_SECONDS + index]));
+            ProcessEntry {
+                pid: int_at(record, PID),
+                parent: int_at(record, PARENT),
+                group: int_at(record, GROUP),
+                started: seconds.unsigned_abs() * 1_000_000
+                    + u64::from(int_at(record, STARTED_MICROSECONDS).unsigned_abs()),
+            }
+        })
+        .collect();
+    Ok(entries.into_iter())
+}
+
 #[cfg(target_os = "macos")]
 #[inline]
 fn pid_exists(pid: i32) -> bool {
@@ -320,18 +419,18 @@ pub fn subprocess_output_path(base_output: &str, pid: Pid) -> String {
         .into_owned()
 }
 
-/// Tracks new child processes of a root PID via periodic polling.
+/// Tracks new processes below a root PID via periodic polling.
 ///
 /// Each [`poll`](Self::poll) returns only newly discovered PIDs.  Does not
 /// own a thread. Callers drive the polling cadence.
 ///
-/// Seen PIDs use `Vec` (linear scan): bounded by `MAX_CHILD_PROFILERS`
-/// (100), where hashing overhead exceeds the scan cost.
-///
-/// Exited PIDs leave the seen set and can be reported again after PID reuse.
+/// Discovery is transitive, so a descendant is reported no matter what sits
+/// between it and the root. A descendant whose parent exited before any poll
+/// saw it has no parent link left to follow: it is recognised by the process
+/// group it inherited from the tree.
 pub struct ChildProcessMonitor {
     root_pid: Pid,
-    seen_pids: Vec<Pid>,
+    known_pids: HashSet<i32>,
 }
 
 impl ChildProcessMonitor {
@@ -339,43 +438,71 @@ impl ChildProcessMonitor {
     pub fn new(root_pid: Pid) -> Self {
         Self {
             root_pid,
-            seen_pids: Vec::new(),
+            known_pids: HashSet::new(),
         }
-    }
-
-    #[inline]
-    fn at_capacity(&self) -> bool {
-        self.seen_pids.len() >= MAX_CHILD_PROFILERS
-    }
-
-    fn prune_seen_pids(&mut self) {
-        self.seen_pids.retain(|pid| pid_exists(pid.as_raw()));
     }
 
     /// Returns only *newly discovered* PIDs since the last call.
     pub fn poll(&mut self) -> crate::Result<Vec<Pid>> {
-        self.prune_seen_pids();
-        if self.at_capacity() {
-            // Party's full. No more guests.
-            return Ok(Vec::new());
-        }
+        let table = process_table()?.map(|process| (process.pid, process));
+        let mut new_pids = self.discover(&table.collect(), std::process::id().cast_signed())?;
+        new_pids.sort_unstable();
+        Ok(new_pids.into_iter().map(Pid::from_raw).collect())
+    }
 
-        let children = discover_children(self.root_pid)?;
+    fn discover(
+        &mut self,
+        table: &HashMap<i32, ProcessEntry>,
+        this: i32,
+    ) -> crate::Result<Vec<i32>> {
+        let root = table
+            .get(&self.root_pid.as_raw())
+            .ok_or(crate::Error::ProcessNotFound {
+                pid: self.root_pid.as_raw(),
+            })?;
+        self.known_pids.retain(|pid| table.contains_key(pid));
+
+        // An orphan is handed to init or, on Linux, to a subreaper above the
+        // dead parent: nothing else can become the parent of a descendant.
+        let mut adopters = HashSet::from([1]);
+        let mut ancestor = root.parent;
+        while cfg!(target_os = "linux") && adopters.insert(ancestor) {
+            ancestor = table.get(&ancestor).map_or(1, |process| process.parent);
+        }
+        adopters.remove(&this);
+
+        let mut groups: HashSet<i32> = table
+            .values()
+            .filter(|process| process.pid == root.pid || self.known_pids.contains(&process.pid))
+            .map(|process| process.group)
+            .collect();
         let mut new_pids = Vec::new();
-
-        for pid in children {
-            if self.seen_pids.contains(&pid) {
-                continue;
+        loop {
+            let previous_count = new_pids.len();
+            for process in table.values() {
+                if process.pid == this
+                    || process.pid == root.pid
+                    || self.known_pids.contains(&process.pid)
+                {
+                    continue;
+                }
+                let parent_in_tree =
+                    process.parent == root.pid || self.known_pids.contains(&process.parent);
+                let orphan_in_group = groups.contains(&process.group)
+                    && adopters.contains(&process.parent)
+                    // A descendant cannot be older than the root. Linux
+                    // start times tick at 10 ms, so the PID breaks ties.
+                    && (process.started, process.pid) > (root.started, root.pid);
+                if parent_in_tree || orphan_in_group {
+                    self.known_pids.insert(process.pid);
+                    groups.insert(process.group);
+                    new_pids.push(process.pid);
+                }
             }
-            self.seen_pids.push(pid);
-            new_pids.push(pid);
-
-            if self.at_capacity() {
-                break;
+            if new_pids.len() == previous_count {
+                return Ok(new_pids);
             }
         }
-
-        Ok(new_pids)
     }
 }
 
@@ -408,48 +535,138 @@ mod tests {
 
     #[test]
     fn monitor_poll_reports_nonexistent_pid() {
-        // GIVEN
         let mut monitor = ChildProcessMonitor::new(Pid::from_raw(999_999_999));
+        assert!(matches!(
+            monitor.poll(),
+            Err(crate::Error::ProcessNotFound { pid: 999_999_999 })
+        ));
+    }
 
-        // WHEN
-        assert!(monitor.poll().is_err());
+    const INIT: i32 = 1;
+    const SHELL: i32 = 50;
+    const CHRONON: i32 = 90;
+    const ROOT: i32 = 100;
 
-        // THEN
-        assert!(monitor.seen_pids.is_empty());
+    /// `(pid, parent, group, started)`
+    type Row = (i32, i32, i32, u64);
+
+    /// Rows are added to a shell that runs the profiler, which runs the root
+    /// in its own process group.
+    fn discover(monitor: &mut ChildProcessMonitor, rows: &[Row]) -> Vec<i32> {
+        let fixed = [
+            (INIT, 0, INIT, 0),
+            (SHELL, INIT, SHELL, 1),
+            (CHRONON, SHELL, ROOT, 4),
+            (ROOT, CHRONON, ROOT, 5),
+        ];
+        let table = fixed
+            .iter()
+            .chain(rows)
+            .map(|&(pid, parent, group, started)| {
+                let entry = ProcessEntry {
+                    pid,
+                    parent,
+                    group,
+                    started,
+                };
+                (pid, entry)
+            });
+        let mut found = monitor.discover(&table.collect(), CHRONON).unwrap();
+        found.sort_unstable();
+        found
+    }
+
+    fn discover_once(rows: &[Row]) -> Vec<i32> {
+        discover(&mut ChildProcessMonitor::new(Pid::from_raw(ROOT)), rows)
     }
 
     #[test]
-    fn monitor_poll_stops_when_at_capacity() -> crate::Result<()> {
-        // GIVEN
-        let mut monitor = ChildProcessMonitor::new(Pid::from_raw(999_999_999));
-        let self_pid = Pid::from_raw(std::process::id() as i32);
-        for _ in 0..MAX_CHILD_PROFILERS {
-            monitor.seen_pids.push(self_pid);
-        }
-
-        // WHEN
-        // THEN
-        assert!(monitor.at_capacity());
-        assert!(monitor.poll()?.is_empty());
-        Ok(())
+    fn monitor_excludes_profiler_launched_by_target() {
+        assert_eq!(
+            discover_once(&[
+                (ROOT, SHELL, ROOT, 5),
+                (CHRONON, ROOT, ROOT, 6),
+                (101, ROOT, ROOT, 7),
+                (102, CHRONON, ROOT, 8),
+                (103, 102, ROOT, 9),
+            ]),
+            [101]
+        );
     }
 
     #[test]
-    fn monitor_poll_deduplicates_across_calls() -> crate::Result<()> {
-        // GIVEN
-        let mut monitor = ChildProcessMonitor::new(Pid::from_raw(std::process::id() as i32));
+    fn monitor_follows_descendants_through_any_parent() {
+        assert_eq!(
+            discover_once(&[(101, ROOT, ROOT, 6), (102, 101, 102, 7)]),
+            [101, 102]
+        );
+    }
 
-        // WHEN
-        let first = monitor.poll()?;
-        let count_after_first = monitor.seen_pids.len();
-        let second = monitor.poll()?;
+    #[test]
+    fn monitor_claims_orphan_in_the_tree_group_with_its_children() {
+        assert_eq!(
+            discover_once(&[(101, INIT, ROOT, 6), (102, 101, 102, 7)]),
+            [101, 102]
+        );
+    }
+
+    #[test]
+    fn monitor_follows_orphans_in_groups_discovered_during_the_poll() {
+        let mut monitor = ChildProcessMonitor::new(Pid::from_raw(ROOT));
+        let rows = [
+            (101, ROOT, 101, 6),
+            (102, INIT, 101, 7),
+            (103, 102, 103, 8),
+            (104, INIT, 103, 9),
+        ];
+
+        assert_eq!(discover(&mut monitor, &rows), [101, 102, 103, 104]);
+        assert!(discover(&mut monitor, &rows).is_empty());
+    }
+
+    #[test]
+    fn monitor_ignores_processes_outside_the_tree() {
+        let cases: [(&str, &[Row]); 4] = [
+            ("orphan in another group", &[(101, INIT, 101, 6)]),
+            (
+                "group member older than the root",
+                &[(60, INIT, ROOT, 2), (99, INIT, ROOT, 5)],
+            ),
+            (
+                "group member started by an unrelated process",
+                &[(70, INIT, 70, 3), (101, 70, ROOT, 6)],
+            ),
+            ("the profiler's own child", &[(101, CHRONON, ROOT, 6)]),
+        ];
+        for (case, rows) in cases {
+            assert!(discover_once(rows).is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn monitor_keeps_following_a_known_process_after_it_is_reparented() {
+        // GIVEN a child that was seen while its parent was alive
+        let mut monitor = ChildProcessMonitor::new(Pid::from_raw(ROOT));
+        assert_eq!(discover(&mut monitor, &[(101, ROOT, 101, 6)]), [101]);
+
+        // WHEN it is reparented and starts a child of its own
+        let found = discover(&mut monitor, &[(101, INIT, 101, 6), (102, 101, 101, 8)]);
 
         // THEN
-        for pid in &second {
-            assert!(!first.contains(pid), "PID {pid} reported twice");
-        }
-        assert!(monitor.seen_pids.len() >= count_after_first);
-        Ok(())
+        assert_eq!(found, [102]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_entry_parses_stat_with_spaces_in_comm() {
+        // GIVEN
+        let stat = "42 (a b) c) S 7 9 9 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 12345 0 0";
+
+        // WHEN
+        let entry = parse_process_entry(42, stat).unwrap();
+
+        // THEN
+        assert_eq!((entry.parent, entry.group, entry.started), (7, 9, 12345));
     }
 
     #[cfg(target_os = "linux")]

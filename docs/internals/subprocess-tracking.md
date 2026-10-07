@@ -4,7 +4,7 @@ Many Python applications spawn child processes: through
 `multiprocessing`, `subprocess`, `concurrent.futures.ProcessPoolExecutor`,
 or other mechanisms. With `--subprocesses`, Chronon automatically discovers
 these children and spawns a separate profiler for each one. This page
-describes how that machinery works internally for Chronon's normal sampler.
+describes discovery, worker control, and shutdown for Chronon's normal sampler.
 In `--perf` mode, `--subprocesses` is handled by perf child-process
 inheritance instead.
 
@@ -16,56 +16,37 @@ For user-facing documentation, see the
 
 ## Child discovery
 
-The first step is finding child processes of the profiled target. The
-mechanism is platform-specific.
+The root profiler reads a system-wide process table and follows parent links
+to find every descendant of the target, including workers behind non-Python
+launchers. The table includes each process's PID, parent PID, process group,
+and start time.
 
 ### On Linux
 
-Chronon tries two approaches, in order:
-
-**1. `/proc/<pid>/task/<tid>/children` (fast path).** If the kernel was
-built with `CONFIG_PROC_CHILDREN`, each thread has a `children` file that
-lists the PIDs of its direct children as whitespace-separated integers.
-Chronon iterates over every thread in `/proc/<pid>/task/` and reads each
-thread's `children` file. Because multiple threads can report the same
-child PID, the results are deduplicated.
-
-**2. `/proc` scan (fallback).** If no `children` file was readable (the
-kernel option is disabled or the filesystem entry doesn't exist), Chronon
-falls back to scanning the entire `/proc` directory. For each numeric
-entry, it reads `/proc/<candidate>/stat`, parses field 4 (the parent PID,
-which appears after the closing `)` of the command name), and checks
-whether it matches the target PID. This is slower but works on any Linux
-kernel.
+Chronon scans numeric entries in `/proc` and reads `/proc/<pid>/stat`.
+It parses fields after the closing `)` of the command name, which may
+itself contain spaces and parentheses.
 
 ### On macOS
 
-Chronon uses the `proc_listchildpids()` system call from `libproc`. This
-is a two-phase call: first with a null buffer to get the count of children,
-then with an allocated buffer to retrieve the actual PIDs. The buffer is
-truncated to the actual number of PIDs returned by the kernel.
+Chronon reads `sysctl(KERN_PROC_ALL)`. Unlike `proc_pidinfo`, this also
+reports zombies, so the tracker can notice a process that exited before
+attachment.
 
 ---
 
 ## The child process monitor
 
-Child discovery is wrapped in a monitor that adds **deduplication** and
-**capacity limiting** on top of the raw platform-specific discovery.
+`ChildProcessMonitor` keeps a hash set of known PIDs. Each poll removes
+PIDs absent from the current process table, follows parent links until
+no further descendants are found, and returns newly discovered PIDs
+in sorted order. The profiler and its helper processes are excluded.
 
-The monitor keeps a list of every PID it has ever seen. Each poll returns
-only **newly discovered** PIDs, PIDs not seen in any previous poll. The
-algorithm:
-
-1. If the monitor has already seen 100 PIDs (the capacity limit), return
-   immediately. No further children will be tracked.
-2. Call the platform's child discovery function.
-3. For each returned PID, check whether it has been seen before. If not,
-   record it and include it in the results.
-4. Stop mid-iteration if the capacity limit is reached.
-
-The seen-PID list uses a simple linear scan for deduplication. This is
-efficient because the list is bounded at 100 entries, well below the
-threshold where more complex data structures would pay off.
+If a launcher exits before a poll, its worker may no longer have a parent
+link to the target. Chronon can still recognise a younger worker in a known
+process group if it was adopted by init or, on Linux, an ancestor of the
+target. A worker that leaves the process group before discovery can be
+missed. An unrelated process in the same group can also be included.
 
 The monitor does not own a thread. The caller drives the polling cadence.
 
@@ -82,9 +63,9 @@ This thread runs a simple loop:
 4. Sleep for the configured poll interval, or break immediately if a
    shutdown signal arrives.
 
-**Python filtering.** In the default mode, newly discovered PIDs do
-not get probed immediately. They enter a pending queue and the tracker
-gives each one a **Python readiness grace window** -- `3 ×
+**Python filtering.** In the default mode, newly discovered PIDs enter
+a pending queue. The tracker gives each one a **Python readiness grace
+window**, `3 ×
 --startup-timeout`, with a 1.5-second floor -- to load Python and
 expose `_PyRuntime`. Children that pass the check inside that window
 get a profiler attached. Children that exit or vanish before attach are
@@ -95,10 +76,9 @@ shutdown summary. When
 `--native-only` is active, this gating is bypassed and all children
 are profiled regardless of whether they run Python.
 
-**Shutdown signaling.** The sleep between polls doubles as a shutdown
-listener: when the main profiling session ends, it signals the tracker
-thread to exit immediately rather than waiting for the next poll interval
-to elapse.
+**Shutdown signaling.** The wait between polls also receives shutdown
+signals. When the main profiling session ends, it signals the tracker
+thread to exit without waiting for the next poll interval to elapse.
 
 ---
 
@@ -116,7 +96,7 @@ these come directly from `chronon run` options in
 
 | Flag | Propagated |
 |------|-----------|
-| `--format` | Yes, same output format |
+| `--format` | Yes; with `--merge`, workers write binary spools for root replay |
 | `--binary-compression` | Yes, same binary compression setting |
 | `--rate` | Yes, same sample rate |
 | `--mode` | Yes, same profiling mode (wall, cpu, gil, etc.) |
@@ -125,8 +105,8 @@ these come directly from `chronon run` options in
 | `--blocking` | Yes |
 | `--gecko-skip-idle` | Yes |
 | `--show-stats` | No; child profilers run as internal helpers, and user-facing stats are owned by the root run |
-| `--subprocesses` | Yes, enables recursive tracking |
-| `--poll-interval` | Yes, same discovery cadence |
+| `--subprocesses` | No; the root owns discovery |
+| `--poll-interval` | No; only the root runs a tracker |
 
 The child's stdin and stdout are redirected to null; stderr is inherited so
 status messages are visible to the user.
@@ -142,21 +122,32 @@ extension in the parent's output path:
 | `output.gecko.json` | 1234 | `output.1234.gecko.json` |
 | `profile` | 1234 | `profile.1234` |
 
-### Recursive tracking
+### One root tracker
 
-Because `--subprocesses` and `--poll-interval` are propagated to each child
-profiler, children automatically track their own descendants. A grandchild
-process spawned by a child will be discovered by the child's tracker
-thread, which will spawn yet another Chronon instance. This continues to
-arbitrary depth, limited only by the per-instance capacity of 100 tracked
-children.
+The root starts every worker profiler directly. Each worker only samples
+its own target, so a worker's profile continues when its Python parent exits.
+All worker output paths derive from the root output path and the worker PID.
 
 ```
 chronon (root, --subprocesses)
-  ├── chronon --pid 1001 --subprocesses     ← child tracker
-  │    └── chronon --pid 2001 --subprocesses  ← grandchild tracker
-  └── chronon --pid 1002 --subprocesses     ← child tracker
+  ├── chronon --pid 1001
+  ├── chronon --pid 2001
+  └── chronon --pid 1002
 ```
+
+### Runtime control
+
+With `--control`, each worker binds a Unix socket in the root's control
+directory. The root sends `snapshot`, `enable`, and `disable` directly
+to those sockets in parallel. Replies count acknowledgements and failures.
+Workers write their own snapshots; with `--merge`, the root combines their
+binary spools after the broadcast finishes.
+
+Before applying pause or resume, the root atomically writes the requested
+collection state to the control directory. A worker reads that state once,
+after binding its socket and before sampling. A worker missed by a broadcast
+therefore inherits the new state at startup. Pausing also releases outstanding
+target thread stops before waiting for worker replies.
 
 ---
 
@@ -179,9 +170,8 @@ the pending list.
 timeout is forcibly terminated. This ensures the parent never hangs
 indefinitely waiting for a stuck child.
 
-Because each child profiler may itself have spawned grandchild profilers,
-the `SIGINT` propagates recursively: each child's tracker thread will shut
-down its own children using the same three-phase sequence.
+The root signals and waits for all worker profilers directly. Workers remove
+their sockets on exit; the root removes the control directory after shutdown.
 
 ---
 
@@ -218,20 +208,18 @@ warnings.
 
 ## Design constraints
 
-**Bounded scaling.** The capacity limit of 100 children per tracker
-instance prevents runaway resource consumption when a program forks
-thousands of short-lived children (e.g. a shell script in a loop). Once
-the limit is reached, new children are silently ignored.
+**Discovery capacity.** The tracker skips discovery polls while at least
+100 worker profilers are running. Exited profilers no longer count toward
+that threshold. This is a discovery gate, not a strict per-batch limit.
 
 **Independent instances.** Each child profiler is a separate OS process
 with its own memory, its own sampling loop, and its own output file. There
-is no shared state between parent and child profilers beyond the initial
-CLI arguments. This means a crash in a child profiler cannot affect the
-parent, and vice versa.
+is no shared sampler memory. Workers communicate with the root through control
+sockets, the startup collection-state file, and merge spools when enabled.
 
 **Default poll interval.** The default discovery interval in the CLI is
 500 ms. Lower values detect short-lived children more reliably but
-increase the frequency of `/proc` reads or `proc_listchildpids()` calls.
+increase the frequency of `/proc` scans or `sysctl` calls.
 
 ## See also
 

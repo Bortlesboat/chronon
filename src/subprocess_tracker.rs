@@ -1,8 +1,9 @@
-//! Subprocess tracking for recursive profiling.
+//! Subprocess tracking for profiling a whole process tree.
 //!
-//! Discovers child processes of the profiled target and spawns a new `chronon`
-//! instance for each one.  Uses the library's [`ChildProcessMonitor`] for
-//! polling and `discover_children` for platform-specific enumeration.
+//! Discovers every process below the profiled target and spawns a new
+//! `chronon` instance for each eligible one.  One tracker follows the whole
+//! tree: the spawned profilers only sample, so a Python process is found even
+//! when the processes between it and the root are never profiled.
 
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +26,7 @@ use chronon_process::children::ChildProcessMonitor;
 use chronon_process::Pid;
 
 pub(crate) const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_CHILD_PROFILERS: usize = 100;
 const CHILD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Internal profiler processes and classification counts from one tracker run.
 pub(crate) struct TrackerRun {
@@ -32,7 +34,7 @@ pub(crate) struct TrackerRun {
     summary: SubprocessSummary,
 }
 
-/// Per-profiler child socket directory; nesting by parent PID avoids collisions.
+/// Control directory shared by the root and all its worker profilers.
 #[must_use]
 pub(crate) fn child_control_dir() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("chronon-ctl-{}", std::process::id()))
@@ -63,6 +65,14 @@ pub(crate) fn subprocess_tracking_enabled_message(config: &SubprocessConfig) -> 
             python_readiness_grace_window(config.startup_timeout)
         )
     }
+}
+
+fn running_profilers(run: &mut TrackerRun) -> usize {
+    run.children
+        .iter_mut()
+        .map(|(_, child)| child.try_wait())
+        .filter(|status| !matches!(status, Ok(Some(_))))
+        .count()
 }
 
 fn format_subprocess_summary(summary: &SubprocessSummary) -> String {
@@ -300,7 +310,12 @@ pub(crate) fn spawn_tracker(
 
             while running.load(Ordering::SeqCst) {
                 let now = Instant::now();
-                let new_pids = poll_recovery.recover(root_pid, monitor.poll());
+                let new_pids = if running_profilers(&mut run) >= MAX_CHILD_PROFILERS {
+                    // Party's full. No more guests.
+                    Vec::new()
+                } else {
+                    poll_recovery.recover(root_pid, monitor.poll())
+                };
                 for child_pid in new_pids {
                     let child_pid = child_pid.as_raw();
                     run.summary.discovered += 1;

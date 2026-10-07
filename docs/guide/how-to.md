@@ -425,10 +425,12 @@ chronon run --subprocesses -- python3 parallel_etl.py
 chronon run --subprocesses --pid 12345
 ```
 
-When enabled, Chronon monitors the target process for new child
-processes. When a Python child is detected, a separate Chronon instance
-is automatically spawned to profile it. This happens recursively;
-grandchildren and further descendants are tracked too.
+When enabled, Chronon monitors the whole process tree below the target.
+When a Python process appears anywhere in it, a separate Chronon instance
+is automatically spawned to profile it. The processes in between do not
+have to be Python: a worker started through a shell script or another
+launcher is found too. Each profiler runs until its own process exits,
+even if the parent that started it is already gone.
 
 In `--perf` mode, `--subprocesses` uses perf inheritance instead of spawning
 child Chronon profilers. Child process samples are written into the same output
@@ -516,9 +518,22 @@ The default is `500ms`. Lower values detect children faster but consume
 more resources. Higher values reduce overhead but may miss very
 short-lived processes.
 
-When using `--native-only`, subprocess tracking profiles all child
-processes regardless of whether they are Python. In the default mode,
-only Python child processes are profiled.
+When using `--native-only`, subprocess tracking profiles every process
+in the tree regardless of whether it is Python. In the default mode,
+only Python processes are profiled.
+
+### Processes whose parent has exited
+
+A launcher can start a worker and exit at once
+(`sh -c 'python3 worker.py &'`), leaving the worker with no parent inside
+the tree. Chronon recognises it by the process group it inherited from
+the tree. Two limits follow:
+
+- A worker that also leaves the process group (`setsid`,
+  `start_new_session=True`) is missed.
+- Where every command shares one process group (a script, a CI job, a
+  container entrypoint), an unrelated process from that group can be
+  picked up.
 
 ---
 
@@ -917,6 +932,13 @@ Responses follow a simple format: `ok <command> [detail]` on success,
 | `stop` | Stop profiling gracefully |
 | `enable` | Resume sample collection (after a previous `disable`) |
 | `disable` | Pause sample collection; samples are discarded until `enable` |
+
+When `--subprocesses` is enabled, send commands to the root control channel.
+Snapshots, pause, and resume apply to all attached worker profilers. A worker
+attached during a pause starts paused. With `--merge`, a snapshot combines
+the workers' data into one output file; otherwise each worker writes its own
+snapshot. Replies report how many workers acknowledged the command and
+identify incomplete broadcasts. `stop` shuts down the whole profiling session.
 
 ### Snapshot file naming
 

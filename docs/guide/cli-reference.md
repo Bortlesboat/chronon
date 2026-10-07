@@ -218,7 +218,7 @@ For recursive child-process behavior and output naming, see
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--subprocesses` | off | Track and profile child processes recursively. Normal sampling writes one output per child; perf mode includes child samples in the same output. |
+| `--subprocesses` | off | Track and profile the whole process tree below the target, including Python processes started through non-Python launchers. Normal sampling writes one output per child; perf mode includes child samples in the same output. |
 | `--merge` | off | Merge a subprocess tree into one final profile (requires `--subprocesses`) |
 | `--merge-downsample <N>` | off | Keep every Nth logical sample per process in merged output (requires `--merge`) |
 | `--poll-interval <DURATION>` | `500ms` | How often to scan for new child processes. Accepts unit suffixes (`500ms`, `1s`); bare numbers are milliseconds. |
@@ -255,6 +255,12 @@ Supported commands:
 | `stop` | Stop profiling gracefully |
 | `enable` | Resume sample collection (after a previous `disable`) |
 | `disable` | Pause sample collection; profiling continues but samples are discarded |
+
+With `--subprocesses`, `snapshot`, `enable`, and `disable` also apply to
+the worker profilers. Workers attached while paused start with collection
+disabled. Replies include `+N subprocess` for workers that acknowledged the
+command and an `incomplete` detail if any worker was unreachable. `stop`
+ends the session and shuts down all worker profilers.
 
 
 ### Diagnostic options
