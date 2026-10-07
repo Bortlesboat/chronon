@@ -59,11 +59,6 @@ tempfile = "3.10"
 thiserror = "2"
 tracing = "0.1"
 
-[patch.crates-io]
-stackpulse = { git = "https://github.com/pablogsal/stackpulse", rev = "5ca3b6c07d170c1db87968f615a95f0a29a4e506" }
-stackpulse-jit = { git = "https://github.com/pablogsal/stackpulse", rev = "5ca3b6c07d170c1db87968f615a95f0a29a4e506" }
-framehop-stackpulse = { git = "https://github.com/pablogsal/stackpulse", rev = "5ca3b6c07d170c1db87968f615a95f0a29a4e506" }
-
 [package]
 name = "chronon"
 description = "High-performance out-of-process sampling profiler for Python (3.12+) and hybrid native stacks"
@@ -175,7 +170,7 @@ tempfile.workspace = true
 serde_json = "1.0"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-stackpulse = { version = "0.12.2", default-features = false, features = ["bench-support"] }
+stackpulse = { version = "0.12.3", default-features = false, features = ["bench-support"] }
 
 [[bench]]
 name = "integration"

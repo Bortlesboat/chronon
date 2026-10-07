@@ -922,7 +922,8 @@ dependencies = [
 [[package]]
 name = "framehop-stackpulse"
 version = "0.17.2"
-source = "git+https://github.com/pablogsal/stackpulse?rev=5ca3b6c07d170c1db87968f615a95f0a29a4e506#5ca3b6c07d170c1db87968f615a95f0a29a4e506"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfd308955d5cca6a5b4fe220bb9d9475e8356a9197dcf0154dd2ceb0f9b2bef0"
 dependencies = [
  "arrayvec",
  "cfg-if",
@@ -3016,8 +3017,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stackpulse"
-version = "0.12.2"
-source = "git+https://github.com/pablogsal/stackpulse?rev=5ca3b6c07d170c1db87968f615a95f0a29a4e506#5ca3b6c07d170c1db87968f615a95f0a29a4e506"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ffe3db5568aec05523024f32a7a587d0bc4dcdbe0f030b641bccc0b5f881d7f3"
 dependencies = [
  "bitflags",
  "framehop-stackpulse",
@@ -3041,7 +3043,8 @@ dependencies = [
 [[package]]
 name = "stackpulse-jit"
 version = "0.1.1"
-source = "git+https://github.com/pablogsal/stackpulse?rev=5ca3b6c07d170c1db87968f615a95f0a29a4e506#5ca3b6c07d170c1db87968f615a95f0a29a4e506"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dccc127699f0f00f20d1332d49fee38bd34124a1c9c46067b133154bf52401ea"
 dependencies = [
  "framehop-stackpulse",
  "gimli 0.34.0",
