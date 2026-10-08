@@ -150,6 +150,7 @@ pub struct ChrometraceCollector {
     filters: FrameFilters,
     opcode_labels: Option<OpcodeLabels>,
     process_names: LruCache<i32, String>,
+    thread_names: LruCache<ThreadKey, String>,
     capture_metadata: CaptureMetadata,
     capture_metadata_written: bool,
     /// Whether prepared replay interns frames at collection, like `collect`.
@@ -183,6 +184,7 @@ impl ChrometraceCollector {
             filters: FrameFilters::default(),
             opcode_labels: None,
             process_names: LruCache::new(process_name_capacity),
+            thread_names: LruCache::new(thread_capacity),
             capture_metadata: CaptureMetadata::default(),
             capture_metadata_written: false,
             replay_interns_like_collect: false,
@@ -283,6 +285,7 @@ impl ChrometraceCollector {
         }
 
         if let Some(track) = self.threads.get_mut(&key) {
+            let _ = self.thread_names.get(&key);
             self.trace.record_stack(
                 self.stacks.frames.frames(),
                 track,
@@ -307,6 +310,10 @@ impl ChrometraceCollector {
             thread_id,
             self.process_names.get(&process_id).map(String::as_str),
             timestamp_us,
+            self.thread_names
+                .get(&key)
+                .map(String::as_str)
+                .filter(|name| !name.is_empty()),
         )?;
         self.trace.record_stack(
             self.stacks.frames.frames(),
@@ -509,10 +516,15 @@ impl Collector for ChrometraceCollector {
         self.capture_metadata = metadata.clone();
         self.capture_metadata_written = false;
         self.process_names.clear();
+        self.thread_names.clear();
         for process in &metadata.processes {
             let Ok(process_id) = i32::try_from(process.pid) else {
                 continue;
             };
+            for (&tid, name) in &process.thread_names {
+                self.thread_names
+                    .put(ThreadKey::new(process_id, tid), name.clone());
+            }
             let Some(process_name) = process.name.as_deref().map(str::trim) else {
                 continue;
             };
@@ -524,6 +536,19 @@ impl Collector for ChrometraceCollector {
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
         self.opcode_labels = opcode_labels;
+    }
+
+    fn set_thread_name(&mut self, pid: i32, tid: u64, name: &str) -> io::Result<()> {
+        let key = ThreadKey::new(pid, tid);
+        if self.thread_names.peek(&key).map(String::as_str) == Some(name) {
+            return Ok(());
+        }
+        if let Some(track) = self.threads.peek(&key) {
+            self.trace
+                .rename_thread(pid, tid, track, (!name.is_empty()).then_some(name))?;
+        }
+        self.thread_names.put(key, name.to_owned());
+        Ok(())
     }
 
     fn sample_count(&self) -> u64 {

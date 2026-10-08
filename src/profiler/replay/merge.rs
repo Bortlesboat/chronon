@@ -358,6 +358,19 @@ pub fn merge_capture_metadata(
                     };
                     let mut remapped = process.clone();
                     remapped.pid = output_pid;
+                    remapped.thread_names = std::mem::take(&mut remapped.thread_names)
+                        .into_iter()
+                        .map(|(tid, name)| {
+                            (
+                                merged_effective_thread_id(
+                                    raw_pid,
+                                    tid,
+                                    OutputPid(output_pid as i32),
+                                ),
+                                name,
+                            )
+                        })
+                        .collect();
                     processes.push(remapped);
                 }
             }

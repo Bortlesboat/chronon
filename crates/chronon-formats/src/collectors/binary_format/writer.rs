@@ -294,6 +294,11 @@ impl<W: Write + Seek> ProfileWriter<W> {
         self.metadata = metadata;
     }
 
+    /// Persist the last observed OS name of a native thread.
+    pub fn set_thread_name(&mut self, pid: i32, tid: u64, name: &str) {
+        self.metadata.set_thread_name(pid, tid, name);
+    }
+
     /// Intern a string, returning its index.
     ///
     /// If the string was already interned, returns the existing index.

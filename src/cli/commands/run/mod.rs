@@ -57,6 +57,7 @@ fn build_capture_metadata(pid: i32, config: &RunConfig) -> Result<CaptureMetadat
         command_line: chronon_process::command_line(pid),
         name: chronon_process::process_name(pid),
         labels,
+        thread_names: Default::default(),
     }))
 }
 

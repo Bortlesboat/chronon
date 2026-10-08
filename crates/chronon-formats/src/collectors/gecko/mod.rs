@@ -575,6 +575,11 @@ impl Collector for GeckoCollector {
         self.capture_metadata = metadata.clone();
     }
 
+    fn set_thread_name(&mut self, pid: i32, tid: u64, name: &str) -> io::Result<()> {
+        self.capture_metadata.set_thread_name(pid, tid, name);
+        Ok(())
+    }
+
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
         self.opcode_labels = opcode_labels;
     }

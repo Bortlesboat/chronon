@@ -202,6 +202,11 @@ impl Collector for BinaryCollector {
         self.writer.set_capture_metadata(metadata.clone());
     }
 
+    fn set_thread_name(&mut self, pid: i32, tid: u64, name: &str) -> std::io::Result<()> {
+        self.writer.set_thread_name(pid, tid, name);
+        Ok(())
+    }
+
     fn finish(self: Box<Self>) -> std::io::Result<()> {
         let Self { writer, guard, .. } = *self;
         writer.finish()?;

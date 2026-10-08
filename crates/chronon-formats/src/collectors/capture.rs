@@ -22,6 +22,8 @@ pub struct ProcessCaptureInfo {
     pub name: Option<String>,
     /// Key/value labels attached to this process.
     pub labels: BTreeMap<String, String>,
+    /// Last observed OS name for each native thread ID.
+    pub thread_names: BTreeMap<u64, String>,
 }
 
 /// Self-describing capture context for a profile.
@@ -56,6 +58,44 @@ impl CaptureMetadata {
             profiler_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             processes: vec![process],
         }
+    }
+
+    /// Record the last observed OS name without changing thread identity.
+    pub fn set_thread_name(&mut self, pid: i32, tid: u64, name: &str) {
+        if tid == 0 {
+            return;
+        }
+        let Ok(pid) = u32::try_from(pid) else { return };
+        let index = match self
+            .processes
+            .iter()
+            .rposition(|process| process.pid == pid)
+        {
+            Some(index) => index,
+            None => {
+                self.processes.push(ProcessCaptureInfo {
+                    pid,
+                    ..Default::default()
+                });
+                self.processes.len() - 1
+            }
+        };
+        self.processes[index]
+            .thread_names
+            .insert(tid, name.to_owned());
+    }
+
+    /// Look up the last nonempty recorded OS name for a process and thread.
+    #[must_use]
+    pub fn thread_name(&self, pid: i32, tid: u64) -> Option<&str> {
+        let pid = u32::try_from(pid).ok()?;
+        self.processes
+            .iter()
+            .rev()
+            .filter(|process| process.pid == pid)
+            .find_map(|process| process.thread_names.get(&tid))
+            .map(String::as_str)
+            .filter(|name| !name.is_empty())
     }
 
     #[must_use]
@@ -141,6 +181,17 @@ pub(crate) fn write_capture_metadata_json(
             writer.write_all(br#","labels":"#)?;
             write_labels_json(writer, &process.labels)?;
         }
+        if !process.thread_names.is_empty() {
+            writer.write_all(br#","threadNames":{"#)?;
+            let mut names = Separator::default();
+            for (tid, name) in &process.thread_names {
+                names.next(writer)?;
+                write!(writer, "\"{tid}\":\"")?;
+                write_escaped_json(writer, name)?;
+                writer.write_all(b"\"")?;
+            }
+            writer.write_all(b"}")?;
+        }
         writer.write_all(b"}")?;
     }
     writer.write_all(b"]}")
@@ -157,6 +208,7 @@ pub(crate) fn sample_capture_metadata() -> CaptureMetadata {
             command_line: Some("python3 train.py".to_string()),
             name: Some("python3".to_string()),
             labels: BTreeMap::from([("rank".to_string(), "0".to_string())]),
+            thread_names: BTreeMap::new(),
         }],
     }
 }

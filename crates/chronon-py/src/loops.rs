@@ -88,6 +88,7 @@ fn build_writer(
             command_line: chronon_process::command_line(pid),
             name: chronon_process::process_name(pid),
             labels: Default::default(),
+            thread_names: Default::default(),
         }));
     }
     Ok((writer, start_timestamp_us))

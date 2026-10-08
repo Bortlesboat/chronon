@@ -248,6 +248,13 @@ trait ErasedPreparedReplay {
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>);
 
+    fn set_thread_name(
+        &mut self,
+        pid: i32,
+        tid: u64,
+        name: &str,
+    ) -> Result<(), PreparedReplayError>;
+
     /// Apply the collector's sample filter and bind accepted data to this replay.
     fn prepare_sample(
         &mut self,
@@ -291,6 +298,17 @@ impl<C: ReplayStrategy> ErasedPreparedReplay for Adapter<C> {
 
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
         self.collector.set_opcode_labels(opcode_labels);
+    }
+
+    fn set_thread_name(
+        &mut self,
+        pid: i32,
+        tid: u64,
+        name: &str,
+    ) -> Result<(), PreparedReplayError> {
+        self.collector
+            .set_thread_name(pid, tid, name)
+            .map_err(PreparedReplayError::Collector)
     }
 
     fn prepare_sample(
@@ -489,6 +507,18 @@ impl ErasedPreparedReplay for MultiplexPreparedReplay {
         }
     }
 
+    fn set_thread_name(
+        &mut self,
+        pid: i32,
+        tid: u64,
+        name: &str,
+    ) -> Result<(), PreparedReplayError> {
+        for child in &mut self.children {
+            child.replay.set_thread_name(pid, tid, name)?;
+        }
+        Ok(())
+    }
+
     fn prepare_sample(
         &mut self,
         process_id: i32,
@@ -650,6 +680,16 @@ impl PreparedReplay {
     /// stacks keep the previous labels.
     pub fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
         self.0.set_opcode_labels(opcode_labels);
+    }
+
+    /// Record a live OS thread name in every wrapped collector.
+    pub fn set_thread_name(
+        &mut self,
+        pid: i32,
+        tid: u64,
+        name: &str,
+    ) -> Result<(), PreparedReplayError> {
+        self.0.set_thread_name(pid, tid, name)
     }
 
     /// Process metadata for one logical sample.

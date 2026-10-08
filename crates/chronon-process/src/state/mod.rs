@@ -17,6 +17,11 @@ use self::linux as platform;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
 
+#[cfg(target_os = "linux")]
+mod thread_names;
+#[cfg(target_os = "linux")]
+pub use thread_names::{thread_name, ThreadNameCache};
+
 pub use chronon_model::CpuState;
 
 /// Check for child exit without releasing its PID or collecting its status.

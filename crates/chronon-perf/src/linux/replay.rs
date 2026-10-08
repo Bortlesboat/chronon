@@ -13,6 +13,7 @@ pub(super) struct ReplayEngine {
     prepared_stack_count: usize,
     filtered_stack_samples: u64,
     include_kernel: bool,
+    thread_names: chronon_process::state::ThreadNameCache,
 }
 
 impl ReplayEngine {
@@ -23,6 +24,7 @@ impl ReplayEngine {
             prepared_stack_count: 0,
             filtered_stack_samples: 0,
             include_kernel,
+            thread_names: Default::default(),
         }
     }
 
@@ -32,6 +34,13 @@ impl ReplayEngine {
         sample: Sample<'a>,
         timestamp_us: u64,
     ) -> Result<()> {
+        if let Some(name) = self.thread_names.refresh(
+            chronon_process::Pid::from_raw(sample.pid().get()),
+            chronon_process::NativeThreadId::try_from(u64::from(sample.tid()))?,
+        ) {
+            self.collector
+                .set_thread_name(sample.pid().get(), u64::from(sample.tid()), name)?;
+        }
         let entry = batch.entry(sample.stack())?;
         let entry = match entry {
             StackEntry::Vacant(entry)

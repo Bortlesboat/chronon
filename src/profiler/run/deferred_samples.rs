@@ -21,6 +21,7 @@ pub struct DeferredSamples {
     by_thread: HashMap<chronon::NativeThreadId, DeferredSample>,
     interval_us: Option<u64>,
     weighted: bool,
+    thread_names: chronon_process::state::ThreadNameCache,
 }
 
 impl DeferredSamples {
@@ -30,6 +31,7 @@ impl DeferredSamples {
             by_thread: HashMap::new(),
             interval_us,
             weighted,
+            thread_names: Default::default(),
         }
     }
 
@@ -39,6 +41,12 @@ impl DeferredSamples {
         timestamp_us: u64,
         sample: ThreadSample<'_>,
     ) -> std::io::Result<()> {
+        if let Some(name) = self.thread_names.refresh(
+            chronon_process::Pid::from_raw(self.process_id),
+            sample.thread_id,
+        ) {
+            collector.set_thread_name(self.process_id, sample.thread_id.as_u64(), name)?;
+        }
         if let ThreadStopState::Pending(stop_id) = sample.stop_state {
             self.defer(timestamp_us, sample, stop_id);
             return Ok(());

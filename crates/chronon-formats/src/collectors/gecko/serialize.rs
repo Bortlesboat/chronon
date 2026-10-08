@@ -120,7 +120,9 @@ impl GeckoCollector {
     ) -> std::io::Result<()> {
         let process_name = self.process_names.get(thread.pid).unwrap_or("Process");
         write!(writer, r#"{{"name":""#)?;
-        if thread.is_main {
+        if let Some(name) = self.capture_metadata.thread_name(thread.pid, thread.tid) {
+            write_escaped_json(writer, name)?;
+        } else if thread.is_main {
             Self::write_process_display_name(writer, process_name, thread.pid)?;
         } else {
             write_escaped_json(writer, &thread.name)?;

@@ -85,6 +85,12 @@ impl Collector for MultiplexCollector {
         }
     }
 
+    fn set_thread_name(&mut self, pid: i32, tid: u64, name: &str) -> io::Result<()> {
+        visit_all(&mut self.collectors, |collector| {
+            collector.set_thread_name(pid, tid, name)
+        })
+    }
+
     fn sample_count(&self) -> u64 {
         self.collectors
             .iter()

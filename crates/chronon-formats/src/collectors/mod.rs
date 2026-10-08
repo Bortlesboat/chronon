@@ -222,6 +222,16 @@ pub trait Collector {
     /// Formats that can persist or display it override this; the rest ignore it.
     fn set_capture_metadata(&mut self, _metadata: &capture::CaptureMetadata) {}
 
+    /// Record a live thread's latest OS name, retaining its PID/TID identity.
+    fn set_thread_name(
+        &mut self,
+        _process_id: i32,
+        _thread_id: u64,
+        _name: &str,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
     /// Update opcode labels used to expand synthetic opcode frames.
     ///
     /// Merged replay can switch tables between spools when subprocesses come

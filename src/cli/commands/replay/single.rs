@@ -343,6 +343,7 @@ pub(super) mod tests {
                     ("run".to_string(), "nightly".to_string()),
                     ("rank".to_string(), "0".to_string()),
                 ]),
+                thread_names: Default::default(),
             }],
         };
         write_binary_spool_with_metadata(

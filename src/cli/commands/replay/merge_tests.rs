@@ -579,7 +579,38 @@ fn metadata_with(pid: u32, labels: &[(&str, &str)]) -> CaptureMetadata {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
+            thread_names: Default::default(),
         }],
+    }
+}
+
+#[test]
+fn merge_remaps_main_thread_names_with_their_process() {
+    let dir = TempDir::new().unwrap();
+    let paths = [dir.path().join("a.bin"), dir.path().join("b.bin")];
+    let mut sources = Vec::new();
+    for (group, path) in paths.iter().enumerate() {
+        write_binary_spool(path, &[(101, 101, 1000, ThreadStatus::HAS_GIL, "work")]).unwrap();
+        let mut source = merge_source_from_spool(path, 101, Some("python"));
+        source.identity_group = IdentityGroup(group);
+        let mut metadata = metadata_with(101, &[]);
+        metadata.set_thread_name(101, 101, &format!("main-{group}"));
+        metadata.set_thread_name(101, 102, "worker");
+        source.capture_metadata = Some(metadata);
+        sources.push(source);
+    }
+    let mut namespaces = MergeIdentityNamespaces::new(&sources);
+    let merged = merge_capture_metadata(&sources, &mut namespaces);
+    for group in 0..2 {
+        let pid = namespaces
+            .maybe_map_pid(IdentityGroup(group), 101)
+            .unwrap()
+            .0;
+        assert_eq!(
+            merged.thread_name(pid, pid as u64),
+            Some(format!("main-{group}").as_str())
+        );
+        assert_eq!(merged.thread_name(pid, 102), Some("worker"));
     }
 }
 

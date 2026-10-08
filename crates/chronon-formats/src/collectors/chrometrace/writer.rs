@@ -189,10 +189,11 @@ impl TraceWriter {
         thread_id: u64,
         process_name: Option<&str>,
         timestamp_us: u64,
+        thread_name: Option<&str>,
     ) -> io::Result<ThreadTrack> {
         // Perfetto thread descriptors require a signed 32-bit TID. Process
         // tracks use the high UUID bit so they cannot collide with thread UUIDs.
-        let tid = i32::try_from(thread_id).map_err(|_| {
+        i32::try_from(thread_id).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 "thread id exceeds the trace format's signed 32-bit range",
@@ -225,7 +226,43 @@ impl TraceWriter {
             self.described_processes.put(process_id, ());
         }
 
-        let thread_name = format!("Thread-{thread_id}");
+        self.write_thread_descriptor(process_id, thread_id, uuid, thread_name)?;
+        self.next_track_uuid = next_track_uuid;
+
+        Ok(ThreadTrack {
+            uuid,
+            last_sample_us: timestamp_us,
+            stack: Vec::new(),
+        })
+    }
+
+    pub(super) fn rename_thread(
+        &mut self,
+        pid: i32,
+        tid: u64,
+        track: &ThreadTrack,
+        name: Option<&str>,
+    ) -> io::Result<()> {
+        self.write_thread_descriptor(pid, tid, track.uuid, name)
+    }
+
+    fn write_thread_descriptor(
+        &mut self,
+        process_id: i32,
+        thread_id: u64,
+        uuid: u64,
+        thread_name: Option<&str>,
+    ) -> io::Result<()> {
+        let tid = i32::try_from(thread_id).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "thread id exceeds the trace format's signed 32-bit range",
+            )
+        })?;
+        let thread_name = thread_name
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("Thread-{thread_id}"));
+        let process_uuid = PROCESS_TRACK_DOMAIN | u64::from(process_id.cast_unsigned());
         let thread = ThreadDescriptor {
             pid: Some(process_id),
             tid: Some(tid),
@@ -241,13 +278,7 @@ impl TraceWriter {
             ..Default::default()
         };
         self.write_descriptor(thread_track)?;
-        self.next_track_uuid = next_track_uuid;
-
-        Ok(ThreadTrack {
-            uuid,
-            last_sample_us: timestamp_us,
-            stack: Vec::new(),
-        })
+        Ok(())
     }
 
     pub(super) fn record_stack(

@@ -319,17 +319,23 @@ impl SpeedscopeCollector {
 
     fn write_profiles_json(
         profiles: &[(&ThreadKey, &ProfileData)],
+        metadata: &CaptureMetadata,
         writer: &mut impl Write,
     ) -> io::Result<()> {
         write!(writer, r#""profiles":["#)?;
 
         let mut profile_sep = Separator::default();
-        for (_, profile) in profiles {
+        for (key, profile) in profiles {
             profile_sep.next(writer)?;
 
             write!(writer, r#"{{"type":"sampled","#)?;
             write!(writer, r#""name":""#)?;
             write_escaped_json(writer, &profile.name)?;
+            if let Some(name) = metadata.thread_name(key.process_id() as i32, key.tid()) {
+                writer.write_all(b" (")?;
+                write_escaped_json(writer, name)?;
+                writer.write_all(b")")?;
+            }
             write!(writer, r#"","#)?;
             write!(writer, r#""unit":"microseconds","#)?;
             write!(writer, r#""startValue":0,"#)?;
@@ -388,7 +394,7 @@ impl SpeedscopeCollector {
         if let Some(active_profile_index) = active_profile_index {
             write!(writer, r#""activeProfileIndex":{active_profile_index},"#)?;
         }
-        Self::write_profiles_json(&profiles, writer)?;
+        Self::write_profiles_json(&profiles, capture_metadata, writer)?;
         write!(writer, ",")?;
         Self::write_frames_json(frames, full_filenames, writer)?;
         write!(writer, "}}")?;
@@ -499,6 +505,11 @@ impl Collector for SpeedscopeCollector {
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
         self.process_names = metadata.process_names();
         self.capture_metadata = metadata.clone();
+    }
+
+    fn set_thread_name(&mut self, pid: i32, tid: u64, name: &str) -> io::Result<()> {
+        self.capture_metadata.set_thread_name(pid, tid, name);
+        Ok(())
     }
 
     fn sample_count(&self) -> u64 {
