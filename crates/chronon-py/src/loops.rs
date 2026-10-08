@@ -241,6 +241,8 @@ impl AttachedSampler {
             include_positions: self.include_positions,
         };
         let mut frame_indices = Vec::new();
+        #[cfg(target_os = "linux")]
+        let mut thread_names = chronon_process::state::ThreadNameCache::default();
 
         run_sampling_loop(
             self.pid,
@@ -266,6 +268,12 @@ impl AttachedSampler {
                             .iter()
                             .flat_map(|interpreter| &interpreter.threads)
                         {
+                            #[cfg(target_os = "linux")]
+                            if let Some(name) = thread_names
+                                .refresh(chronon_process::Pid::from_raw(self.pid), thread.thread_id)
+                            {
+                                writer.set_thread_name(self.pid, thread.thread_id.as_u64(), name);
+                            }
                             write_thread_sample(
                                 &mut writer,
                                 process_id,

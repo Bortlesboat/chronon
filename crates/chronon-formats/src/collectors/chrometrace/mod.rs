@@ -313,6 +313,7 @@ impl ChrometraceCollector {
             self.thread_names
                 .get(&key)
                 .map(String::as_str)
+                .or_else(|| self.capture_metadata.thread_name(process_id, thread_id))
                 .filter(|name| !name.is_empty()),
         )?;
         self.trace.record_stack(
@@ -521,10 +522,6 @@ impl Collector for ChrometraceCollector {
             let Ok(process_id) = i32::try_from(process.pid) else {
                 continue;
             };
-            for (&tid, name) in &process.thread_names {
-                self.thread_names
-                    .put(ThreadKey::new(process_id, tid), name.clone());
-            }
             let Some(process_name) = process.name.as_deref().map(str::trim) else {
                 continue;
             };

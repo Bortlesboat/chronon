@@ -4,6 +4,39 @@ use chronon_model::ThreadStatus;
 use crate::collector_common::{make_frame, make_frame_list, read_json_file};
 
 #[test]
+fn perfetto_uses_saved_names_beyond_the_live_cache_capacity() {
+    use chronon_formats::collectors::{CaptureMetadata, ChrometraceCollector};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("threads.pftrace");
+    let mut metadata = CaptureMetadata::default();
+    for tid in 1..=1025 {
+        metadata.set_thread_name(11, tid, "saved");
+    }
+    let mut collector = ChrometraceCollector::new(&path, 0, None).unwrap();
+    collector.set_capture_metadata(&metadata);
+    let frames = make_frame_list(&[make_frame("work", "app.py", 1)]);
+    for (tid, name) in [(1, None), (2, Some("live")), (3, Some(""))] {
+        if let Some(name) = name {
+            collector.set_thread_name(11, tid, name).unwrap();
+        }
+        collector
+            .collect(11, tid, 1000, &frames, ThreadStatus::ON_CPU)
+            .unwrap();
+    }
+    Box::new(collector).finish().unwrap();
+
+    let trace = crate::chrometrace_trace::read_chrometrace_trace(path);
+    for (tid, expected) in [(1, "saved"), (2, "live"), (3, "Thread-3")] {
+        let descriptor = crate::chrometrace_trace::thread_descriptor(&trace, 11, tid).unwrap();
+        assert_eq!(
+            descriptor.thread.as_ref().unwrap().thread_name.as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn perfetto_renames_keep_the_same_track_identity() {
     use chronon_formats::collectors::{ChrometraceCollector, PreparedReplay};
     use perfetto_protos::trace::Trace;
