@@ -9,6 +9,7 @@ use chronon::capture::run::sample_loop::{
 };
 
 use std::fmt;
+use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -269,16 +270,17 @@ fn broadcast_detail(mut detail: String, bcast: &control::CommandBroadcast) -> St
         if !detail.is_empty() {
             detail.push(' ');
         }
-        detail.push_str(&format!("+{} subprocess", bcast.acked));
+        let _ = write!(detail, "+{} subprocess", bcast.acked);
     }
     if bcast.failed > 0 {
         if !detail.is_empty() {
             detail.push(' ');
         }
-        detail.push_str(&format!(
+        let _ = write!(
+            detail,
             "(incomplete: {} subprocess(es) unreachable)",
             bcast.failed
-        ));
+        );
     }
     detail
 }

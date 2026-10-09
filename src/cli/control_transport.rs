@@ -169,7 +169,8 @@ impl ControlChannel {
                                     "failed to set accepted control connection non-blocking",
                                 )
                             })?;
-                            *reader = Some(BufReader::new(stream));
+                            *reader =
+                                Some(BufReader::with_capacity(CONTROL_LINE_BUF_CAPACITY, stream));
                         }
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
                         Err(error) => {
@@ -517,7 +518,7 @@ fn request_command(path: &Path, cmd: ControlCommand) -> io::Result<String> {
     stream.set_read_timeout(Some(BROADCAST_TIMEOUT))?;
     writeln!(stream, "{}", cmd.as_str())?;
     stream.flush()?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::with_capacity(CONTROL_RESPONSE_BUF_CAPACITY, stream);
     let mut line = String::new();
     reader.read_line(&mut line)?;
     Ok(line)
@@ -526,6 +527,42 @@ fn request_command(path: &Path, cmd: ControlCommand) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unix_control_reads_long_and_queued_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let mut channel = parse_control_spec(&format!("unix:{}", path.display())).unwrap();
+        let mut stream = UnixStream::connect(path).unwrap();
+        writeln!(stream, "{}disable\nsnapshot", " ".repeat(1024)).unwrap();
+
+        assert_eq!(channel.try_recv().unwrap(), Some(ControlCommand::Pause));
+        assert_eq!(channel.try_recv().unwrap(), Some(ControlCommand::Snapshot));
+    }
+
+    #[test]
+    fn worker_reply_can_exceed_response_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let expected = format!("ok snapshot {}\n", "x".repeat(1024));
+        let reply = expected.clone();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut command = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut command)
+                .unwrap();
+            assert_eq!(command, "snapshot\n");
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+
+        assert_eq!(
+            request_command(&path, ControlCommand::Snapshot).unwrap(),
+            expected
+        );
+        worker.join().unwrap();
+    }
 
     #[test]
     fn broadcast_contacts_all_workers_and_reports_failures() {

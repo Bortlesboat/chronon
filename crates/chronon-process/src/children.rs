@@ -88,20 +88,58 @@ fn discover_children_via_stat(pid: i32) -> crate::Result<Vec<i32>> {
 
 #[cfg(target_os = "linux")]
 fn process_parents() -> crate::Result<impl Iterator<Item = (i32, i32)>> {
-    Ok(process_stats()?.filter_map(|(pid, stat)| Some((pid, parse_parent_pid_from_stat(&stat)?))))
+    process_stats(|pid, stat| Some((pid, parse_parent_pid_from_stat(stat)?)))
 }
 
 /// Read `/proc/<pid>/stat` of every process; see `proc_pid_stat(5)`.
 /// <https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html>
 #[cfg(target_os = "linux")]
-fn process_stats() -> crate::Result<impl Iterator<Item = (i32, String)>> {
-    let entries = std::fs::read_dir("/proc")?;
-    Ok(entries.filter_map(|entry| {
-        let entry = entry.ok()?;
-        let pid = entry.file_name().to_str()?.parse().ok()?;
-        let stat = std::fs::read_to_string(proc_pid_path(pid).join("stat")).ok()?;
-        Some((pid, stat))
-    }))
+fn process_stats<T>(
+    mut parse: impl FnMut(i32, &str) -> Option<T>,
+) -> crate::Result<impl Iterator<Item = T>> {
+    use std::io::Read;
+    use std::mem::MaybeUninit;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open("/proc")?;
+    // Procfs names fit in this buffer. RawDir borrows them instead of
+    // allocating a directory entry and an owned filename for each process.
+    let mut buffer = [MaybeUninit::uninit(); 8192];
+    let mut entries = rustix::fs::RawDir::new(directory, &mut buffer);
+    let mut path = std::path::PathBuf::new();
+    let mut stat = String::new();
+    let mut rows = Vec::new();
+    while let Some(entry) = entries.next() {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
+        };
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let Ok(pid) = name.parse() else {
+            continue;
+        };
+        path.clear();
+        path.push("/proc");
+        path.push(name);
+        path.push("stat");
+        stat.clear();
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        if file.read_to_string(&mut stat).is_err() {
+            continue;
+        }
+        if let Some(row) = parse(pid, &stat) {
+            rows.push(row);
+        }
+    }
+    Ok(rows.into_iter())
 }
 
 /// One row of a system-wide process snapshot.
@@ -115,7 +153,7 @@ struct ProcessEntry {
 
 #[cfg(target_os = "linux")]
 fn process_table() -> crate::Result<impl Iterator<Item = ProcessEntry>> {
-    Ok(process_stats()?.filter_map(|(pid, stat)| parse_process_entry(pid, &stat)))
+    process_stats(parse_process_entry)
 }
 
 #[cfg(target_os = "linux")]
