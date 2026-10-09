@@ -55,13 +55,11 @@ impl ThreadNameCache {
 
     fn refresh_at(&mut self, pid: Pid, tid: NativeThreadId, now: Instant) -> Option<&str> {
         let key = (pid.as_raw(), tid);
-        if let Some(previous) = self.names.get(&key) {
+        if let Some(previous) = self.names.get_mut(&key) {
             if now.duration_since(previous.checked_at) < REFRESH_INTERVAL {
                 return None;
             }
-        }
-        let name = thread_name(pid, tid);
-        if let Some(previous) = self.names.get_mut(&key) {
+            let name = thread_name(pid, tid);
             previous.checked_at = now;
             let name = name?;
             if previous.name.as_deref() == Some(&name) {
@@ -73,7 +71,7 @@ impl ThreadNameCache {
                 key,
                 CachedName {
                     checked_at: now,
-                    name,
+                    name: thread_name(pid, tid),
                 },
             );
         }
@@ -98,7 +96,6 @@ mod tests {
                 );
             };
             set_name(c"pt_data_pin");
-            assert_eq!(thread_name(pid, tid).as_deref(), Some("pt_data_pin"));
             let mut cache = ThreadNameCache::default();
             let now = Instant::now();
             assert_eq!(cache.refresh_at(pid, tid, now), Some("pt_data_pin"));
@@ -108,14 +105,12 @@ mod tests {
                 cache.refresh_at(pid, tid, now + REFRESH_INTERVAL),
                 Some("pt_autograd_0")
             );
+            assert_eq!(cache.refresh_at(pid, tid, now + 2 * REFRESH_INTERVAL), None);
             set_name(c" spaced name ");
             assert_eq!(thread_name(pid, tid).as_deref(), Some(" spaced name "));
+            assert_eq!(thread_name(Pid::from_raw(0), tid), None);
         })
         .join()
         .unwrap();
-        assert_eq!(
-            thread_name(Pid::from_raw(0), NativeThreadId::try_from(1_u64).unwrap()),
-            None
-        );
     }
 }

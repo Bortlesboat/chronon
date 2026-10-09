@@ -208,17 +208,6 @@ mod tests {
     }
 
     #[test]
-    fn thread_names_roundtrip() {
-        let mut metadata = sample_metadata();
-        metadata.set_thread_name(42, 123, "pt_data_pin");
-        metadata.set_thread_name(43, 123, "pin\"worker\n");
-        let mut buf = Vec::new();
-        write_capture_metadata(&metadata, &mut buf).unwrap();
-        assert_eq!(decode(&buf).unwrap(), metadata);
-        assert!(decode(&buf[..buf.len() - 1]).is_err());
-    }
-
-    #[test]
     fn reads_version_one_without_thread_names() {
         let encoded = [1, 0, 2, 42, 0, 0, 0, 0, 0, 43, 0, 0, 0, 0, 0];
         let expected = CaptureMetadata {
@@ -271,13 +260,16 @@ mod tests {
 
     #[test]
     fn roundtrip_full() {
-        let metadata = sample_metadata();
+        let mut metadata = sample_metadata();
+        metadata.set_thread_name(42, 123, "pt_data_pin");
+        metadata.set_thread_name(43, 123, "pin\"worker\n");
         let mut buf = Vec::new();
         let written = write_capture_metadata(&metadata, &mut buf).unwrap();
         assert_eq!(written, buf.len());
 
         let decoded = decode(&buf).unwrap();
         assert_eq!(decoded, metadata);
+        assert!(decode(&buf[..buf.len() - 1]).is_err());
     }
 
     #[test]

@@ -85,7 +85,7 @@ impl CaptureMetadata {
             .insert(tid, name.to_owned());
     }
 
-    /// Look up the last nonempty recorded OS name for a process and thread.
+    /// Return the latest recorded OS name, or `None` if it is empty.
     #[must_use]
     pub fn thread_name(&self, pid: i32, tid: u64) -> Option<&str> {
         let pid = u32::try_from(pid).ok()?;

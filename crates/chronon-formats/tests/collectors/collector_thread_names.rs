@@ -74,19 +74,13 @@ fn perfetto_renames_keep_the_same_track_identity() {
 
 #[test]
 fn json_collectors_keep_thread_identity_and_use_latest_names() {
-    let dir = tempfile::tempdir().unwrap();
     let frames = make_frame_list(&[make_frame("work", "app.py", 1)]);
     for gecko in [false, true] {
-        let path = dir.path().join(if gecko {
-            "gecko.json"
-        } else {
-            "speedscope.json"
-        });
-        let path = path.to_str().unwrap();
+        let (_temp, path) = temp_output_path();
         let mut collector: Box<dyn Collector> = if gecko {
-            Box::new(GeckoCollector::with_options(path, 0, None, GeckoOptions::default()).unwrap())
+            Box::new(GeckoCollector::with_options(&path, 0, None, GeckoOptions::default()).unwrap())
         } else {
-            Box::new(SpeedscopeCollector::new(path, None).unwrap())
+            Box::new(SpeedscopeCollector::new(&path, None).unwrap())
         };
         // Identical thread IDs and names in different processes stay separate.
         for pid in [11, 12] {
@@ -104,7 +98,7 @@ fn json_collectors_keep_thread_identity_and_use_latest_names() {
             .unwrap();
         collector.finish().unwrap();
 
-        let output = read_json_file(path);
+        let output = read_json_file(&path);
         let profiles = output[if gecko { "threads" } else { "profiles" }]
             .as_array()
             .unwrap();
