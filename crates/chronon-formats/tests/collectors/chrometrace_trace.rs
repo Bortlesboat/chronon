@@ -120,7 +120,7 @@ pub(crate) fn string_annotation<'a>(
         .and_then(|value| std::str::from_utf8(value).ok())
 }
 
-fn track_descriptors(trace: &Trace) -> impl Iterator<Item = &TrackDescriptor> {
+pub(crate) fn track_descriptors(trace: &Trace) -> impl Iterator<Item = &TrackDescriptor> {
     trace.packet.iter().filter_map(|packet| match &packet.data {
         Some(trace_packet::Data::TrackDescriptor(descriptor)) => Some(descriptor),
         _ => None,

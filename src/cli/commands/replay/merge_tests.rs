@@ -585,67 +585,47 @@ fn metadata_with(pid: u32, labels: &[(&str, &str)]) -> CaptureMetadata {
 }
 
 #[test]
-fn merge_remaps_main_thread_names_with_their_process() {
-    let dir = TempDir::new().unwrap();
-    let paths = [dir.path().join("a.bin"), dir.path().join("b.bin")];
-    let mut sources = Vec::new();
-    for (group, path) in paths.iter().enumerate() {
-        write_binary_spool(path, &[(101, 101, 1000, ThreadStatus::HAS_GIL, "work")]).unwrap();
-        let mut source = merge_source_from_spool(path, 101, Some("python"));
-        source.identity_group = IdentityGroup(group);
-        let mut metadata = metadata_with(101, &[]);
-        metadata.set_thread_name(101, 101, &format!("main-{group}"));
-        metadata.set_thread_name(101, 102, "worker");
-        source.capture_metadata = Some(metadata);
-        sources.push(source);
-    }
-    let mut namespaces = MergeIdentityNamespaces::new(&sources);
-    let merged = merge_capture_metadata(&sources, &mut namespaces);
-    for group in 0..2 {
-        let pid = namespaces
-            .maybe_map_pid(IdentityGroup(group), 101)
-            .unwrap()
-            .0;
-        assert_eq!(
-            merged.thread_name(pid, pid as u64),
-            Some(format!("main-{group}").as_str())
-        );
-        assert_eq!(merged.thread_name(pid, 102), Some("worker"));
-    }
-}
-
-#[test]
-fn merge_keeps_each_process_labels_on_remapped_pids() {
+fn merge_keeps_each_process_metadata_on_remapped_pids() {
     let temp_dir = TempDir::new().expect("tempdir");
     let spool_a = temp_dir.path().join("a.bin");
     let spool_b = temp_dir.path().join("b.bin");
     write_binary_spool(&spool_a, &[(101, 101, 1_000, ThreadStatus::HAS_GIL, "a")])
         .expect("write spool a");
-    write_binary_spool(&spool_b, &[(202, 202, 1_000, ThreadStatus::ON_CPU, "b")])
+    write_binary_spool(&spool_b, &[(101, 101, 1_000, ThreadStatus::ON_CPU, "b")])
         .expect("write spool b");
 
     let mut source_a = merge_source_from_spool(&spool_a, 101, Some("a"));
     source_a.identity_group = IdentityGroup(0);
-    source_a.capture_metadata = Some(metadata_with(101, &[("rank", "0")]));
-    let mut source_b = merge_source_from_spool(&spool_b, 202, Some("b"));
+    let mut metadata_a = metadata_with(101, &[("rank", "0")]);
+    metadata_a.set_thread_name(101, 101, "main-0");
+    metadata_a.set_thread_name(101, 102, "worker");
+    source_a.capture_metadata = Some(metadata_a);
+    let mut source_b = merge_source_from_spool(&spool_b, 101, Some("b"));
     source_b.identity_group = IdentityGroup(1);
-    source_b.capture_metadata = Some(metadata_with(202, &[("rank", "1")]));
+    let mut metadata_b = metadata_with(101, &[("rank", "1")]);
+    metadata_b.set_thread_name(101, 101, "main-1");
+    metadata_b.set_thread_name(101, 102, "worker");
+    source_b.capture_metadata = Some(metadata_b);
     let sources = vec![source_a, source_b];
 
     let mut namespaces = MergeIdentityNamespaces::new(&sources);
     let merged = merge_capture_metadata(&sources, &mut namespaces);
     let out_a = namespaces.maybe_map_pid(IdentityGroup(0), 101).unwrap();
-    let out_b = namespaces.maybe_map_pid(IdentityGroup(1), 202).unwrap();
+    let out_b = namespaces.maybe_map_pid(IdentityGroup(1), 101).unwrap();
 
     assert_ne!(out_a, out_b);
     let mut expected = metadata_with(101, &[("rank", "0")]);
     expected.processes[0].pid = u32::try_from(out_a.0).unwrap();
-    let mut process_b = metadata_with(202, &[("rank", "1")])
+    let mut process_b = metadata_with(101, &[("rank", "1")])
         .processes
         .pop()
         .unwrap();
     process_b.pid = u32::try_from(out_b.0).unwrap();
     expected.processes.push(process_b);
+    expected.set_thread_name(out_a.0, out_a.0 as u64, "main-0");
+    expected.set_thread_name(out_a.0, 102, "worker");
+    expected.set_thread_name(out_b.0, out_b.0 as u64, "main-1");
+    expected.set_thread_name(out_b.0, 102, "worker");
     assert_eq!(merged, expected);
 }
 

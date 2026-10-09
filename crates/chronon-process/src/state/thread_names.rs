@@ -15,8 +15,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 /// Names set by `pthread_setname_np` or `prctl(PR_SET_NAME)` are exposed through
 /// procfs. Linux truncates them to 15 bytes. Missing or inaccessible threads
 /// return `None`; invalid UTF-8 bytes are replaced for display.
-#[must_use]
-pub fn thread_name(pid: Pid, tid: NativeThreadId) -> Option<String> {
+fn thread_name(pid: Pid, tid: NativeThreadId) -> Option<String> {
     if pid.as_raw() <= 0 {
         return None;
     }
@@ -90,9 +89,7 @@ mod tests {
     fn reads_os_names_and_refreshes_renames() {
         std::thread::spawn(|| {
             let pid = Pid::this();
-            // SAFETY: gettid takes no arguments and only queries this thread.
-            let tid = NativeThreadId::try_from(unsafe { libc::syscall(libc::SYS_gettid) } as u64)
-                .unwrap();
+            let tid = NativeThreadId::try_from(nix::unistd::gettid().as_raw()).unwrap();
             let set_name = |name: &std::ffi::CStr| {
                 // SAFETY: pthread_self identifies this live thread and name is NUL-terminated.
                 assert_eq!(

@@ -541,8 +541,12 @@ impl Collector for ChrometraceCollector {
             return Ok(());
         }
         if let Some(track) = self.threads.peek(&key) {
-            self.trace
-                .rename_thread(pid, tid, track, (!name.is_empty()).then_some(name))?;
+            self.trace.write_thread_descriptor(
+                pid,
+                tid,
+                track,
+                (!name.is_empty()).then_some(name),
+            )?;
         }
         self.thread_names.put(key, name.to_owned());
         Ok(())

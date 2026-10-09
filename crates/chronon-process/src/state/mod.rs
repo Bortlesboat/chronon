@@ -20,7 +20,7 @@ use self::macos as platform;
 #[cfg(target_os = "linux")]
 mod thread_names;
 #[cfg(target_os = "linux")]
-pub use thread_names::{thread_name, ThreadNameCache};
+pub use thread_names::ThreadNameCache;
 
 pub use chronon_model::CpuState;
 

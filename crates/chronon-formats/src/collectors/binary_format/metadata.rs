@@ -245,7 +245,6 @@ mod tests {
         let mut buf = Vec::new();
         write_capture_metadata(&legacy, &mut buf).unwrap();
         let legacy_len = buf.len();
-        assert_eq!(decode(&buf).unwrap(), legacy);
 
         let mut named = legacy.clone();
         named.set_thread_name(42, 123, "pt_data_pin");

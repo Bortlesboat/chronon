@@ -226,31 +226,21 @@ impl TraceWriter {
             self.described_processes.put(process_id, ());
         }
 
-        self.write_thread_descriptor(process_id, thread_id, uuid, thread_name)?;
-        self.next_track_uuid = next_track_uuid;
-
-        Ok(ThreadTrack {
+        let track = ThreadTrack {
             uuid,
             last_sample_us: timestamp_us,
             stack: Vec::new(),
-        })
+        };
+        self.write_thread_descriptor(process_id, thread_id, &track, thread_name)?;
+        self.next_track_uuid = next_track_uuid;
+        Ok(track)
     }
 
-    pub(super) fn rename_thread(
-        &mut self,
-        pid: i32,
-        tid: u64,
-        track: &ThreadTrack,
-        name: Option<&str>,
-    ) -> io::Result<()> {
-        self.write_thread_descriptor(pid, tid, track.uuid, name)
-    }
-
-    fn write_thread_descriptor(
+    pub(super) fn write_thread_descriptor(
         &mut self,
         process_id: i32,
         thread_id: u64,
-        uuid: u64,
+        track: &ThreadTrack,
         thread_name: Option<&str>,
     ) -> io::Result<()> {
         let tid = i32::try_from(thread_id).map_err(|_| {
@@ -270,7 +260,7 @@ impl TraceWriter {
             legacy_sort_index: Some(if tid == process_id { 0 } else { tid }),
         };
         let thread_track = TrackDescriptor {
-            uuid: Some(uuid),
+            uuid: Some(track.uuid),
             parent_uuid: Some(process_uuid),
             thread: Some(thread),
             disallow_merging_with_system_tracks: Some(true),
