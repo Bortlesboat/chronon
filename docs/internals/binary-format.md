@@ -630,7 +630,7 @@ bytes.
 ## Capture Metadata
 
 The optional capture-metadata section records the host, user, pid, command line,
-and arbitrary labels. It sits between the frame table and the footer, pointed to
+labels, and OS thread names. It sits between the frame table and the footer, pointed to
 by the header's `metadata_offset`; a zero offset means the section is absent. A
 nonzero offset promises at least a version byte, so the reader rejects a file
 whose offset points at the footer (an empty section) as truncated rather than
@@ -639,21 +639,27 @@ treating it as "no metadata".
 The section is self-contained. Its strings are length-prefixed UTF-8 encoded
 inline using the string table's `varint` and `lpstr` conventions. Metadata can
 therefore be parsed without touching the sample data. The first byte is a
-section version (currently 1) that lets the layout evolve independently of the
+section version (currently 2) that lets the layout evolve independently of the
 file format version.
 
 ```
-u8      section_version (= 1)
+u8      section_version (= 2)
 optstr  profiler_version
 varint  process_count ; process_count × {
     varint pid
     optstr host ; optstr user ; optstr command_line ; optstr name
     varint label_count ; label_count × { lpstr key ; lpstr value }
+    varint thread_count ; thread_count × { u64 tid ; lpstr name }
 }
 
 lpstr  := varint byte_len ; byte_len × UTF-8 bytes
 optstr := u8 present (0|1) ; if 1 { lpstr }
 ```
+
+Each process has a thread count, including zero when no names were recorded.
+Thread IDs are nonzero, little-endian `u64` values; duplicate IDs keep the last
+name. Version 1 omits the thread counts and names and remains readable. Readers
+that only support metadata version 1 reject version 2.
 
 The `optstr` presence byte distinguishes an absent value (`None`) from an empty
 string. Labels are stored per process. Duplicate keys use the last value, and

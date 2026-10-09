@@ -3,13 +3,11 @@
 //! # Wire layout
 //!
 //! ```text
-//! u8     section_version (= 1)
+//! u8     section_version (= 2)
 //! optstr profiler_version
 //! varint process_count ; process_count × {
 //!     varint pid ; optstr host ; optstr user ; optstr command_line ; optstr name ;
 //!     varint label_count ; label_count × { lpstr key ; lpstr value }
-//! }
-//! optional "THRN" ; varint process_count ; process_count × {
 //!     varint thread_count ; thread_count × { u64 tid ; lpstr name }
 //! }
 //!
@@ -20,7 +18,8 @@
 //! Optional strings preserve the difference between `None` and an empty
 //! string. Process order is preserved. Labels are written in `BTreeMap` order;
 //! duplicate decoded keys keep the last value. The decoder is bounded by its
-//! `Take` limit and ignores unused bytes at the end of that section.
+//! `Take` limit and ignores unused bytes at the end of that section. Version 1
+//! has the same layout without the per-process thread counts and names.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Take};
@@ -32,11 +31,7 @@ use super::tables::{read_string, read_u8, write_length_prefixed_string};
 use super::varint;
 
 /// Current metadata section format version.
-const SECTION_VERSION: u8 = 1;
-
-// Older readers ignore the section's unused tail, so names can be appended
-// without changing the sample stream or invalidating version-4 profiles.
-const THREAD_NAMES_TAG: &[u8; 4] = b"THRN";
+const SECTION_VERSION: u8 = 2;
 
 // Bounds counts before allocation using the smallest valid encoded entries.
 const MIN_LABEL_BYTES: u64 = 2;
@@ -66,27 +61,13 @@ fn write_labels(buf: &mut Vec<u8>, labels: &BTreeMap<String, String>) -> Result<
     Ok(())
 }
 
-fn write_thread_names(
-    buf: &mut Vec<u8>,
-    processes: &[ProcessCaptureInfo],
-    process_count: u32,
-) -> Result<()> {
-    if processes
-        .iter()
-        .all(|process| process.thread_names.is_empty())
-    {
-        return Ok(());
-    }
-    buf.extend_from_slice(THREAD_NAMES_TAG);
-    varint::write_u32(buf, process_count);
-    for process in processes {
-        let count = u32::try_from(process.thread_names.len())
-            .map_err(|_| Error::IntegerOverflow("metadata thread count"))?;
-        varint::write_u32(buf, count);
-        for (tid, name) in &process.thread_names {
-            buf.extend_from_slice(&tid.to_le_bytes());
-            write_length_prefixed_string(name, buf)?;
-        }
+fn write_thread_names(buf: &mut Vec<u8>, names: &BTreeMap<u64, String>) -> Result<()> {
+    let count =
+        u32::try_from(names.len()).map_err(|_| Error::IntegerOverflow("metadata thread count"))?;
+    varint::write_u32(buf, count);
+    for (tid, name) in names {
+        buf.extend_from_slice(&tid.to_le_bytes());
+        write_length_prefixed_string(name, buf)?;
     }
     Ok(())
 }
@@ -114,9 +95,9 @@ pub(super) fn write_capture_metadata(
         write_optstr(buf, process.command_line.as_deref())?;
         write_optstr(buf, process.name.as_deref())?;
         write_labels(buf, &process.labels)?;
+        write_thread_names(buf, &process.thread_names)?;
     }
 
-    write_thread_names(buf, &metadata.processes, process_count)?;
     Ok(buf.len() - start)
 }
 
@@ -144,44 +125,26 @@ fn read_labels<R: Read>(reader: &mut Take<R>) -> Result<BTreeMap<String, String>
     Ok(labels)
 }
 
-fn read_thread_names<R: Read>(
-    reader: &mut Take<R>,
-    processes: &mut [ProcessCaptureInfo],
-) -> Result<()> {
-    if reader.limit() < THREAD_NAMES_TAG.len() as u64 {
-        return Ok(());
-    }
-    let mut tag = [0; 4];
-    match reader.read_exact(&mut tag) {
-        Ok(()) if &tag == THREAD_NAMES_TAG => {}
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-        Err(error) => return Err(error.into()),
-    }
+fn read_thread_names<R: Read>(reader: &mut Take<R>) -> Result<BTreeMap<u64, String>> {
     let count = varint::decode_u32_reader(reader)?;
-    if count as usize != processes.len() {
-        return Err(Error::InvalidLayout("thread names process count mismatch"));
+    // Each entry needs an eight-byte TID and at least a string length.
+    if u64::from(count) > reader.limit() / 9 {
+        return Err(Error::InvalidLayout(
+            "metadata thread count exceeds section size",
+        ));
     }
-    for process in processes {
-        let count = varint::decode_u32_reader(reader)?;
-        // Each entry needs an eight-byte TID and at least a string length.
-        if u64::from(count) > reader.limit() / 9 {
-            return Err(Error::InvalidLayout(
-                "metadata thread count exceeds section size",
-            ));
+    let mut names = BTreeMap::new();
+    for _ in 0..count {
+        let mut tid = [0; 8];
+        reader.read_exact(&mut tid)?;
+        let tid = u64::from_le_bytes(tid);
+        if tid == 0 {
+            return Err(Error::InvalidThreadId { value: tid });
         }
-        for _ in 0..count {
-            let mut tid = [0; 8];
-            reader.read_exact(&mut tid)?;
-            let tid = u64::from_le_bytes(tid);
-            if tid == 0 {
-                return Err(Error::InvalidThreadId { value: tid });
-            }
-            let name = read_string(reader)?;
-            process.thread_names.insert(tid, name);
-        }
+        let name = read_string(reader)?;
+        names.insert(tid, name);
     }
-    Ok(())
+    Ok(names)
 }
 
 /// Parse capture metadata from the section, bounded by the reader's `Take` limit.
@@ -190,7 +153,8 @@ fn read_thread_names<R: Read>(
 /// Returns an error if the section version is unsupported, a count exceeds the
 /// section bounds, a string is not valid UTF-8, or the data is truncated.
 pub(super) fn read_capture_metadata<R: Read>(reader: &mut Take<R>) -> Result<CaptureMetadata> {
-    if read_u8(reader)? != SECTION_VERSION {
+    let version = read_u8(reader)?;
+    if !(1..=SECTION_VERSION).contains(&version) {
         return Err(Error::InvalidLayout("unsupported metadata section version"));
     }
 
@@ -213,6 +177,11 @@ pub(super) fn read_capture_metadata<R: Read>(reader: &mut Take<R>) -> Result<Cap
         let command_line = read_optstr(reader)?;
         let name = read_optstr(reader)?;
         let labels = read_labels(reader)?;
+        let thread_names = if version >= 2 {
+            read_thread_names(reader)?
+        } else {
+            BTreeMap::new()
+        };
         processes.push(ProcessCaptureInfo {
             pid,
             host,
@@ -220,11 +189,10 @@ pub(super) fn read_capture_metadata<R: Read>(reader: &mut Take<R>) -> Result<Cap
             command_line,
             name,
             labels,
-            thread_names: BTreeMap::new(),
+            thread_names,
         });
     }
 
-    read_thread_names(reader, &mut processes)?;
     Ok(CaptureMetadata {
         profiler_version,
         processes,
@@ -240,42 +208,49 @@ mod tests {
     }
 
     #[test]
-    fn thread_names_roundtrip_and_legacy_metadata_remains_readable() {
-        let legacy = sample_metadata();
+    fn thread_names_roundtrip() {
+        let mut metadata = sample_metadata();
+        metadata.set_thread_name(42, 123, "pt_data_pin");
+        metadata.set_thread_name(43, 123, "pin\"worker\n");
         let mut buf = Vec::new();
-        write_capture_metadata(&legacy, &mut buf).unwrap();
-        let legacy_len = buf.len();
-
-        let mut named = legacy.clone();
-        named.set_thread_name(42, 123, "pt_data_pin");
-        named.set_thread_name(43, 123, "pin\"worker\n");
-        buf.clear();
-        write_capture_metadata(&named, &mut buf).unwrap();
-        assert_eq!(&buf[legacy_len..legacy_len + 4], THREAD_NAMES_TAG);
-        assert_eq!(decode(&buf).unwrap(), named);
-        assert_eq!(decode(&buf[..legacy_len]).unwrap(), legacy);
+        write_capture_metadata(&metadata, &mut buf).unwrap();
+        assert_eq!(decode(&buf).unwrap(), metadata);
         assert!(decode(&buf[..buf.len() - 1]).is_err());
     }
 
     #[test]
-    fn rejects_invalid_thread_name_tables() {
-        let mut buf = Vec::new();
-        write_capture_metadata(&sample_metadata(), &mut buf).unwrap();
-        let tail = buf.len();
-        buf.extend_from_slice(THREAD_NAMES_TAG);
-        varint::write_u32(&mut buf, 99);
-        assert!(matches!(
-            decode(&buf),
-            Err(Error::InvalidLayout("thread names process count mismatch"))
-        ));
-        buf.truncate(tail + 4);
-        varint::write_u32(&mut buf, 2);
+    fn reads_version_one_without_thread_names() {
+        let encoded = [1, 0, 2, 42, 0, 0, 0, 0, 0, 43, 0, 0, 0, 0, 0];
+        let expected = CaptureMetadata {
+            processes: [42, 43]
+                .into_iter()
+                .map(|pid| ProcessCaptureInfo {
+                    pid,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(decode(&encoded).unwrap(), expected);
+    }
+
+    #[test]
+    fn rejects_invalid_thread_names() {
+        // One process with no optional fields or labels, followed by its thread count.
+        let mut buf = vec![SECTION_VERSION, 0, 1, 42, 0, 0, 0, 0, 0];
+        let names_offset = buf.len();
         varint::write_u32(&mut buf, u32::MAX);
         assert!(matches!(
             decode(&buf),
             Err(Error::InvalidLayout(
                 "metadata thread count exceeds section size"
             ))
+        ));
+        buf.truncate(names_offset);
+        buf.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(matches!(
+            decode(&buf),
+            Err(Error::InvalidThreadId { value: 0 })
         ));
     }
 
@@ -344,12 +319,13 @@ mod tests {
     fn rejects_unsupported_section_version() {
         let mut buf = Vec::new();
         write_capture_metadata(&sample_metadata(), &mut buf).unwrap();
-        buf[0] = SECTION_VERSION + 1;
-
-        assert!(matches!(
-            decode(&buf),
-            Err(Error::InvalidLayout("unsupported metadata section version"))
-        ));
+        for version in [0, SECTION_VERSION + 1] {
+            buf[0] = version;
+            assert!(matches!(
+                decode(&buf),
+                Err(Error::InvalidLayout("unsupported metadata section version"))
+            ));
+        }
     }
 
     #[test]
