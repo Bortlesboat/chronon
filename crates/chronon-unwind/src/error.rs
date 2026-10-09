@@ -53,6 +53,8 @@ pub enum Error {
     MainThreadSelectionUnsupported { version: String },
     #[error("thread state 0x{tstate:x} is not stopped for blocking capture")]
     BlockingThreadNotStopped { tstate: usize },
+    #[error("thread {tid} ran while its stack was being read")]
+    ThreadRanDuringRead { tid: u64 },
     #[error("native unwind failed")]
     NativeUnwind {
         source: Box<dyn StdError + Send + Sync>,

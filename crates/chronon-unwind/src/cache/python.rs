@@ -92,6 +92,16 @@ impl PythonCaches {
         self.interpreter = Some((address, id));
     }
 
+    /// Discard address-derived data after a speculative read failed validation.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn invalidate(&mut self) {
+        self.active.invalidate();
+        for (_, caches) in self.inactive.values_mut() {
+            caches.invalidate();
+        }
+        self.predicted_tstates.clear();
+    }
+
     pub(crate) fn disable_frame_cache(&mut self) {
         // Predictions depend on the frame-cache validation protocol.
         self.frame_cache_config = None;
@@ -294,6 +304,59 @@ mod tests {
         caches.select_interpreter(second, 4);
         caches.select_interpreter(first, 5);
         assert!(caches.tlbc_mut().unwrap().get(code, 7).is_none());
+    }
+
+    #[test]
+    fn invalidation_clears_every_interpreter_and_preserves_configuration() {
+        use crate::cache::FrameWalkBuffer;
+        use chronon_python_engine::{FrameAddr, FrameInfo};
+
+        let mut caches = PythonCaches::new(
+            PythonRuntime::FreeThreaded,
+            Some(FrameCacheConfig::default()),
+        );
+        let interpreters = [
+            (InterpreterStateAddr::new(0x1000), 1),
+            (InterpreterStateAddr::new(0x2000), 2),
+        ];
+        let tstate = ThreadStateAddr::new(0x4000);
+        let frame = FrameAddr::new(0x5000);
+        let symbol = caches.interner.intern("cached").unwrap();
+        for (address, id) in interpreters {
+            caches.select_interpreter(address, id);
+            caches.remember_tstate(address, tstate);
+            let mut buffer = FrameWalkBuffer::default();
+            buffer.set_record_links(true);
+            buffer.walked_frames = 1;
+            buffer.push(FrameInfo::synthetic("cached"), frame, FrameAddr::NULL);
+            let (_, stored) =
+                caches
+                    .frame_cache_mut()
+                    .unwrap()
+                    .store_full_walk(tstate, 7, &mut buffer);
+            assert!(stored);
+        }
+
+        caches.invalidate();
+        assert!(caches.predicted_tstates.is_empty());
+        assert!(caches.frame_cache_config.is_some());
+        assert_eq!(
+            caches.interner.resolve_rc(symbol).unwrap().as_ref(),
+            "cached"
+        );
+
+        for interpreter in
+            std::iter::once(&caches.active).chain(caches.inactive.values().map(|(_, cache)| cache))
+        {
+            assert_eq!(interpreter.code.stats().invalidations, 1);
+            assert_eq!(interpreter.tlbc.as_ref().unwrap().stats().invalidations, 1);
+            assert!(interpreter
+                .frame
+                .as_ref()
+                .unwrap()
+                .predicted_top_frame(tstate)
+                .is_none());
+        }
     }
 
     #[test]

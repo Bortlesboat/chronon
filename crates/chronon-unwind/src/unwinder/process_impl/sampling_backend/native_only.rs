@@ -34,9 +34,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let mut state = self.prepare_native_thread(
             tid,
             observe_stop_state,
+            true,
             #[cfg(target_os = "linux")]
             syscall,
-        );
+        )?;
         let stop_state = state.stop.state();
         let observed_uninterruptible = state.observed_uninterruptible(tid);
         #[cfg(target_os = "linux")]
@@ -46,7 +47,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         self.unwind_native_while_stopped(&mut state);
 
         let native_result = self
-            .finish_thread_unwind(state)?
+            .finish_thread_unwind(state, None)?
             .and_then(|state| self.unwind_native_stack(state));
         let (stack, raw_native) = match native_result {
             // A fatally truncated stack has no usable frames. Keep the other

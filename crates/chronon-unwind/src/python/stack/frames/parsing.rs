@@ -136,25 +136,22 @@ pub(super) fn parse_frame_object_or_snapshot<P: ProcessMemory>(
     parse_frame_object(state, address)
 }
 
-/// Parse a frame from cached stack chunks (faster than remote memory read).
+/// Parse a frame from cached stack chunks, or return `None` if it is outside them.
 ///
 /// # Errors
-/// Returns an error if the frame is not found in chunks or if parsing fails.
+/// Returns an error if parsing a frame found in the chunks fails.
 pub(super) fn parse_frame_from_chunks<P: ProcessMemory>(
     state: &mut RemoteUnwinderState<P>,
     address: FrameAddr,
     chunks: &StackChunkList,
-) -> Result<ParsedFrame> {
-    let frame_data = find_frame_in_chunks(chunks, address).ok_or_else(|| {
-        invalid_frame_structure(FrameStructureError::FrameOutsideChunks {
-            address: address.as_usize(),
-            chunk_count: chunks.len(),
-        })
-    })?;
+) -> Result<Option<ParsedFrame>> {
+    let Some(frame_data) = find_frame_in_chunks(chunks, address) else {
+        return Ok(None);
+    };
 
     let frame = RemoteInterpreterFrame::from_slice(frame_data, &state.debug_offsets)?;
 
-    process_interpreter_frame(state, &frame)
+    process_interpreter_frame(state, &frame).map(Some)
 }
 
 /// Process an interpreter frame and extract frame info.

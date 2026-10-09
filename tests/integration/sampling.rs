@@ -4,6 +4,98 @@ use chronon::{InterpreterResult, UnwinderConfig};
 
 use super::support::*;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn blocking_python_sampling_reads_sleepers_without_repeated_stops() {
+    let script = r"
+import socket
+
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.connect(('localhost', {port}))
+
+def first_wait():
+    sock.sendall(b'first_wait')
+    sock.recv(1)
+
+def second_wait():
+    sock.sendall(b'second_wait')
+    sock.recv(1)
+
+first_wait()
+second_wait()
+";
+    let (fixture, mut stream) = spawn_ready_python_fixture(script, b"first_wait").unwrap();
+    let pid = fixture.pid();
+    let schedstat = std::fs::read_to_string(format!("/proc/{pid}/schedstat")).unwrap();
+    if schedstat
+        .split_ascii_whitespace()
+        .nth(2)
+        .and_then(|count| count.parse::<u64>().ok())
+        .is_none_or(|count| count == 0)
+    {
+        eprintln!("Skipping quiet reads: scheduler accounting is unavailable");
+        return;
+    }
+
+    let mut config = UnwinderConfig::default();
+    config.profiling.blocking = true;
+    config.collect_stats = true;
+    let mut unwinder = create_unwinder_with_config_and_retry(pid, config)
+        .unwrap()
+        .init(chronon::ThreadSelection::MainThread)
+        .unwrap();
+    let sample = |unwinder: &mut chronon::InitializedPythonUnwinder, expected: &str| {
+        let mut found = false;
+        unwinder
+            .for_each_thread_sample(|sample| {
+                assert_eq!(sample.thread_id.as_u64(), pid as u64);
+                found = sample.stop_state == chronon_unwind::ThreadStopState::None
+                    && sample
+                        .frames
+                        .iter_all()
+                        .any(|frame| frame.func_name() == expected);
+                Ok(())
+            })
+            .unwrap();
+        found
+    };
+
+    for expected in ["first_wait", "second_wait"] {
+        if expected == "second_wait" {
+            stream.write_all(b"+").unwrap();
+            wait_for_signal(&mut stream, expected.as_bytes()).unwrap();
+        }
+        // Let attachment and the transition between waits finish before checking
+        // repeated samples of the same sleeping thread.
+        poll_with_backoff(MAX_TRIES, || {
+            let syscall = std::fs::read_to_string(format!("/proc/{pid}/syscall")).ok()?;
+            let number = syscall
+                .split_ascii_whitespace()
+                .next()?
+                .parse::<i64>()
+                .ok()?;
+            if ![libc::SYS_recvfrom, libc::SYS_recvmsg].contains(&number) {
+                return None;
+            }
+            sample(&mut unwinder, expected).then_some(())
+        })
+        .unwrap_or_else(|| panic!("did not capture {expected} without a stop"));
+
+        for _ in 0..10 {
+            let reads = unwinder.get_stats().unwrap().memory_reads;
+            assert!(
+                sample(&mut unwinder, expected),
+                "did not capture {expected} without a stop"
+            );
+            let reads = unwinder.get_stats().unwrap().memory_reads - reads;
+            assert!(
+                reads <= 3,
+                "saved stack needed {reads} reads; expected only thread/interpreter metadata"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_get_stats() {
     // GIVEN

@@ -83,8 +83,6 @@ enum FrameStructureError {
     ChunkCycle { address: usize },
     #[error("stack chunk list contains more than {maximum} entries")]
     TooManyChunks { maximum: usize },
-    #[error("frame at 0x{address:x} is outside all {chunk_count} stack chunks")]
-    FrameOutsideChunks { address: usize, chunk_count: usize },
     #[error("frame has invalid owner value {owner}")]
     InvalidFrameOwner { owner: u8 },
     #[error("frame chain contains more than {maximum} frames")]

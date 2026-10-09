@@ -76,34 +76,57 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     pub(super) fn unwind_thread_complete(
         &mut self,
         ctx: threads::ThreadSampleContext,
-        thread_snapshot: Option<ThreadStateSnapshot>,
+        mut thread_snapshot: Option<ThreadStateSnapshot>,
         options: CaptureOptions,
     ) -> Result<ThreadUnwindOutcome> {
         let suspended = self.needs_thread_suspension();
         self.capture_thread(
             ctx.tstate_addr,
             options,
-            |unwinder, cpu_state, skip_walk| {
+            |unwinder, cpu_state, frame_walk| {
                 unwinder.unwind_python_for_capture(
                     &ctx,
                     cpu_state,
-                    if suspended { None } else { thread_snapshot },
+                    if suspended {
+                        None
+                    } else {
+                        thread_snapshot.take()
+                    },
                     options.collect_locals,
-                    skip_walk,
+                    frame_walk,
                 )
             },
         )
     }
 
-    /// Own one OS-thread stop around all Python reads, then merge its native stack once.
+    /// Read one OS thread while stopped or asleep, then merge its native stack once.
     pub(super) fn capture_thread(
         &mut self,
         tstate_addr: chronon_python_engine::ThreadStateAddr,
         options: CaptureOptions,
-        read_python: impl FnOnce(
+        mut read_python: impl FnMut(
             &mut Self,
             Option<chronon_process::state::CpuState>,
-            bool,
+            threads::FrameWalk<'_>,
+        ) -> Result<threads::ThreadUnwindResult>,
+    ) -> Result<ThreadUnwindOutcome> {
+        let result = self.capture_thread_attempt(tstate_addr, options, true, &mut read_python);
+        #[cfg(target_os = "linux")]
+        if matches!(&result, Err(Error::ThreadRanDuringRead { .. })) {
+            return self.capture_thread_attempt(tstate_addr, options, false, &mut read_python);
+        }
+        result
+    }
+
+    fn capture_thread_attempt(
+        &mut self,
+        tstate_addr: chronon_python_engine::ThreadStateAddr,
+        options: CaptureOptions,
+        allow_quiet: bool,
+        read_python: &mut impl FnMut(
+            &mut Self,
+            Option<chronon_process::state::CpuState>,
+            threads::FrameWalk<'_>,
         ) -> Result<threads::ThreadUnwindResult>,
     ) -> Result<ThreadUnwindOutcome> {
         if !self.needs_thread_suspension() {
@@ -116,7 +139,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             .flatten();
         #[cfg(target_os = "macos")]
         let cpu_state = self.precompute_cpu_state(tstate_addr);
-        let mut state = self.prepare_thread_for_unwind(tstate_addr, options.observe_stop_state)?;
+        let mut state =
+            self.prepare_thread_for_unwind(tstate_addr, options.observe_stop_state, allow_quiet)?;
         let stop_state = state.stop.state();
         #[cfg(target_os = "linux")]
         let cpu_state = state
@@ -142,7 +166,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             read_python(
                 self,
                 cpu_state,
-                options.pending_python.skip_walk(stop_state)
+                options.pending_python.frame_walk(&mut state.stop)
             )
         );
         // The Python thread-state read may refer to a different native thread.
@@ -154,7 +178,11 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         #[cfg(target_os = "macos")]
         self.unwind_native_while_stopped(&mut state);
         // Resume before propagating a Python walk error.
-        let native_state = self.finish_thread_unwind(state)?;
+        let sampled_tid = unwind_result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.traversed_thread_id);
+        let native_state = self.finish_thread_unwind(state, sampled_tid)?;
         #[cfg_attr(target_os = "macos", allow(unused_mut))]
         let mut unwind_result = unwind_result?;
 
@@ -182,7 +210,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         read_python: impl FnOnce(
             &mut Self,
             Option<chronon_process::state::CpuState>,
-            bool,
+            threads::FrameWalk<'_>,
         ) -> Result<threads::ThreadUnwindResult>,
     ) -> Result<ThreadUnwindOutcome> {
         #[cfg(target_os = "linux")]
@@ -210,7 +238,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let mut result = time_phase!(
             self.state.collect_stats,
             self.state.stats.phase_timing.python_unwind,
-            read_python(self, cpu_state, false)
+            read_python(self, cpu_state, threads::FrameWalk::Cached)
         )?;
         #[cfg(target_os = "linux")]
         if let Some((tid, syscall)) = syscall {
@@ -245,7 +273,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         cpu_state: Option<CpuState>,
         mut thread_snapshot: Option<ThreadStateSnapshot>,
         collect_locals: bool,
-        skip_frame_walk: bool,
+        frame_walk: threads::FrameWalk<'_>,
     ) -> Result<threads::ThreadUnwindResult> {
         if self.needs_thread_suspension() || self.is_core_file() {
             return threads::unwind_stack_for_thread(
@@ -254,7 +282,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 cpu_state,
                 thread_snapshot,
                 collect_locals,
-                skip_frame_walk,
+                frame_walk,
             );
         }
         self.state.defer_sample_errors = true;
@@ -267,7 +295,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 cpu_state,
                 thread_snapshot.take(),
                 collect_locals,
-                false,
+                threads::FrameWalk::Cached,
             );
             attempts += 1;
             if attempts == MAX_RUNNING_WALK_ATTEMPTS

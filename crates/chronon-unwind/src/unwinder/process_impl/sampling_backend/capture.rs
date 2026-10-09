@@ -38,18 +38,18 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Stop a thread using `ProcessController` (Linux) or `ThreadStopper` (macOS).
     ///
     /// Returns a stop token or the ID of a Linux stop still pending.
-    /// For core files, threads are already frozen so this returns `None`.
+    /// For core files, threads are already frozen so this returns `Unavailable`.
     /// Caller must call `resume_thread` when done.
     fn stop_thread(
         &mut self,
         tid: NativeThreadId,
         #[cfg(target_os = "linux")] defer_immediately: bool,
-    ) -> SamplingThreadStop {
+    ) -> Result<SamplingThreadStop> {
         #[cfg(target_os = "linux")]
         {
             // Core file threads are already frozen; no suspension needed.
             if self.is_core_file() {
-                return SamplingThreadStop::Unavailable;
+                return Ok(SamplingThreadStop::Unavailable);
             }
 
             if let Some(controller) = self.state.process_controller.as_mut() {
@@ -66,10 +66,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 );
                 match result {
                     Ok(chronon_suspend::DeferredThreadStop::Stopped(token)) => {
-                        return SamplingThreadStop::Stopped(token);
+                        return Ok(SamplingThreadStop::Stopped(token));
                     }
                     Ok(chronon_suspend::DeferredThreadStop::Pending(stop_id)) => {
-                        return SamplingThreadStop::Pending(stop_id);
+                        return Ok(SamplingThreadStop::Pending(stop_id));
                     }
                     Err(chronon_suspend::Error::ThreadNotFound { .. }) => {
                         // Thread exited between enumeration and stop;
@@ -79,7 +79,10 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                             tid = %tid,
                             "thread exited before native unwinding"
                         );
-                        return SamplingThreadStop::Unavailable;
+                        return Ok(SamplingThreadStop::Unavailable);
+                    }
+                    Err(e) if e.is_permission_denied() || e.is_process_gone() => {
+                        return Err(e.into());
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -87,7 +90,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                             tid = %tid,
                             "failed to stop thread for native unwinding: {e}"
                         );
-                        return SamplingThreadStop::Unavailable;
+                        return Ok(SamplingThreadStop::Unavailable);
                     }
                 }
             }
@@ -99,7 +102,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 );
             }
 
-            SamplingThreadStop::Unavailable
+            Ok(SamplingThreadStop::Unavailable)
         }
 
         #[cfg(target_os = "macos")]
@@ -123,7 +126,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         "native/blocking profiling requires process controller but it was not initialized"
                     );
                 }
-                return SamplingThreadStop::Unavailable;
+                return Ok(SamplingThreadStop::Unavailable);
             };
 
             let thread_act = if let Some(port) = cached_port {
@@ -137,11 +140,11 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                             tid = %tid,
                             "failed to enumerate threads for native unwinding: {e}"
                         );
-                        return SamplingThreadStop::Unavailable;
+                        return Ok(SamplingThreadStop::Unavailable);
                     }
                 };
                 let Some(thread_act) = crate::native::find_thread_act(&thread_acts, tid) else {
-                    return SamplingThreadStop::Unavailable;
+                    return Ok(SamplingThreadStop::Unavailable);
                 };
                 thread_act
             };
@@ -151,7 +154,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 self.state.stats.phase_timing.suspend_control,
                 controller.stop_thread(thread_act)
             );
-            match result {
+            Ok(match result {
                 Ok(token) => SamplingThreadStop::Stopped(token),
                 Err(e) => {
                     tracing::warn!(
@@ -161,7 +164,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                     );
                     SamplingThreadStop::Unavailable
                 }
-            }
+            })
         }
     }
 
@@ -238,10 +241,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         state: &mut StoppedThreadState,
     ) -> Option<chronon_process::syscall::SampledSyscall> {
         let observation = state.syscall.take()?;
-        let stopped = match state.stop {
-            SamplingThreadStop::Stopped(stopped) => Some(stopped),
-            SamplingThreadStop::Pending(_) | SamplingThreadStop::Unavailable => None,
-        };
+        let stopped = state.stop.stopped();
         let interrupt_stop = stopped.is_some_and(chronon_suspend::ThreadStopped::is_interrupt_stop);
         let captured = match (&state.native_state, stopped) {
             (Some(CapturedNativeState::Live(state) | CapturedNativeState::Core(state)), _) => {
@@ -270,21 +270,23 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         &mut self,
         tstate_addr: ThreadStateAddr,
         observe_stop_state: bool,
+        allow_quiet: bool,
     ) -> Result<StoppedThreadState> {
         let Some(tid) = self.get_thread_id_for_tstate(tstate_addr)? else {
             return Ok(StoppedThreadState::default());
         };
         #[cfg(target_os = "linux")]
         let syscall = self.observe_syscall(tid);
-        Ok(self.prepare_native_thread(
+        self.prepare_native_thread(
             tid,
             observe_stop_state,
+            allow_quiet,
             #[cfg(target_os = "linux")]
             syscall,
-        ))
+        )
     }
 
-    /// Stop one native thread. Record its scheduler state if requested.
+    /// Prepare one thread for capture. Record its scheduler state if requested.
     ///
     /// Uses the scheduler state from the syscall read if available. Otherwise,
     /// reads procfs if `observe_stop_state` is true. Does not wait for the stop
@@ -293,8 +295,9 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         &mut self,
         tid: NativeThreadId,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] observe_stop_state: bool,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] allow_quiet: bool,
         #[cfg(target_os = "linux")] syscall: Option<chronon_process::syscall::SyscallObservation>,
-    ) -> StoppedThreadState {
+    ) -> Result<StoppedThreadState> {
         #[cfg(target_os = "linux")]
         let stop_observation = observe_stop_state.then(|| ThreadStopObservation {
             thread_id: tid,
@@ -310,6 +313,30 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             ),
         });
         #[cfg(target_os = "linux")]
+        if allow_quiet
+            && self.state.profiling_config.blocking
+            && !self.native_enabled()
+            && !self.is_core_file()
+            && self
+                .state
+                .process_controller
+                .as_ref()
+                .is_some_and(|controller| !controller.has_outstanding_stop(tid))
+        {
+            let read = self
+                .state
+                .quiet_reads
+                .begin(self.state.handle.pid().as_raw(), tid);
+            if let Some(read) = read {
+                return Ok(StoppedThreadState {
+                    stop: SamplingThreadStop::Quiet(read),
+                    syscall,
+                    stop_observation,
+                    ..StoppedThreadState::default()
+                });
+            }
+        }
+        #[cfg(target_os = "linux")]
         let defer_immediately = syscall
             .as_ref()
             .is_some_and(chronon_process::syscall::SyscallObservation::is_kernel_blocked)
@@ -318,7 +345,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             tid,
             #[cfg(target_os = "linux")]
             defer_immediately,
-        );
+        )?;
         let stopped_at = self.state.collect_stats.then(Instant::now);
         let native_state = if self.native_enabled() {
             time_phase!(
@@ -329,7 +356,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         } else {
             None
         };
-        StoppedThreadState {
+        Ok(StoppedThreadState {
             stop,
             native_state,
             stopped_at,
@@ -337,7 +364,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             syscall,
             #[cfg(target_os = "linux")]
             stop_observation,
-        }
+        })
     }
 
     /// Read CPU state before suspension so cpu-mode filtering reflects the live scheduler state.

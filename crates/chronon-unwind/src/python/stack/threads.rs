@@ -3,6 +3,8 @@
 //! Threads are linked from `interpreter->threads.head`. For CPU profiling,
 //! we query the shared `chronon_process::state` backend for OS thread state.
 
+use std::rc::Rc;
+
 use crate::python::stack::frames::{
     collect_frames, is_unmapped_frame_read, CollectedFrames, FrameReuseInput, FrameWalkContext,
 };
@@ -23,6 +25,7 @@ use chronon_python_engine::{
 };
 
 /// Context for sampling a thread's stack. All fields public for struct literal construction.
+#[derive(Clone, Copy)]
 pub(crate) struct ThreadSampleContext {
     /// Apply selection and mode filters here, or after combining interpreter segments.
     pub(crate) filter_thread: bool,
@@ -31,10 +34,44 @@ pub(crate) struct ThreadSampleContext {
     pub(crate) gil_holder_tstate: ThreadStateAddr,
     pub(crate) gc_frame: FrameAddr,
     pub(crate) gc_collecting: bool,
-    /// Expected interpreter owning this tstate. Used to validate tstate->interp
-    /// before writing last_profiled_frame; a freed tstate's interp back-pointer
-    /// will not match.
+    /// Expected interpreter owning this tstate. Excludes states assigned to a
+    /// different interpreter before using its frames or bookmarks.
     pub(crate) interp_addr: InterpreterStateAddr,
+    pub(crate) interp_id: i64,
+}
+
+/// Immutable frames retained with a task's scheduler observation.
+pub(crate) struct SavedPythonStack {
+    tstate: ThreadStateAddr,
+    interpreter: InterpreterStateAddr,
+    interpreter_id: i64,
+    pub(crate) thread_id: NativeThreadId,
+    frames: Rc<Vec<chronon_process::FrameInfo>>,
+}
+
+impl SavedPythonStack {
+    fn matches(&self, ctx: &ThreadSampleContext, tid: NativeThreadId) -> bool {
+        self.tstate == ctx.tstate_addr
+            && self.interpreter == ctx.interp_addr
+            && self.interpreter_id == ctx.interp_id
+            && self.thread_id == tid
+    }
+
+    fn frame_list(&self) -> chronon_process::FrameList {
+        chronon_process::FrameList::chain(Vec::new(), Rc::clone(&self.frames), 0)
+    }
+}
+
+/// Whether to read Python frames and allow bookmark-based caller reuse.
+pub(crate) enum FrameWalk<'a> {
+    Skip,
+    Cached,
+    /// Avoid target bookmarks; optionally reuse a scheduler-validated stack.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    Uncached {
+        thread_id: NativeThreadId,
+        saved_stack: Option<&'a mut Option<SavedPythonStack>>,
+    },
 }
 
 /// Returns: (`interpreter_state`, tstate) where tstate is NULL if `all_threads` is true
@@ -386,6 +423,7 @@ fn read_thread_state_for_sample<P: ProcessMemory>(
     unwinder_state: &mut RemoteUnwinderState<P>,
     current_tstate: ThreadStateAddr,
     snapshot: Option<ThreadStateSnapshot>,
+    predict_frame: bool,
 ) -> Result<ThreadStateRead> {
     if let Some(snapshot) = snapshot {
         if snapshot.tstate_addr() == current_tstate {
@@ -404,6 +442,7 @@ fn read_thread_state_for_sample<P: ProcessMemory>(
     let predicted_frame = unwinder_state
         .caches
         .frame_cache()
+        .filter(|_| predict_frame)
         .and_then(|cache| cache.predicted_top_frame(current_tstate));
 
     if let Some(frame_addr) = predicted_frame {
@@ -487,9 +526,18 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
     cpu_state_override: Option<CpuState>,
     thread_snapshot: Option<ThreadStateSnapshot>,
     collect_locals: bool,
-    skip_frame_walk: bool,
+    mut frame_walk: FrameWalk<'_>,
 ) -> Result<ThreadUnwindResult> {
     let current_tstate = ctx.tstate_addr;
+    let (quiet_tid, mut quiet_stack) = match &mut frame_walk {
+        FrameWalk::Uncached {
+            thread_id,
+            saved_stack,
+        } => (Some(*thread_id), saved_stack.take()),
+        _ => (None, None),
+    };
+    // An error or skipped thread must leave no candidate for publication.
+    let saved_stack = quiet_stack.as_deref_mut().and_then(Option::take);
 
     debug_log!(
         "Thread unwind start",
@@ -500,17 +548,39 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
     let ThreadStateRead {
         state: ts,
         frame_snapshot,
-    } = read_thread_state_for_sample(unwinder_state, current_tstate, thread_snapshot)?;
+    } = read_thread_state_for_sample(
+        unwinder_state,
+        current_tstate,
+        thread_snapshot,
+        quiet_tid.is_none(),
+    )?;
 
     // A shared GIL may name a holder from another interpreter. Never walk that
     // state using this interpreter's GC, cache, or ownership context.
     if ts.interp()? != ctx.interp_addr {
+        if let Some(tid) = quiet_tid {
+            unwinder_state.record_sample_error(SampleErrorKind::ThreadRanDuringRead);
+            return Err(Error::ThreadRanDuringRead { tid: tid.as_u64() });
+        }
         return Ok(ThreadUnwindResult {
             skipped_unmapped_read: false,
             thread_info: None,
             traversed_thread_id: None,
             next_tstate: ThreadStateAddr::NULL,
         });
+    }
+
+    let tid = ts.native_thread_id()?;
+    if let Some(expected) = quiet_tid {
+        // A thread can retire its Python state before its native task exits.
+        // Its old interpreter pointer may remain, while `next` has already
+        // become allocator data. Reject that state before following its link.
+        if tid != Some(expected) {
+            unwinder_state.record_sample_error(SampleErrorKind::ThreadRanDuringRead);
+            return Err(Error::ThreadRanDuringRead {
+                tid: expected.as_u64(),
+            });
+        }
     }
 
     // Per-thread gc_frame (3.12 fork) takes priority over per-interpreter gc_frame
@@ -522,7 +592,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
     };
 
     let next_tstate = ts.next()?;
-    let Some(tid) = ts.native_thread_id()? else {
+    let Some(tid) = tid else {
         tracing::debug!(
             target: "chronon::sampler::thread",
             tstate = format_args!("0x{:x}", current_tstate.as_usize()),
@@ -564,7 +634,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
         });
     }
 
-    if skip_frame_walk {
+    if matches!(frame_walk, FrameWalk::Skip) {
         return Ok(ThreadUnwindResult {
             skipped_unmapped_read: false,
             thread_info: Some(ThreadInfo {
@@ -593,22 +663,33 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
 
     let base_frame_addr = ts.base_frame()?;
 
-    let frame_reuse_input =
-        frame_reuse_input_for_thread_state(unwinder_state, &ts, ctx.interp_addr)?;
+    let frame_reuse_input = if matches!(frame_walk, FrameWalk::Cached) {
+        frame_reuse_input_for_thread_state(unwinder_state, &ts, ctx.interp_addr)?
+    } else {
+        None
+    };
 
-    let collected_frames = collect_frames(
-        unwinder_state,
-        FrameWalkContext {
-            track_entry_frames: ctx.track_entry_frames || unwinder_state.native_enabled(),
-            initial_frame: frame_addr,
-            base_frame: base_frame_addr,
-            gc_frame,
-            thread_id: tid,
-        },
-        current_tstate,
-        frame_snapshot,
-        frame_reuse_input,
-    );
+    // Other threads can change GC markers and objects referenced by locals.
+    let quiet_stack =
+        quiet_stack.filter(|_| !collect_locals && !ctx.track_entry_frames && gc_frame.is_null());
+    let saved_stack = saved_stack.filter(|stack| quiet_stack.is_some() && stack.matches(ctx, tid));
+    let collected_frames = if let Some(stack) = &saved_stack {
+        Ok(CollectedFrames::Complete(stack.frame_list()))
+    } else {
+        collect_frames(
+            unwinder_state,
+            FrameWalkContext {
+                track_entry_frames: ctx.track_entry_frames || unwinder_state.native_enabled(),
+                initial_frame: frame_addr,
+                base_frame: base_frame_addr,
+                gc_frame,
+                thread_id: tid,
+            },
+            current_tstate,
+            frame_snapshot,
+            frame_reuse_input,
+        )
+    };
     let collected_frames = match collected_frames {
         Ok(frames) => frames,
         Err(error)
@@ -635,10 +716,26 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
             )));
         }
     };
-    let (frame_list, incomplete_reason) = match collected_frames {
+    let (mut frame_list, incomplete_reason) = match collected_frames {
         CollectedFrames::Complete(frames) => (frames, None),
         CollectedFrames::Incomplete { frames, reason } => (frames, Some(reason)),
     };
+
+    if let Some(slot) = quiet_stack {
+        if let Some(stack) = saved_stack {
+            *slot = Some(stack);
+        } else if incomplete_reason.is_none() && frame_list.iter().all(|f| !f.is_synthetic()) {
+            let stack = SavedPythonStack {
+                tstate: current_tstate,
+                interpreter: ctx.interp_addr,
+                interpreter_id: ctx.interp_id,
+                thread_id: tid,
+                frames: Rc::new(frame_list.into_vec()),
+            };
+            frame_list = stack.frame_list();
+            *slot = Some(stack);
+        }
+    }
 
     // Locals use the live top. Synthetic frames do not count toward the
     // expected Python depth.

@@ -4,6 +4,8 @@
 //! providing methods like `init()` and `get_stack_trace()`.
 
 pub(crate) mod interpreter_threads;
+#[cfg(target_os = "linux")]
+pub(super) mod quiet;
 mod sampling_backend;
 
 use std::time::Instant;
@@ -57,7 +59,7 @@ struct OsThread {
     id: NativeThreadId,
 }
 
-/// State captured while a thread is stopped for unwinding.
+/// State captured while a thread is stopped or remains asleep during a read.
 #[derive(Default)]
 struct StoppedThreadState {
     stop: SamplingThreadStop,
@@ -96,8 +98,8 @@ impl StoppedThreadState {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-/// Ownership state of a sampling stop.
+#[derive(Default)]
+/// A sampling stop or an observation that must be validated after reading.
 enum SamplingThreadStop {
     /// No stop was acquired. Core files and nonblocking read paths use this.
     #[default]
@@ -107,6 +109,9 @@ enum SamplingThreadStop {
     Pending(u64),
     /// The controller owns a completed stop token.
     Stopped(chronon_suspend::ThreadStopped),
+    /// A sleeping Python thread, checked again after reading its stack.
+    #[cfg(target_os = "linux")]
+    Quiet(quiet::QuietRead),
 }
 
 /// Options for one stack capture.
@@ -137,27 +142,39 @@ enum PendingPythonRead {
 }
 
 impl PendingPythonRead {
-    /// Return true when Python frames should be skipped for this stop state.
-    fn skip_walk(self, stop_state: crate::ThreadStopState) -> bool {
-        matches!(self, Self::Skip) && matches!(stop_state, crate::ThreadStopState::Pending(_))
+    fn frame_walk(self, stop: &mut SamplingThreadStop) -> threads::FrameWalk<'_> {
+        if matches!(self, Self::Skip) && matches!(stop.state(), crate::ThreadStopState::Pending(_))
+        {
+            return threads::FrameWalk::Skip;
+        }
+        #[cfg(target_os = "linux")]
+        if let SamplingThreadStop::Quiet(read) = stop {
+            return threads::FrameWalk::Uncached {
+                thread_id: read.tid,
+                saved_stack: Some(&mut read.stack),
+            };
+        }
+        threads::FrameWalk::Cached
     }
 }
 
 impl SamplingThreadStop {
-    fn stopped(self) -> Option<chronon_suspend::ThreadStopped> {
+    fn stopped(&self) -> Option<chronon_suspend::ThreadStopped> {
         match self {
-            Self::Stopped(stopped) => Some(stopped),
+            Self::Stopped(stopped) => Some(*stopped),
             Self::Unavailable => None,
             #[cfg(target_os = "linux")]
-            Self::Pending(_) => None,
+            Self::Pending(_) | Self::Quiet(_) => None,
         }
     }
 
-    fn state(self) -> crate::ThreadStopState {
+    fn state(&self) -> crate::ThreadStopState {
         match self {
             Self::Unavailable => crate::ThreadStopState::None,
             #[cfg(target_os = "linux")]
-            Self::Pending(stop_id) => crate::ThreadStopState::Pending(stop_id),
+            Self::Quiet(_) => crate::ThreadStopState::None,
+            #[cfg(target_os = "linux")]
+            Self::Pending(stop_id) => crate::ThreadStopState::Pending(*stop_id),
             Self::Stopped(stopped) => crate::ThreadStopState::Completed(stopped.stop_id()),
         }
     }
@@ -190,6 +207,7 @@ fn thread_sample_context(
         gc_frame: state.gc_frame,
         gc_collecting: state.gc_collecting,
         interp_addr: state.address,
+        interp_id: state.interpreter_id,
     }
 }
 

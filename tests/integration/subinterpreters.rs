@@ -253,7 +253,7 @@ fn default_capture_excludes_subinterpreter_frames() {
             },
         )
         .unwrap();
-        let trace = sampler.sample().unwrap();
+        let trace = sample_with_stacks(|| sampler.sample().unwrap());
         assert_eq!(trace.len(), 1);
         assert_eq!(trace[0].interpreter_id, 0);
         let names: Vec<_> = trace[0]

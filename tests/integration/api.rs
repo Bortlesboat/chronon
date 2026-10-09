@@ -468,7 +468,16 @@ mod native_mode {
         .expect("Failed to attach with native mode");
 
         // WHEN
-        let trace = sampler.sample().expect("Sample failed");
+        // Native capture may first report a thread whose stop is pending.
+        let trace = crate::support::poll_with_backoff(MAX_TRIES, || {
+            let trace = sampler.sample().expect("Sample failed");
+            let first = trace
+                .iter()
+                .flat_map(|interpreter| &interpreter.threads)
+                .next()?;
+            (!first.stack.is_empty()).then_some(trace)
+        })
+        .expect("native thread stack remained empty while waiting for its stop");
         let thread = trace
             .iter()
             .flat_map(|interpreter| &interpreter.threads)

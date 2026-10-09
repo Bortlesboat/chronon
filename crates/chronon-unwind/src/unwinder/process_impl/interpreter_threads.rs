@@ -120,12 +120,14 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 continue;
             }
             let mut interpreter_id = group.states[0].interpreter_id;
-            let outcome =
-                self.capture_thread(group.states[0].address, options, |unwinder, cpu, skip| {
+            let outcome = self.capture_thread(
+                group.states[0].address,
+                options,
+                |unwinder, cpu, frame_walk| {
                     let segment = unwinder.read_thread_group(
                         group,
                         cpu,
-                        skip,
+                        frame_walk,
                         options,
                         &mut scratch.segments,
                         &mut scratch.markers,
@@ -143,7 +145,8 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         traversed_thread_id,
                         next_tstate: ThreadStateAddr::NULL,
                     })
-                })?;
+                },
+            )?;
             if let Some(thread_id) = outcome.python.traversed_thread_id {
                 self.state.seen_threads.insert(thread_id);
             }
@@ -252,7 +255,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         &mut self,
         group: &ThreadGroup,
         cpu: Option<CpuState>,
-        skip: bool,
+        frame_walk: threads::FrameWalk<'_>,
         options: CaptureOptions,
         segments: &mut Vec<(i64, ThreadInfo)>,
         markers: &mut FxHashMap<i64, FrameInfo>,
@@ -267,8 +270,22 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             let mut context = thread_sample_context(read.state, candidate.address);
             context.filter_thread = false;
             context.track_entry_frames = true;
-            let result =
-                self.unwind_python_for_capture(&context, cpu, None, options.collect_locals, skip)?;
+            let result = self.unwind_python_for_capture(
+                &context,
+                cpu,
+                None,
+                options.collect_locals,
+                match &frame_walk {
+                    threads::FrameWalk::Skip => threads::FrameWalk::Skip,
+                    threads::FrameWalk::Cached => threads::FrameWalk::Cached,
+                    threads::FrameWalk::Uncached { thread_id, .. } => {
+                        threads::FrameWalk::Uncached {
+                            thread_id: *thread_id,
+                            saved_stack: None,
+                        }
+                    }
+                },
+            )?;
             if result.traversed_thread_id != Some(group.id) {
                 // A retired or reused state invalidates this group's snapshot,
                 // but other OS threads can still contribute to the sample.
@@ -694,7 +711,7 @@ mod tests {
                 .read_thread_group(
                     &scratch.groups[0],
                     None,
-                    true,
+                    threads::FrameWalk::Skip,
                     CaptureOptions::default(),
                     &mut scratch.segments,
                     &mut scratch.markers

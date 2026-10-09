@@ -1,7 +1,7 @@
 //! Native unwind finalization, symbolization, and Python-stack alignment.
 
 use chronon_native_engine::capture_contract::{CapturedState, ThreadCapture};
-use chronon_process::Process;
+use chronon_process::{NativeThreadId, Process};
 
 use crate::native::{is_fatal_native_truncation, NativeFramehopErrorKind};
 use crate::time_phase;
@@ -42,10 +42,13 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         state.native_state = Some(native_state);
     }
 
-    /// Resume a thread after unwinding. Must be called even if unwinding failed.
+    /// Resume a stopped thread or validate a quiet read, even if unwinding failed.
     pub(super) fn finish_thread_unwind(
         &mut self,
         state: StoppedThreadState,
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] sampled_tid: Option<
+            NativeThreadId,
+        >,
     ) -> Result<Option<CapturedNativeState>> {
         let StoppedThreadState {
             stop,
@@ -54,6 +57,17 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             ..
         } = state;
 
+        #[cfg(target_os = "linux")]
+        if let SamplingThreadStop::Quiet(read) = stop {
+            let tid = read.tid;
+            if self.state.quiet_reads.finish(read, sampled_tid) {
+                return Ok(None);
+            }
+            self.state.caches.invalidate();
+            self.state
+                .record_sample_error(crate::stats::SampleErrorKind::ThreadRanDuringRead);
+            return Err(Error::ThreadRanDuringRead { tid: tid.as_u64() });
+        }
         if let SamplingThreadStop::Stopped(stopped) = stop {
             let resumed = self.resume_thread(stopped);
             if let Some(stopped_at) = stopped_at {
@@ -222,5 +236,143 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
             sink.finish()
         );
         Ok(FrameList::from_hybrid(frames))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod quiet_tests {
+    use super::*;
+    use crate::unwinder::process_impl::quiet::QuietRead;
+    use chronon_process::{LinuxProcess, NativeThreadId};
+    use chronon_python_engine::{InterpreterStateAddr, ThreadStateAddr};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn newly_observed_thread_permission_error_reaches_caller() {
+        let pid = std::process::id() as i32;
+        // SAFETY: gettid takes no pointers and has no extra preconditions.
+        let tid = NativeThreadId::try_from(unsafe { libc::gettid() }).unwrap();
+        let process = Process::Linux(LinuxProcess::new(pid).unwrap());
+        let offsets = chronon_python_engine::offsets::test_support::debug_offsets();
+        let mut unwinder = RemoteUnwinder::new_for_test(process, offsets)
+            .unwrap()
+            .into_initialized();
+        unwinder.state.process_controller = Some(chronon_suspend::ProcessController::new(pid));
+        // An untracked task belonging to this process reaches PTRACE_SEIZE.
+        // Linux rejects tracing oneself; that denial must retain its type.
+        let error = match unwinder.prepare_native_thread(tid, false, false, None) {
+            Err(error) => error,
+            Ok(_) => panic!("self-ptrace permission error was hidden"),
+        };
+        assert!(error.is_permission_denied(), "{error:?}");
+        assert!(error.is_self_ptrace_denied(), "{error:?}");
+    }
+
+    #[test]
+    fn quiet_capture_validates_sleep_reblocking_and_exit() {
+        let pid = std::process::id() as i32;
+        let schedstat = std::fs::read_to_string("/proc/self/schedstat").unwrap();
+        if schedstat.split_ascii_whitespace().nth(2) == Some("0") {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sleeper = std::thread::spawn(move || {
+            // SAFETY: gettid has no pointer arguments or additional preconditions.
+            let tid = NativeThreadId::try_from(unsafe { libc::gettid() }).unwrap();
+            for _ in 0..2 {
+                tx.send(tid).unwrap();
+                std::thread::park();
+            }
+        });
+        let tid = rx.recv().unwrap();
+        let begin_read = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(read) = QuietRead::begin(pid, tid) {
+                    break read;
+                }
+                assert!(Instant::now() < deadline, "thread never went to sleep");
+                std::thread::yield_now();
+            }
+        };
+        let process = Process::Linux(LinuxProcess::new(pid).unwrap());
+        let offsets = chronon_python_engine::offsets::test_support::debug_offsets();
+        let mut unwinder = RemoteUnwinder::new_for_test(process, offsets)
+            .unwrap()
+            .into_initialized();
+        let interpreter = InterpreterStateAddr::new(0x1000);
+        let tstate = ThreadStateAddr::new(0x2000);
+        unwinder.state.caches.remember_tstate(interpreter, tstate);
+
+        let mut state = StoppedThreadState {
+            stop: SamplingThreadStop::Quiet(begin_read()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            crate::unwinder::process_impl::PendingPythonRead::Skip.frame_walk(&mut state.stop),
+            crate::python::stack::threads::FrameWalk::Uncached { .. }
+        ));
+        assert!(unwinder
+            .finish_thread_unwind(state, None)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            unwinder.state.caches.predicted_tstate(interpreter),
+            Some(tstate)
+        );
+
+        // A capture without saved frames must retain the original descriptor.
+        // Reopening procfs with this deliberately invalid pid would fail.
+        let read = unwinder.state.quiet_reads.begin(-1, tid).unwrap();
+        assert!(read.stack.is_none());
+        let state = StoppedThreadState {
+            stop: SamplingThreadStop::Quiet(read),
+            ..Default::default()
+        };
+        assert!(unwinder
+            .finish_thread_unwind(state, Some(tid))
+            .unwrap()
+            .is_none());
+        let state = StoppedThreadState {
+            stop: SamplingThreadStop::Quiet(unwinder.state.quiet_reads.begin(-1, tid).unwrap()),
+            ..Default::default()
+        };
+        let different_tid = NativeThreadId::try_from(tid.as_u64() + 1).unwrap();
+        assert!(matches!(
+            unwinder.finish_thread_unwind(state, Some(different_tid)),
+            Err(Error::ThreadRanDuringRead { tid: actual }) if actual == tid.as_u64()
+        ));
+        assert!(unwinder
+            .state
+            .caches
+            .predicted_tstate(interpreter)
+            .is_none());
+        unwinder.state.caches.remember_tstate(interpreter, tstate);
+
+        let state = StoppedThreadState {
+            stop: SamplingThreadStop::Quiet(begin_read()),
+            ..Default::default()
+        };
+        sleeper.thread().unpark();
+        assert_eq!(rx.recv().unwrap(), tid);
+        let after_wake = StoppedThreadState {
+            stop: SamplingThreadStop::Quiet(begin_read()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            unwinder.finish_thread_unwind(state, Some(tid)),
+            Err(Error::ThreadRanDuringRead { tid: actual }) if actual == tid.as_u64()
+        ));
+        assert!(unwinder
+            .state
+            .caches
+            .predicted_tstate(interpreter)
+            .is_none());
+        sleeper.thread().unpark();
+        sleeper.join().unwrap();
+        assert!(matches!(
+            unwinder.finish_thread_unwind(after_wake, Some(tid)),
+            Err(Error::ThreadRanDuringRead { tid: actual }) if actual == tid.as_u64()
+        ));
     }
 }

@@ -4,7 +4,7 @@
 //! `PTRACE_INTERRUPT` for subsequent stops.
 //!
 //! Threads are discovered structurally from `/proc/PID/task`. New threads are
-//! explicitly seized at a bounded cadence while sampling.
+//! explicitly seized on demand or at a bounded cadence while sampling.
 //!
 //! Group-stops (from SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU) require `PTRACE_LISTEN`
 //! instead of `PTRACE_CONT` for seized threads. The wait status distinguishes
@@ -28,7 +28,9 @@ use nix::sys::signal::Signal;
 use nix::sys::wait::{WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::marker::PhantomData;
+use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tracing::{debug, trace};
@@ -336,14 +338,24 @@ impl ProcessController {
         Ok(())
     }
     fn seize_one_thread(&mut self, tid: i32) -> Result<SeizeOutcome> {
-        let task_path = format!("/proc/{}/task/{tid}", self.pid);
-        match std::fs::metadata(&task_path) {
+        // The fixed prefix and two signed i32 values fit without heap storage.
+        let mut task_buffer = [0; 40];
+        let capacity = task_buffer.len();
+        let mut remaining = &mut task_buffer[..];
+        write!(remaining, "/proc/{}/task/{tid}", self.pid).map_err(chronon_process::Error::from)?;
+        let len = capacity - remaining.len();
+        let task_path = std::ffi::OsStr::from_bytes(&task_buffer[..len]);
+        match std::fs::metadata(task_path) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(SeizeOutcome::Gone);
             }
             Err(error) => {
-                return Err(map_proc_task_read_error(self.pid, &task_path, error));
+                return Err(map_proc_task_read_error(
+                    self.pid,
+                    &task_path.to_string_lossy(),
+                    error,
+                ));
             }
         }
 
@@ -468,6 +480,7 @@ impl ProcessController {
 
     /// Stop a thread for sampling without repeatedly waiting on an already
     /// queued `PTRACE_INTERRUPT`.
+    /// Seizes newly observed tasks without waiting for periodic discovery.
     pub fn stop_thread_deferred(
         &mut self,
         native_tid: NativeThreadId,
@@ -488,6 +501,11 @@ impl ProcessController {
         let tid = i32::try_from(native_tid.as_u64()).map_err(|_| Error::InvalidNativeThreadId {
             tid: i128::from(native_tid.as_u64()),
         })?;
+        if !self.threads.contains_key(&tid)
+            && matches!(self.seize_one_thread(tid)?, SeizeOutcome::Gone)
+        {
+            return Err(Error::ThreadNotFound { tid: native_tid });
+        }
         let (generation, timeout) = match self.threads.get(&tid).copied() {
             Some(ThreadState::Stopped { reason, generation }) => {
                 trace!(target: "chronon::ptrace::thread", tid, ?reason, "thread already stopped");
@@ -541,6 +559,11 @@ impl ProcessController {
             .collect();
         for tid in tids {
             let native_tid = NativeThreadId::try_from(tid)?;
+            // An earlier exec event can retire another TID in this snapshot.
+            // Cleanup must not seize a task or request another interrupt.
+            if !self.has_outstanding_stop(native_tid) {
+                continue;
+            }
             match self.stop_thread_deferred(native_tid) {
                 Ok(DeferredThreadStop::Stopped(stopped)) => {
                     if let Err(error) = self.continue_thread(stopped, None) {

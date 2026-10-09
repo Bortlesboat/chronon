@@ -179,8 +179,8 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
                 })?
         } else {
             match parse_frame_from_chunks(self.state, frame_addr, &self.chunks) {
-                Ok(result) => result,
-                Err(_) => parse_frame_object_or_snapshot(
+                Ok(Some(result)) => result,
+                Ok(None) | Err(_) => parse_frame_object_or_snapshot(
                     self.state,
                     frame_addr,
                     self.top_frame_snapshot.as_ref(),

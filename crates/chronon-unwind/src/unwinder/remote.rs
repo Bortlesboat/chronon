@@ -51,6 +51,8 @@ pub(crate) struct RemoteUnwinderState<P: ProcessMemory> {
     pub(crate) interpreter_addr: InterpreterStateAddr,
     pub(crate) tstate_addr: ThreadStateAddr,
     pub(crate) caches: PythonCaches,
+    #[cfg(target_os = "linux")]
+    pub(crate) quiet_reads: super::process_impl::quiet::QuietThreads,
 
     pub(crate) seen_interpreters: FxHashSet<InterpreterStateAddr>,
     pub(crate) seen_threads: FxHashSet<NativeThreadId>,
@@ -215,6 +217,8 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
             #[cfg(target_os = "macos")]
             mac_threads_scratch: Vec::new(),
             process_controller: None,
+            #[cfg(target_os = "linux")]
+            quiet_reads: Default::default(),
             process_exit_watcher: None,
             #[cfg(target_os = "linux")]
             syscall_sampler,

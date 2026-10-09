@@ -134,6 +134,8 @@ sample_error_kinds! {
     "Thread State" {
         /// Failed to read thread state from remote memory
         ThreadStateReadFailure = 40 => "Read failure",
+        /// A sleeping thread woke during a stack read.
+        ThreadRanDuringRead = 41 => "Thread woke during read",
     }
 
     "Native Unwinding" {

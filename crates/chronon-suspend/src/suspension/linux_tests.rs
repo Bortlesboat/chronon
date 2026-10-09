@@ -287,6 +287,14 @@ fn seize_exited_thread_is_not_a_permission_error() {
     assert!(matches!(outcome, SeizeOutcome::Gone));
     assert!(controller.threads.is_empty());
     assert!(matches!(
+        controller.stop_thread_deferred(native_tid(pid)),
+        Err(Error::ThreadNotFound { tid }) if tid == native_tid(pid)
+    ));
+    assert!(matches!(
+        controller.queue_thread_stop(native_tid(pid)),
+        Err(Error::ThreadNotFound { tid }) if tid == native_tid(pid)
+    ));
+    assert!(matches!(
         controller.seize_all_threads(),
         Err(Error::Process(chronon_process::Error::ProcessNotFound { pid: exited }))
             if exited == pid
@@ -309,6 +317,14 @@ fn seize_live_traced_thread_preserves_permission_error() {
             ..
         }))
     ));
+    assert!(other
+        .stop_thread_deferred(native_tid(pid))
+        .unwrap_err()
+        .is_permission_denied());
+    assert!(other
+        .queue_thread_stop(native_tid(pid))
+        .unwrap_err()
+        .is_permission_denied());
     assert!(other.threads.is_empty());
     assert_eq!(tracer_pid(pid), nix::unistd::gettid().as_raw());
     owner.detach().expect("detach child");
@@ -367,6 +383,51 @@ fn simulated_slow_stop_times_out_then_second_stop_recovers() {
     controller
         .continue_thread(token, None)
         .expect("recovered late stop should still be resumable");
+}
+
+#[test]
+fn deferred_stop_seizes_an_untracked_task_without_discovery() {
+    let _serial = test_serial_guard();
+    if !can_ptrace() {
+        return;
+    }
+
+    let fixture = ChildGuard::spawn_sleep();
+    let pid = fixture.pid();
+    let unrelated = ChildGuard::spawn_sleep();
+    let mut controller = ProcessController::new(pid);
+    let discover_at = Instant::now() + Duration::from_secs(60);
+    controller.next_thread_discovery = Some(discover_at);
+    assert!(matches!(
+        controller.queue_thread_stop(native_tid(unrelated.pid())),
+        Err(Error::ThreadNotFound { .. })
+    ));
+    assert_eq!(tracer_pid(unrelated.pid()), 0);
+
+    controller.set_pending_stop_delay_for_test(pid, Duration::from_secs(60));
+    assert!(matches!(
+        controller.queue_thread_stop(native_tid(pid)),
+        Ok(DeferredThreadStop::Pending(1))
+    ));
+    assert!(matches!(
+        controller.stop_thread_deferred(native_tid(pid)),
+        Ok(DeferredThreadStop::Pending(1))
+    ));
+    assert_eq!(controller.next_stop_generation, 2);
+    assert_eq!(controller.next_thread_discovery, Some(discover_at));
+
+    controller.test_stop_delay.remove(&pid);
+    let stopped = controller
+        .stop_thread(native_tid(pid))
+        .expect("newly seized task should stop");
+    assert!(matches!(
+        controller.stop_thread_deferred(native_tid(pid)),
+        Ok(DeferredThreadStop::Stopped(token)) if token.stop_id() == stopped.stop_id()
+    ));
+    assert_eq!(controller.next_stop_generation, 2);
+    controller
+        .continue_thread(stopped, None)
+        .expect("resume task");
 }
 
 #[test]
