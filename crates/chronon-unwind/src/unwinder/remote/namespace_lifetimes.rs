@@ -15,7 +15,7 @@ pub(super) enum NamespaceLifetimes {
 }
 
 impl NamespaceLifetimes {
-    pub(super) fn begin_sample(&mut self, ids: &mut ThreadMappings) {
+    pub(super) fn validate_mappings(&mut self, ids: &mut ThreadMappings) {
         if let Self::Pidfds(watcher) = self {
             if let Err(error) = watcher.validate(ids) {
                 tracing::debug!(%error, "Thread exit monitoring failed; using procfs identity checks");

@@ -169,6 +169,14 @@ pub(super) struct NamespaceThreadIds {
 
 #[cfg(target_os = "linux")]
 impl NamespaceThreadIds {
+    fn refresh(&mut self) {
+        for (_, _, validated) in self.ids.values_mut() {
+            *validated = false;
+        }
+        self.lifetimes.validate_mappings(&mut self.ids);
+        self.scanned = false;
+    }
+
     fn resolve(
         &mut self,
         pid: chronon_process::Pid,
@@ -193,7 +201,8 @@ impl NamespaceThreadIds {
         use std::os::unix::fs::MetadataExt;
 
         if let Some((reader, inode, validated)) = self.ids.get_mut(&target) {
-            // Validate identity once per capture; live pidfds avoid pathname checks.
+            // Check each cached identity once per capture.
+            // A live pidfd avoids another procfs inode check.
             if *validated
                 || std::fs::metadata(format!("/proc/{pid}/task/{reader}/status"))
                     .is_ok_and(|metadata| metadata.ino() == *inode)
@@ -268,13 +277,9 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn begin_namespace_sample(&mut self) {
+    pub(super) fn refresh_namespace_thread_ids(&mut self) {
         if let Some(ids) = &mut self.namespace_tids {
-            for (_, _, validated) in ids.ids.values_mut() {
-                *validated = false;
-            }
-            ids.lifetimes.begin_sample(&mut ids.ids);
-            ids.scanned = false;
+            ids.refresh();
         }
     }
 

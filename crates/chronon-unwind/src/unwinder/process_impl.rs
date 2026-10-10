@@ -418,7 +418,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
             // A changing target can make this best-effort preparation fail;
             // the first capture will resolve any remaining mappings normally.
             if self.state.namespace_tids.is_some() {
-                if let Err(error) = self.prepare_namespace_threads() {
+                if let Err(error) = self.cache_namespace_thread_ids() {
                     tracing::debug!(%error, "Namespace thread preparation deferred to capture");
                 }
             }
@@ -429,7 +429,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
     }
 
     #[cfg(target_os = "linux")]
-    fn prepare_namespace_threads(&mut self) -> Result<()> {
+    fn cache_namespace_thread_ids(&mut self) -> Result<()> {
         let read_spec = RemoteInterpreterStateReadSpec::new(
             &self.state.debug_offsets,
             self.state.runtime,
@@ -694,7 +694,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         self.state.seen_threads.clear();
         let result = (|| {
             #[cfg(target_os = "linux")]
-            self.state.begin_namespace_sample();
+            self.state.refresh_namespace_thread_ids();
             if options.subinterpreters {
                 self.capture_all_interpreters(options, sink)?;
             } else if !self.state.interpreter_addr.is_null() {
