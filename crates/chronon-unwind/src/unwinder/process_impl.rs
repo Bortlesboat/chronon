@@ -414,10 +414,61 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
             let status = std::fs::read(format!("/proc/{}/status", self.state.handle.pid()))?;
             self.state.namespace_tids =
                 super::remote::namespace_thread_ids(&status).map(|_| Default::default());
+            // Create thread-lifetime handles before the sampling clock starts.
+            // A changing target can make this best-effort preparation fail;
+            // the first capture will resolve any remaining mappings normally.
+            if self.state.namespace_tids.is_some() {
+                if let Err(error) = self.prepare_namespace_threads() {
+                    tracing::debug!(%error, "Namespace thread preparation deferred to capture");
+                }
+            }
         }
 
         // Convert to Initialized state using the helper in remote.rs
         Ok(self.into_initialized())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_namespace_threads(&mut self) -> Result<()> {
+        let read_spec = RemoteInterpreterStateReadSpec::new(
+            &self.state.debug_offsets,
+            self.state.runtime,
+            false,
+        )?;
+        let mut interpreters = chronon_python_engine::InterpreterStateWalk::default();
+        let mut next_interpreter = self.state.interpreter_addr;
+        while let Some(address) = interpreters.visit(next_interpreter).map_err(|error| {
+            Error::InvalidData(format!("corrupted CPython interpreter list: {error}"))
+        })? {
+            let interpreter = read_spec.read(&self.state.handle, address)?;
+            next_interpreter = interpreter.next;
+            let mut threads = chronon_python_engine::ThreadStateWalk::default();
+            let mut next_thread = starting_tstate(interpreter, &self.state)
+                .unwrap_or(chronon_python_engine::ThreadStateAddr::NULL);
+            while let Some(thread_address) = threads.visit(next_thread).map_err(|error| {
+                Error::InvalidData(format!("corrupted CPython thread list: {error}"))
+            })? {
+                let thread = chronon_python_engine::RemoteThreadState::read(
+                    &self.state.handle,
+                    thread_address,
+                    &self.state.debug_offsets,
+                )?;
+                next_thread = thread.next()?;
+                if thread.interp()? == address {
+                    self.state.native_thread_id(&thread)?;
+                }
+                if !self.state.tstate_addr.is_null()
+                    || (matches!(self.state.thread_selection, ThreadSelection::OnlyActive)
+                        && !self.state.runtime.is_free_threaded())
+                {
+                    break;
+                }
+            }
+            if !self.state.python_config.subinterpreters {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 

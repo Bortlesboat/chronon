@@ -155,10 +155,16 @@ impl From<super::config::PythonUnwindConfig> for PythonRuntimeConfig {
 }
 
 #[cfg(target_os = "linux")]
+mod namespace_lifetimes;
+#[cfg(target_os = "linux")]
+use namespace_lifetimes::NamespaceLifetimes;
+
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 pub(super) struct NamespaceThreadIds {
     ids: rustc_hash::FxHashMap<NativeThreadId, (NativeThreadId, u64, bool)>,
     scanned: bool,
+    lifetimes: NamespaceLifetimes,
 }
 
 #[cfg(target_os = "linux")]
@@ -168,17 +174,32 @@ impl NamespaceThreadIds {
         pid: chronon_process::Pid,
         target: NativeThreadId,
     ) -> Result<Option<NativeThreadId>> {
+        let Some((reader, inode)) = self.lookup(pid, target)? else {
+            return Ok(None);
+        };
+        if !self.lifetimes.track(pid, target, reader, inode) {
+            self.ids.remove(&target);
+            return Ok(None);
+        }
+        Ok(Some(reader))
+    }
+
+    fn lookup(
+        &mut self,
+        pid: chronon_process::Pid,
+        target: NativeThreadId,
+    ) -> Result<Option<(NativeThreadId, u64)>> {
         use std::io::Read;
         use std::os::unix::fs::MetadataExt;
 
         if let Some((reader, inode, validated)) = self.ids.get_mut(&target) {
-            // Revalidate the pathname once per capture: numeric TIDs can be reused.
+            // Validate identity once per capture; live pidfds avoid pathname checks.
             if *validated
                 || std::fs::metadata(format!("/proc/{pid}/task/{reader}/status"))
                     .is_ok_and(|metadata| metadata.ino() == *inode)
             {
                 *validated = true;
-                return Ok(Some(*reader));
+                return Ok(Some((*reader, *inode)));
             }
             self.ids.remove(&target);
         }
@@ -207,10 +228,14 @@ impl NamespaceThreadIds {
                     Err(error) => return Err(error.into()),
                 }
             }
+            self.lifetimes.clear();
             self.ids = ids;
             self.scanned = true;
         }
-        Ok(self.ids.get(&target).map(|&(reader, _, _)| reader))
+        Ok(self
+            .ids
+            .get(&target)
+            .map(|&(reader, inode, _)| (reader, inode)))
     }
 }
 
@@ -248,6 +273,7 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
             for (_, _, validated) in ids.ids.values_mut() {
                 *validated = false;
             }
+            ids.lifetimes.begin_sample(&mut ids.ids);
             ids.scanned = false;
         }
     }
