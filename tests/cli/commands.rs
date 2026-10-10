@@ -3325,7 +3325,8 @@ time.sleep(30)
         let wrapper_escaped = escape_single_quoted_literal(&wrapper_path.to_string_lossy());
         let root_script_path = temp_dir.path().join("root_script.py");
 
-        write_script(&wrapper_path, "#!/bin/sh\nsleep 0.05\nexit 0\n");
+        // Keep one PID so tree discovery cannot also count a separate sleep child.
+        write_script(&wrapper_path, "#!/bin/sh\nexec sleep 0.05\n");
 
         let root_script = format!(
             "import socket, subprocess, time\n\
