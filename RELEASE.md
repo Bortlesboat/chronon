@@ -31,6 +31,21 @@ Push the candidate commit to a branch beginning with `release-ci-test/`. The
 release workflow will build and verify every platform without creating a tag or
 GitHub release.
 
+Rehearsals also build a non-PGO baseline with the same release toolchain and
+cargo-dist settings. The performance comparison extracts both binaries from
+their archives. It uses five alternating pairs on workloads outside the PGO
+training set. It measures maximum sample rates, profiler CPU cost at a requested
+1,000 Hz, achieved capture rates, and replay CPU time. The Python workload's CPU
+time is excluded. Replay reads the same input for both builds and requires
+identical output bytes.
+
+Read the job summaries and the `release-performance-<target>` artifacts.
+They include the archive and binary hashes, raw measurements, paired changes,
+and the range across pairs. Review timing changes for noise before treating
+small differences as regressions. Failed commands, empty captures, and unequal
+replay outputs fail the rehearsal. Production release runs skip the baseline
+build and performance comparison.
+
 Inspect the `release-assets` workflow artifact before merging. The rehearsal
 must succeed for all five targets:
 
@@ -39,6 +54,40 @@ must succeed for all five targets:
 - `aarch64-unknown-linux-musl`
 - `x86_64-unknown-linux-gnu`
 - `x86_64-unknown-linux-musl`
+
+## Profile-guided optimization
+
+Each target builds an instrumented binary, trains it on its native runner, then
+rebuilds the release archive with the resulting PGO profile. Both passes use
+cargo-dist, the `dist` Cargo profile, and cargo-auditable. The profile is generated
+from the release source with the pinned Rust toolchain and its `llvm-profdata`.
+Training uses Python 3.15 and requires observed frame-cache reuse.
+
+Training covers shallow, deep, and changing Python stacks; multiple threads;
+cached and uncached sampling; blocking, CPU, GIL, and wall modes; hybrid and
+native-only stacks; fixed and maximum rates; and all local output formats.
+Compressed and uncompressed binary captures are replayed into every local
+format and merged. Pyroscope uploads go to a temporary local HTTP receiver.
+A failed capture, empty sample set, failed replay, or invalid PGO profile stops
+the build. Training summaries and logs are saved in the
+`release-pgo-<target>` workflow artifacts.
+
+To run the same build locally, install the release tools, the target's build
+dependencies, Python 3.15 or newer, and `llvm-tools-preview` for the active Rust
+toolchain. Then run, for example:
+
+```bash
+scripts/build_release_pgo.sh x86_64-unknown-linux-gnu --output-format=json \
+  >local-manifest.json
+```
+
+Set `PGO_PYTHON` to select a Python executable. On macOS, first run
+`scripts/codesign_macos_python.sh` for that Python with `RUNNER_TEMP` set to a
+temporary directory. Training uses passwordless sudo there, as the test jobs do.
+Profiles, logs, and instrumented Cargo builds stay under `target/release-pgo/`.
+Cargo-dist replaces the archives in `target/distrib/` during the final pass.
+Use them only after the script succeeds. Ordinary `cargo build --release`
+builds do not use PGO.
 
 ## Publish
 

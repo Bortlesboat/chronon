@@ -15,9 +15,15 @@ on:
       - .cargo/config.toml
       - dist-workspace.toml
       - pyproject.toml
+      - scripts/benchmark_release.py
+      - scripts/build_release_pgo.sh
+      - scripts/codesign_macos_python.sh
       - scripts/install_release_tool.sh
+      - scripts/pgo_workload.py
       - scripts/prepare_release_assets.py
       - scripts/release_contract.py
+      - scripts/release_benchmark_workload.py
+      - scripts/train_release_pgo.py
       - scripts/verify_release_archive.py
   push:
     branches:
@@ -84,6 +90,8 @@ jobs:
             tag_flag="--tag=$REQUESTED_TAG"
           fi
           python3 scripts/release_contract.py --tag "$REQUESTED_TAG" --check-tag-availability
+          bash -n scripts/build_release_pgo.sh
+          python3 -m py_compile scripts/train_release_pgo.py scripts/pgo_workload.py scripts/benchmark_release.py scripts/release_benchmark_workload.py
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           echo "publishing=$publishing" >> "$GITHUB_OUTPUT"
           echo "tag=$REQUESTED_TAG" >> "$GITHUB_OUTPUT"
@@ -133,12 +141,22 @@ jobs:
         run: |
           scripts/install_release_tool.sh rustup
           echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
-          echo "/opt/python/cp313-cp313/bin" >> "$GITHUB_PATH"
+          echo "/opt/python/cp315-cp315/bin" >> "$GITHUB_PATH"
 
       - name: Install pinned Rust toolchain
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET" --component llvm-tools-preview
           rustup default "$RUST_TOOLCHAIN"
+
+      - name: Set up training Python
+        if: ${{ !contains(matrix.targets[0], 'linux-gnu') }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.15"
+
+      - name: Allow debugging the training Python on macOS
+        if: ${{ runner.os == 'macOS' }}
+        run: scripts/codesign_macos_python.sh "$(command -v python3)"
 
       - name: Install target build packages
         if: ${{ matrix.packages_install != '' }}
@@ -165,18 +183,43 @@ jobs:
           name: release-plan
           path: target/distrib
 
-      - id: build
-        name: Build release archive
+      - name: Build comparison baseline for release rehearsal
+        if: ${{ needs.plan.outputs.publishing == 'false' }}
         env:
-          DIST_ARGS: ${{ matrix.dist_args }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/release-performance/baseline-build
+          RUSTFLAGS: ""
+        run: |
+          mkdir -p target/release-performance
+          dist build --artifacts=local --target="$TARGET" --output-format=json > target/release-performance/baseline-manifest.json
+          cp "target/distrib/chronon-${TARGET}.tar.gz" target/release-performance/baseline.tar.gz
+
+      - id: build
+        name: Train PGO and build release archive
+        env:
           TAG_FLAG: ${{ needs.plan.outputs.tag-flag }}
         run: |
-          dist build $TAG_FLAG $DIST_ARGS --print=linkage --output-format=json > local-manifest.json
+          arguments=(--print=linkage --output-format=json)
+          if [[ -n "$TAG_FLAG" ]]; then
+            arguments+=("$TAG_FLAG")
+          fi
+          scripts/build_release_pgo.sh "$TARGET" "${arguments[@]}" > local-manifest.json
           cp local-manifest.json "target/distrib/$TARGET-dist-manifest.json"
           echo "paths<<EOF" >> "$GITHUB_OUTPUT"
           dist print-upload-files-from-manifest --manifest local-manifest.json >> "$GITHUB_OUTPUT"
           echo "target/distrib/$TARGET-dist-manifest.json" >> "$GITHUB_OUTPUT"
           echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Upload PGO training diagnostics
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-pgo-${{ matrix.targets[0] }}
+          path: |
+            target/release-pgo/${{ matrix.targets[0] }}/run.*/profile-summary.txt
+            target/release-pgo/${{ matrix.targets[0] }}/run.*/training/*.log
+            target/release-pgo/${{ matrix.targets[0] }}/run.*/training/summary.json
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Verify release archive
         env:
@@ -191,6 +234,35 @@ jobs:
             arguments+=(--max-glibc "$MAX_GLIBC")
           fi
           python3 scripts/verify_release_archive.py "${arguments[@]}"
+
+      - name: Compare packaged release performance
+        if: ${{ needs.plan.outputs.publishing == 'false' }}
+        run: |
+          command=(
+            "$(command -v python3)" scripts/benchmark_release.py
+            --baseline target/release-performance/baseline.tar.gz
+            --candidate "target/distrib/chronon-${TARGET}.tar.gz"
+            --output "target/release-performance/results"
+          )
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            sudo -n env TARGET="$TARGET" "${command[@]}"
+          else
+            "${command[@]}"
+          fi
+          cat target/release-performance/results/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload release performance comparison
+        if: ${{ always() && needs.plan.outputs.publishing == 'false' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-performance-${{ matrix.targets[0] }}
+          path: |
+            target/release-performance/results/*.json
+            target/release-performance/results/*.jsonl
+            target/release-performance/results/*.md
+            target/release-performance/results/*.log
+          if-no-files-found: warn
+          retention-days: 14
 
       - name: Upload verified target artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
