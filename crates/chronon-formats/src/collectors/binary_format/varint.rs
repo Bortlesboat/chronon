@@ -1,7 +1,6 @@
 //! Variable-length integer encoding (LEB128 and `ZigZag`).
 //!
-//! This module provides high-performance varint encoding/decoding used throughout
-//! the binary profile format. All functions are inlined for hot path performance.
+//! Slice and I/O readers share overflow checks and truncated-varint errors.
 
 use std::io::Read;
 
@@ -12,8 +11,7 @@ const MAX_VARINT_LEN: usize = 10;
 
 /// Lightweight read cursor over a byte slice.
 ///
-/// Provides bounds-checked sequential byte access with save/restore
-/// support for error recovery in binary format decoders.
+/// Provides bounds-checked sequential byte access for binary format decoders.
 pub(super) struct ReadCursor<'a> {
     data: &'a [u8],
     pos: usize,
@@ -36,27 +34,10 @@ impl<'a> ReadCursor<'a> {
         self.pos
     }
 
-    /// Set the current position (for save/restore on error).
-    #[inline]
-    pub(super) fn set_pos(&mut self, pos: usize) {
-        self.pos = pos;
-    }
-
     /// Number of bytes remaining after the current position.
     #[inline]
     pub(super) fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
-    }
-
-    /// Read a single byte, advancing the position.
-    #[inline]
-    pub(super) fn read_u8(&mut self) -> Result<u8> {
-        if self.pos >= self.data.len() {
-            return Err(Error::UnexpectedEof);
-        }
-        let byte = self.data[self.pos];
-        self.pos += 1;
-        Ok(byte)
     }
 
     /// Read `n` bytes as a slice, advancing the position.
@@ -117,38 +98,14 @@ impl<R: Read> VarintRead for IoVarintReader<'_, R> {
 /// Returns the number of bytes written.
 #[inline]
 fn encode_u64(buf: &mut [u8], mut value: u64) -> usize {
-    // Fast path for single-byte values (0-127) - most common case
-    if value < 0x80 {
-        // Binary format field fits in u8
-        {
-            buf[0] = value as u8;
-        }
-        return 1;
-    }
-
     let mut i = 0;
-    // Binary format field: low 7 bits fit in u8
     while value >= 0x80 {
         buf[i] = (value as u8 & 0x7F) | 0x80;
         value >>= 7;
         i += 1;
     }
-    // Binary format field: remaining value fits in u8
-    {
-        buf[i] = value as u8;
-    }
+    buf[i] = value as u8;
     i + 1
-}
-
-/// Encode a signed 32-bit integer using `ZigZag` encoding then LEB128.
-///
-/// `ZigZag` maps signed integers to unsigned: 0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3, etc.
-/// This ensures small-magnitude values (positive or negative) encode in few bytes.
-#[inline]
-fn encode_i32(buf: &mut [u8], value: i32) -> usize {
-    // ZigZag intentionally reinterprets signed bits as unsigned.
-    let zigzag = ((value as u32) << 1) ^ ((value >> 31) as u32);
-    encode_u64(buf, u64::from(zigzag))
 }
 
 #[inline]
@@ -226,6 +183,10 @@ pub(super) fn decode_u32_reader<R: Read>(reader: &mut R) -> Result<u32> {
 /// Append an unsigned 64-bit LEB128 integer to a Vec.
 #[inline]
 pub(super) fn write_u64(buf: &mut Vec<u8>, value: u64) {
+    if value < 0x80 {
+        buf.push(value as u8);
+        return;
+    }
     let mut tmp = [0u8; MAX_VARINT_LEN];
     let len = encode_u64(&mut tmp, value);
     buf.extend_from_slice(&tmp[..len]);
@@ -240,9 +201,9 @@ pub(super) fn write_u32(buf: &mut Vec<u8>, value: u32) {
 /// Append a signed 32-bit ZigZag-encoded integer to a Vec.
 #[inline]
 pub(super) fn write_i32(buf: &mut Vec<u8>, value: i32) {
-    let mut tmp = [0u8; MAX_VARINT_LEN];
-    let len = encode_i32(&mut tmp, value);
-    buf.extend_from_slice(&tmp[..len]);
+    // ZigZag intentionally reinterprets signed bits as unsigned.
+    let zigzag = ((value as u32) << 1) ^ ((value >> 31) as u32);
+    write_u32(buf, zigzag);
 }
 
 #[cfg(test)]
@@ -312,23 +273,19 @@ mod tests {
 
     #[test]
     fn test_i32_zigzag() {
-        let mut buf = [0u8; 10];
-
-        // 0 -> 0
-        assert_eq!(encode_i32(&mut buf, 0), 1);
-        assert_eq!(buf[0], 0);
-
-        // -1 -> 1
-        assert_eq!(encode_i32(&mut buf, -1), 1);
-        assert_eq!(buf[0], 1);
-
-        // 1 -> 2
-        assert_eq!(encode_i32(&mut buf, 1), 1);
-        assert_eq!(buf[0], 2);
-
-        // -2 -> 3
-        assert_eq!(encode_i32(&mut buf, -2), 1);
-        assert_eq!(buf[0], 3);
+        let mut buf = Vec::new();
+        for (value, expected) in [
+            (0, &[0][..]),
+            (-1, &[1]),
+            (1, &[2]),
+            (-2, &[3]),
+            (i32::MIN, &[0xff, 0xff, 0xff, 0xff, 0x0f]),
+            (i32::MAX, &[0xfe, 0xff, 0xff, 0xff, 0x0f]),
+        ] {
+            buf.clear();
+            write_i32(&mut buf, value);
+            assert_eq!(buf, expected, "ZigZag encoding of {value}");
+        }
     }
 
     #[test]

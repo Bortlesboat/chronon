@@ -9,7 +9,6 @@ use chronon_model::NativeThreadId;
 use chronon_model::ThreadStatus;
 use chronon_model::SYNTHETIC_FILENAME;
 
-use super::encoding::DecodedSample;
 use super::error::{Error, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,40 +58,18 @@ impl TryFrom<u32> for ProfileProcessId {
     }
 }
 
-/// Stack encoding types for delta compression.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum StackEncoding {
-    /// RLE: identical stack repeated N times.
-    Repeat = 0x00,
-    /// Complete stack listing (first sample or no match).
-    Full = 0x01,
-    /// Shares N frames from the end of the previous stack.
-    Suffix = 0x02,
-    /// Remove M frames from the front, then prepend N new frames.
-    PopPush = 0x03,
-}
-
-impl StackEncoding {
-    /// Parse encoding from a byte.
-    #[inline]
-    #[must_use]
-    pub(super) fn from_byte(b: u8) -> Option<Self> {
-        match b {
-            0x00 => Some(Self::Repeat),
-            0x01 => Some(Self::Full),
-            0x02 => Some(Self::Suffix),
-            0x03 => Some(Self::PopPush),
-            _ => None,
-        }
-    }
-
-    /// Convert encoding to byte.
-    #[inline]
-    #[must_use]
-    pub(super) fn as_byte(self) -> u8 {
-        self as u8
-    }
+/// Decoded sample metadata from the binary stream.
+///
+/// Frame indices are stored in per-thread decoder state and borrowed through
+/// the lending cursor API to avoid per-sample heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecodedSample {
+    pub thread_id: NativeThreadId,
+    pub process_id: ProfileProcessId,
+    /// Absolute timestamp in microseconds.
+    pub timestamp_us: u64,
+    /// Known status bits from the low wire byte.
+    pub status: ThreadStatus,
 }
 
 /// Aggregate counts for status flags across stored samples.
@@ -252,25 +229,6 @@ impl ResolvedFrame<'_> {
     }
 }
 
-impl ProfileFrame {
-    /// Create a new profile frame with full position info and an explicit kind.
-    #[inline]
-    #[must_use]
-    pub(super) fn with_position_and_kind(
-        file_name_idx: u32,
-        func_name_idx: u32,
-        position: ProfileFramePosition,
-        kind: FrameKind,
-    ) -> Self {
-        Self {
-            kind,
-            file_name_idx,
-            func_name_idx,
-            position,
-        }
-    }
-}
-
 /// A single sample record.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProfileSample {
@@ -306,7 +264,7 @@ pub struct SampleRef<'a> {
     pub frames: &'a [u32],
 }
 
-/// Borrowed view of a decoded REPEAT record chunk.
+/// Borrowed view of a decoded repeated-stack batch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RepeatRunRef<'a> {
     /// Thread identifier.
@@ -315,7 +273,7 @@ pub struct RepeatRunRef<'a> {
     pub process_id: ProfileProcessId,
     /// Shared frame indices in root-to-leaf order, borrowed from decoder state.
     pub frames: &'a [u32],
-    /// Logical samples contained in this chunk of the REPEAT run.
+    /// Logical samples contained in this repeated-stack batch.
     pub entries: &'a [DecodedSample],
 }
 
@@ -324,7 +282,7 @@ pub struct RepeatRunRef<'a> {
 pub enum ReplayRecordRef<'a> {
     /// A normal decoded sample record.
     Sample(SampleRef<'a>),
-    /// A decoded REPEAT chunk that preserves shared-stack grouping.
+    /// A decoded batch of samples that share a stack.
     Repeat(RepeatRunRef<'a>),
 }
 
@@ -348,23 +306,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_stack_encoding_roundtrip() {
-        for enc in [
-            StackEncoding::Repeat,
-            StackEncoding::Full,
-            StackEncoding::Suffix,
-            StackEncoding::PopPush,
-        ] {
-            let byte = enc.as_byte();
-            let parsed = StackEncoding::from_byte(byte).unwrap();
-            assert_eq!(parsed, enc);
+    fn process_id_rejects_invalid_wire_values() {
+        for value in [0, i32::MAX as u32 + 1] {
+            assert!(matches!(ProfileProcessId::from_wire(value),
+                Err(Error::InvalidProcessId { value: found }) if found == i64::from(value)));
         }
-    }
-
-    #[test]
-    fn test_stack_encoding_invalid() {
-        assert!(StackEncoding::from_byte(0x04).is_none());
-        assert!(StackEncoding::from_byte(0xFF).is_none());
     }
 
     #[test]

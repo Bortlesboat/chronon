@@ -1,5 +1,4 @@
 use super::*;
-use crate::collectors::binary_format::encoding::{encode_sample, flush_rle, ThreadEncoderState};
 use crate::collectors::binary_format::write_test_sample;
 use crate::collectors::binary_format::writer::{ProfileWriter, WriteOptions};
 use chronon_model::ThreadStatus;
@@ -14,10 +13,7 @@ fn pid(value: u32) -> super::super::types::ProfileProcessId {
 }
 
 /// Helper to create a profile file for testing and return the reader
-fn create_test_profile(test_name: &str) -> (ProfileReader, std::path::PathBuf) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-
+fn create_test_profile() -> (ProfileReader, tempfile::TempPath) {
     let mut buf = Cursor::new(Vec::new());
     {
         let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
@@ -47,14 +43,7 @@ fn create_test_profile(test_name: &str) -> (ProfileReader, std::path::PathBuf) {
     }
 
     let data = buf.into_inner();
-    let temp_dir = std::env::temp_dir();
-    let unique_id = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let temp_path = temp_dir.join(format!(
-        "test_reader_{}_{}_{}.bin",
-        test_name,
-        std::process::id(),
-        unique_id
-    ));
+    let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     std::fs::write(&temp_path, &data).unwrap();
 
     let reader = ProfileReader::open(&temp_path).unwrap();
@@ -92,8 +81,6 @@ fn test_complete_cross_endian_profile() {
         36..44,
         44..52,
         52..56,
-        64..72,
-        72..76,
     ] {
         bytes[range].reverse();
     }
@@ -127,7 +114,7 @@ fn test_complete_cross_endian_profile() {
 
 #[test]
 fn nonzero_metadata_offset_with_empty_section_is_rejected() {
-    let (reader, path) = create_test_profile("empty_metadata_section");
+    let (reader, path) = create_test_profile();
     let file_size = reader.file_size;
     drop(reader);
 
@@ -140,12 +127,11 @@ fn nonzero_metadata_offset_with_empty_section_is_rejected() {
         ProfileReader::open(&path),
         Err(Error::InvalidLayout("metadata section is empty"))
     ));
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn metadata_offset_past_footer_is_rejected() {
-    let (reader, path) = create_test_profile("metadata_past_footer");
+    let (reader, path) = create_test_profile();
     drop(reader);
 
     let mut data = std::fs::read(&path).unwrap();
@@ -158,12 +144,11 @@ fn metadata_offset_past_footer_is_rejected() {
             "metadata offset outside frame/footer bounds"
         ))
     ));
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn test_reader_strings() {
-    let (reader, path) = create_test_profile("strings");
+    let (reader, _path) = create_test_profile();
 
     let strings = reader.strings();
     // Should have: test.py, main, helper.py, helper, other.py, other
@@ -174,46 +159,21 @@ fn test_reader_strings() {
     assert!(strings.contains(&"helper".to_string()));
     assert!(strings.contains(&"other.py".to_string()));
     assert!(strings.contains(&"other".to_string()));
-
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn test_reader_frames() {
-    let (reader, path) = create_test_profile("frames");
+    let (reader, _path) = create_test_profile();
 
     assert!(reader.capture_metadata().is_none());
     let frames = reader.frames();
     // Should have 3 unique frames
     assert_eq!(frames.len(), 3);
-
-    std::fs::remove_file(&path).ok();
-}
-
-#[test]
-fn test_reader_get_string_invalid() {
-    let (reader, path) = create_test_profile("get_string_invalid");
-
-    // Very large index should be invalid
-    let s = reader.get_string(99999);
-    assert!(s.is_none());
-
-    std::fs::remove_file(&path).ok();
-}
-
-#[test]
-fn test_reader_get_frame_invalid() {
-    let (reader, path) = create_test_profile("get_frame_invalid");
-
-    let frame = reader.frames().get(99999);
-    assert!(frame.is_none());
-
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn test_reader_resolves_frame() {
-    let (reader, path) = create_test_profile("resolve_frame");
+    let (reader, _path) = create_test_profile();
 
     let frame = reader.resolve(0).unwrap();
 
@@ -225,8 +185,6 @@ fn test_reader_resolves_frame() {
         reader.resolve(u32::MAX),
         Err(Error::InvalidFrameIndex { .. })
     ));
-
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
@@ -286,20 +244,17 @@ fn test_reader_compression_type_zstd() {
     }
 
     let data = buf.into_inner();
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join("test_compression_type_zstd.bin");
+    let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     std::fs::write(&temp_path, &data).unwrap();
 
     let reader = ProfileReader::open(&temp_path).unwrap();
     assert_eq!(reader.compression_type(), "zstd");
     assert_eq!(reader.capture_metadata(), Some(&metadata));
-
-    std::fs::remove_file(&temp_path).ok();
 }
 
 #[test]
 fn test_iter_samples() {
-    let (reader, path) = create_test_profile("iter_samples");
+    let (reader, _path) = create_test_profile();
 
     let mut cursor = reader.samples().expect("open sample stream");
     let first_sample = cursor.next_sample().unwrap().unwrap();
@@ -313,8 +268,6 @@ fn test_iter_samples() {
     assert_eq!(second_sample.frames.len(), 1);
 
     assert!(cursor.next_sample().is_none());
-
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
@@ -355,8 +308,7 @@ fn test_replay_records_preserve_repeat_boundaries() {
         writer.finish().unwrap();
     }
 
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join("test_replay_records_preserve_repeat_boundaries.bin");
+    let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     std::fs::write(&temp_path, buf.into_inner()).unwrap();
 
     let reader = ProfileReader::open(&temp_path).unwrap();
@@ -394,127 +346,19 @@ fn test_replay_records_preserve_repeat_boundaries() {
     assert!(!has_record);
     let (_, has_record) = cursor.prime().unwrap();
     assert!(!has_record);
-
-    std::fs::remove_file(&temp_path).ok();
 }
 
 #[test]
 fn test_replay_cursor_priming_propagates_decode_errors() {
-    let mut record = vec![0; 13];
-    record[..8].copy_from_slice(&1_u64.to_le_bytes());
-    record[8..12].copy_from_slice(&1_u32.to_le_bytes());
-    record[12] = u8::MAX;
     let cursor = ReplayCursor {
-        core: IteratorCore::new(Box::new(Cursor::new(record)), 0, false, 0),
+        core: BlockDecoder::new(Box::new(Cursor::new(vec![0])), 1, 0, false).unwrap(),
         primed: None,
     };
 
     assert!(matches!(
         cursor.prime(),
-        Err(Error::InvalidEncoding { byte: u8::MAX })
+        Err(Error::InvalidLayout("invalid block header length"))
     ));
-}
-
-#[test]
-fn sample_cursor_does_not_yield_sample_after_invalid_frame_error() {
-    let mut record = Vec::new();
-    encode_sample(
-        &mut record,
-        tid(7),
-        pid(1),
-        1_000,
-        ThreadStatus::HAS_GIL,
-        &[7],
-        &mut ThreadEncoderState::default(),
-    )
-    .unwrap();
-    let mut cursor = SampleCursor {
-        core: IteratorCore::new(Box::new(Cursor::new(record)), 0, false, 0),
-    };
-
-    assert!(matches!(
-        cursor.next_sample(),
-        Some(Err(Error::InvalidFrameIndex { index: 7, count: 0 }))
-    ));
-    assert!(cursor.next_sample().is_none());
-}
-
-#[test]
-fn replay_cursor_truncates_unknown_status_bits_in_single_and_repeat_records() {
-    for byte in 0..=u8::MAX {
-        let records = vec![
-            1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 7, byte, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
-            0, 0, 1, 3, byte,
-        ];
-        let mut cursor = ReplayCursor {
-            core: IteratorCore::new(Box::new(Cursor::new(records)), 0, false, 1),
-            primed: None,
-        };
-        let ReplayRecordRef::Sample(sample) = cursor.next_record().unwrap().unwrap() else {
-            panic!("expected single sample");
-        };
-        assert_eq!(sample.status.bits(), u32::from(byte & 0x3f));
-        assert_eq!(sample.timestamp_us, 7);
-        let ReplayRecordRef::Repeat(run) = cursor.next_record().unwrap().unwrap() else {
-            panic!("expected repeat run");
-        };
-        assert_eq!(run.entries.len(), 1);
-        assert_eq!(run.entries[0].status.bits(), u32::from(byte & 0x3f));
-        assert_eq!(run.entries[0].timestamp_us, 10);
-        assert!(cursor.next_record().is_none());
-    }
-}
-
-#[test]
-fn test_replay_records_chunk_large_repeat_runs() {
-    let mut buf = Vec::new();
-    let mut state = ThreadEncoderState::default();
-
-    encode_sample(
-        &mut buf,
-        tid(7),
-        pid(1),
-        1_000,
-        ThreadStatus::HAS_GIL,
-        &[42],
-        &mut state,
-    )
-    .unwrap();
-    state.pending_rle = vec![(1_000, ThreadStatus::HAS_GIL); MAX_REPEAT_RUN_LEN + 3];
-    flush_rle(&mut buf, tid(7), pid(1), &mut state).unwrap();
-
-    let mut cursor = ReplayCursor {
-        core: IteratorCore::new(Box::new(Cursor::new(buf)), 0, false, u32::MAX),
-        primed: None,
-    };
-
-    match cursor.next_record().unwrap().unwrap() {
-        ReplayRecordRef::Sample(sample) => {
-            assert_eq!(sample.thread_id.as_u64(), 7);
-            assert_eq!(sample.frames, &[42]);
-        }
-        ReplayRecordRef::Repeat(_) => panic!("expected single sample"),
-    }
-
-    match cursor.next_record().unwrap().unwrap() {
-        ReplayRecordRef::Repeat(run) => {
-            assert_eq!(run.thread_id.as_u64(), 7);
-            assert_eq!(run.entries.len(), MAX_REPEAT_RUN_LEN);
-        }
-        ReplayRecordRef::Sample(_) => panic!("expected repeat chunk"),
-    }
-
-    match cursor.next_record().unwrap().unwrap() {
-        ReplayRecordRef::Repeat(run) => {
-            assert_eq!(run.thread_id.as_u64(), 7);
-            assert_eq!(run.entries.len(), 3);
-            assert_eq!(run.entries[0].timestamp_us, 4_098_000);
-            assert_eq!(run.entries[2].timestamp_us, 4_100_000);
-        }
-        ReplayRecordRef::Sample(_) => panic!("expected repeat chunk"),
-    }
-
-    assert!(cursor.next_record().is_none());
 }
 
 #[test]
@@ -525,33 +369,30 @@ fn test_open_nonexistent_file() {
 
 #[test]
 fn test_open_empty_file() {
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join("test_empty_file.bin");
-    std::fs::write(&temp_path, []).unwrap();
+    let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
 
     let result = ProfileReader::open(&temp_path);
     assert!(result.is_err());
-
-    std::fs::remove_file(&temp_path).ok();
 }
 
 #[test]
 fn test_open_invalid_magic() {
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join("test_invalid_magic.bin");
-    // Write garbage data that won't have valid magic
-    std::fs::write(&temp_path, b"not a profile file at all").unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), [0; HEADER_SIZE]).unwrap();
 
-    let result = ProfileReader::open(&temp_path);
-    assert!(result.is_err());
-
-    std::fs::remove_file(&temp_path).ok();
+    assert!(matches!(
+        ProfileReader::open(file.path()),
+        Err(Error::InvalidMagic {
+            expected: super::super::header::MAGIC,
+            found: 0,
+        })
+    ));
 }
 
 #[test]
 fn test_open_invalid_layout_offsets() {
     // GIVEN
-    let (_, path) = create_test_profile("invalid_layout_offsets");
+    let (_, path) = create_test_profile();
     let mut data = std::fs::read(&path).unwrap();
     data[36..44].copy_from_slice(&0u64.to_le_bytes());
     std::fs::write(&path, &data).unwrap();
@@ -566,14 +407,12 @@ fn test_open_invalid_layout_offsets() {
             "string table offset before sample section"
         ))
     ));
-
-    std::fs::remove_file(&path).ok();
 }
 
 #[test]
 fn test_iter_samples_unsupported_compression() {
     // GIVEN
-    let (_, path) = create_test_profile("unsupported_compression");
+    let (_, path) = create_test_profile();
     let mut data = std::fs::read(&path).unwrap();
     data[52..56].copy_from_slice(&99u32.to_le_bytes());
     std::fs::write(&path, &data).unwrap();
@@ -587,72 +426,23 @@ fn test_iter_samples_unsupported_compression() {
         first,
         Err(Error::UnsupportedCompression { code: 99 })
     ));
-
-    std::fs::remove_file(&path).ok();
 }
 
-#[test]
-fn test_empty_profile() {
-    let mut buf = Cursor::new(Vec::new());
-    {
-        let mut writer = ProfileWriter::new(&mut buf, WriteOptions::no_compression()).unwrap();
-        writer.set_python_version(3, 13, 0);
-        writer.set_start_timestamp(5_000_000);
-        writer.set_sample_interval(std::num::NonZeroU64::new(500));
-        // No samples
-        writer.finish().unwrap();
-    }
-
-    let data = buf.into_inner();
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join("test_empty_profile_reader.bin");
-    std::fs::write(&temp_path, &data).unwrap();
-
-    let reader = ProfileReader::open(&temp_path).unwrap();
-    assert_eq!(reader.sample_count(), 0);
-    assert_eq!(reader.stats().thread_count, 0);
-    assert!(reader.strings().is_empty());
-    assert!(reader.frames().is_empty());
-
-    let mut cursor = reader.samples().expect("open sample stream");
-    assert!(cursor.next_sample().is_none());
-
-    std::fs::remove_file(&temp_path).ok();
-}
-
-/// A `Read` that yields data in tiny chunks to force sample records to
-/// straddle decode-buffer boundaries.
+/// A `Read` that returns short reads across block headers and column payloads.
 struct TrickleReader {
-    data: Vec<u8>,
-    cursor: usize,
+    data: Cursor<Vec<u8>>,
     chunk_size: usize,
-}
-
-impl TrickleReader {
-    fn new(data: Vec<u8>, chunk_size: usize) -> Self {
-        Self {
-            data,
-            cursor: 0,
-            chunk_size,
-        }
-    }
 }
 
 impl std::io::Read for TrickleReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let remaining = self.data.len() - self.cursor;
-        if remaining == 0 {
-            return Ok(0);
-        }
-        let n = buf.len().min(self.chunk_size).min(remaining);
-        buf[..n].copy_from_slice(&self.data[self.cursor..self.cursor + n]);
-        self.cursor += n;
-        Ok(n)
+        let len = buf.len().min(self.chunk_size);
+        self.data.read(&mut buf[..len])
     }
 }
 
 #[test]
-fn test_buffer_boundary_retry() {
+fn fragmented_input_preserves_samples() {
     use crate::collectors::binary_format::writer::{ProfileWriter, WriteOptions};
 
     // GIVEN
@@ -693,52 +483,34 @@ fn test_buffer_boundary_retry() {
 
     let file_data = file_buf.into_inner();
 
-    let temp_dir = std::env::temp_dir();
-    let ref_path = temp_dir.join(format!("test_boundary_ref_{}.bin", std::process::id()));
+    let ref_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     std::fs::write(&ref_path, &file_data).unwrap();
     let ref_reader = ProfileReader::open(&ref_path).unwrap();
     let mut ref_cursor = ref_reader.samples().expect("open sample stream");
     let mut ref_samples = Vec::new();
-    while let Some(Ok(sample)) = ref_cursor.next_sample() {
-        ref_samples.push(sample.to_owned());
+    while let Some(sample) = ref_cursor.next_sample() {
+        ref_samples.push(sample.unwrap().to_owned());
     }
 
-    let start_timestamp = ref_reader.start_timestamp();
     let sample_data_size = ref_reader.stats().sample_data_size;
     let header_size = super::HEADER_SIZE;
     let raw_samples = &file_data[header_size..header_size + sample_data_size];
 
-    // WHEN
-    let trickle = TrickleReader::new(raw_samples.to_vec(), 7);
-    let mut trickle_cursor = SampleCursor {
-        core: IteratorCore {
-            start_timestamp,
-            needs_swap: false,
-            stream_buf: StreamBuffer::new(Some(Box::new(trickle)), 64, 7),
-            frame_count: u32::MAX,
-            thread_states: FxHashMap::default(),
-            pending_repeat: None,
-            decode_out: Vec::new(),
-            decode_out_pos: 0,
-        },
+    let mut cursor = SampleCursor {
+        core: BlockDecoder::new(
+            Box::new(TrickleReader {
+                data: Cursor::new(raw_samples.to_vec()),
+                chunk_size: 7,
+            }),
+            ref_reader.sample_count(),
+            ref_reader.frames().len() as u32,
+            false,
+        )
+        .unwrap(),
     };
-
-    let mut trickle_samples = Vec::new();
-    while let Some(Ok(sample)) = trickle_cursor.next_sample() {
-        trickle_samples.push(sample.to_owned());
+    let mut samples = Vec::new();
+    while let Some(sample) = cursor.next_sample() {
+        samples.push(sample.unwrap().to_owned());
     }
-
-    // THEN
-    assert_eq!(
-        trickle_samples.len(),
-        ref_samples.len(),
-        "sample count mismatch: trickle={} ref={}",
-        trickle_samples.len(),
-        ref_samples.len()
-    );
-    for (i, (t, r)) in trickle_samples.iter().zip(ref_samples.iter()).enumerate() {
-        assert_eq!(t, r, "sample {i} differs");
-    }
-
-    std::fs::remove_file(&ref_path).ok();
+    assert_eq!(samples, ref_samples);
 }

@@ -158,7 +158,8 @@ fn roundtrip(
     let mut read_samples = Vec::new();
 
     let mut cursor = reader.samples().expect("open sample stream");
-    while let Some(Ok(sample)) = cursor.next_sample() {
+    while let Some(sample) = cursor.next_sample() {
+        let sample = sample.expect("decode sample");
         let frames: Vec<(String, String, i32)> = sample
             .frames
             .iter()
@@ -183,58 +184,10 @@ fn roundtrip(
     (read_samples, temp_file)
 }
 
-/// Assert that two sample lists are equal, with detailed error messages
 fn assert_samples_equal(expected: &[TestSample], actual: &[TestSample]) {
-    assert_eq!(
-        expected.len(),
-        actual.len(),
-        "Sample count mismatch: expected {}, got {}",
-        expected.len(),
-        actual.len()
-    );
-
-    for (i, (exp, act)) in expected.iter().zip(actual.iter()).enumerate() {
-        assert_eq!(
-            exp.thread_id, act.thread_id,
-            "Sample {}: thread_id mismatch (expected {}, got {})",
-            i, exp.thread_id, act.thread_id
-        );
-        assert_eq!(
-            exp.process_id, act.process_id,
-            "Sample {}: process_id mismatch (expected {}, got {})",
-            i, exp.process_id, act.process_id
-        );
-        assert_eq!(
-            exp.status, act.status,
-            "Sample {}: status mismatch (expected {:?}, got {:?})",
-            i, exp.status, act.status
-        );
-        assert_eq!(
-            exp.frames.len(),
-            act.frames.len(),
-            "Sample {}: frame count mismatch (expected {}, got {})",
-            i,
-            exp.frames.len(),
-            act.frames.len()
-        );
-
-        for (j, (exp_frame, act_frame)) in exp.frames.iter().zip(act.frames.iter()).enumerate() {
-            assert_eq!(
-                exp_frame.0, act_frame.0,
-                "Sample {}, frame {}: filename mismatch (expected '{}', got '{}')",
-                i, j, exp_frame.0, act_frame.0
-            );
-            assert_eq!(
-                exp_frame.1, act_frame.1,
-                "Sample {}, frame {}: funcname mismatch (expected '{}', got '{}')",
-                i, j, exp_frame.1, act_frame.1
-            );
-            assert_eq!(
-                exp_frame.2, act_frame.2,
-                "Sample {}, frame {}: lineno mismatch (expected {}, got {})",
-                i, j, exp_frame.2, act_frame.2
-            );
-        }
+    assert_eq!(expected.len(), actual.len(), "sample count");
+    for (i, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+        assert_eq!(expected, actual, "sample {i}");
     }
 }
 
@@ -279,7 +232,7 @@ fn test_single_sample_multi_frame() {
 #[test]
 fn test_multiple_samples_same_stack() {
     // GIVEN
-    // Tests RLE encoding
+    // Tests repeated stack samples
     let samples: Vec<TestSample> = (0..100)
         .map(|_| {
             TestSample::new(
@@ -849,68 +802,9 @@ fn test_large_sample_count() {
 }
 
 #[test]
-fn test_stack_full_encoding() {
+fn test_stacks_with_shared_suffix_roundtrip() {
     // GIVEN
-    // First sample always uses FULL encoding
-    let frames: Vec<(&str, &str, i32)> = (0..5)
-        .map(|i| {
-            let filename = match i {
-                0 => "f0.py",
-                1 => "f1.py",
-                2 => "f2.py",
-                3 => "f3.py",
-                _ => "f4.py",
-            };
-            let funcname = match i {
-                0 => "func0",
-                1 => "func1",
-                2 => "func2",
-                3 => "func3",
-                _ => "func4",
-            };
-            (filename, funcname, i + 1)
-        })
-        .collect();
-    let samples = vec![TestSample::new(
-        1,
-        TEST_PROCESS_ID,
-        ThreadStatus::empty(),
-        frames,
-    )];
-
-    // WHEN
-    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
-
-    // THEN
-    assert_samples_equal(&samples, &read_samples);
-}
-
-#[test]
-fn test_stack_repeat_encoding() {
-    // GIVEN
-    // Identical consecutive samples use RLE
-    let samples: Vec<TestSample> = (0..1000)
-        .map(|_| {
-            TestSample::new(
-                1,
-                TEST_PROCESS_ID,
-                ThreadStatus::empty(),
-                vec![make_frame("repeat.py", "repeat_func", 42)],
-            )
-        })
-        .collect();
-
-    // WHEN
-    let (read_samples, _temp) = roundtrip(&samples, 1000, false);
-
-    // THEN
-    assert_samples_equal(&samples, &read_samples);
-}
-
-#[test]
-fn test_stack_suffix_encoding() {
-    // GIVEN
-    // Samples sharing suffix use SUFFIX encoding
+    // Stacks with different leading frames share a suffix.
     let samples: Vec<TestSample> = (0..10)
         .map(|i| {
             let mut frames: Vec<(&str, &str, i32)> = vec![];
@@ -970,9 +864,9 @@ fn test_stack_suffix_encoding() {
 }
 
 #[test]
-fn test_stack_pop_push_encoding() {
+fn test_growing_and_shrinking_stacks_roundtrip() {
     // GIVEN
-    // Samples with pop+push pattern
+    // Stacks grow, change, and shrink.
     let base_frame = make_frame("base.py", "base", 10);
 
     let samples = vec![
@@ -1015,11 +909,11 @@ fn test_stack_pop_push_encoding() {
 }
 
 #[test]
-fn test_mixed_encodings() {
+fn test_repeated_and_varying_stacks_roundtrip() {
     // GIVEN
     let mut samples = Vec::new();
 
-    // Some repeated samples (RLE)
+    // Some repeated samples
     for _ in 0..20 {
         samples.push(TestSample::new(
             1,
@@ -1029,7 +923,7 @@ fn test_mixed_encodings() {
         ));
     }
 
-    // Some varying samples (FULL/SUFFIX/POP_PUSH)
+    // Some varying samples
     for i in 0..20 {
         let filename = match i % 5 {
             0 => "vary0.py",
@@ -1158,7 +1052,7 @@ fn test_random_samples_stress() {
 }
 
 #[test]
-fn test_rle_stress() {
+fn test_repeated_stack_stress() {
     // GIVEN Samples with repeated stacks using pseudo-random selection
     let seed = 123u64;
 
@@ -1253,82 +1147,6 @@ fn test_multi_thread_stress() {
 }
 
 #[test]
-fn test_read_v3_profile_from_release_base() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/profile-v3-base.bin"
-    );
-    let bytes = std::fs::read(path).expect("read checked-in profile fixture");
-    assert_release_base_header(&bytes);
-
-    let reader = ProfileReader::open(path).expect("read release-base profile");
-    assert_release_base_metadata(&reader);
-    assert_release_base_samples(&reader);
-    assert_release_base_frames(&reader);
-}
-
-fn assert_release_base_header(bytes: &[u8]) {
-    assert_eq!(bytes.len(), 200);
-    assert_eq!(
-        u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-        0x5441_4348
-    );
-    assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 3);
-}
-
-fn assert_release_base_metadata(reader: &ProfileReader) {
-    assert_eq!(reader.python_version(), (3, 14, 7));
-    assert_eq!(reader.start_timestamp(), 1_700_000_000_000_000);
-    assert_eq!(
-        reader.sample_interval().map(std::num::NonZeroU64::get),
-        Some(1_000)
-    );
-    assert_eq!(reader.sample_count(), 2);
-    assert_eq!(reader.stats().compression, "none");
-}
-
-fn assert_release_base_samples(reader: &ProfileReader) {
-    let mut samples = Vec::new();
-    let mut cursor = reader.samples().expect("open release-base samples");
-    while let Some(sample) = cursor.next_sample() {
-        samples.push(sample.expect("decode release-base sample").to_owned());
-    }
-    assert_eq!(samples.len(), 2);
-    assert_eq!(samples[0].thread_id, native_thread_id(101));
-    assert_eq!(samples[0].process_id, profile_process_id(77));
-    assert_eq!(samples[0].timestamp_us, 1_700_000_000_001_000);
-    assert_eq!(
-        samples[0].status,
-        ThreadStatus::HAS_GIL | ThreadStatus::ON_CPU
-    );
-    assert_eq!(&*samples[0].frames, &[0, 1]);
-    assert_eq!(samples[1].timestamp_us, 1_700_000_000_002_000);
-    assert_eq!(
-        samples[1].status,
-        ThreadStatus::HAS_EXCEPTION | ThreadStatus::IN_GC
-    );
-    assert_eq!(&*samples[1].frames, &[0, 1]);
-}
-
-fn assert_release_base_frames(reader: &ProfileReader) {
-    let python = reader.resolve(0).expect("resolve Python frame");
-    assert_eq!(python.kind, FrameKind::Python);
-    assert_eq!(python.file_name, "/srv/app.py");
-    assert_eq!(python.func_name, "work");
-    assert_eq!(python.line, 42);
-    assert_eq!(python.end_line, Some(44));
-    assert_eq!(python.column, Some(4));
-    assert_eq!(python.end_column, Some(19));
-    assert_eq!(python.opcode, Some(7));
-
-    let native = reader.resolve(1).expect("resolve native frame");
-    assert_eq!(native.kind, FrameKind::Native);
-    assert_eq!(native.file_name, "/usr/lib/libexample.so");
-    assert_eq!(native.func_name, "native_leaf");
-    assert_eq!(native.line, 9);
-}
-
-#[test]
 fn test_read_uncompressed_profile() {
     // GIVEN
     let samples: Vec<TestSample> = (0..50)
@@ -1409,8 +1227,8 @@ fn test_timestamp_preservation() {
     let reader = ProfileReader::open(&path).expect("Failed to open");
     let mut read_timestamps = Vec::new();
     let mut cursor = reader.samples().expect("open sample stream");
-    while let Some(Ok(sample)) = cursor.next_sample() {
-        read_timestamps.push(sample.timestamp_us);
+    while let Some(sample) = cursor.next_sample() {
+        read_timestamps.push(sample.expect("decode sample").timestamp_us);
     }
 
     // THEN
@@ -1418,12 +1236,12 @@ fn test_timestamp_preservation() {
 }
 
 #[test]
-fn test_timestamp_preservation_with_rle() {
+fn test_timestamp_preservation_with_repeated_stacks() {
     // GIVEN
     let temp_file = NamedTempFile::new().expect("Failed to create temp file");
     let path = temp_file.path().to_string_lossy().to_string();
 
-    // Identical samples (triggers RLE) with different timestamps
+    // Identical stacks with different timestamps
     let mut writer =
         ProfileWriter::create(&path, WriteOptions::no_compression()).expect("Failed to create");
     writer.set_python_version(3, 12, 0);
@@ -1451,8 +1269,8 @@ fn test_timestamp_preservation_with_rle() {
     let reader = ProfileReader::open(&path).expect("Failed to open");
     let mut read_timestamps = Vec::new();
     let mut cursor = reader.samples().expect("open sample stream");
-    while let Some(Ok(sample)) = cursor.next_sample() {
-        read_timestamps.push(sample.timestamp_us);
+    while let Some(sample) = cursor.next_sample() {
+        read_timestamps.push(sample.expect("decode sample").timestamp_us);
     }
 
     // THEN
@@ -1656,20 +1474,6 @@ fn test_error_empty_file() {
 
     // THEN: An error is returned (can't read header)
     assert!(result.is_err(), "Should fail for empty file");
-}
-
-#[test]
-fn test_error_invalid_magic_bytes() {
-    // GIVEN A file with invalid magic bytes
-    let temp_file = NamedTempFile::new().expect("Failed to create temp file");
-    let path = temp_file.path().to_string_lossy().to_string();
-    std::fs::write(&path, b"NOT_A_PROFILE_FILE_AT_ALL").expect("Failed to write");
-
-    // WHEN: We try to open it
-    let result = ProfileReader::open(&path);
-
-    // THEN: An error is returned for invalid magic
-    assert!(result.is_err(), "Should fail for invalid magic bytes");
 }
 
 #[test]

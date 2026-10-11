@@ -18,8 +18,7 @@
 //! Optional strings preserve the difference between `None` and an empty
 //! string. Process order is preserved. Labels are written in `BTreeMap` order;
 //! duplicate decoded keys keep the last value. The decoder is bounded by its
-//! `Take` limit and ignores unused bytes at the end of that section. Version 1
-//! has the same layout without the per-process thread counts and names.
+//! `Take` limit and ignores unused bytes at the end of that section.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Take};
@@ -35,7 +34,7 @@ const SECTION_VERSION: u8 = 2;
 
 // Bounds counts before allocation using the smallest valid encoded entries.
 const MIN_LABEL_BYTES: u64 = 2;
-const MIN_PROCESS_BYTES: u64 = 6;
+const MIN_PROCESS_BYTES: u64 = 7;
 
 fn write_optstr(buf: &mut Vec<u8>, value: Option<&str>) -> Result<()> {
     match value {
@@ -154,8 +153,8 @@ fn read_thread_names<R: Read>(reader: &mut Take<R>) -> Result<BTreeMap<u64, Stri
 /// section bounds, a string is not valid UTF-8, or the data is truncated.
 pub(super) fn read_capture_metadata<R: Read>(reader: &mut Take<R>) -> Result<CaptureMetadata> {
     let version = read_u8(reader)?;
-    if !(1..=SECTION_VERSION).contains(&version) {
-        return Err(Error::InvalidLayout("unsupported metadata section version"));
+    if version != SECTION_VERSION {
+        return Err(Error::UnsupportedMetadataVersion { version });
     }
 
     let profiler_version = read_optstr(reader)?;
@@ -177,11 +176,7 @@ pub(super) fn read_capture_metadata<R: Read>(reader: &mut Take<R>) -> Result<Cap
         let command_line = read_optstr(reader)?;
         let name = read_optstr(reader)?;
         let labels = read_labels(reader)?;
-        let thread_names = if version >= 2 {
-            read_thread_names(reader)?
-        } else {
-            BTreeMap::new()
-        };
+        let thread_names = read_thread_names(reader)?;
         processes.push(ProcessCaptureInfo {
             pid,
             host,
@@ -205,22 +200,6 @@ mod tests {
 
     fn decode(buf: &[u8]) -> Result<CaptureMetadata> {
         read_capture_metadata(&mut buf.take(buf.len() as u64))
-    }
-
-    #[test]
-    fn reads_version_one_without_thread_names() {
-        let encoded = [1, 0, 2, 42, 0, 0, 0, 0, 0, 43, 0, 0, 0, 0, 0];
-        let expected = CaptureMetadata {
-            processes: [42, 43]
-                .into_iter()
-                .map(|pid| ProcessCaptureInfo {
-                    pid,
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        };
-        assert_eq!(decode(&encoded).unwrap(), expected);
     }
 
     #[test]
@@ -311,11 +290,11 @@ mod tests {
     fn rejects_unsupported_section_version() {
         let mut buf = Vec::new();
         write_capture_metadata(&sample_metadata(), &mut buf).unwrap();
-        for version in [0, SECTION_VERSION + 1] {
+        for version in [0, 1, SECTION_VERSION + 1] {
             buf[0] = version;
             assert!(matches!(
                 decode(&buf),
-                Err(Error::InvalidLayout("unsupported metadata section version"))
+                Err(Error::UnsupportedMetadataVersion { version: rejected }) if rejected == version
             ));
         }
     }

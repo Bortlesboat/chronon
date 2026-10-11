@@ -15,7 +15,12 @@ fn python_frame(
     func_name_idx: u32,
     position: ProfileFramePosition,
 ) -> ProfileFrame {
-    ProfileFrame::with_position_and_kind(file_name_idx, func_name_idx, position, FrameKind::Python)
+    ProfileFrame {
+        file_name_idx,
+        func_name_idx,
+        position,
+        kind: FrameKind::Python,
+    }
 }
 
 #[test]
@@ -383,7 +388,7 @@ fn test_write_sample_raw() {
 }
 
 #[test]
-fn encoded_samples_stay_buffered_until_the_write_buffer_is_full() {
+fn encoded_samples_stay_buffered_until_the_block_is_flushed() {
     let cursor = Cursor::new(Vec::new());
     let mut writer = ProfileWriter::new(cursor, WriteOptions::no_compression()).unwrap();
     let first = writer
@@ -400,8 +405,9 @@ fn encoded_samples_stay_buffered_until_the_write_buffer_is_full() {
         .write_sample_raw(tid(1), pid(1), 2, ThreadStatus::empty(), &[second])
         .expect("write second sample");
 
-    assert!(!writer.sample_encode_buffer.is_empty());
-    assert!(writer.sample_encode_buffer.len() < WRITE_BUFFER_SIZE);
+    assert_eq!(writer.writer.get_ref().len(), HEADER_SIZE);
+    writer.blocks.flush(&mut writer.writer).unwrap();
+    assert!(writer.writer.get_ref().len() > HEADER_SIZE);
 }
 
 #[test]
@@ -433,8 +439,7 @@ fn test_empty_profile_roundtrip() {
 
     // Write to temp file and read back
     let data = buf.into_inner();
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join("test_empty_profile.bin");
+    let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     std::fs::write(&temp_path, &data).unwrap();
 
     let reader = ProfileReader::open(&temp_path).unwrap();
@@ -448,19 +453,15 @@ fn test_empty_profile_roundtrip() {
     assert!(cursor.next_sample().is_none());
     assert!(reader.strings().is_empty());
     assert!(reader.frames().is_empty());
-
-    std::fs::remove_file(&temp_path).ok();
 }
 
 #[test]
 fn test_snapshot_matches_finish_without_new_samples() {
-    let mut output = Cursor::new(Vec::new());
-    let snapshot_path = std::env::temp_dir().join(format!(
-        "test_snapshot_matches_finish_{}.bin",
-        std::process::id()
-    ));
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let snapshot_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     {
-        let mut writer = ProfileWriter::new(&mut output, WriteOptions::no_compression()).unwrap();
+        let mut writer =
+            ProfileWriter::create(output.path(), WriteOptions::no_compression()).unwrap();
         writer.set_python_version(3, 13, 0);
         writer.set_start_timestamp(1_000_000);
         writer.set_sample_interval(std::num::NonZeroU64::new(1000));
@@ -490,8 +491,10 @@ fn test_snapshot_matches_finish_without_new_samples() {
         writer.finish().unwrap();
     }
 
-    assert_eq!(std::fs::read(&snapshot_path).unwrap(), output.into_inner());
-    std::fs::remove_file(snapshot_path).ok();
+    assert_eq!(
+        std::fs::read(&snapshot_path).unwrap(),
+        std::fs::read(output.path()).unwrap()
+    );
 }
 
 #[test]
@@ -558,8 +561,7 @@ fn raw_sample_roundtrips_opcodes() {
     }
 
     let data = buf.into_inner();
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join("test_write_with_opcodes.bin");
+    let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     std::fs::write(&temp_path, &data).unwrap();
 
     let reader = ProfileReader::open(&temp_path).unwrap();
@@ -582,8 +584,6 @@ fn raw_sample_roundtrips_opcodes() {
     let expected1 = python_frame(0, 2, ProfileFramePosition::line_only(20));
     assert_eq!(frame0, &expected0);
     assert_eq!(frame1, &expected1);
-
-    std::fs::remove_file(&temp_path).ok();
 }
 
 #[test]
@@ -617,8 +617,7 @@ fn raw_sample_roundtrips_positions() {
     }
 
     let data = buf.into_inner();
-    let temp_dir = std::env::temp_dir();
-    let temp_path = temp_dir.join("test_write_with_positions.bin");
+    let temp_path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
     std::fs::write(&temp_path, &data).unwrap();
 
     let reader = ProfileReader::open(&temp_path).unwrap();
@@ -636,6 +635,95 @@ fn raw_sample_roundtrips_positions() {
         },
     );
     assert_eq!(frame, &expected);
+}
 
-    std::fs::remove_file(&temp_path).ok();
+#[test]
+fn failed_snapshot_copy_restores_append_position() {
+    let output = tempfile::NamedTempFile::new().unwrap();
+    let snapshot = tempfile::NamedTempFile::new().unwrap();
+    let mut writer = ProfileWriter::create(output.path(), WriteOptions::no_compression()).unwrap();
+    let indices = (0..2)
+        .map(|i| {
+            writer
+                .intern_frame_with_position("work.py", "work", ProfileFramePosition::line_only(i))
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let frames = indices
+        .iter()
+        .copied()
+        .cycle()
+        .take(2 * WRITE_BUFFER_SIZE)
+        .collect::<Vec<_>>();
+    writer
+        .write_sample_raw(tid(1), pid(1), 0, ThreadStatus::ON_CPU, &frames)
+        .unwrap();
+    writer.blocks.flush(&mut writer.writer).unwrap();
+    writer.writer.flush().unwrap();
+    // Force a write to the read-only destination before the copy reaches EOF.
+    assert!(output.as_file().metadata().unwrap().len() > 2 * WRITE_BUFFER_SIZE as u64);
+    assert!(writer
+        .snapshot_to_file(File::open(snapshot.path()).unwrap())
+        .is_err());
+    writer
+        .write_sample_raw(tid(1), pid(1), 1, ThreadStatus::HAS_GIL, &indices)
+        .unwrap();
+    writer.finish().unwrap();
+    let reader = super::super::ProfileReader::open(output.path()).unwrap();
+    let mut cursor = reader.samples().unwrap();
+    for (timestamp, expected) in [(0, &frames), (1, &indices)] {
+        let sample = cursor.next_sample().unwrap().unwrap();
+        assert_eq!(sample.timestamp_us, timestamp);
+        assert_eq!(sample.frames, expected);
+    }
+    assert!(cursor.next_sample().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_rejects_live_file_aliases_before_truncation() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("live.bin");
+    let hard_link = directory.path().join("hard-link.bin");
+    let symlink = directory.path().join("symlink.bin");
+    let snapshot = directory.path().join("snapshot.bin");
+    let mut writer = ProfileWriter::create(&path, WriteOptions::default()).unwrap();
+    let frame = writer
+        .intern_frame_with_position("work.py", "work", ProfileFramePosition::line_only(1))
+        .unwrap();
+    writer
+        .write_sample_raw(tid(1), pid(1), 0, ThreadStatus::ON_CPU, &[frame])
+        .unwrap();
+    writer.blocks.flush(&mut writer.writer).unwrap();
+    writer.writer.flush().unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(before.len() > HEADER_SIZE);
+    writer
+        .write_sample_raw(tid(1), pid(1), 1, ThreadStatus::ON_CPU, &[frame])
+        .unwrap();
+    std::fs::hard_link(&path, &hard_link).unwrap();
+    std::os::unix::fs::symlink(&path, &symlink).unwrap();
+    for alias in [&path, &hard_link, &symlink] {
+        assert!(matches!(writer.snapshot(alias), Err(Error::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidInput));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    // A different existing destination still supports replacement.
+    std::fs::write(&snapshot, vec![0; 4096]).unwrap();
+    writer.snapshot(&snapshot).unwrap();
+    writer
+        .write_sample_raw(tid(1), pid(2), 2, ThreadStatus::ON_CPU, &[frame])
+        .unwrap();
+    writer.finish().unwrap();
+    for (path, expected, threads) in [(&snapshot, 2, 1), (&path, 3, 2)] {
+        let reader = super::super::ProfileReader::open(path).unwrap();
+        assert_eq!(reader.stats().thread_count, threads);
+        let mut cursor = reader.samples().unwrap();
+        for timestamp in 0..expected {
+            let sample = cursor.next_sample().unwrap().unwrap();
+            assert_eq!(sample.timestamp_us, timestamp);
+            assert_eq!(sample.frames, &[frame]);
+        }
+        assert!(cursor.next_sample().is_none());
+    }
 }

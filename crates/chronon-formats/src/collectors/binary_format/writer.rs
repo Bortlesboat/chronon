@@ -1,32 +1,31 @@
 //! Binary profile writer.
 //!
-//! High-performance writer for the binary profile format with support for
-//! zstd compression and delta encoding.
+//! Interns strings and frames, appends sample blocks, and finalizes file metadata.
 
-use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
 
 use chronon_model::{NativeThreadId, ThreadStatus};
 use rustc_hash::FxHashMap;
 
+use super::columnar::BlockEncoder;
 use super::copy_string;
-use super::encoding::{self, ThreadEncoderState};
 use super::error::{Error, Result};
 use super::header::COMPRESSION_ZSTD;
-use super::header::{Footer, Header, COMPRESSION_NONE, FOOTER_SIZE, HEADER_SIZE};
+#[cfg(test)]
+use super::header::HEADER_SIZE;
+use super::header::{Footer, Header, COMPRESSION_NONE, FOOTER_SIZE};
 use super::metadata;
-use super::sample_sink::SampleSink;
 use super::tables;
-use super::types::{FrameKind, ProfileFrame, ProfileFramePosition, ProfileProcessId};
+use super::types::{
+    DecodedSample, FrameKind, ProfileFrame, ProfileFramePosition, ProfileProcessId,
+};
 use crate::collectors::capture::CaptureMetadata;
 
-/// Buffer size for writing (512KB, same as C implementation).
+/// Buffer size for writing (512 KiB).
 const WRITE_BUFFER_SIZE: usize = 512 * 1024;
-
-/// Default zstd compression level (balance of speed vs ratio).
-const DEFAULT_ZSTD_LEVEL: i32 = 3;
 
 struct FinalizeParts<'a> {
     compression: Compression,
@@ -34,7 +33,6 @@ struct FinalizeParts<'a> {
     strings: &'a [Rc<str>],
     frames: &'a [ProfileFrame],
     metadata: &'a CaptureMetadata,
-    sample_sink: &'a mut SampleSink,
     table_scratch: &'a mut Vec<u8>,
     sample_count: u32,
     thread_count: u32,
@@ -47,7 +45,6 @@ fn write_finalized<W: Write + Seek>(out: &mut W, parts: FinalizeParts<'_>) -> Re
         strings,
         frames,
         metadata,
-        sample_sink,
         table_scratch,
         sample_count,
         thread_count,
@@ -55,34 +52,17 @@ fn write_finalized<W: Write + Seek>(out: &mut W, parts: FinalizeParts<'_>) -> Re
 
     // The writer already contains a placeholder header. Append variable-size
     // sections first so their offsets and the final file size are known.
-    let sample_data_size = match compression {
-        Compression::None => sample_sink.copy_plain_into(out)?,
-        Compression::Zstd => sample_sink.copy_zstd_into(out, DEFAULT_ZSTD_LEVEL)?,
-    };
-    let string_table_offset = u64::try_from(HEADER_SIZE)
-        .map_err(|_| Error::IntegerOverflow("header size"))?
-        .checked_add(sample_data_size)
-        .ok_or(Error::IntegerOverflow("string table offset"))?;
+    let string_table_offset = out.stream_position()?;
 
     table_scratch.clear();
     tables::write_string_table(strings, table_scratch)?;
-    out.write_all(table_scratch)?;
-
-    let string_table_size = u64::try_from(table_scratch.len())
-        .map_err(|_| Error::IntegerOverflow("string table size"))?;
-    let frame_table_offset = string_table_offset
-        .checked_add(string_table_size)
-        .ok_or(Error::IntegerOverflow("frame table offset"))?;
+    tables::write_table_section(out, table_scratch, compression == Compression::Zstd)?;
+    let frame_table_offset = out.stream_position()?;
 
     table_scratch.clear();
     tables::write_frame_table(frames, table_scratch)?;
-    out.write_all(table_scratch)?;
-
-    let frame_table_size = u64::try_from(table_scratch.len())
-        .map_err(|_| Error::IntegerOverflow("frame table size"))?;
-    let frame_table_end = frame_table_offset
-        .checked_add(frame_table_size)
-        .ok_or(Error::IntegerOverflow("frame table end"))?;
+    tables::write_table_section(out, table_scratch, compression == Compression::Zstd)?;
+    let frame_table_end = out.stream_position()?;
 
     let footer_offset = if metadata.is_empty() {
         header.metadata_offset = 0;
@@ -171,18 +151,13 @@ pub struct ProfileWriter<W: Write + Seek> {
     frame_intern: FxHashMap<(u32, u32, ProfileFramePosition, FrameKind), u32>,
     /// Frames in order of interning.
     frames: Vec<ProfileFrame>,
-    /// Encoded bytes for one write tick before spooling to disk.
-    sample_encode_buffer: Vec<u8>,
-    /// Disk-backed sink for encoded sample bytes.
-    sample_sink: SampleSink,
+    /// Bounded column buffers compressed directly into the output.
+    blocks: BlockEncoder,
     /// Shared scratch buffer for serializing tables during finalize.
     table_scratch: Vec<u8>,
-    /// Per-thread encoder state.
-    thread_states: FxHashMap<(NativeThreadId, ProfileProcessId), ThreadEncoderState>,
-    /// Sample count.
+    /// Distinct stream identities across all blocks, for the header count.
+    threads: rustc_hash::FxHashSet<(NativeThreadId, ProfileProcessId)>,
     sample_count: u32,
-    /// Last thread key written to (for RLE ordering).
-    last_thread_key: Option<(NativeThreadId, ProfileProcessId)>,
     metadata: CaptureMetadata,
 }
 
@@ -193,10 +168,14 @@ impl ProfileWriter<BufWriter<File>> {
     ///
     /// Returns an error if the file cannot be created or the header write fails.
     pub fn create<P: AsRef<Path>>(path: P, options: WriteOptions) -> Result<Self> {
-        let sample_sink = SampleSink::new()?;
-        let file = File::create(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
         let writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
-        Self::new_with_sample_sink(writer, options, sample_sink)
+        Self::new(writer, options)
     }
 
     /// Create a profile writer over an already-open file.
@@ -208,14 +187,13 @@ impl ProfileWriter<BufWriter<File>> {
     ///
     /// Returns an error if the placeholder header write fails.
     pub(crate) fn from_file(file: File, options: WriteOptions) -> Result<Self> {
-        let sample_sink = SampleSink::new()?;
         let writer = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
-        Self::new_with_sample_sink(writer, options, sample_sink)
+        Self::new(writer, options)
     }
 }
 
 impl<W: Write + Seek> ProfileWriter<W> {
-    /// Return the number of accepted samples, including pending repeat entries.
+    /// Return the number of accepted samples, including the buffered block.
     pub fn sample_count(&self) -> u32 {
         self.sample_count
     }
@@ -225,53 +203,25 @@ impl<W: Write + Seek> ProfileWriter<W> {
     /// # Errors
     ///
     /// Returns an error if writing the placeholder header fails.
-    #[cfg(test)]
-    pub(super) fn new(writer: W, options: WriteOptions) -> Result<Self> {
-        let sample_sink = SampleSink::new()?;
-        Self::new_with_sample_sink(writer, options, sample_sink)
-    }
-
-    fn new_with_sample_sink(
-        mut writer: W,
-        options: WriteOptions,
-        sample_sink: SampleSink,
-    ) -> Result<Self> {
+    pub(super) fn new(mut writer: W, options: WriteOptions) -> Result<Self> {
         Header::write_placeholder(&mut writer)?;
 
         let header = Header::new();
 
         Ok(Self {
             writer,
+            blocks: BlockEncoder::new(options.compression == Compression::Zstd)?,
             options,
             header,
             string_intern: FxHashMap::default(),
             strings: Vec::with_capacity(4096),
             frame_intern: FxHashMap::default(),
             frames: Vec::with_capacity(4096),
-            sample_encode_buffer: Vec::with_capacity(WRITE_BUFFER_SIZE),
-            sample_sink,
             table_scratch: Vec::with_capacity(WRITE_BUFFER_SIZE),
-            thread_states: FxHashMap::default(),
+            threads: rustc_hash::FxHashSet::default(),
             sample_count: 0,
-            last_thread_key: None,
             metadata: CaptureMetadata::default(),
         })
-    }
-
-    fn flush_encode_buffer_to_sink(&mut self) -> Result<()> {
-        if self.sample_encode_buffer.is_empty() {
-            return Ok(());
-        }
-        self.sample_sink.write_chunk(&self.sample_encode_buffer)?;
-        self.sample_encode_buffer.clear();
-        Ok(())
-    }
-
-    fn flush_encode_buffer_if_full(&mut self) -> Result<()> {
-        if self.sample_encode_buffer.len() >= WRITE_BUFFER_SIZE {
-            self.flush_encode_buffer_to_sink()?;
-        }
-        Ok(())
     }
 
     /// Set Python version.
@@ -369,9 +319,12 @@ impl<W: Write + Seek> ProfileWriter<W> {
         self.frame_intern
             .try_reserve(1)
             .map_err(|_| Error::ResourceLimit("frame table"))?;
-        self.frames.push(ProfileFrame::with_position_and_kind(
-            file_idx, func_idx, pos, kind,
-        ));
+        self.frames.push(ProfileFrame {
+            file_name_idx: file_idx,
+            func_name_idx: func_idx,
+            position: pos,
+            kind,
+        });
         self.frame_intern.insert(key, idx);
         Ok(idx)
     }
@@ -379,6 +332,8 @@ impl<W: Write + Seek> ProfileWriter<W> {
     /// Write a sample with pre-interned frame indices.
     ///
     /// `frame_indices` must be root-to-leaf (leaf function at the final index).
+    /// A block-output I/O failure makes later sample writes and finalization
+    /// fail: a partially written block cannot be retried.
     pub fn write_sample_raw(
         &mut self,
         thread_id: NativeThreadId,
@@ -391,100 +346,20 @@ impl<W: Write + Seek> ProfileWriter<W> {
             .sample_count
             .checked_add(1)
             .ok_or(Error::IntegerOverflow("sample count"))?;
-        let key = (thread_id, process_id);
-
-        // Flush RLE of previous thread if switching threads to maintain sample order
-        if let Some(prev_key) = self.last_thread_key {
-            if prev_key != key {
-                if let Some(prev_state) = self.thread_states.get_mut(&prev_key) {
-                    encoding::flush_rle(
-                        &mut self.sample_encode_buffer,
-                        prev_key.0,
-                        prev_key.1,
-                        prev_state,
-                    )?;
-                    self.flush_encode_buffer_if_full()?;
-                }
-            }
-        }
-        self.last_thread_key = Some(key);
-
-        if !self.thread_states.contains_key(&key) {
-            self.thread_states
-                .try_reserve(1)
-                .map_err(|_| Error::ResourceLimit("thread state table"))?;
-        }
-        let state = self
-            .thread_states
-            .entry(key)
-            .or_insert_with(|| ThreadEncoderState {
-                prev_timestamp: self.header.start_timestamp_us,
-                prev_stack: Vec::new(),
-                pending_rle: Vec::new(),
-            });
-
-        let delta = timestamp_us.saturating_sub(state.prev_timestamp);
-        encoding::encode_sample(
-            &mut self.sample_encode_buffer,
-            thread_id,
-            process_id,
-            delta,
-            status,
-            frame_indices,
-            state,
-        )?;
-        self.sample_count = next_sample_count;
-        self.flush_encode_buffer_if_full()?;
-        Ok(())
-    }
-
-    fn flush_pending_samples(&mut self) -> Result<()> {
-        for (key, state) in &mut self.thread_states {
-            encoding::flush_rle(&mut self.sample_encode_buffer, key.0, key.1, state)?;
-        }
-        self.flush_encode_buffer_to_sink()
-    }
-
-    /// Write a complete snapshot of the profile to a separate file.
-    ///
-    /// The writer remains usable after this call. Pending RLE runs are
-    /// flushed to the sample sink so the snapshot is complete, but
-    /// encoding state is preserved for continued sampling.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if writing the snapshot file fails.
-    pub fn snapshot<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
-        self.snapshot_to_file(File::create(path)?)
-    }
-
-    /// Write a self-contained snapshot to an already-open file.
-    ///
-    /// Like [`snapshot`](Self::snapshot) but for callers holding their own file
-    /// (e.g. one opened to reserve a temporary name), avoiding a reopen.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if writing the snapshot fails.
-    pub(crate) fn snapshot_to_file(&mut self, file: File) -> Result<()> {
-        self.flush_pending_samples()?;
-        let mut out = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
-        Header::write_placeholder(&mut out)?;
-        write_finalized(
-            &mut out,
-            FinalizeParts {
-                compression: self.options.compression,
-                header: self.header,
-                strings: &self.strings,
-                frames: &self.frames,
-                metadata: &self.metadata,
-                sample_sink: &mut self.sample_sink,
-                table_scratch: &mut self.table_scratch,
-                sample_count: self.sample_count,
-                thread_count: u32::try_from(self.thread_states.len())
-                    .map_err(|_| Error::IntegerOverflow("thread count"))?,
+        self.blocks.write_sample(
+            &mut self.writer,
+            DecodedSample {
+                thread_id,
+                process_id,
+                timestamp_us,
+                status,
             },
-        )
+            frame_indices,
+            self.header.sample_interval_us,
+        )?;
+        self.threads.insert((thread_id, process_id));
+        self.sample_count = next_sample_count;
+        Ok(())
     }
 
     /// Finish writing and finalize the file.
@@ -495,7 +370,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
     ///
     /// Returns an error if flushing, writing tables, or updating the header fails.
     pub fn finish(mut self) -> Result<()> {
-        self.flush_pending_samples()?;
+        self.blocks.flush(&mut self.writer)?;
         let Self {
             mut writer,
             options,
@@ -503,9 +378,8 @@ impl<W: Write + Seek> ProfileWriter<W> {
             strings,
             frames,
             metadata,
-            mut sample_sink,
             mut table_scratch,
-            thread_states,
+            threads,
             sample_count,
             ..
         } = self;
@@ -517,10 +391,80 @@ impl<W: Write + Seek> ProfileWriter<W> {
                 strings: &strings,
                 frames: &frames,
                 metadata: &metadata,
-                sample_sink: &mut sample_sink,
                 table_scratch: &mut table_scratch,
                 sample_count,
-                thread_count: u32::try_from(thread_states.len())
+                thread_count: u32::try_from(threads.len())
+                    .map_err(|_| Error::IntegerOverflow("thread count"))?,
+            },
+        )
+    }
+}
+
+impl ProfileWriter<BufWriter<File>> {
+    /// Write a complete snapshot of the profile to a separate file.
+    ///
+    /// The writer remains usable after this call. The current block is
+    /// flushed and existing compressed blocks are copied without recompression.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the snapshot file fails. On Unix, also rejects
+    /// a destination that refers to the live profile, including file aliases.
+    pub fn snapshot<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        // Compare open files before truncation, including hard-link and symlink aliases.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let source = self.writer.get_ref().metadata()?;
+            let destination = file.metadata()?;
+            if (source.dev(), source.ino()) == (destination.dev(), destination.ino()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "snapshot destination is the live profile",
+                )
+                .into());
+            }
+        }
+        file.set_len(0)?;
+        self.snapshot_to_file(file)
+    }
+
+    /// Write a self-contained snapshot to an already-open file.
+    ///
+    /// Like [`snapshot`](Self::snapshot) but for callers holding their own file
+    /// (e.g. one opened to reserve a temporary name), avoiding a reopen.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if writing the snapshot fails.
+    pub(crate) fn snapshot_to_file(&mut self, file: File) -> Result<()> {
+        self.blocks.flush(&mut self.writer)?;
+        let mut out = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
+        self.writer.flush()?;
+        let end = self.writer.stream_position()?;
+        self.writer.seek(SeekFrom::Start(0))?;
+        let copied = std::io::copy(&mut self.writer.get_mut().take(end), &mut out);
+        // Restore the append position even if the snapshot destination fails.
+        self.writer.seek(SeekFrom::Start(end))?;
+        if copied? != end {
+            return Err(Error::UnexpectedEof);
+        }
+        write_finalized(
+            &mut out,
+            FinalizeParts {
+                compression: self.options.compression,
+                header: self.header,
+                strings: &self.strings,
+                frames: &self.frames,
+                metadata: &self.metadata,
+                table_scratch: &mut self.table_scratch,
+                sample_count: self.sample_count,
+                thread_count: u32::try_from(self.threads.len())
                     .map_err(|_| Error::IntegerOverflow("thread count"))?,
             },
         )

@@ -4,11 +4,84 @@
 //! contains two string indices, four signed position values, one opcode byte,
 //! and one frame-kind byte.
 
-use std::io::{Read, Take};
+use std::io::{BufReader, Read, Take, Write};
 
 use super::error::{Error, Result};
 use super::types::{FrameKind, ProfileFrame, ProfileFramePosition};
 use super::varint;
+
+/// Compressed v5 tables start with their decoded length. The payload is zstd
+/// only when shorter than that length; otherwise it is the original table.
+/// Uncompressed files store the table bytes directly.
+pub(super) fn write_table_section(
+    out: &mut impl Write,
+    bytes: &[u8],
+    compression: bool,
+) -> Result<()> {
+    if compression {
+        out.write_all(&(bytes.len() as u64).to_le_bytes())?;
+        let compressed = zstd::bulk::compress(bytes, 3)?;
+        if compressed.len() < bytes.len() {
+            out.write_all(&compressed)?;
+            return Ok(());
+        }
+    }
+    out.write_all(bytes)?;
+    Ok(())
+}
+
+pub(super) fn read_table_section<R: Read, T>(
+    section: &mut Take<R>,
+    compression: bool,
+    needs_swap: bool,
+    parse: impl FnOnce(&mut Take<&mut dyn Read>) -> Result<T>,
+) -> Result<T> {
+    let raw_size = if compression {
+        let mut bytes = [0; 8];
+        read_exact_or_eof(section, &mut bytes)?;
+        if needs_swap {
+            u64::from_be_bytes(bytes)
+        } else {
+            u64::from_le_bytes(bytes)
+        }
+    } else {
+        section.limit()
+    };
+    let stored_size = section.limit();
+    if raw_size < stored_size {
+        return Err(Error::InvalidLayout("table payload exceeds decoded size"));
+    }
+    let value = if raw_size == stored_size {
+        read_complete_table(section, raw_size, parse)?
+    } else {
+        let mut decoder = zstd::stream::read::Decoder::new(&mut *section)?;
+        // Level 3 uses at most a 2 MiB window. Allow 8 MiB without letting a
+        // crafted frame header request an unbounded decompression window.
+        decoder.window_log_max(23)?;
+        let mut reader = BufReader::new(decoder);
+        read_complete_table(&mut reader, raw_size, parse)?
+    };
+    if section.limit() != 0 {
+        return Err(Error::UnexpectedEof);
+    }
+    Ok(value)
+}
+
+fn read_complete_table<T>(
+    reader: &mut dyn Read,
+    raw_size: u64,
+    parse: impl FnOnce(&mut Take<&mut dyn Read>) -> Result<T>,
+) -> Result<T> {
+    let mut bounded = (&mut *reader).take(raw_size);
+    let value = parse(&mut bounded)?;
+    if bounded.limit() != 0 {
+        return Err(Error::InvalidLayout("table has trailing decoded bytes"));
+    }
+    if bounded.into_inner().read(&mut [0])? != 0 {
+        return Err(Error::InvalidLayout("table exceeds decoded size"));
+    }
+    Ok(value)
+}
 
 fn validate_table_count(count: u32, available_bytes: u64, minimum_entry_size: u64) -> Result<()> {
     if u64::from(count) > available_bytes / minimum_entry_size {
@@ -21,7 +94,7 @@ fn table_vec<T>(count: u32) -> Result<Vec<T>> {
     let capacity = usize::try_from(count).map_err(|_| Error::ResourceLimit("table entry count"))?;
     let mut values = Vec::new();
     values
-        .try_reserve_exact(capacity)
+        .try_reserve_exact(capacity.min(4096))
         .map_err(|_| Error::ResourceLimit("table entry count"))?;
     Ok(values)
 }
@@ -62,13 +135,17 @@ pub(super) fn read_string<R: Read>(reader: &mut Take<R>) -> Result<String> {
     if u64::from(len) > reader.limit() {
         return Err(Error::UnexpectedEof);
     }
-    let len = usize::try_from(len).map_err(|_| Error::ResourceLimit("string byte length"))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|_| Error::ResourceLimit("string byte length"))?;
-    bytes.resize(len, 0);
-    read_exact_or_eof(reader, &mut bytes)?;
+    // Fit short strings without read_to_end growing again just to check EOF.
+    // Cap the initial allocation: compressed input can claim a much larger
+    // string than it contains. Beyond this cap, grow only as bytes arrive.
+    let mut bytes = Vec::with_capacity((len as usize).min(128));
+    reader
+        .by_ref()
+        .take(u64::from(len))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != u64::from(len) {
+        return Err(Error::UnexpectedEof);
+    }
     String::from_utf8(bytes).map_err(Error::InvalidOwnedUtf8)
 }
 
@@ -140,6 +217,48 @@ struct EncodedFramePosition {
 }
 
 impl EncodedFramePosition {
+    fn from_position(position: ProfileFramePosition) -> Result<Self> {
+        let end_lineno_delta = if position.lineno < 0 {
+            0
+        } else {
+            position
+                .end_lineno
+                .checked_sub(position.lineno)
+                .ok_or(Error::IntegerOverflow("frame line delta"))?
+        };
+        let end_column_delta = if position.column < 0 {
+            0
+        } else {
+            position
+                .end_column
+                .checked_sub(position.column)
+                .ok_or(Error::IntegerOverflow("frame column delta"))?
+        };
+        Ok(Self {
+            lineno: position.lineno,
+            end_lineno_delta,
+            column: position.column,
+            end_column_delta,
+            opcode_byte: position.opcode.unwrap_or(OPCODE_NONE),
+        })
+    }
+
+    fn encoded_len(&self) -> usize {
+        encoded_i32_len(self.lineno)
+            + encoded_i32_len(self.end_lineno_delta)
+            + encoded_i32_len(self.column)
+            + encoded_i32_len(self.end_column_delta)
+            + 1
+    }
+
+    fn write(&self, buf: &mut Vec<u8>) {
+        varint::write_i32(buf, self.lineno);
+        varint::write_i32(buf, self.end_lineno_delta);
+        varint::write_i32(buf, self.column);
+        varint::write_i32(buf, self.end_column_delta);
+        buf.push(self.opcode_byte);
+    }
+
     #[inline]
     fn decode(self) -> Result<ProfileFramePosition> {
         let Self {
@@ -185,14 +304,7 @@ pub(super) fn read_frame_table_from_bounded_reader<R: Read>(
     count: u32,
 ) -> Result<Vec<ProfileFrame>> {
     validate_table_count(count, reader.limit(), 8)?;
-    read_frame_table_entries_into(reader, count, table_vec(count)?)
-}
-
-fn read_frame_table_entries_into<R: Read>(
-    reader: &mut R,
-    count: u32,
-    mut frames: Vec<ProfileFrame>,
-) -> Result<Vec<ProfileFrame>> {
+    let mut frames = table_vec(count)?;
     for _ in 0..count {
         let file_name_idx = varint::decode_u32_reader(reader)?;
         let func_name_idx = varint::decode_u32_reader(reader)?;
@@ -203,10 +315,10 @@ fn read_frame_table_entries_into<R: Read>(
         let opcode_byte = read_u8(reader)?;
         let kind = decode_frame_kind(read_u8(reader)?)?;
 
-        let frame = ProfileFrame::with_position_and_kind(
+        let frame = ProfileFrame {
             file_name_idx,
             func_name_idx,
-            EncodedFramePosition {
+            position: EncodedFramePosition {
                 lineno,
                 end_lineno_delta,
                 column,
@@ -215,7 +327,7 @@ fn read_frame_table_entries_into<R: Read>(
             }
             .decode()?,
             kind,
-        );
+        };
         frames.push(frame);
     }
 
@@ -237,31 +349,11 @@ pub(super) fn write_frame_table(frames: &[ProfileFrame], buf: &mut Vec<u8>) -> R
     // Validate every delta and reserve the full table before appending. An
     // error cannot leave a partial frame table in the caller's buffer.
     let additional = frames.iter().try_fold(0usize, |total, frame| {
-        let end_lineno_delta = if frame.position.lineno < 0 {
-            0
-        } else {
-            frame
-                .position
-                .end_lineno
-                .checked_sub(frame.position.lineno)
-                .ok_or(Error::IntegerOverflow("frame line delta"))?
-        };
-        let end_column_delta = if frame.position.column < 0 {
-            0
-        } else {
-            frame
-                .position
-                .end_column
-                .checked_sub(frame.position.column)
-                .ok_or(Error::IntegerOverflow("frame column delta"))?
-        };
+        let position = EncodedFramePosition::from_position(frame.position)?;
         let frame_size = encoded_u32_len(frame.file_name_idx)
             + encoded_u32_len(frame.func_name_idx)
-            + encoded_i32_len(frame.position.lineno)
-            + encoded_i32_len(end_lineno_delta)
-            + encoded_i32_len(frame.position.column)
-            + encoded_i32_len(end_column_delta)
-            + 2;
+            + position.encoded_len()
+            + 1;
         total
             .checked_add(frame_size)
             .ok_or(Error::IntegerOverflow("frame table size"))
@@ -270,38 +362,10 @@ pub(super) fn write_frame_table(frames: &[ProfileFrame], buf: &mut Vec<u8>) -> R
         .map_err(|_| Error::ResourceLimit("frame table size"))?;
 
     for frame in frames {
+        let position = EncodedFramePosition::from_position(frame.position)?;
         varint::write_u32(buf, frame.file_name_idx);
         varint::write_u32(buf, frame.func_name_idx);
-        varint::write_i32(buf, frame.position.lineno);
-
-        // Delta encode end_lineno (0 if lineno is sentinel -1)
-        let end_lineno_delta = if frame.position.lineno < 0 {
-            0
-        } else {
-            frame
-                .position
-                .end_lineno
-                .checked_sub(frame.position.lineno)
-                .ok_or(Error::IntegerOverflow("frame line delta"))?
-        };
-        varint::write_i32(buf, end_lineno_delta);
-
-        varint::write_i32(buf, frame.position.column);
-
-        // Delta encode end_column (0 if column is sentinel -1)
-        let end_column_delta = if frame.position.column < 0 {
-            0
-        } else {
-            frame
-                .position
-                .end_column
-                .checked_sub(frame.position.column)
-                .ok_or(Error::IntegerOverflow("frame column delta"))?
-        };
-        varint::write_i32(buf, end_column_delta);
-
-        // Write opcode byte (255 = None)
-        buf.push(frame.position.opcode.unwrap_or(OPCODE_NONE));
+        position.write(buf);
         buf.push(frame.kind.as_byte());
     }
 
@@ -335,6 +399,65 @@ mod tests {
             .is_empty());
     }
 
+    fn decode_section(bytes: &[u8], count: u32, swapped: bool) -> Result<Vec<String>> {
+        let mut section = bytes.take(bytes.len() as u64);
+        read_table_section(&mut section, true, swapped, |reader| {
+            read_string_table_from_bounded_reader(reader, count)
+        })
+    }
+
+    #[test]
+    fn compressed_table_sections_roundtrip_including_raw_fallback() {
+        for strings in [vec![], vec!["x".to_owned()], vec!["repeated".repeat(1000)]] {
+            let mut raw = Vec::new();
+            write_string_table(&strings, &mut raw).unwrap();
+            let mut section = Vec::new();
+            write_table_section(&mut section, &raw, true).unwrap();
+            assert_eq!(
+                decode_section(&section, strings.len() as u32, false).unwrap(),
+                strings
+            );
+            section[..8].reverse();
+            assert_eq!(
+                decode_section(&section, strings.len() as u32, true).unwrap(),
+                strings
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_table_rejects_truncation_and_incorrect_lengths() {
+        let mut raw = Vec::new();
+        write_string_table(&["repeated".repeat(1000)], &mut raw).unwrap();
+        let mut section = Vec::new();
+        write_table_section(&mut section, &raw, true).unwrap();
+        assert!(section.len() < raw.len());
+        for end in 0..section.len() {
+            assert!(
+                decode_section(&section[..end], 1, false).is_err(),
+                "end={end}"
+            );
+        }
+        for size in [0, raw.len() as u64 - 1, raw.len() as u64 + 1, u64::MAX] {
+            let mut corrupt = section.clone();
+            corrupt[..8].copy_from_slice(&size.to_le_bytes());
+            assert!(decode_section(&corrupt, 1, false).is_err(), "size={size}");
+        }
+        assert!(decode_section(&section, 0, false).is_err());
+        section.push(0);
+        assert!(decode_section(&section, 1, false).is_err());
+    }
+
+    #[test]
+    fn compressed_tables_reject_unfulfilled_lengths() {
+        // Reject huge declared lengths and entry counts with only a few decoded bytes.
+        for raw in [vec![0; 32], vec![255, 255, 255, 255, 15]] {
+            let mut section = u64::MAX.to_le_bytes().to_vec();
+            section.extend(zstd::bulk::compress(&raw, 3).unwrap());
+            assert!(decode_section(&section, u32::MAX, false).is_err());
+        }
+    }
+
     fn python_frame(
         file_name_idx: u32,
         func_name_idx: u32,
@@ -344,27 +467,27 @@ mod tests {
         end_column: i32,
         opcode: Option<u8>,
     ) -> ProfileFrame {
-        ProfileFrame::with_position_and_kind(
+        ProfileFrame {
             file_name_idx,
             func_name_idx,
-            ProfileFramePosition {
+            position: ProfileFramePosition {
                 lineno,
                 end_lineno,
                 column,
                 end_column,
                 opcode,
             },
-            FrameKind::Python,
-        )
+            kind: FrameKind::Python,
+        }
     }
 
     fn python_line(file_name_idx: u32, func_name_idx: u32, lineno: i32) -> ProfileFrame {
-        ProfileFrame::with_position_and_kind(
+        ProfileFrame {
             file_name_idx,
             func_name_idx,
-            ProfileFramePosition::line_only(lineno),
-            FrameKind::Python,
-        )
+            position: ProfileFramePosition::line_only(lineno),
+            kind: FrameKind::Python,
+        }
     }
 
     #[test]
@@ -478,22 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn test_string_table_invalid_utf8_incomplete() {
-        // Invalid UTF-8: incomplete multibyte sequence
-        let mut buf = Vec::new();
-        varint::write_u32(&mut buf, 3);
-        // Start of 3-byte UTF-8 sequence but missing continuation bytes
-        buf.extend_from_slice(&[0xE2, 0x82, 0x28]); // Invalid: 0x28 is not a continuation byte
-
-        let error = read_string_table(&buf, 1).unwrap_err();
-        let Error::InvalidOwnedUtf8(source) = error else {
-            panic!("expected owned UTF-8 error");
-        };
-        assert_eq!(source.utf8_error().valid_up_to(), 0);
-    }
-
-    #[test]
-    fn streaming_string_table_preserves_invalid_utf8_source() {
+    fn string_table_preserves_invalid_utf8_source() {
         let mut encoded = Vec::new();
         varint::write_u32(&mut encoded, 3);
         encoded.extend_from_slice(&[0xE2, 0x82, 0x28]);
@@ -523,19 +631,6 @@ mod tests {
         let error = read_string_table(&encoded, 1).unwrap_err();
 
         assert!(matches!(error, Error::InvalidVarint));
-    }
-
-    #[test]
-    fn test_frame_table_all_sentinels() {
-        // All fields are sentinel values (-1)
-        let frame = python_frame(0, 0, -1, -1, -1, -1, None);
-        let frames = vec![frame.clone()];
-
-        let mut buf = Vec::new();
-        write_frame_table(&frames, &mut buf).expect("encode frame table");
-
-        let decoded = read_frame_table(&buf, 1).unwrap();
-        assert_eq!(decoded[0], frame);
     }
 
     #[test]
@@ -600,7 +695,7 @@ mod tests {
         write_frame_table(&frames, &mut buf).expect("encode frame table");
 
         // Verify that 255 (OPCODE_NONE) is written as the second-to-last byte
-        // (last byte is the FrameKind byte in v3 format)
+        // The last byte stores the frame kind.
         let len = buf.len();
         assert_eq!(buf[len - 2], OPCODE_NONE);
 
@@ -609,28 +704,13 @@ mod tests {
     }
 
     #[test]
-    fn test_frame_table_truncated_at_file_idx() {
-        // EOF during first varint (file_idx)
-        let buf = vec![0x80]; // Incomplete varint
-
-        let result = read_frame_table(&buf, 1);
-        assert!(matches!(result, Err(Error::InvalidLayout(_))));
-    }
-
-    #[test]
-    fn test_frame_table_truncated_at_opcode() {
-        // EOF right before opcode byte
-        let mut buf = Vec::new();
-        varint::write_u32(&mut buf, 0); // file_idx
-        varint::write_u32(&mut buf, 0); // func_idx
-        varint::write_i32(&mut buf, 1); // lineno
-        varint::write_i32(&mut buf, 0); // end_lineno_delta
-        varint::write_i32(&mut buf, 0); // column
-        varint::write_i32(&mut buf, 0); // end_column_delta
-                                        // Missing opcode byte
-
-        let result = read_frame_table(&buf, 1);
-        assert!(matches!(result, Err(Error::InvalidLayout(_))));
+    fn rejects_frame_count_exceeding_table_size() {
+        // Even the shortest frame needs eight bytes.
+        let result = read_frame_table(&[0; 7], 1);
+        assert!(matches!(
+            result,
+            Err(Error::InvalidLayout("table count exceeds table size"))
+        ));
     }
 
     #[test]

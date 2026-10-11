@@ -1,13 +1,14 @@
 //! Binary profile format for profiling data.
+//!
+//! `writer` and `reader` handle file framing, interned tables, and metadata.
+//! `columnar` owns the independent sample-block protocol and stack history.
 
-mod encoding;
+mod columnar;
 mod error;
-mod fields;
 mod frame_encoding;
 mod header;
 mod metadata;
 mod reader;
-mod sample_sink;
 mod tables;
 mod types;
 mod varint;
@@ -15,13 +16,12 @@ mod writer;
 
 #[cfg(test)]
 use chronon_model::{NativeThreadId, ThreadStatus};
-pub use encoding::DecodedSample;
 pub use error::{Error, Result};
 pub use frame_encoding::FrameEncoding;
 pub use reader::{ProfileReader, ReaderStats, ReplayCursor, SampleCursor};
 pub use types::{
-    FrameKind, ProfileFrame, ProfileFramePosition, ProfileProcessId, ProfileSample, RepeatRunRef,
-    ReplayRecordRef, ResolvedFrame, SampleRef, StatusCounts,
+    DecodedSample, FrameKind, ProfileFrame, ProfileFramePosition, ProfileProcessId, ProfileSample,
+    RepeatRunRef, ReplayRecordRef, ResolvedFrame, SampleRef, StatusCounts,
 };
 pub use writer::{ProfileWriter, WriteOptions};
 

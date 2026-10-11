@@ -16,8 +16,8 @@ pub enum Error {
     /// Invalid or truncated varint.
     #[error("invalid or truncated varint")]
     InvalidVarint,
-    /// Invalid stack encoding byte.
-    #[error("invalid stack encoding: 0x{byte:02X}")]
+    /// Invalid presence tag for an optional metadata string.
+    #[error("invalid metadata presence tag: 0x{byte:02X}")]
     InvalidEncoding { byte: u8 },
     /// Invalid string index reference.
     #[error("invalid string index {index} (table has {count} entries)")]
@@ -29,8 +29,8 @@ pub enum Error {
     InvalidThreadId { value: u64 },
     #[error("invalid process ID {value}")]
     InvalidProcessId { value: i64 },
-    /// Invalid UTF-8 in an owned string-table entry.
-    #[error("invalid UTF-8 in string table: {0}")]
+    /// Invalid UTF-8 in a table or metadata string.
+    #[error("invalid UTF-8 string: {0}")]
     InvalidOwnedUtf8(#[source] std::string::FromUtf8Error),
     /// File is truncated or corrupted.
     #[error("unexpected end of file")]
@@ -47,16 +47,10 @@ pub enum Error {
     /// Unsupported compression type in file header.
     #[error("unsupported compression type: {code}")]
     UnsupportedCompression { code: u32 },
-    /// A suffix record references more shared frames than exist.
+    /// A stack edit retains more shared frames than exist.
     #[error("shared frame count {shared_count} exceeds previous stack depth {stack_depth}")]
     SharedFramesExceedStack {
         shared_count: usize,
-        stack_depth: usize,
-    },
-    /// A pop/push record removes more frames than exist.
-    #[error("pop count {pop_count} exceeds stack depth {stack_depth}")]
-    PopCountExceedsStack {
-        pop_count: usize,
         stack_depth: usize,
     },
     /// An integer value cannot be represented by the on-disk format.
@@ -65,6 +59,29 @@ pub enum Error {
     /// An encoded allocation exceeds the supported resource limit.
     #[error("{0} exceeds the supported limit")]
     ResourceLimit(&'static str),
+    /// A sample column uses a reserved codec tag.
+    #[error("unsupported codec {code} for {column} column")]
+    InvalidColumnCodec { column: &'static str, code: u32 },
+    /// A sample column declares inconsistent or excessive sizes.
+    #[error("invalid {column} column size: {raw} raw bytes, {stored} stored bytes")]
+    InvalidColumnSize {
+        column: &'static str,
+        raw: usize,
+        stored: usize,
+    },
+    /// A sample column decompresses to a different size than declared.
+    #[error("decompressed {column} column size mismatch: expected {expected} bytes, got {actual}")]
+    DecompressedColumnSize {
+        column: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+    /// A sample references a stream outside its block dictionary.
+    #[error("invalid stream index {index} (block has {count} streams)")]
+    InvalidStreamIndex { index: u32, count: u32 },
+    /// Unsupported capture-metadata section version.
+    #[error("unsupported metadata section version: {version}")]
+    UnsupportedMetadataVersion { version: u8 },
 }
 
 impl From<Error> for io::Error {

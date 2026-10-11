@@ -5,7 +5,6 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use super::error::{Error, Result};
-use super::fields::FieldBuf;
 use super::varint::ReadCursor;
 
 /// Numeric file magic `0x54414348`.
@@ -16,20 +15,10 @@ pub(super) const MAGIC: u32 = 0x5441_4348;
 /// Byte-swapped magic for endianness detection.
 const MAGIC_SWAPPED: u32 = 0x4843_4154;
 
-/// Current format version, written into every new file.
+/// The only supported format version.
 ///
-/// Version 4 adds kernel frame identity and the optional capture-metadata
-/// section pointed to by [`Header::metadata_offset`]. The reader also accepts
-/// older versions down to [`MIN_SUPPORTED_VERSION`]; a version-3 file simply
-/// has no metadata section (its `metadata_offset` reads back as 0).
-pub(super) const VERSION: u32 = 4;
-
-/// Oldest format version the reader still accepts.
-///
-/// Version 3 files predate the capture-metadata section but are otherwise
-/// layout-compatible: bytes 56..64 were reserved zeros, which decode as a zero
-/// `metadata_offset` (no metadata).
-pub(super) const MIN_SUPPORTED_VERSION: u32 = 3;
+/// Version 5 uses independently compressed columnar sample blocks and tables.
+pub(super) const VERSION: u32 = 5;
 
 /// Header size in bytes.
 pub(super) const HEADER_SIZE: usize = 64;
@@ -71,8 +60,7 @@ pub(super) struct Header {
     pub compression: u32,
     /// File offset of the capture-metadata section, or 0 when absent.
     ///
-    /// When non-zero it points between the frame table and the footer. Version-3
-    /// files always read back 0 here (the bytes were reserved zeros).
+    /// When nonzero, it points between the frame table and the footer.
     pub metadata_offset: u64,
 }
 
@@ -136,7 +124,7 @@ impl Header {
 
         let header = Self::from_bytes(&buf, needs_swap)?;
 
-        if header.version < MIN_SUPPORTED_VERSION || header.version > VERSION {
+        if header.version != VERSION {
             return Err(Error::UnsupportedVersion {
                 version: header.version,
             });
@@ -276,6 +264,42 @@ impl Footer {
     }
 }
 
+/// Fixed-width field reads in the byte order selected by the header magic.
+struct FieldBuf<'cursor, 'data> {
+    cursor: &'cursor mut ReadCursor<'data>,
+    needs_swap: bool,
+}
+
+impl<'cursor, 'data> FieldBuf<'cursor, 'data> {
+    fn new(cursor: &'cursor mut ReadCursor<'data>, needs_swap: bool) -> Self {
+        Self { cursor, needs_swap }
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let mut value = [0; N];
+        value.copy_from_slice(self.cursor.read_bytes(N)?);
+        Ok(value)
+    }
+
+    fn read_u32(&mut self) -> Result<u32> {
+        let bytes = self.read_array()?;
+        Ok(if self.needs_swap {
+            u32::from_be_bytes(bytes)
+        } else {
+            u32::from_le_bytes(bytes)
+        })
+    }
+
+    fn read_u64(&mut self) -> Result<u64> {
+        let bytes = self.read_array()?;
+        Ok(if self.needs_swap {
+            u64::from_be_bytes(bytes)
+        } else {
+            u64::from_le_bytes(bytes)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,23 +330,8 @@ mod tests {
     }
 
     #[test]
-    fn accepts_supported_profile_versions() {
-        for version in [MIN_SUPPORTED_VERSION, VERSION] {
-            let mut header = Header::new();
-            header.version = version;
-            let mut buf = Vec::new();
-            header.write(&mut buf).unwrap();
-
-            let (decoded, needs_swap) = Header::read(&mut Cursor::new(buf)).unwrap();
-
-            assert_eq!(decoded.version, version);
-            assert!(!needs_swap);
-        }
-    }
-
-    #[test]
     fn rejects_unsupported_profile_versions() {
-        for version in [MIN_SUPPORTED_VERSION - 1, VERSION + 1] {
+        for version in [0, 3, 4, VERSION + 1] {
             let mut header = Header::new();
             header.version = version;
             let mut buf = Vec::new();
