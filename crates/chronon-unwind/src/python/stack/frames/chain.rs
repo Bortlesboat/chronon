@@ -172,6 +172,17 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         self.ensure_frame_limit(1)?;
         self.buffer.walked_frames += 1;
 
+        // The base sentinel is interpreter-owned with no caller for its entire
+        // lifetime. Only read it when GC started there so we emit the <GC> marker.
+        if frame_addr == self.ctx.base_frame
+            && !(self.state.python_config.gc && frame_addr == self.ctx.gc_frame)
+        {
+            return Ok(FrameStep::Skipped {
+                caller: FrameAddr::NULL,
+                reason: FrameSkipReason::InterpreterOwned,
+            });
+        }
+
         let parsed = if self.chunks.is_empty() {
             parse_frame_object_or_snapshot(self.state, frame_addr, self.top_frame_snapshot.as_ref())
                 .with_context(|| {

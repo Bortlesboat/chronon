@@ -8,6 +8,59 @@ fn addr(val: usize) -> FrameAddr {
 }
 
 #[test]
+fn base_frame_skips_reads_but_preserves_gc_and_entry_frames() {
+    use chronon_python_engine::EntryFrameState;
+
+    let base = addr(0x4000);
+    for gc in [false, true] {
+        for gc_frame in [FrameAddr::NULL, base] {
+            let offsets = chronon_python_engine::offsets::test_support::debug_offsets();
+            let mock = chronon_test_support::MockProcess::new(1);
+            let emit_gc = gc && gc_frame == base;
+            if emit_gc {
+                // A null-code sentinel is enough to emit the GC marker.
+                mock.set_memory(
+                    base.as_usize(),
+                    &[0; chronon_python_engine::constants::SIZEOF_INTERP_FRAME],
+                );
+            }
+            // Otherwise leave the sentinel unmapped: any read must fail.
+            let mut unwinder =
+                crate::unwinder::RemoteUnwinder::new_for_test(mock, offsets).unwrap();
+            unwinder.state.python_config.gc = gc;
+            unwinder.state.collect_stats = true;
+            let ctx = FrameWalkContext {
+                track_entry_frames: true,
+                initial_frame: base,
+                base_frame: base,
+                gc_frame,
+                thread_id: NativeThreadId::try_from(1u64).unwrap(),
+            };
+            let mut walker =
+                chain::FrameWalker::new(&mut unwinder.state, ctx, ThreadStateAddr::NULL, None);
+            let mut frame = make_frame("test.py", "outer");
+            frame.entry_frame = EntryFrameState::PENDING;
+            walker.buffer.frames.push(frame);
+            walker.current_group_start = Some(0);
+
+            let outcome = walker.continue_from(base, addr(0x3000)).unwrap();
+            assert!(matches!(outcome, chain::WalkOutcome::ReachedStackBase));
+            assert_eq!(walker.state.stats.memory_reads, u64::from(emit_gc));
+            assert_eq!(walker.buffer.walked_frames, 1);
+            assert_eq!(walker.buffer.frames.len(), 1 + usize::from(emit_gc));
+            if emit_gc {
+                assert_eq!(walker.buffer.frames[1].func_name.as_ref(), "<GC>");
+            } else {
+                assert_eq!(
+                    walker.buffer.frames[0].entry_frame,
+                    EntryFrameState::complete(base)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn reused_chunk_buffers_refresh_contents_and_hide_failed_reads() {
     use chronon_python_engine::offsets::{
         PY_DATA_STACK_CHUNK_SIZE, STACK_CHUNK_PREVIOUS_OFFSET, STACK_CHUNK_SIZE_OFFSET,
