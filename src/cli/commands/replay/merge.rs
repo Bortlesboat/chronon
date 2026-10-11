@@ -3,7 +3,7 @@
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 
-use chronon_formats::collectors::{FrameFilters, PreparedReplay};
+use chronon_formats::collectors::PreparedReplay;
 use colored::Colorize;
 
 use crate::cli::output::{fatal_with, symbols, write_status_line, CliDiagnostic};
@@ -35,8 +35,7 @@ pub(super) fn run_merged_cli(
     output: Option<String>,
     opcodes: bool,
     merge_downsample: Option<std::num::NonZeroUsize>,
-    full_filenames: bool,
-    hide_importlib: bool,
+    collector_options: collector::CollectorOptions,
 ) {
     let Some(format) = format else {
         fatal_with(
@@ -64,14 +63,7 @@ pub(super) fn run_merged_cli(
         .unwrap_or_else(|err| fatal_with(err));
     let options = MergeReplayOptions {
         downsample_stride: merge_downsample,
-        collector: collector::CollectorOptions {
-            filters: FrameFilters {
-                importlib: hide_importlib,
-                ..Default::default()
-            },
-            full_filenames,
-            ..Default::default()
-        },
+        collector: collector_options,
     };
 
     run_merged_sources(sources, format, &output, &options, "merged replay");

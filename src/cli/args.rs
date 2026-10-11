@@ -727,6 +727,10 @@ pub(crate) struct ReplayArgs {
     #[arg(short = 'o', long)]
     pub(super) output: Option<String>,
 
+    /// Compress binary output with zstd (default: true, --format binary only)
+    #[arg(long, action = clap::ArgAction::Set, value_name = "BOOL")]
+    pub(super) binary_compression: Option<bool>,
+
     /// Insert synthetic per-frame opcode frames into the replayed output
     #[arg(long)]
     pub(super) opcodes: bool,

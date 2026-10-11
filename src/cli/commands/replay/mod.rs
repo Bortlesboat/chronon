@@ -31,7 +31,24 @@ fn run_inner(out: &mut impl Write, args: ReplayArgs) -> io::Result<()> {
         merge_downsample,
         full_filenames,
         hide_importlib,
+        binary_compression,
     } = args;
+    if binary_compression.is_some()
+        && !matches!(format, Some(crate::cli::ReplayOutputFormat::Binary))
+    {
+        fatal_with(CliDiagnostic::error(
+            "`--binary-compression` requires `--format binary`.",
+        ));
+    }
+    let collector_options = crate::profiler::collector::CollectorOptions {
+        binary_compression: binary_compression.unwrap_or(true),
+        full_filenames,
+        filters: chronon_formats::collectors::FrameFilters {
+            importlib: hide_importlib,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     if merge {
         self::merge::run_merged_cli(
             inputs,
@@ -39,8 +56,7 @@ fn run_inner(out: &mut impl Write, args: ReplayArgs) -> io::Result<()> {
             output,
             opcodes,
             merge_downsample,
-            full_filenames,
-            hide_importlib,
+            collector_options,
         );
         Ok(())
     } else {
@@ -50,14 +66,6 @@ fn run_inner(out: &mut impl Write, args: ReplayArgs) -> io::Result<()> {
                     .fix("Pass a single `.bin` or `.chronon` file, or add `--merge` to replay multiple files/directories."),
             );
         };
-        single::run_single(
-            out,
-            input,
-            format,
-            output,
-            opcodes,
-            full_filenames,
-            hide_importlib,
-        )
+        single::run_single(out, input, format, output, opcodes, &collector_options)
     }
 }

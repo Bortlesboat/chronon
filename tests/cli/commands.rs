@@ -886,6 +886,57 @@ mod replay_command {
     }
 
     #[test]
+    fn replay_binary_compression_defaults_and_override() {
+        let directory = TempDir::new().unwrap();
+        let first = directory.path().join("first.bin");
+        let second = directory.path().join("second.bin");
+        let output = directory.path().join("output.bin");
+        write_binary_spool(&first, 101, "first");
+        write_binary_spool(&second, 102, "second");
+        let first = first.to_string_lossy();
+        let second = second.to_string_lossy();
+        let output_path = output.to_string_lossy();
+        for merge in [false, true] {
+            for compression in [None, Some("true"), Some("false")] {
+                let mut args = vec!["replay", &first, "-f", "binary", "-o", &output_path];
+                if merge {
+                    args.extend(["--merge", &second]);
+                }
+                if let Some(value) = compression {
+                    args.extend(["--binary-compression", value]);
+                }
+                assert_chronon_success(&run_chronon(&args), "binary replay compression");
+                let reader = ProfileReader::open(&output).unwrap();
+                assert_eq!(
+                    reader.stats().compression,
+                    if compression == Some("false") {
+                        "none"
+                    } else {
+                        "zstd"
+                    }
+                );
+                let mut cursor = reader.samples().unwrap();
+                let mut count = 0;
+                while let Some(sample) = cursor.next_sample() {
+                    sample.unwrap();
+                    count += 1;
+                }
+                assert_eq!(count, if merge { 2 } else { 1 });
+            }
+        }
+        let invalid = run_chronon(&[
+            "replay",
+            &first,
+            "-f",
+            "speedscope",
+            "--binary-compression",
+            "false",
+        ]);
+        assert!(!invalid.status.success());
+        assert!(combined_output(&invalid).contains("requires `--format binary`"));
+    }
+
+    #[test]
     fn test_replay_to_chrometrace_output() {
         // GIVEN
         let (fixture, _stream) = setup_python_with_socket(10);

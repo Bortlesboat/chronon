@@ -526,6 +526,7 @@ chronon replay <INPUT> [OPTIONS]
 |--------|---------|-------------|
 | `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse` |
 | `--output <FILE>`, `-o <FILE>` | auto | Output file path |
+| `--binary-compression <BOOL>` | `true` | Enable or disable zstd for binary output, including merged output |
 | `--opcodes` | off | Insert synthetic per-frame opcode markers into the replayed output (requires the original profile to have been captured with `--opcodes`) |
 | `--full-filenames` | off | Show full file paths instead of basenames in output |
 | `--hide-importlib` | off | Drop importlib bootstrap frames from the replayed output. Useful when the binary was captured with `--show-importlib`; under the default capture, the bootstrap frames are already gone and this flag is a no-op. |

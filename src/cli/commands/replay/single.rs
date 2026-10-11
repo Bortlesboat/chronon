@@ -6,7 +6,7 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::io::{self, Write};
 
 use chronon_formats::collectors::binary_format::{Error as BinaryProfileError, ProfileReader};
-use chronon_formats::collectors::{FrameFilters, PreparedReplay};
+use chronon_formats::collectors::PreparedReplay;
 
 use crate::cli::output::{
     fatal_with, progress_ui_enabled, symbols, warn_with, write_profile_summary, CliDiagnostic,
@@ -26,8 +26,7 @@ pub(super) fn run_single(
     format: Option<ReplayOutputFormat>,
     output: Option<String>,
     opcodes: bool,
-    full_filenames: bool,
-    hide_importlib: bool,
+    options: &collector::CollectorOptions,
 ) -> io::Result<()> {
     let format = format
         .unwrap_or(ReplayOutputFormat::Flamegraph)
@@ -48,16 +47,8 @@ pub(super) fn run_single(
         format.label().bright_black()
     )?;
 
-    let options = collector::CollectorOptions {
-        full_filenames,
-        filters: FrameFilters {
-            importlib: hide_importlib,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
     let prepared = replay
-        .prepare(format, output, opcodes, &options, &mut |message| {
+        .prepare(format, output, opcodes, options, &mut |message| {
             warn_with(CliDiagnostic::warning(message));
         })
         .unwrap_or_else(|error| fatal_with(single_replay_diagnostic(input, error)));
@@ -314,8 +305,10 @@ pub(super) mod tests {
             Some(ReplayOutputFormat::Binary),
             Some(output.to_string_lossy().into_owned()),
             false,
-            false,
-            false,
+            &crate::profiler::collector::CollectorOptions {
+                binary_compression: true,
+                ..Default::default()
+            },
         )
         .expect("replay binary");
 
@@ -359,8 +352,10 @@ pub(super) mod tests {
             Some(ReplayOutputFormat::Binary),
             Some(output.to_string_lossy().into_owned()),
             false,
-            false,
-            false,
+            &crate::profiler::collector::CollectorOptions {
+                binary_compression: true,
+                ..Default::default()
+            },
         )
         .expect("replay binary");
 
