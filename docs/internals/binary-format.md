@@ -21,13 +21,13 @@ The binary format addresses this through two strategies:
    that appears in 50,000 samples is stored exactly once, not 50,000
    times.
 
-2. **Compact encoding.** Variable-length integers (varints) encode small
-   values in fewer bytes. Since most indices are small (under 128), they
-   typically need only one byte instead of four.
+2. **Compact encoding.** Small scalar values use variable-length integers
+   (varints). Sample frame indices use byte planes, and separate columns
+   allow each kind of data to compress independently.
 
 Together with optional zstd compression, these techniques reduce file
 sizes by orders of magnitude compared to text formats (see
-[Size Efficiency](#size-efficiency) for detailed comparisons) while also
+[Size and Throughput Measurements](#size-and-throughput-measurements) for detailed comparisons) while also
 enabling faster I/O.
 The producer-side performance constraints behind this design are covered in
 [Profiling Fast](profiling-fast.md).
@@ -36,17 +36,17 @@ The producer-side performance constraints behind this design are covered in
     This format shares the same design philosophy as the binary format
     described in CPython's
     [profiling binary format documentation](https://github.com/python/cpython/blob/main/InternalDocs/profiling_binary_format.md).
-    Both use deduplication, varint encoding, delta-compressed timestamps,
-    and the same stack encoding types. Chronon's format is a superset
-    that adds native frame support and additional position fields.
+    Both use deduplication, varint encoding, and delta-compressed timestamps.
+    Chronon adds native frame support and additional position fields.
+    Chronon stores independent columnar sample blocks.
 
 ---
 
 ## Variable-Length Integer Encoding
 
-Before describing the file layout, it is important to understand the
-varint encoding used throughout the format. Nearly every variable-size
-field is encoded as either an unsigned or signed varint.
+Block headers, string-table indices, lengths, timestamps, and stack edits
+use unsigned or signed varints. Sample frame indices use the byte-plane
+layout described below.
 
 ### Unsigned varint (LEB128)
 
@@ -98,7 +98,7 @@ decode_leb128():
 
 | Value range     | Bytes needed | Notes                              |
 |-----------------|--------------|------------------------------------|
-| 0 -- 127        | 1            | Most frame/string indices          |
+| 0 -- 127        | 1            | Small scalar values and string indices |
 | 128 -- 16,383   | 2            | Typical for profiles with <16K unique frames |
 | 16,384 -- 2,097,151 | 3        | Large profiles                     |
 | 2,097,152+      | 4+           | Rare in practice                   |
@@ -155,7 +155,7 @@ Signed    Zigzag (unsigned)
 The formulas:
 
 ```
-encode:  zigzag = (value << 1) ^ (value >> (N-1))   # N = bit width (31 for i32, 63 for i64)
+encode:  zigzag = (value << 1) ^ (value >> (N-1))   # N = bit width (32 for i32, 64 for i64)
 decode:  value  = (zigzag >> 1) ^ -(zigzag & 1)
 ```
 
@@ -176,22 +176,20 @@ LEB128. This means:
 | -64          | 127    | 1 (`0x7F`)   |
 | 64           | 128    | 2 (`0x80, 0x01`) |
 
-All values from -64 to 63 fit in a single byte. This covers virtually
-all line numbers, column deltas, and sentinel values seen in practice.
+All values from -64 to 63 fit in a single byte.
 
 ### Where varints are used
 
 Throughout this document, fields marked `varint` use unsigned LEB128 and
-fields marked `svarint` use zigzag + LEB128. Fixed-size fields
-(`u8`, `u32`, `u64`) are always stored in little-endian byte order. The
-critical distinction: varints are byte-order independent (they encode
-one byte at a time), while fixed-size fields depend on endianness.
+fields marked `svarint` use zigzag + LEB128. The writer stores fixed-size
+integers (`u32`, `u64`) in little-endian byte order on every platform.
+Varints encode one byte at a time and need no byte swapping.
 
 ---
 
 ## File Layout
 
-The file consists of five sections, written in order:
+The file sections appear in this order:
 
 ```
 +------------------+  Offset 0
@@ -214,23 +212,18 @@ The file consists of five sections, written in order:
 The capture-metadata section is optional. When `metadata_offset` in the header
 is 0 it is absent and the frame table runs directly up to the footer.
 
-This layout is designed for streaming writes during profiling. The
-profiler cannot know in advance how many unique strings or frames it will
-encounter, so these tables must be built incrementally and written at the
-end.
-
-The header comes first so readers can quickly validate the file and locate
-the metadata tables. Sample data follows immediately after the header,
-allowing the writer to stream samples directly to disk (or through a
-compression stream) without buffering the entire dataset in memory.
+The writer appends sample blocks during profiling and retains the growing
+string and frame tables until finalization. It buffers one sample block,
+rather than the full sample history. Finalization writes the tables and
+updates the header, so the output must be seekable and readers open a
+finalized file.
 
 The string and frame tables are placed after the sample data because they
 grow as new unique entries are discovered during profiling. By deferring
 their output until finalization, the writer avoids the complexity of
 reserving space or rewriting portions of the file.
 
-The footer at the end contains counts needed to allocate arrays before
-parsing the tables. It sits at a fixed offset from the end of the file
+The footer at the end contains the string and frame counts. It sits at a fixed offset from the end of the file
 (`file_size - 32`), so readers can locate it with a single seek without
 first reading the header.
 
@@ -243,14 +236,14 @@ The header is always exactly 64 bytes, using little-endian byte order:
 ```
  Offset   Size   Type      Description
 +--------+------+---------+----------------------------------------+
-|    0   |  4   | uint32  | Magic number (0x54414348 = "TACH")     |
-|    4   |  4   | uint32  | Format version (currently 4)           |
+|    0   |  4   | uint32  | Magic number (0x54414348)              |
+|    4   |  4   | uint32  | Format version (currently 5)           |
 |    8   |  4   | bytes   | Python version (major, minor, micro,   |
 |        |      |         | reserved)                              |
 |   12   |  8   | uint64  | Start timestamp (microseconds)         |
 |   20   |  8   | uint64  | Sample interval (microseconds)         |
 |   28   |  4   | uint32  | Total sample count                     |
-|   32   |  4   | uint32  | Thread count                           |
+|   32   |  4   | uint32  | Distinct (pid, tid) pairs in the file  |
 |   36   |  8   | uint64  | String table offset                    |
 |   44   |  8   | uint64  | Frame table offset                     |
 |   52   |  4   | uint32  | Compression type (0=none, 1=zstd)      |
@@ -258,24 +251,17 @@ The header is always exactly 64 bytes, using little-endian byte order:
 +--------+------+---------+----------------------------------------+
 ```
 
-The magic number `0x54414348` spells "TACH" in ASCII (bytes
-`54 41 43 48` in big-endian, stored as `48 43 41 54` in the file due to
-little-endian byte order). It is also used as an **endianness marker**:
-when read on a system with different byte order than the writer, the
-value appears as `0x48434154` instead of `0x54414348`, and the reader
-uses this to detect cross-endian files and automatically byte-swap all
-multi-byte integer fields during parsing.
+The numeric magic is `0x54414348`. The writer stores it as bytes
+`48 43 41 54` (`HCAT`) on every platform. The reader also accepts bytes
+`54 41 43 48` (`TACH`), which select byte-swapped header, footer, and
+table-length fields.
 
-The **format version** is currently 4. Version 4 adds the optional
-capture-metadata section pointed to by `metadata_offset` (see
-[Capture Metadata](#capture-metadata)); version 3 (which reserved these eight
-header bytes as zeros) is still accepted and simply carries no metadata. Each
-frame carries a `kind` byte (Python vs native) and every sample record carries
-a `process_id` field so subprocess captures can be merged into a single file.
-The reader accepts versions 3 and 4.
+The **format version** is 5, the only version the reader accepts. The sample
+section stores independent columnar blocks. Compressed table sections add a
+decoded-length prefix, described below.
 
 The **metadata offset** points at the optional capture-metadata section, or is
-0 when the profile carries no metadata (always the case for version-3 files).
+0 when the profile has no metadata.
 
 The **Python version** field records the major, minor, and micro version
 of the Python interpreter that was profiled (e.g., `[3, 13, 1, 0]` for
@@ -291,57 +277,90 @@ Python version.
 
 ---
 
-## Sample Data
+## Sample Data, Version 5
 
-Sample data begins at offset 64 and extends to `string_table_offset`.
-When compression is enabled, this entire region is a zstd-compressed
-stream. Otherwise it contains raw encoded records.
+Sample data starts at offset 64 and ends at `string_table_offset`.
+The section contains independent blocks. An empty profile contains no blocks.
 
-### Why delta compression?
+The implementation is in
+[`columnar`](https://github.com/hudson-trading/chronon/blob/main/crates/chronon-formats/src/collectors/binary_format/columnar/mod.rs).
+[`header.rs`](https://github.com/hudson-trading/chronon/blob/main/crates/chronon-formats/src/collectors/binary_format/columnar/header.rs)
+describes and validates columns;
+[`columns.rs`](https://github.com/hudson-trading/chronon/blob/main/crates/chronon-formats/src/collectors/binary_format/columnar/columns.rs)
+owns decompression and bit/byte layouts;
+[`encoder.rs`](https://github.com/hudson-trading/chronon/blob/main/crates/chronon-formats/src/collectors/binary_format/columnar/encoder.rs)
+and [`decoder.rs`](https://github.com/hudson-trading/chronon/blob/main/crates/chronon-formats/src/collectors/binary_format/columnar/decoder.rs)
+manage sample state.
 
-Profiling data is highly repetitive. A thread that sits in a hot loop
-produces thousands of consecutive samples with the same call stack. Even
-when the stack changes, typically only the top few frames differ while
-the bottom of the stack (the `main` -> `app` -> `handler` path) remains
-the same. The binary format exploits this by encoding each sample
-relative to that thread's previous sample rather than repeating the
-entire stack.
+Each block has a compact header and six column payloads. The header starts
+with a one-byte length that includes the length byte. Its maximum length is
+91 bytes. The remaining fields use unsigned LEB128 in this order:
 
-Delta compression is applied independently per thread: each thread
-maintains its own previous timestamp and previous stack. When the reader
-encounters a record for thread T, it looks up T's decoder state to
-resolve the deltas.
+| Field | Value |
+|---|---|
+| `base: varint u64` | Base timestamp in microseconds |
+| `interval: varint u64` | Timestamp prediction interval in microseconds |
+| `sample_count: varint u32` | Logical sample count |
+| `stream_count: varint u32` | Stream count |
+| Six column descriptors | Raw length and storage codec, plus a stored length for zstd |
 
-### Timestamp deltas
+Each column descriptor is `(raw_length << 2) | codec`, encoded as a `u32` varint.
+The low two bits select the codec. Only codec 1 has a second varint for its
+stored payload length. Other codecs imply the payload length:
 
-Timestamps are stored as deltas relative to the thread's previous
-sample. The first sample for each thread uses a delta relative to the
-profile's `start_timestamp` from the header. Each subsequent sample
-stores only the difference from its predecessor:
+| Codec | Meaning | Length rule |
+|---|---|---|
+| 0 | Raw bytes | Payload length equals raw length |
+| 1 | One zstd frame | Payload length is positive and less than raw length |
+| 2 | One repeated byte | Payload length is 1 and raw length exceeds 1 |
+| 3 | Reserved | Invalid |
 
+The reader rejects unused header bytes and varints outside their integer range.
+All block-header values are byte-order independent.
+
+Codec 1 requires compression type 1 in the file header. Codec 2 works with
+either compression option. The writer selects codec 2 for constant columns.
+For other columns, it selects zstd only if zstd reduces the payload size.
+
+### Column order
+
+| Column | Content |
+|---|---|
+| 0 | Stream dictionary: `stream_count` pairs of `(tid: varint, pid: varint)` |
+| 1 | One dictionary index per sample, as an unsigned varint |
+| 2 | One timestamp residual per sample, as a zigzag varint |
+| 3 | A constant status byte, or constant flags plus packed bit planes |
+| 4 | Stack edit commands in sample order |
+| 5 | New frame indices in stack edit order, stored in byte planes |
+
+Dictionary indices start at zero. Each `(pid, tid)` pair occurs once in the
+block dictionary. A thread ID must be nonzero. Process IDs range from 1 through
+`i32::MAX`. Column 1 preserves the original sample order across interleaved
+processes and threads.
+
+### Exact timestamps
+
+Each stream starts with `previous = base_timestamp - interval`. Arithmetic
+uses unsigned 64-bit values modulo 2^64. The encoder calculates:
+
+```text
+residual_bits = timestamp - previous - interval
+residual = residual_bits interpreted as a signed 64-bit integer
+encoded = zigzag(residual)
+previous = timestamp
 ```
-absolute_timestamp = previous_timestamp + delta
-```
 
-Since the profiler samples at a regular interval (e.g., 1000 us), most
-deltas cluster around that interval and encode compactly as 1-2 byte
-varints. A 1000 us delta needs only 2 bytes (`0xE8, 0x07`) instead of
-8 bytes for an absolute timestamp.
+The decoder applies the inverse zigzag transform and adds the residual bits
+to `previous + interval`. This preserves backward timestamp steps and the full `u64` range. With interval zero, the predictor uses the
+previous timestamp. There is no timestamp quantization.
 
-### Stack ordering
-
-All stacks are stored **innermost-first** (also called leaf-first). The
-frame at index 0 is the currently executing function (the leaf), and
-the last frame is the outermost caller (e.g., `main` or `<module>`).
-
-For example, the call chain `main() -> process() -> validate()` is
-stored as `[validate, process, main]`. This convention matches the order
-in which frames are typically walked from the stack pointer.
+The first sample in each stream predicts the block base timestamp. A block
+stores its own interval so an interval change cannot alter earlier samples.
 
 ### Status flags
 
-Each sample includes a 1-byte status field that records the thread's
-state at the moment it was sampled. The byte is a bitfield:
+Each decoded status byte records the thread's state at the moment it was
+sampled. Its bits have these meanings:
 
 | Bit | Mask   | Name           | Meaning                                    |
 |-----|--------|----------------|--------------------------------------------|
@@ -351,160 +370,105 @@ state at the moment it was sampled. The byte is a bitfield:
 | 3   | `0x08` | `GIL_REQUESTED`| Thread is waiting to acquire the GIL       |
 | 4   | `0x10` | `HAS_EXCEPTION`| Thread has a pending exception             |
 | 5   | `0x20` | `IN_GC`        | Interpreter is in garbage collection       |
-| 6-7 |        |                | Reserved (zero)                            |
+| 6-7 |        |                | Reserved; ignored by the reader            |
 
 Multiple flags can be set simultaneously. For example, a thread that
 holds the GIL and is on-CPU would have status `0x03`
 (`HAS_GIL | ON_CPU`). A thread whose state could not be read (e.g., it
 exited between sampling and stack walking) has status `0x04` (`UNKNOWN`).
 
-### Record structure
+A one-byte status column gives the constant status of every sample. Otherwise
+it starts with a varying-bit mask and a constant-bit value. These masks must
+not overlap. Each set bit in the varying mask has one packed plane, in order
+from the lowest status bit to the highest.
 
-Each sample record begins with a fixed-size 13-byte header identifying
-the source process and thread, followed by encoding-specific fields:
+Each plane has `ceil(sample_count / 8)` bytes. Bit 0 represents the first
+sample, bit 1 the second, and so on. Unused bits in the last byte must be zero.
+The decoder combines each sample's varying bits with the constant-bit value.
+It expands eight status bytes at a time, then applies the existing status mask.
 
-```
-+----------+----------+----------+----------+----------+----------+----------+----------+
-|                                  thread_id (u64)                                      |
-+----------+----------+----------+----------+----------+----------+----------+----------+
-|              process_id (u32)             | encoding |
-+----------+----------+----------+----------+----------+
-```
+### Stack edits
 
-The **thread ID** is the OS-level native thread ID (e.g., from
-`gettid()` on Linux). It uses a fixed 8-byte encoding (rather than a
-varint) because thread IDs can be large, unpredictable values, and the
-fixed width simplifies parsing since the reader always knows where each
-field begins.
+Frame indices run from root to leaf. Each stream starts with an empty stack
+and requires an initial stack command. Commands use unsigned varints:
 
-The **process ID** is the OS-level PID of the process the sample came
-from. When subprocess profiling merges samples from multiple processes
-into a single binary file, this field preserves which PID each sample
-belongs to so replay can keep them visually separated. For single-process
-captures, every record carries the same value. Fixed 4-byte encoding.
-
-Encoder state (timestamp delta base, previous stack for delta encoding,
-RLE accumulator) is keyed by `(thread_id, process_id)` so that samples
-from different processes never share or contaminate each other's delta
-chains.
-
-The **encoding** byte selects which of the four delta compression
-strategies was used for this record:
-
-| Code | Name    | Description |
-|------|---------|-------------|
-| 0x00 | Repeat  | Run-length encoding: identical stack repeated N times |
-| 0x01 | Full    | Complete stack (first sample from a thread, or no similarity to previous) |
-| 0x02 | Suffix  | Shares N frames from bottom of previous stack, adds new frames at top |
-| 0x03 | PopPush | Removes M frames from top of previous stack, adds N new frames |
-
-### Encoding formats
-
-In the diagrams below, border styles indicate field sizing:
-
-```
-─── fixed-size       ═══ variable-size (varint)       ~~~ repeated/array
+```text
+0                              reuse the previous stack
+1 .. u32::MAX-1                retain command - 1 root frames
+  added_frame_count            append this many new indices from column 5
+u32::MAX                       copy an earlier range from column 5
+  frame_offset                 start index within the block's frame sequence
+  frame_count                  number of indices to copy
 ```
 
-**Repeat (0x00)** is used when a thread's call stack hasn't changed
-between consecutive samples. Rather than re-encoding the same stack, the
-writer batches these identical samples into a single record with a count.
-Each sample in the group still gets its own timestamp delta and status
-byte, stored as interleaved pairs:
+A zero command has no count or frame payload. A prefix command truncates the
+previous stack before it appends new frames. A zero-length initial stack uses
+command `1, 0`.
 
-```
-+========+
-| count  |
-| varint |
-+========+
-Repeated count times:
-  +===========+--------+
-  | ts_delta  | status |
-  |  varint   |   u8   |
-  +===========+--------+
-```
+A copy command replaces the stack without consuming new frame indices. Its
+range must be nonempty and entirely within the indices consumed earlier in
+the block. Offsets count frame indices, rather than encoded bytes.
 
-The stack is inherited from this thread's previous sample. This encoding
-is by far the most common in practice, since hot loops produce long runs
-of identical stacks.
+The writer caches at most 256 complete-stack candidates per block. It probes
+only stacks of at least eight frames with no shared prefix. A small fingerprint
+finds candidates. A full comparison confirms every match. The decoder caches
+at most 256 copied ranges and at most 1 MiB of frame indices. It decodes
+additional ranges without caching them.
 
-The repeat run is **bounded at 4096 samples per record**. A single
-thread spinning on the same stack for an entire profiling session would
-otherwise produce a single, unbounded record that the replay path
-cannot stream incrementally; capping the run length lets the writer
-emit a fresh record after every 4096-sample window and lets replay
-deliver progress and bounded memory usage. A long steady-state run
-becomes a sequence of full-length Repeat records followed by a short
-trailing one.
+This representation handles repeated stacks even when threads interleave.
+It also retains the common root when only the leaf changes. The reader groups
+consecutive repeats from one stream into replay batches of at most 4,096
+samples. It preserves each timestamp and status byte.
 
-**Full (0x01)** encodes a complete call stack from scratch. It is used for
-the first sample from a thread, or when the stack has changed so much
-that delta encoding would not save space:
+### Frame byte planes
 
-```
-+===========+--------+============+~~~~~~~~~~~~~~~~~~~~~+
-|  ts_delta | status | stack_depth|    frame_indices     |
-|  varint   |   u8   |   varint   |      varint[]        |
-+===========+--------+============+~~~~~~~~~~~~~~~~~~~~~+
-                                    stack_depth entries
-```
+An empty frame column has zero bytes. Otherwise its first byte gives the
+index width, from 1 to 4 bytes. The remaining bytes form that many equal
+planes: all low bytes first, then all second bytes, and so on. The writer
+uses the smallest width that holds the largest index in the block.
 
-Each `frame_index` is an unsigned varint indexing into the frame table.
+For example, indices `[0x0123, 0x0456]` produce `[2, 0x23, 0x56, 0x01, 0x04]`.
+The plane order is always least significant byte first, including in a
+byte-swapped file. Grouping bytes of the same significance improves zstd
+compression and removes per-index varint decoding.
 
-**Suffix (0x02)** is used when a function call has added frames to the
-top of the stack while the bottom remains the same. For example, if a
-thread was in `main -> handler` and then called into
-`main -> handler -> process -> validate`, the bottom two frames are
-shared and only the new top frames need to be encoded:
+### Block limits and access
 
-```
-+===========+--------+============+==========+~~~~~~~~~~~~~~~~~~~~~+
-|  ts_delta | status | shared_cnt | new_cnt  |     new_frames      |
-|  varint   |   u8   |   varint   |  varint  |      varint[]       |
-+===========+--------+============+==========+~~~~~~~~~~~~~~~~~~~~~+
-                                                new_cnt entries
-```
+A block contains at most 65,536 samples. The total raw column length cannot
+exceed 8 MiB. Readers validate these limits before they allocate column buffers.
 
-The reconstructed stack is `[new_frames..., shared_frames_from_prev...]`
-(innermost-first).
+The sum of each stream's maximum stack depth within the block cannot exceed
+2,097,152 indices, or 8 MiB of values. A shorter stack still counts its earlier
+maximum because its vector can retain that allocation. This limit prevents
+copy commands from multiplying memory use across streams. The writer starts a new block before this limit.
+The decoder checks it before each stack change.
 
-**PopPush (0x03)** handles the general case where some frames were
-returned from (popped) and different frames were called into (pushed).
-This is common when execution moves between branches of the call tree:
+The writer normally flushes at a 1 MiB estimate before status packing. It also flushes
+at the sample limit, before an interval change, or for a snapshot.
 
-```
-+===========+--------+==========+============+~~~~~~~~~~~~~~~~~~~~~+
-|  ts_delta | status | pop_cnt  | push_cnt   |     new_frames      |
-|  varint   |   u8   |  varint  |   varint   |      varint[]       |
-+===========+--------+==========+============+~~~~~~~~~~~~~~~~~~~~~+
-                                                push_cnt entries
-```
+Block headers identify all payload ranges. A reader can skip a block without
+decompression and decode any block without earlier stream or stack state.
+Frame and string tables remain global. The current cursor reads blocks in
+order. It does not provide an indexed seek API or parallel decode workers.
 
-To reconstruct the stack: take the previous stack, remove the first
-`pop_cnt` frames (the innermost ones), then prepend the `new_frames`.
+## Table Compression, Version 5
 
-### Encoding selection
+When the file header specifies compression type 1, the string and frame
+sections each start with an eight-byte decoded length. The header offsets
+give the stored section boundaries. The payload after the length is either:
 
-The encoder chooses the most compact encoding automatically. It compares
-each new stack against the thread's previous stack by scanning from the
-outermost frame (end of array) inward to count shared suffix frames:
+- Raw table bytes, when payload length equals decoded length.
+- A zstd frame, when payload length is shorter than decoded length.
 
-```
-Previous: [leaf_A, mid_A, base]     (innermost-first)
-Current:  [leaf_B, mid_B, base]     (innermost-first)
-                            ↑
-                     1 shared frame at the bottom
-```
+A longer payload is invalid. The writer selects raw storage when zstd does
+not reduce the size. Empty tables contain only a zero decoded length.
+Compression type 0 has no length prefix.
 
-Based on the comparison:
-
-- **Identical** stacks → Repeat (buffered for RLE)
-- **No shared suffix** → Full
-- **Shared suffix, no pops needed** (only new frames added at top) → Suffix
-- **Shared suffix >= 50% of smaller stack** → PopPush
-- **Shared suffix < 50%** → Full (delta overhead not worth it)
-
----
+The entry layouts below describe decoded table bytes. The reader streams
+table decompression with an 8 MiB maximum zstd window. It grows allocations
+as entries and string bytes arrive, rather than allocating the declared
+count or string length in advance. The reader requires complete consumption
+of each table and checks the decoded length.
 
 ## String Table
 
@@ -522,7 +486,7 @@ entries in the order they were first encountered during writing:
 
 The first unique filename gets index 0, the second gets index 1, and so
 on. Length-prefixing (rather than null-termination) allows strings
-containing null bytes and enables readers to allocate exact-sized buffers.
+containing null bytes. Readers grow buffers as string bytes arrive.
 The varint length encoding means short strings (under 128 bytes) need
 only one length byte.
 
@@ -546,10 +510,10 @@ of (kind, filename, function name, line number, column, opcode) gets one
 entry:
 
 ```
-+------+=============+=============+========+================+========+=================+--------+
-| kind | filename_idx| funcname_idx| lineno |end_lineno_delta| column |end_column_delta | opcode |
-|  u8  |   varint    |   varint    | svarint|    svarint     | svarint|     svarint     |   u8   |
-+------+=============+=============+========+================+========+=================+--------+
++=============+=============+========+================+========+=================+--------+------+
+| filename_idx| funcname_idx| lineno |end_lineno_delta| column |end_column_delta | opcode | kind |
+|   varint    |   varint    | svarint|    svarint     | svarint|     svarint     |   u8   |  u8  |
++=============+=============+========+================+========+=================+--------+------+
 (repeated for each frame)
 ```
 
@@ -560,6 +524,7 @@ frames when reconstructing hybrid profiles:
 |------|--------|-------------|
 | 0x00 | Python | Frame from CPython's interpreter (with source-level location) |
 | 0x01 | Native | Frame from a C/C++/Rust binary or shared library |
+| 0x02 | Kernel | Kernel frame |
 
 The `filename_idx` and `funcname_idx` fields are unsigned varint indices
 into the string table, providing an additional layer of deduplication.
@@ -613,7 +578,8 @@ end_lineno_Δ  = 0   → zigzag(0)=0   → [0x00]   (1 byte)
 column        = 4   → zigzag(4)=8   → [0x08]   (1 byte)
 end_column_Δ  = 14  → zigzag(14)=28 → [0x1C]   (1 byte)
 opcode        = 100 → fixed u8       → [0x64]   (1 byte)
-                                        Total:    7 bytes
+kind          = 0   → fixed u8       → [0x00]   (1 byte)
+                                        Total:    8 bytes
 ```
 
 Contrast this with storing the same information inline in every sample:
@@ -621,9 +587,9 @@ two full path strings plus six integer fields would easily exceed 100
 bytes.
 
 !!! info "Typical frame size"
-    A frame entry is typically 7-9 bytes: 1-2 bytes each for the string
+    A frame entry is typically 8-10 bytes: 1-2 bytes each for the string
     indices, 1-2 bytes for lineno, 1 byte each for the deltas, and 1 byte
-    for the opcode.
+    for the opcode and kind.
 
 ---
 
@@ -658,8 +624,7 @@ optstr := u8 present (0|1) ; if 1 { lpstr }
 
 Each process has a thread count, including zero when no names were recorded.
 Thread IDs are nonzero, little-endian `u64` values; duplicate IDs keep the last
-name. Version 1 omits the thread counts and names and remains readable. Readers
-that only support metadata version 1 reject version 2.
+name. The reader accepts only metadata section version 2.
 
 The `optstr` presence byte distinguishes an absent value (`None`) from an empty
 string. Labels are stored per process. Duplicate keys use the last value, and
@@ -684,10 +649,8 @@ The footer is always exactly 32 bytes, located at the end of the file:
 +--------+------+---------+----------------------------------------+
 ```
 
-The string and frame counts allow readers to pre-allocate arrays of the
-correct size before parsing the tables. Without these counts, readers
-would need to either scan the tables twice (once to count, once to parse)
-or use dynamically-growing arrays.
+The string and frame counts specify how many entries the reader must decode.
+The reader limits initial allocation and grows tables as entries arrive.
 
 The file size field provides a consistency check: if the actual file size
 does not match, the file may be truncated or corrupted.
@@ -696,99 +659,48 @@ The checksum field is reserved for future use.
 
 ---
 
-## Compression
+## Compression and I/O
 
-When compression is enabled (compression type 1 in the header), the
-sample data region between offset 64 and `string_table_offset` contains
-a zstd-compressed stream. The string table, frame table, and footer
-remain uncompressed.
+Version 5 normally applies zstd level 3 to each nonconstant column when
+compression reduces its size. It also compresses string and frame tables at
+finalization.
 
-This split is deliberate. A tool that only needs to report "this file
-contains 50,000 samples of 3 threads" can read the header and footer
-without touching the compressed data. It also simplifies the format: the
-header's offset fields point directly to the tables rather than to
-positions within a decompressed stream.
+For frame columns of at least 64 KiB, the writer probes two 1 KiB regions from
+each byte plane. It compares zstd levels 1 and 3. It selects level 1 only when
+the probe retains at least 75% of its bytes and level 3 saves less than 1%.
+Low-entropy probes keep level 3, which handles long repeated sequences better.
+This policy changes compression effort without changing the wire codec.
 
-Profiling data compresses very well (often 5-10x) due to repetitive
-patterns: the same small set of frame indices appears repeatedly, and
-delta-encoded timestamps cluster around the sampling interval. Zstd's
-streaming API allows compression without buffering the entire dataset.
-The writer feeds sample data through the compressor incrementally,
-flushing compressed chunks to disk as they become available.
+Capture metadata, the header, and the footer remain uncompressed.
+The header and footer remain available without sample decode.
 
-The default compression level is 3, balancing compression ratio against
-write speed. Higher levels compress more but slow down writing, which
-matters because the writer runs during profiling and should not add
-significant overhead.
+The writer buffers one block and writes its encoded columns directly to the
+output. It does not create an uncompressed sample spool. Finalization writes
+the remaining block, tables, metadata, and footer, then updates the header.
+A snapshot copies completed blocks without decompression or recompression.
 
-!!! note "Current CLI behavior"
-    Chronon's `binary` collector enables zstd compression by default.
-    Pass `--binary-compression false` to write uncompressed sample data.
+The binary collector stages the output beside the destination. It renames the
+file after successful finalization. The collector removes incomplete output
+if capture fails.
 
----
+Both capture and replay enable binary compression by default. This includes
+`replay --merge -f binary`. Pass `--binary-compression false` to disable zstd.
+Constant columns still use the repeated-byte codec.
 
-## Writing and Reading
-
-### Writing
-
-The write sequence is designed for streaming. The profiler does not need
-to know in advance how many samples, strings, or frames it will encounter:
-
-1. Open the output file and write 64 zero bytes as a placeholder header.
-2. Initialize empty hash maps for string and frame deduplication.
-3. For each sample:
-    - Intern any new strings (assign sequential indices).
-    - Intern any new frames (assign sequential indices).
-    - Encode the sample record using delta compression.
-    - Write (or buffer for compression) the encoded bytes.
-4. Flush remaining buffered data (including any pending RLE records)
-   and finalize compression.
-5. Write the string table (length-prefixed strings in index order).
-6. Write the frame table (varint-encoded entries in index order).
-7. Write the capture-metadata section, if any, and record its offset.
-8. Write the footer with final counts and file size.
-9. Seek back to offset 0 and overwrite the placeholder with the real
-   header (including `metadata_offset`).
-
-### Reading
-
-The read sequence takes advantage of the format's layout to minimize
-memory usage and support streaming iteration:
-
-1. Read the 64-byte header. Check the magic number to detect endianness
-   and set a `needs_swap` flag if byte-swapping is needed.
-2. Seek to `file_size - 32` and read the footer. Use the string and frame
-   counts to pre-allocate arrays.
-3. Seek to `string_table_offset` and parse the string table.
-4. Seek to `frame_table_offset` and parse the frame table.
-5. Seek back to offset 64 and read the sample data region. If compressed,
-   decompress it.
-6. Iterate through sample records, maintaining per-thread decoder state
-   (previous timestamp and previous stack) to resolve deltas and
-   reconstruct absolute timestamps.
-
-Note that the tables are read *before* the sample data because the
-reader needs them to resolve frame indices during iteration. However,
-the sample data itself can be iterated lazily -- the reader does not
-need to decode all samples at once.
-
-Repeat records expand into multiple samples during iteration, each with
-its own timestamp and status.
+The reader loads the shared tables first. It then decodes one sample block at
+a time and lends frame slices to the caller. It validates column lengths,
+stream indices, frame indices, stack edits, copy ranges, and the total sample count.
+It rejects truncated blocks and unused column bytes.
 
 ---
 
 ## Byte Order and Portability
 
-The format uses **little-endian** byte order for all fixed-width integer
-fields (those in the header, footer, and the `thread_id`/`interpreter_id`
-in each sample record), matching the native order of x86 and ARM
-processors where most profiling happens.
-
-The reader supports **cross-endian reading**: files written on a
-little-endian system can be read on a big-endian system and vice versa.
-The magic number doubles as the endianness marker. When it appears
-byte-swapped (`0x48434154` instead of `0x54414348`), the reader sets a
-flag and swaps all fixed-width fields during parsing.
+The writer uses **little-endian** bytes for fixed-width integers,
+regardless of the host CPU. The reader also accepts byte-swapped header
+and footer integers and compressed-table decoded-length prefixes,
+selected by the file magic. Metadata thread IDs remain little-endian.
+Frame byte planes retain their least-significant-byte-first order.
 
 **Variable-length integers (varints) are byte-order independent.** LEB128
 encodes values one byte at a time, always starting from the least
@@ -798,158 +710,126 @@ needed for cross-endian reading of varint-encoded fields.
 
 ---
 
-## Size Efficiency
+## Size and Throughput Measurements
 
-To understand the binary format's efficiency, it helps to compare it
-against the other formats Chronon can produce: collapsed stacks (used
-internally for flamegraph SVG output), speedscope JSON, and gecko JSON
-(Firefox Profiler). The comparison below uses a representative profiling
-session: **60 seconds at 1000 Hz** (60,000 samples), with **4 threads**,
-an average stack depth of **30 frames**, and **500 unique frames** drawn
-from **80 unique source files**.
+The repository includes two reproducible benchmark programs:
 
-### Per-sample cost in each format
-
-**Collapsed stacks** (text) store each sample as a full semicolon-
-delimited string like `main (app.py:12);handle (server.py:45);parse (util.py:88)`.
-Every sample repeats the complete text of every frame:
-
-```
-Per frame:  func_name + " (" + basename + ":" + lineno + ")"
-            ~12 chars  + 4   + ~15 chars + 1  + ~3     + 1  = ~36 bytes average
-Per sample: 30 frames × 36 bytes + 29 semicolons           = ~1,109 bytes
-60,000 samples × 4 threads                                 = ~266 MB (uncompressed)
+```bash
+cargo run --release -p chronon-formats --example binary_bench -- /tmp/chronon-bench
+cargo run --release -p chronon-formats --example binary_repack -- /tmp/chronon-repack input.bin
 ```
 
-There is no deduplication -- the same `main (app.py:12)` string is
-repeated verbatim in every sample that includes it. The only saving is
-that flamegraph tools aggregate identical stacks before writing, but the
-raw collapsed representation is inherently redundant.
+`binary_bench` generates eight deterministic workloads. Each workload has
+262,144 samples. It reports total file size, write time, finalization time,
+read time, and a checksum over decoded samples.
 
-**Speedscope JSON** improves on this with a shared frame table. Frames
-are defined once as JSON objects (`{"name":"main","file":"app.py","line":12}`),
-and samples reference them by integer index. However, the per-sample
-overhead remains significant because every sample is a JSON array of
-integers with separators:
+`random-stacks` uses correlated frame IDs. `independent-random` generates
+each frame ID independently. `alternating-stacks` switches between unrelated
+256-frame stacks. `shared-stacks` gives 160 streams the same changing stack.
+Run the same program on both revisions to compare formats. Include finalization in the write-time comparison.
 
-```
-Shared frame table:  500 frames × ~55 bytes/frame             = ~28 KB (one-time)
-Per sample:          [0,12,45,...] = 30 indices × ~3 chars + commas + brackets
-                     ≈ 100 bytes per sample
-60,000 × 4 threads × 100 bytes                                = ~24 MB
-Plus JSON structure, weights array, profile metadata           = ~30 MB total
-```
+`binary_repack` re-encodes input captures with and without zstd. It checks
+every sample against the source and preserves capture metadata. The program
+accepts only v5 captures and supports Python and native frames. It rejects
+kernel frames.
 
-Speedscope's RLE (run-length encoding of identical consecutive stacks)
-helps in hot loops, but the JSON encoding of each distinct sample is
-still verbose. Integers are decimal ASCII (`"12345"` = 5 bytes for a
-value that needs 2 bytes in binary), arrays carry bracket and comma
-overhead, and there is no delta encoding between consecutive different
-stacks.
+File size and throughput depend on stack depth, stack changes, thread count,
+and timestamp variation. Independent blocks limit compression history. Some
+captures can therefore produce larger files than a single compressed row stream.
+The default favors bounded memory and live-capture cost over maximum zstd level.
 
-**Gecko JSON** (Firefox Profiler) uses per-thread frame, function, and
-stack tables with a tree-structured stack encoding where each stack
-entry references a parent. This is conceptually similar to delta encoding
-and avoids repeating shared prefixes. However, the JSON representation
-adds overhead:
+Measurements on Linux x86-64 used an AMD Ryzen AI Max+ 395 and Rust 1.98.0.
+The baseline was commit `fa2f620c`, with the same benchmark program on both revisions.
+Each process was pinned to CPU 3. Times are medians of seven runs, with revision
+order reversed on alternate runs. Other work on the shared host affects timing.
+File sizes are deterministic.
 
-```
-Per-thread tables:    frame + func + stack arrays (JSON)       = ~50 KB/thread
-Per sample:           index into stack table (~4 chars) + timestamp
-                      ≈ 15 bytes per sample
-60,000 × 4 threads × 15 bytes                                 = ~3.6 MB
-Plus table overhead, markers, categories, metadata             = ~5-8 MB total
-```
+Write times include sample generation and finalization. Read times include a
+checksum over every decoded frame. This table uses default zstd compression
+and reports complete file sizes:
 
-Gecko is more efficient per-sample thanks to its stack tree, but the
-JSON encoding still pays ASCII integer costs, separator overhead, and
-cannot use binary compression of the sample data region.
+| Workload | v4 bytes | v5 bytes | Reduction | Write speedup | Read speedup |
+|---|---:|---:|---:|---:|---:|
+| `single-stable` | 126,420 | 35,978 | 71.5% | 1.02× | 1.06× |
+| `five-cpu` | 534,202 | 240,765 | 54.9% | 1.68× | 3.02× |
+| `merge-160` | 617,569 | 241,120 | 61.0% | 1.71× | 3.01× |
+| `deep-tail` | 1,361,454 | 240,748 | 82.3% | 3.70× | 12.97× |
+| `random-stacks` | 12,884,533 | 7,750,279 | 39.8% | 1.76× | 2.39× |
+| `independent-random` | 16,262,017 | 13,038,255 | 19.8% | 4.32× | 3.54× |
+| `alternating-stacks` | 915,251 | 237,924 | 74.0% | 3.16× | 12.46× |
+| `shared-stacks` | 944,944 | 242,748 | 74.3% | 2.58× | 3.38× |
 
-**Binary format** combines all the techniques -- deduplication, varint
-encoding, delta compression, and optional zstd:
+Median peak RSS for the complete benchmark process was 10.2 MiB for v4 and
+12.5 MiB for v5. Without zstd, complete files were 15–98% smaller in these
+workloads. Stable-thread write time was approximately unchanged, including
+finalization. The other seven compressed workloads wrote and read faster.
+These results describe the tested workloads. They do not guarantee gains for every capture.
 
-```
-String table:  80 files × ~30 bytes + 500 funcs × ~15 bytes   = ~10 KB
-Frame table:   500 frames × ~8 bytes                           = ~4 KB
-Header+footer:                                                 = 96 bytes
+Each synthetic workload interns 4,096 frames, including frames that the
+stable workload never uses. Table compression therefore explains most of
+its size reduction. Results from that workload must not predict savings
+for a capture with only a small frame table.
 
-Per sample (typical, Repeat encoding -- identical stack):
-    record header:  thread_id(8) + interp_id(4) + encoding(1)  = 13 bytes
-    RLE count:      1 byte (varint)
-    per-repeat:     ts_delta(2 bytes) + status(1 byte)          = 3 bytes
-    amortized:      13/N + 3 bytes per sample (N = run length)
+The representation was selected through these comparisons:
 
-Per sample (typical, Full encoding -- different stack):
-    record header:                                              = 13 bytes
-    ts_delta + status:                                          = 3 bytes
-    stack_depth:    1 byte
-    30 frame indices × 1-2 bytes each:                          = ~35 bytes
-                                                                = ~52 bytes
+- Block targets of 256 KiB, 512 KiB, 1 MiB, 2 MiB, and 4 MiB were tested.
+  Compared with 1 MiB, the 2 MiB and 4 MiB targets reduced irregular-stack
+  file size by 3.4% and 5.1%. Peak process RSS rose from about 12.6 MiB to
+  18.2 MiB and 29.4 MiB. The default remains 1 MiB.
 
-Assuming 80% Repeat (run length ~10), 15% Full, 5% Suffix/PopPush:
-    Repeat:  48,000 × 3 bytes + 4,800 × 13 bytes headers       = ~206 KB
-    Full:     9,000 × 52 bytes                                  = ~468 KB
-    Suffix:   3,000 × 25 bytes                                  = ~75 KB
-                                                        Total:  = ~750 KB sample data
-Plus tables:                                                    = ~14 KB
-                                                        Total:  ≈ 764 KB uncompressed
-With zstd:                                                      ≈ 80-150 KB compressed
-```
+- Separate column compression beat one combined zstd frame on the interleaved
+  and irregular-stack inputs. Higher zstd levels gave small gains on structured
+  inputs at a large increase in compression time. The frame-column probe
+  selects level 1 when level 3 has little size benefit.
 
-### Summary comparison
+- Byte planes reduced the irregular frame-index column from 11.9 MB to 7.5 MB
+  in the encoding experiment. Bit packing and bit planes lost to byte planes
+  on that input. Byte planes also reduced independently random frame IDs.
 
-| Format | Approximate size | Relative to binary |
-|--------|------------------|--------------------|
-| Collapsed stacks (raw) | ~266 MB | ~1,800x larger |
-| Speedscope JSON | ~30 MB | ~200x larger |
-| Gecko JSON | ~5-8 MB | ~35-55x larger |
-| Binary (uncompressed) | ~764 KB | ~5x larger than compressed |
-| Binary (zstd) | ~80-150 KB | **1x (baseline)** |
+- Full-stack dictionaries and prefix tries increased stack-column size on
+  the deep, irregular, and independently random inputs. A bounded cache of
+  complete stacks retained the gain for alternating stacks. It stops probing
+  after 256 distinct candidates to limit work on changing stacks.
 
-The exact ratios depend heavily on the workload. Programs with deep,
-stable call stacks (e.g., a web server sitting in an event loop) see
-the highest Repeat ratios and the largest savings. Programs with
-rapidly changing stacks (heavy recursion, many short function calls)
-produce fewer Repeat records and more Full/PopPush records, reducing
-the advantage to roughly 10-50x over text formats.
+- Adaptive timestamp averages and absolute phase prediction helped some
+  synthetic inputs. On the largest real capture, the timestamp column grew
+  from 91,086 bytes to between 114,437 and 298,462 bytes. The writer keeps
+  the per-stream interval-residual predictor.
 
-### Where the savings come from
+The final optimization pass added compact headers, packed status flags,
+stack references, batched frame decoding, and adaptive frame compression.
+Compared with the preceding columnar version, stable files became 18.9%
+smaller and alternating-stack files became 37.9% smaller. Alternating-stack
+reads became 8.9× faster. Independent random writes became 1.59× faster and
+reads became 1.94× faster. Peak RSS stayed near 12.5 MiB.
 
-The binary format's size advantage is the compounding result of several
-independent techniques, each contributing a multiplicative reduction:
+That pass has a tradeoff: deep-tail and shared-stack reads took 6.7% and 8.5%
+longer than the preceding columnar version. Both remain faster than v4, as
+shown above. The additional stack limit bounds the sum of per-stream peak
+depths, including storage retained after a stack becomes shorter.
 
-| Technique | Typical reduction | How |
-|-----------|-------------------|-----|
-| String deduplication | 50-200x | Each file path and function name stored once instead of per-sample |
-| Frame deduplication | 5-20x | Each unique (file, func, line) tuple stored once as ~8 bytes instead of ~36 bytes of text |
-| Varint indices | 2-4x | Frame references are 1-2 bytes instead of 4 bytes (fixed u32) or 1-5 bytes (decimal ASCII) |
-| Timestamp deltas | 4x | 2-byte varint delta instead of 8-byte absolute timestamp |
-| RLE (Repeat encoding) | 5-20x | Identical consecutive stacks collapsed to 3 bytes per repeat instead of full re-encoding |
-| Suffix/PopPush deltas | 2-5x | Only changed frames encoded when stack partially matches |
-| Zstd compression | 5-10x | Remaining redundancy (repeated small varints, regular delta patterns) compressed efficiently |
+Eleven real captures retained every decoded sample and their capture metadata
+after conversion. The set includes Python, native, free-threaded, merged,
+and thread-name captures. These results measure complete compressed files:
 
-These factors multiply. String deduplication alone turns a 266 MB
-collapsed-stack file into a problem that fits in kilobytes of table
-data. RLE then eliminates the majority of sample records. Zstd
-compresses what remains. The result is a file 1,000-2,000x smaller
-than the equivalent text representation.
+| Samples | v4 bytes | v5 bytes | Reduction |
+|---:|---:|---:|---:|
+| 246,432 | 163,972 | 114,460 | 30.2% |
+| 78,641 | 74,914 | 54,275 | 27.6% |
+| 8,213 | 23,830 | 17,587 | 26.2% |
+| 3,436 | 2,875 | 2,139 | 25.6% |
+| 1,825 | 7,868 | 3,803 | 51.7% |
+| 1,207 | 4,505 | 2,521 | 44.0% |
+| 1,204 | 4,707 | 2,674 | 43.2% |
+| 442 | 2,661 | 1,824 | 31.5% |
+| 220 | 1,400 | 1,084 | 22.6% |
+| 190 | 1,594 | 1,231 | 22.8% |
+| 51 | 494 | 491 | 0.6% |
 
-### I/O and parse performance
-
-Size efficiency translates directly to I/O performance. Reading a
-150 KB binary file from an SSD takes under 1 ms. Reading a 30 MB JSON
-file requires parsing megabytes of text, allocating thousands of
-strings, and building hash tables -- typically 100-500 ms even with
-a fast JSON parser. The binary reader can pre-allocate arrays from the
-footer counts and decode varints in a tight loop without any string
-parsing or memory allocation beyond the initial table arrays.
-
-Writing performance matters too, since the writer runs during profiling
-and must not perturb the target application. The binary writer's
-per-sample hot path is a hash lookup (to check for RLE) followed by
-a handful of varint writes to a buffer -- no string formatting, no
-JSON escaping, no heap allocation. This keeps the per-sample overhead
-in the sub-microsecond range.
+These conversions check correctness and file size. They are separate from
+the synthetic throughput measurements. Compact block headers matter most
+for the smallest capture: a fixed 72-byte header produced a 540-byte file,
+while the selected representation produces 491 bytes.
 
 ## See also
 
