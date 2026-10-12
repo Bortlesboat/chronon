@@ -189,6 +189,7 @@ impl Collector for StackCountCollector {
 impl ReplayStrategy for StackCountCollector {
     type State = ();
     type Stack = StackCountHandle;
+    type Batch = Vec<ReplaySampleInfo>;
     type Error = io::Error;
 
     fn prepare_stack(
@@ -210,7 +211,7 @@ impl ReplayStrategy for StackCountCollector {
         _thread_id: u64,
         _stack_id: PreparedStackId,
         stack: &Self::Stack,
-        samples: &[ReplaySampleInfo],
+        samples: &Self::Batch,
     ) -> io::Result<()> {
         self.stack_counts
             .record_prepared_count(*stack, samples.len() as u64);

@@ -31,7 +31,7 @@ C/C++/Rust stacks are supported on Linux and macOS.
 - Take live snapshots and pause, resume, or stop long sessions through a FIFO
   or Unix socket control channel.
 - Write flamegraphs, Firefox Profiler, Speedscope, Perfetto traces,
-  collapsed stacks, or Chronon's replayable binary format.
+  pprof profiles, collapsed stacks, or Chronon's replayable binary format.
 - Stream the same samples to Grafana Pyroscope while writing one local format.
 - Record capture metadata and custom labels that survive replay and merging.
 - Automate capture and analysis through the Python API, including streaming,
@@ -185,6 +185,7 @@ documents every flag, default, interaction, and environment variable.
 | Speedscope | `speedscope` | JSON for [Speedscope](https://www.speedscope.app/) |
 | Perfetto trace | `chrometrace` | Streaming protobuf for [Perfetto](https://ui.perfetto.dev/) |
 | Collapsed stacks | `stackcollapse` | Folded text for the FlameGraph toolchain |
+| pprof | `pprof` | Gzip-compressed protobuf for `go tool pprof` and compatible tools |
 | Chronon binary | `binary` | Optionally compressed, replayable `.bin` recording |
 | Grafana Pyroscope | `pyroscope` | Remote pprof stream; may be combined with one local format |
 

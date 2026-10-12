@@ -350,6 +350,7 @@ pub(super) enum PreparedChrometraceStack {
 impl ReplayStrategy for ChrometraceCollector {
     type State = PreparedChrometraceState;
     type Stack = PreparedChrometraceStack;
+    type Batch = Vec<ReplaySampleInfo>;
     type Error = io::Error;
 
     fn prepare_stack(
@@ -380,7 +381,7 @@ impl ReplayStrategy for ChrometraceCollector {
         thread_id: u64,
         stack_id: PreparedStackId,
         stack: &Self::Stack,
-        samples: &[ReplaySampleInfo],
+        samples: &Self::Batch,
     ) -> io::Result<()> {
         let key = ThreadKey::new(process_id, thread_id);
         for sample in samples {

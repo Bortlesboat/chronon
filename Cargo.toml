@@ -92,12 +92,14 @@ default = ["cli"]
 capture = ["dep:chronon-formats", "dep:chronon-native-engine", "dep:chronon-suspend", "dep:crossbeam-channel", "dep:libc", "dep:nix", "dep:rustc-hash", "dep:serde", "dep:serde_json", "dep:tracing"]
 chrometrace = ["capture", "chronon-formats/chrometrace"]
 flamegraph = ["capture", "chronon-formats/flamegraph"]
+pprof = ["capture", "chronon-formats/pprof"]
 pyroscope = ["capture", "chronon-formats/pyroscope"]
 cli = [
     "capture",
     "chrometrace",
     "flamegraph",
     "pyroscope",
+    "pprof",
     "dep:chronon-native-engine",
     "dep:chronon-formats",
     "dep:chronon-perf",

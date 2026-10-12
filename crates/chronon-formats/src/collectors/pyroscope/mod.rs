@@ -2,10 +2,8 @@
 
 mod collector;
 mod config;
-mod encode;
 mod error;
 mod proto;
-mod units;
 mod upload;
 mod window;
 

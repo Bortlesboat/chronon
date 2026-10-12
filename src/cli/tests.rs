@@ -589,6 +589,24 @@ fn explicit_format_replaces_the_default_format() {
 }
 
 #[test]
+fn pprof_format_uses_standard_default_filename() {
+    // GIVEN
+    let args = ["chronon", "run", "--pid", "1234", "--format", "pprof"];
+
+    // WHEN
+    let cli = Cli::try_parse_from(args).expect("run CLI should accept pprof output");
+
+    let Commands::Run(args) = cli.command else {
+        panic!("expected run command");
+    };
+    let config = args.resolve().config;
+
+    // THEN
+    assert_eq!(config.formats, vec![OutputFormat::Pprof]);
+    assert_eq!(config.output, "profile.pb.gz");
+}
+
+#[test]
 fn run_cli_accepts_no_cache() {
     let cli = Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--no-cache"])
         .expect("run CLI should accept --no-cache");

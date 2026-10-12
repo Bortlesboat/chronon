@@ -17,10 +17,10 @@ use reqwest::{StatusCode, Url};
 use uuid::Uuid;
 
 use super::config::{PyroscopeAuth, PyroscopeUploadConfig, TENANT_HEADER};
-use super::encode::encode_pprof;
 use super::error::{PyroscopeError, Result as PyroscopeResult};
 use super::proto::{PushRequest, RawProfileSeries, RawSample};
 use super::window::WindowSnapshot;
+use crate::collectors::pprof::encode::{encode_pprof, ProfileData, ProfileStacks};
 
 const USER_AGENT_VALUE: &str = concat!("chronon/", env!("CARGO_PKG_VERSION"));
 const MAX_RESPONSE_BODY_BYTES: u64 = 16 * 1024;
@@ -99,7 +99,7 @@ impl Uploader {
     }
 
     #[cfg(test)]
-    pub(super) fn queued_weight(&self) -> super::units::Nanos {
+    pub(super) fn queued_weight(&self) -> crate::collectors::pprof::units::Nanos {
         self.queue.queued_weight()
     }
 }
@@ -258,7 +258,7 @@ impl UploadQueue {
     }
 
     #[cfg(test)]
-    pub(super) fn queued_weight(&self) -> super::units::Nanos {
+    pub(super) fn queued_weight(&self) -> crate::collectors::pprof::units::Nanos {
         let state = recover_poison(self.state.lock());
         state
             .items
@@ -431,7 +431,16 @@ fn encode_push_body(
     snapshot: &WindowSnapshot,
     config: &PyroscopeUploadConfig,
 ) -> PyroscopeResult<Bytes> {
-    let raw_profile = encode_pprof(snapshot, config.profile_kind.spec())?;
+    let raw_profile = encode_pprof(
+        ProfileData {
+            start: snapshot.start,
+            duration: snapshot.duration,
+            sample_interval: snapshot.sample_interval,
+            frames: &snapshot.frames,
+            stacks: ProfileStacks::Weighted(&snapshot.stacks),
+        },
+        config.profile_kind.sample_type(),
+    );
     let request = PushRequest {
         series: vec![RawProfileSeries {
             labels: config.labels.clone(),
@@ -503,10 +512,10 @@ mod tests {
     use rustc_hash::FxHashMap;
 
     use super::super::config::{PyroscopeConfig, PyroscopeOptions, PyroscopeProfileKind};
-    use super::super::encode::RemoteFrame;
     use super::super::proto::PushRequest;
-    use super::super::units::{Micros, Nanos};
     use super::*;
+    use crate::collectors::pprof::frames::ProfileFrame;
+    use crate::collectors::pprof::units::{Micros, Nanos};
 
     fn snapshot(start: u64) -> WindowSnapshot {
         let mut stacks = FxHashMap::default();
@@ -515,7 +524,7 @@ mod tests {
             start: Micros(start),
             duration: Micros(1),
             sample_interval: Nanos(1),
-            frames: Vec::<RemoteFrame>::new(),
+            frames: Vec::<ProfileFrame>::new(),
             stacks,
             sample_count: 1,
         }

@@ -115,6 +115,7 @@ assert_surface run "
 --with-gsym"
 
 assert_surface replay "
+--binary-compression
 --format
 --full-filenames
 --help
@@ -198,6 +199,7 @@ chronon run --pid "$PID" -d 250ms -f speedscope -o "$TMPDIR/profile.speedscope.j
 chronon run --pid "$PID" -d 250ms -f chrometrace -o "$TMPDIR/profile.trace.json"
 chronon run --pid "$PID" -d 250ms -f stackcollapse --opcodes --subinterpreters \
   -o "$TMPDIR/profile.folded"
+chronon run --pid "$PID" -d 250ms -f pprof -o "$TMPDIR/profile.pb.gz"
 chronon run --pid "$PID" -d 250ms -f binary --binary-compression true \
   -o "$TMPDIR/profile.bin"
 chronon run --pid "$PID" -d 250ms -f binary --binary-compression false \
@@ -225,6 +227,8 @@ chronon run -d 1s --startup-timeout 2s --native \
   -o "$TMPDIR/spawn-native.svg" -- "$PYTHON" scripts/ci_short_sleep.py
 
 # replay: all replay collectors plus filename/opcode/import filtering and merge.
+chronon replay "$TMPDIR/profile.bin" -f binary --binary-compression true \
+  -o "$TMPDIR/replay.bin"
 chronon replay "$TMPDIR/profile.bin" -f flamegraph --full-filenames \
   -o "$TMPDIR/replay.svg"
 chronon replay "$TMPDIR/profile.bin" -f gecko -o "$TMPDIR/replay.gecko.json"
@@ -232,6 +236,7 @@ chronon replay "$TMPDIR/profile.bin" -f speedscope -o "$TMPDIR/replay.speedscope
 chronon replay "$TMPDIR/profile.bin" -f chrometrace -o "$TMPDIR/replay.trace.json"
 chronon replay "$TMPDIR/profile.bin" -f stackcollapse --opcodes --hide-importlib \
   -o "$TMPDIR/replay.folded"
+chronon replay "$TMPDIR/profile.bin" -f pprof -o "$TMPDIR/replay.pb.gz"
 cp "$TMPDIR/profile.bin" "$TMPDIR/profile-copy.bin"
 chronon replay "$TMPDIR/profile.bin" "$TMPDIR/profile-copy.bin" --merge \
   --merge-downsample 2 -f gecko -o "$TMPDIR/replay-merged.gecko.json"
@@ -257,7 +262,9 @@ for output in \
   "$TMPDIR/profile-uncompressed.bin" \
   "$TMPDIR/profile.trace.json" \
   "$TMPDIR/profile.folded" \
+  "$TMPDIR/profile.pb.gz" \
   "$TMPDIR/replay.svg" \
+  "$TMPDIR/replay.pb.gz" \
   "$TMPDIR/replay-merged.gecko.json"; do
   require_output "$output"
 done

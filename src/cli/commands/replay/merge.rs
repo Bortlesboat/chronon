@@ -40,7 +40,7 @@ pub(super) fn run_merged_cli(
     let Some(format) = format else {
         fatal_with(
             CliDiagnostic::error("Merged replay requires an output format.")
-                .fix("Pass `--format binary`, `--format gecko`, `--format speedscope`, or `--format chrometrace`."),
+                .fix("Pass `--format binary`, `--format gecko`, `--format speedscope`, `--format chrometrace`, or `--format pprof`."),
         )
     };
     let format = format.as_output_format();
@@ -50,10 +50,10 @@ pub(super) fn run_merged_cli(
         fatal_with(
             CliDiagnostic::error("This replay format does not support `--merge`.")
                 .detail(format!(
-                    "`{}` merged replay currently supports only `binary`, `gecko`, `speedscope`, and `chrometrace`.",
+                    "`{}` merged replay supports `binary`, `gecko`, `speedscope`, `chrometrace`, and `pprof`.",
                     format.cli_name()
                 ))
-                .fix("Pick `-f binary`, `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
+                .fix("Pick `-f binary`, `-f gecko`, `-f speedscope`, `-f chrometrace`, or `-f pprof`."),
         )
     };
 
@@ -63,6 +63,7 @@ pub(super) fn run_merged_cli(
         .unwrap_or_else(|err| fatal_with(err));
     let options = MergeReplayOptions {
         downsample_stride: merge_downsample,
+        pprof_kind: chronon_formats::collectors::PprofProfileKind::Wall,
         collector: collector_options,
     };
 
@@ -301,7 +302,7 @@ pub(super) fn mixed_python_version_diagnostic(
     .detail(format!(
         "The binary format header stores one Python version, but the inputs disagree: {detail}"
     ))
-    .fix("Merge to `-f gecko`, `-f speedscope`, or `-f chrometrace` (which tolerate mixed versions), or merge only same-version inputs to binary.")
+    .fix("Merge to `-f gecko`, `-f speedscope`, `-f chrometrace`, or `-f pprof` (which tolerate mixed versions), or merge only same-version inputs to binary.")
 }
 
 #[cfg(test)]

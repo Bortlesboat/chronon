@@ -33,6 +33,7 @@ impl From<GeckoReplayError> for io::Error {
 impl ReplayStrategy for GeckoCollector {
     type State = GeckoReplayState;
     type Stack = Box<[u32]>;
+    type Batch = Vec<ReplaySampleInfo>;
     type Error = GeckoReplayError;
 
     fn prepare_sample(
@@ -85,7 +86,7 @@ impl ReplayStrategy for GeckoCollector {
         tid: u64,
         stack_id: PreparedStackId,
         stack: &Self::Stack,
-        samples: &[ReplaySampleInfo],
+        samples: &Self::Batch,
     ) -> Result<(), Self::Error> {
         if samples.is_empty() {
             return Ok(());

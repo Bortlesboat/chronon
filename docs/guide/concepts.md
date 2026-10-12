@@ -208,7 +208,7 @@ is spent.
 
 ## Output formats
 
-Chronon produces output in seven formats. Each serves a different analysis
+Chronon produces output in eight formats. Each serves a different analysis
 workflow.
 
 ### Flamegraph
@@ -255,6 +255,14 @@ similar tools. Each line is a semicolon-separated stack with a sample
 count. Useful for piping into custom analysis scripts or for tools that
 expect this de facto interchange format.
 
+### pprof
+
+Standard gzip-compressed pprof protobuf output for `go tool pprof`, Grafana,
+and other pprof-compatible tools. Chronon aggregates identical stacks as it
+samples, so memory use depends on unique frames and stacks rather than sample
+count. The profile records both exact sample counts and sampled time in
+nanoseconds, and includes the source file and line for each symbolized frame.
+
 ### Pyroscope
 
 Streams bounded pprof windows to a Grafana Pyroscope server during capture.
@@ -274,6 +282,7 @@ primary artifact. Repeat `--format` to pair it with one local output, such as
 | Production capture, minimal overhead | `binary` |
 | Inspecting timelines or combining with other Perfetto data | `chrometrace` |
 | Custom scripts or FlameGraph toolchain pipelines | `stackcollapse` |
+| Existing pprof analysis pipelines | `pprof` |
 | Continuous or centralized profiling | `pyroscope` |
 
 When in doubt, use the default `flamegraph`. It works everywhere and

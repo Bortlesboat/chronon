@@ -14,6 +14,10 @@ mod json;
 mod multiplex;
 mod opcode_labels;
 pub(crate) mod output_fs;
+#[cfg(feature = "pprof")]
+mod pprof;
+mod pprof_kind;
+pub use pprof_kind::PprofProfileKind;
 mod prepared_replay;
 #[cfg(feature = "pyroscope")]
 pub mod pyroscope;
@@ -32,6 +36,8 @@ pub use gecko::{GeckoCollector, GeckoOptions};
 pub use multiplex::MultiplexCollector;
 pub use opcode_labels::{OpcodeLabels, OpcodeNameTable};
 pub use output_fs::sidecar_path;
+#[cfg(feature = "pprof")]
+pub use pprof::PprofCollector;
 pub use prepared_replay::{PreparedReplay, PreparedReplayError, PreparedSample, PreparedStackId};
 pub use speedscope::SpeedscopeCollector;
 pub use stack_count::StackCountCollector;

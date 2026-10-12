@@ -8,8 +8,11 @@ use std::num::NonZeroU64;
 
 use chronon_formats::collectors::{
     BinaryCollector, Collector, GeckoCollector, GeckoOptions, MultiplexCollector, OpcodeLabels,
-    OpcodeNameTable, PreparedReplay, SpeedscopeCollector, StackCountCollector,
+    OpcodeNameTable, PprofProfileKind, PreparedReplay, SpeedscopeCollector, StackCountCollector,
 };
+
+#[cfg(feature = "pprof")]
+use chronon_formats::collectors::PprofCollector;
 
 use crate::profiler::PythonVersion;
 #[cfg(feature = "pyroscope")]
@@ -40,6 +43,8 @@ pub enum OutputFormat {
     Chrometrace,
     /// Collapsed/folded stack format (for FlameGraph tools)
     Stackcollapse,
+    /// Gzip-compressed pprof protobuf.
+    Pprof,
     /// Stream pprof windows to Grafana Pyroscope
     Pyroscope,
 }
@@ -98,6 +103,16 @@ fn pyroscope_profile_kind(mode: chronon::ProfilingMode) -> PyroscopeProfileKind 
         chronon::ProfilingMode::Wall | chronon::ProfilingMode::All => PyroscopeProfileKind::Wall,
         chronon::ProfilingMode::Gil => PyroscopeProfileKind::Gil,
         chronon::ProfilingMode::Exception => PyroscopeProfileKind::Exception,
+    }
+}
+
+/// Map capture filtering to the matching pprof sample-type name.
+pub fn pprof_profile_kind(mode: chronon::ProfilingMode) -> PprofProfileKind {
+    match mode {
+        chronon::ProfilingMode::Cpu => PprofProfileKind::Cpu,
+        chronon::ProfilingMode::Wall | chronon::ProfilingMode::All => PprofProfileKind::Wall,
+        chronon::ProfilingMode::Gil => PprofProfileKind::Gil,
+        chronon::ProfilingMode::Exception => PprofProfileKind::Exception,
     }
 }
 
@@ -260,6 +275,8 @@ pub(super) enum FileCollector {
     Speedscope(SpeedscopeCollector),
     #[cfg(feature = "chrometrace")]
     Chrometrace(ChrometraceCollector),
+    #[cfg(feature = "pprof")]
+    Pprof(PprofCollector),
 }
 
 impl FileCollector {
@@ -271,6 +288,8 @@ impl FileCollector {
             Self::Speedscope(collector) => Box::new(collector),
             #[cfg(feature = "chrometrace")]
             Self::Chrometrace(collector) => Box::new(collector),
+            #[cfg(feature = "pprof")]
+            Self::Pprof(collector) => Box::new(collector),
         }
     }
 
@@ -282,15 +301,19 @@ impl FileCollector {
             Self::Speedscope(collector) => PreparedReplay::from(collector),
             #[cfg(feature = "chrometrace")]
             Self::Chrometrace(collector) => PreparedReplay::from(collector),
+            #[cfg(feature = "pprof")]
+            Self::Pprof(collector) => PreparedReplay::from(collector),
         }
     }
 }
 
+/// Build one local collector; `pprof_kind` is ignored by other formats.
 pub(super) fn build_file_collector(
     format: OutputFormat,
     ctx: &CollectorContext<'_>,
     options: &CollectorOptions,
     labels: Option<OpcodeLabels>,
+    _pprof_kind: PprofProfileKind,
 ) -> io::Result<FileCollector> {
     match format {
         #[cfg(feature = "flamegraph")]
@@ -352,6 +375,23 @@ pub(super) fn build_file_collector(
             io::ErrorKind::Unsupported,
             "chrometrace feature is disabled",
         )),
+        #[cfg(feature = "pprof")]
+        OutputFormat::Pprof => Ok(FileCollector::Pprof(
+            PprofCollector::new(
+                ctx.output,
+                ctx.start_timestamp_us,
+                ctx.sample_interval_us,
+                _pprof_kind,
+            )
+            .with_filters(options.filters)
+            .with_opcode_labels(labels)
+            .with_full_filenames(options.full_filenames),
+        )),
+        #[cfg(not(feature = "pprof"))]
+        OutputFormat::Pprof => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pprof feature is disabled",
+        )),
         OutputFormat::Pyroscope => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "pyroscope format is handled by the run collector builder",
@@ -382,9 +422,15 @@ where
                     opcode_labels.clone(),
                 )?)
             }
-            format => build_file_collector(format, ctx, &opts.collector, opcode_labels.clone())
-                .map_err(|error| collector_io_error(format, error))?
-                .into_collector(),
+            format => build_file_collector(
+                format,
+                ctx,
+                &opts.collector,
+                opcode_labels.clone(),
+                pprof_profile_kind(opts.profiling_mode),
+            )
+            .map_err(|error| collector_io_error(format, error))?
+            .into_collector(),
         };
         collectors.push(collector);
     }
@@ -403,6 +449,8 @@ where
     }
 }
 
+/// Build one prepared replay collector; `pprof_kind` is ignored by other formats.
+#[allow(clippy::too_many_arguments)]
 pub fn build_prepared_replay(
     format: OutputFormat,
     output: &str,
@@ -411,6 +459,7 @@ pub fn build_prepared_replay(
     python_version: PythonVersion,
     opcode_labels: Option<OpcodeLabels>,
     options: &CollectorOptions,
+    pprof_kind: PprofProfileKind,
 ) -> io::Result<PreparedReplay> {
     const REPLAY_PID: i32 = 0;
 
@@ -425,6 +474,7 @@ pub fn build_prepared_replay(
         },
         options,
         opcode_labels,
+        pprof_kind,
     )
     .map(|collector| match collector {
         // Replay output must match feeding every record through `collect`.
@@ -443,6 +493,7 @@ fn collector_io_error(format: OutputFormat, error: io::Error) -> io::Error {
         OutputFormat::Gecko => "Gecko",
         OutputFormat::Speedscope => "Speedscope",
         OutputFormat::Chrometrace => "Chrome trace",
+        OutputFormat::Pprof => "pprof",
         OutputFormat::Flamegraph | OutputFormat::Stackcollapse | OutputFormat::Pyroscope => {
             return error;
         }
@@ -506,6 +557,13 @@ impl OutputFormat {
                 label: "collapsed stacks",
                 viewer_url: None,
                 supports_merge: false,
+            },
+            Self::Pprof => FormatMeta {
+                default_filename: "profile.pb.gz",
+                cli_name: "pprof",
+                label: "pprof profile",
+                viewer_url: None,
+                supports_merge: true,
             },
             Self::Pyroscope => FormatMeta {
                 default_filename: "pyroscope",
@@ -664,6 +722,7 @@ mod tests {
                 },
                 &options,
                 Some(OpcodeLabels::new(&NUMERIC_OPCODE_NAMES)),
+                PprofProfileKind::Wall,
             )
             .unwrap();
             if prepared {
@@ -686,6 +745,7 @@ mod tests {
                 }
                 collector.finish().unwrap();
             }
+
             assert_eq!(
                 std::fs::read_to_string(output).unwrap(),
                 "target (/src/worker.py:1);opcode:250 2\n",

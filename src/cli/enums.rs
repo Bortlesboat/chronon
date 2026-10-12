@@ -123,6 +123,8 @@ pub(crate) enum ReplayOutputFormat {
     Chrometrace,
     /// Collapsed/folded stack format (for FlameGraph tools)
     Stackcollapse,
+    /// Gzip-compressed pprof protobuf.
+    Pprof,
 }
 
 impl ReplayOutputFormat {
@@ -135,6 +137,7 @@ impl ReplayOutputFormat {
             Self::Speedscope => OutputFormat::Speedscope,
             Self::Chrometrace => OutputFormat::Chrometrace,
             Self::Stackcollapse => OutputFormat::Stackcollapse,
+            Self::Pprof => OutputFormat::Pprof,
         }
     }
 }

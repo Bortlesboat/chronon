@@ -406,6 +406,7 @@ impl SpeedscopeCollector {
 impl ReplayStrategy for SpeedscopeCollector {
     type State = ();
     type Stack = Box<[u32]>;
+    type Batch = Vec<ReplaySampleInfo>;
     type Error = io::Error;
 
     fn prepare_stack(
@@ -430,7 +431,7 @@ impl ReplayStrategy for SpeedscopeCollector {
         thread_id: u64,
         _stack_id: super::PreparedStackId,
         frames: &Self::Stack,
-        samples: &[ReplaySampleInfo],
+        samples: &Self::Batch,
     ) -> io::Result<()> {
         self.record_interned_stack(process_id, thread_id, frames, samples.len() as u64)
     }

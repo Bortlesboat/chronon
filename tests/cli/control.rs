@@ -282,7 +282,7 @@ fn validate_format(format: &str, path: &Path) {
             let magic = u32::from_le_bytes(bytes[..4].try_into().unwrap());
             assert_eq!(magic, 0x5441_4348, "[{format}] bad binary magic");
             let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-            assert_eq!(version, 4, "[{format}] unexpected binary version {version}");
+            assert_eq!(version, 5, "[{format}] unexpected binary version {version}");
         }
         _ => panic!("unknown format: {format}"),
     }

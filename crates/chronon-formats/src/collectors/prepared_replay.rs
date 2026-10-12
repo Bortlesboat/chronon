@@ -7,6 +7,8 @@ use chronon_model::{FrameList, ThreadStatus};
 use super::thread_key::ThreadKey;
 #[cfg(feature = "chrometrace")]
 use super::ChrometraceCollector;
+#[cfg(feature = "pprof")]
+use super::PprofCollector;
 use super::{
     visit_all, BinaryCollector, CaptureMetadata, Collector, GeckoCollector, OpcodeLabels,
     ReplaySampleInfo, SpeedscopeCollector, StackCountCollector,
@@ -163,6 +165,32 @@ impl std::fmt::Display for StrategyError {
     }
 }
 
+/// Pending samples, stored in the form required by one replay strategy.
+pub(super) trait ReplayBatch {
+    fn new() -> Self;
+    fn push(&mut self, sample: ReplaySampleInfo);
+    fn len(&self) -> usize;
+    fn clear(&mut self);
+}
+
+impl ReplayBatch for Vec<ReplaySampleInfo> {
+    fn new() -> Self {
+        Vec::with_capacity(8)
+    }
+
+    fn push(&mut self, sample: ReplaySampleInfo) {
+        Vec::push(self, sample);
+    }
+
+    fn len(&self) -> usize {
+        Vec::len(self)
+    }
+
+    fn clear(&mut self) {
+        Vec::clear(self);
+    }
+}
+
 /// Defines how a collector prepares reusable stacks and consumes sample groups.
 ///
 /// `PreparedReplay` owns the stack handles and batching protocol. Implementors
@@ -172,6 +200,8 @@ pub(super) trait ReplayStrategy: Collector {
     type State: Default + 'static;
     /// Collector-specific representation of a prepared stack.
     type Stack: 'static;
+    /// Sample data retained until the adapter flushes the current group.
+    type Batch: ReplayBatch + 'static;
     /// Error returned while preparing or collecting a stack.
     type Error: std::error::Error + Send + Sync + Into<io::Error> + 'static;
 
@@ -206,7 +236,7 @@ pub(super) trait ReplayStrategy: Collector {
         thread_id: u64,
         stack_id: PreparedStackId,
         stack: &Self::Stack,
-        samples: &[ReplaySampleInfo],
+        samples: &Self::Batch,
     ) -> Result<(), Self::Error>;
 
     /// Release state tied to prepared stack handles.
@@ -226,7 +256,7 @@ struct Adapter<C: ReplayStrategy> {
     state: C::State,
     stacks: Vec<C::Stack>,
     pending_key: Option<PreparedBatchKey>,
-    pending_samples: Vec<ReplaySampleInfo>,
+    pending_samples: C::Batch,
 }
 
 impl<C: ReplayStrategy> Adapter<C> {
@@ -237,7 +267,7 @@ impl<C: ReplayStrategy> Adapter<C> {
             state: C::State::default(),
             stacks: Vec::new(),
             pending_key: None,
-            pending_samples: Vec::with_capacity(8),
+            pending_samples: C::Batch::new(),
         }
     }
 }
@@ -802,6 +832,8 @@ impl_from_collector!(
 );
 #[cfg(feature = "chrometrace")]
 impl_from_collector!(ChrometraceCollector);
+#[cfg(feature = "pprof")]
+impl_from_collector!(PprofCollector);
 #[cfg(feature = "pyroscope")]
 impl_from_collector!(super::pyroscope::PyroscopeCollector);
 
@@ -857,6 +889,7 @@ mod tests {
     impl ReplayStrategy for CountingCollector {
         type State = ();
         type Stack = ();
+        type Batch = Vec<ReplaySampleInfo>;
         type Error = io::Error;
 
         fn prepare_stack(
@@ -875,7 +908,7 @@ mod tests {
             _thread_id: u64,
             _stack_id: PreparedStackId,
             _stack: &Self::Stack,
-            samples: &[ReplaySampleInfo],
+            samples: &Self::Batch,
         ) -> io::Result<()> {
             if let Some(message) = self.0.failure.get() {
                 return Err(io::Error::other(message));

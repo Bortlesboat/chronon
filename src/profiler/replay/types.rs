@@ -1,6 +1,8 @@
 use chronon_unwind::HybridFrame;
 use std::num::NonZeroUsize;
 
+use chronon_formats::collectors::PprofProfileKind;
+
 use crate::profiler::collector::CollectorOptions;
 
 #[derive(Default)]
@@ -10,6 +12,8 @@ pub struct MergeReplayOptions {
     pub downsample_stride: Option<NonZeroUsize>,
     /// Filters and labels applied by the output collector.
     pub collector: CollectorOptions,
+    /// Measurement type retained when merged subprocess output uses pprof.
+    pub pprof_kind: PprofProfileKind,
 }
 
 /// Materialized frames indexed by the binary profile's frame references.

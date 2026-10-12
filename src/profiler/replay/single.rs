@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use chronon_formats::collectors::binary_format::{Error as BinaryProfileError, ProfileReader};
-use chronon_formats::collectors::PreparedReplay;
+use chronon_formats::collectors::{PprofProfileKind, PreparedReplay};
 
 use crate::profiler::collector::{self, CollectorOptions, OutputFormat};
 
@@ -77,6 +77,7 @@ impl SingleReplay {
             python_version,
             opcode_plan.labels,
             options,
+            PprofProfileKind::Wall,
         )
         .map_err(SingleReplayError::Collector)?;
         if let Some(metadata) = self.reader.capture_metadata() {

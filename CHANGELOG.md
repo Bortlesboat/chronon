@@ -9,6 +9,13 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+### Added
+
+- `chronon run --format pprof` and `chronon replay --format pprof` now write
+  standard gzip-compressed pprof protobuf profiles. The collector interns
+  frames and aggregates repeated stacks during capture, supports snapshots,
+  and can merge subprocess or replay inputs without retaining per-sample data.
+
 ### Changed
 
 - With `--subprocesses --control`, `enable` and `disable` now apply to all

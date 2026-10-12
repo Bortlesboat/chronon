@@ -38,6 +38,8 @@
 //! interactive timeline exploration.
 //! [`GeckoCollector`](collectors::GeckoCollector) writes JSON for Firefox
 //! Profiler -- good if you already use Firefox dev tools.
+//! [`PprofCollector`](collectors::PprofCollector) writes a gzip-compressed
+//! pprof protobuf for `go tool pprof` and compatible analysis systems.
 //! [`BinaryCollector`](collectors::BinaryCollector) writes Chronon's binary
 //! profile format (`.chronon` by convention; `.bin` remains supported),
 //! which you can read back programmatically with
@@ -68,9 +70,19 @@
 //!     GeckoOptions::default(),
 //! )?;
 //!
+//! # #[cfg(feature = "pprof")]
+//! let pprof = PprofCollector::new(
+//!     "profile.pb.gz",
+//!     1_700_000_000_000_000,
+//!     std::num::NonZeroU64::new(1_000),
+//!     PprofProfileKind::Wall,
+//! );
+//!
 //! # #[cfg(feature = "flamegraph")]
 //! # let _ = fg;
 //! # let _ = (ss, gecko);
+//! # #[cfg(feature = "pprof")]
+//! # let _ = pprof;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!

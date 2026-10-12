@@ -725,6 +725,25 @@ for thread in threads:
     }
 
     #[test]
+    fn test_run_pprof_writes_gzip_output() {
+        // GIVEN
+        let (fixture, _stream) = setup_python_with_socket(10);
+        let temp_file = NamedTempFile::new().expect("Failed to create temp file");
+        let output_path = temp_file.path().to_string_lossy().to_string();
+
+        // WHEN
+        let output = run_chronon_profile(fixture.pid(), "pprof", &output_path, 1);
+
+        // THEN
+        assert_chronon_success(&output, "pprof profiling");
+        let bytes = std::fs::read(&output_path).expect("read pprof output");
+        assert!(
+            bytes.starts_with(&[0x1f, 0x8b]),
+            "pprof output should use the required gzip encoding"
+        );
+    }
+
+    #[test]
     fn test_run_stackcollapse_with_opcodes_output() {
         let (listener, port) = create_server_socket_ephemeral();
         let script = format!(

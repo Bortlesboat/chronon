@@ -185,25 +185,24 @@ impl PyroscopeProfileKind {
         !matches!(self, Self::ProcessCpu)
     }
 
-    pub(super) fn spec(self) -> ProfileTypeSpec {
-        let name = match self {
+    /// The `process_cpu` series uses `cpu`
+    /// inside the protobuf; the other series share their sample-type name.
+    pub(super) fn sample_type(self) -> &'static str {
+        if matches!(self, Self::ProcessCpu) {
+            "cpu"
+        } else {
+            self.name()
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
             Self::ProcessCpu => "process_cpu",
             Self::Wall => "wall",
             Self::Gil => "gil",
             Self::Exception => "exception",
-        };
-        let sample_type = if matches!(self, Self::ProcessCpu) {
-            "cpu"
-        } else {
-            name
-        };
-        ProfileTypeSpec { name, sample_type }
+        }
     }
-}
-
-pub(super) struct ProfileTypeSpec {
-    pub(super) name: &'static str,
-    pub(super) sample_type: &'static str,
 }
 
 #[derive(Clone)]
@@ -485,7 +484,7 @@ fn build_labels(
     runtime: Option<&PyroscopeRuntime>,
 ) -> Vec<LabelPair> {
     let mut labels = BTreeMap::from([
-        ("__name__".to_string(), profile_kind.spec().name.to_string()),
+        ("__name__".to_string(), profile_kind.name().to_string()),
         ("host".to_string(), current_host()),
         ("otel.scope.name".to_string(), "chronon".to_string()),
         (
@@ -603,17 +602,20 @@ mod tests {
 
     #[test]
     fn each_kind_gets_a_distinct_profile_type_and_bridging() {
+        // GIVEN
+        let kinds = [
+            PyroscopeProfileKind::ProcessCpu,
+            PyroscopeProfileKind::Wall,
+            PyroscopeProfileKind::Gil,
+            PyroscopeProfileKind::Exception,
+        ];
+
+        // WHEN
+        let contracts = kinds.map(|kind| (kind.name(), kind.sample_type(), kind.bridges_gaps()));
+
+        // THEN
         assert_eq!(
-            [
-                PyroscopeProfileKind::ProcessCpu,
-                PyroscopeProfileKind::Wall,
-                PyroscopeProfileKind::Gil,
-                PyroscopeProfileKind::Exception,
-            ]
-            .map(|kind| {
-                let spec = kind.spec();
-                (spec.name, spec.sample_type, kind.bridges_gaps())
-            }),
+            contracts,
             [
                 ("process_cpu", "cpu", false),
                 ("wall", "wall", true),

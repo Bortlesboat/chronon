@@ -152,7 +152,7 @@ For format-specific workflow details, see
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse`, `pyroscope`. Repeat once to combine one local format with Pyroscope. |
+| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse`, `pprof`, `pyroscope`. Repeat once to combine one local format with Pyroscope. |
 | `--output <FILE>`, `-o <FILE>` | auto | Output file path. Default: `profile.<ext>` |
 | `--binary-compression <BOOL>` | `true` | Enable/disable zstd compression for `binary` output |
 | `--gecko-skip-idle` | off | Skip idle threads in Gecko output |
@@ -524,13 +524,13 @@ chronon replay <INPUT> [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse` |
+| `--format <FORMAT>`, `-f <FORMAT>` | `flamegraph` | Output format: `flamegraph`, `binary`, `gecko`, `speedscope`, `chrometrace`, `stackcollapse`, `pprof` |
 | `--output <FILE>`, `-o <FILE>` | auto | Output file path |
 | `--binary-compression <BOOL>` | `true` | Enable or disable zstd for binary output, including merged output |
 | `--opcodes` | off | Insert synthetic per-frame opcode markers into the replayed output (requires the original profile to have been captured with `--opcodes`) |
 | `--full-filenames` | off | Show full file paths instead of basenames in output |
 | `--hide-importlib` | off | Drop importlib bootstrap frames from the replayed output. Useful when the binary was captured with `--show-importlib`; under the default capture, the bootstrap frames are already gone and this flag is a no-op. |
-| `--merge` | off | Merge multiple input profiles into one output; supported by `binary`, `gecko`, `speedscope`, and `chrometrace` |
+| `--merge` | off | Merge multiple input profiles into one output; supported by `binary`, `gecko`, `speedscope`, `chrometrace`, and `pprof` |
 | `--merge-downsample <N>` | off | Keep every Nth logical sample per process while merging |
 
 !!! note "Progress and intermediate files"
@@ -556,6 +556,9 @@ chronon replay profile.bin --format gecko -o profile.gecko.json
 
 # Replay to Speedscope format
 chronon replay profile.bin --format speedscope -o profile.speedscope.json
+
+# Replay to standard pprof format
+chronon replay profile.bin --format pprof -o profile.pb.gz
 
 # Merge subprocess spools into another binary profile
 chronon replay profile.*.bin --merge --format binary -o merged.bin

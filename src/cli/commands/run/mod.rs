@@ -151,8 +151,8 @@ pub(crate) fn run(target: Result<RunTarget, CliDiagnostic>, config: &RunConfig) 
                     "`{}` output does not support live merged subprocess replay.",
                     config.primary_format().cli_name()
                 ))
-                .detail("`run --subprocesses --merge` currently supports only `binary`, `gecko`, `speedscope`, and `chrometrace`.")
-                .fix("Choose `-f binary`, `-f gecko`, `-f speedscope`, or `-f chrometrace`."),
+                .detail("`run --subprocesses --merge` supports `binary`, `gecko`, `speedscope`, `chrometrace`, and `pprof`.")
+                .fix("Choose `-f binary`, `-f gecko`, `-f speedscope`, `-f chrometrace`, or `-f pprof`."),
             );
         }
     }

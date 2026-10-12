@@ -122,6 +122,7 @@ impl BinaryCollector {
 impl ReplayStrategy for BinaryCollector {
     type State = ();
     type Stack = Box<[u32]>;
+    type Batch = Vec<ReplaySampleInfo>;
     type Error = BinaryError;
 
     fn prepare_stack(
@@ -140,7 +141,7 @@ impl ReplayStrategy for BinaryCollector {
         thread_id: u64,
         _stack_id: super::PreparedStackId,
         frame_indices: &Self::Stack,
-        samples: &[ReplaySampleInfo],
+        samples: &Self::Batch,
     ) -> BinaryResult<()> {
         let thread_id = chronon_model::NativeThreadId::try_from(thread_id)
             .map_err(|_| BinaryError::InvalidThreadId { value: thread_id })?;

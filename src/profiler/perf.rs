@@ -48,10 +48,15 @@ fn build_collector(
     // the local file and remote stream selected by the caller.
     let mut replays = Vec::with_capacity(2);
     if let Some(format) = request.local_format {
-        let mut collector =
-            build_file_collector(format, &collector_context, &request.options.collector, None)
-                .map_err(output_error)?
-                .into_prepared_replay();
+        let mut collector = build_file_collector(
+            format,
+            &collector_context,
+            &request.options.collector,
+            None,
+            chronon_formats::collectors::PprofProfileKind::Cpu,
+        )
+        .map_err(output_error)?
+        .into_prepared_replay();
         collector.set_capture_metadata(&request.capture_metadata);
         replays.push(collector);
     }

@@ -17,13 +17,13 @@ use crate::collectors::{
 };
 
 use super::config::PyroscopeConfig;
-use super::encode::{compact_window, FrameInterner};
 use super::error::{PyroscopeConfigError, PyroscopeError, Result as PyroscopeResult};
-use super::units::{FrameId, Micros};
 use super::upload::{build_client, uploader_loop, UploadQueue, Uploader};
 use super::window::{
-    sample_span_start, WindowAccumulator, WindowSnapshot, MAX_SAMPLE_GAP_INTERVALS,
+    compact_window, sample_span_start, WindowAccumulator, WindowSnapshot, MAX_SAMPLE_GAP_INTERVALS,
 };
+use crate::collectors::pprof::frames::FrameInterner;
+use crate::collectors::pprof::units::{FrameId, Micros};
 
 /// A remote-only collector with bounded background uploads.
 ///
@@ -97,15 +97,8 @@ impl PyroscopeCollector {
     }
 
     fn intern_stack(&mut self, frame_list: &FrameList) -> bool {
-        match self.opcode_labels.as_ref() {
-            Some(labels) => self.interner.intern_stack(
-                labels.expand_stack(frame_list.iter_all()),
-                &mut self.stack_buf,
-            ),
-            None => self
-                .interner
-                .intern_stack(frame_list.iter_all(), &mut self.stack_buf),
-        }
+        self.interner
+            .intern_stack(frame_list, self.opcode_labels.as_ref(), &mut self.stack_buf)
     }
 
     /// Interns `frame_list` and lends the scratch buffer to `f`. Takes the buffer
@@ -287,6 +280,7 @@ impl PyroscopeCollector {
 impl ReplayStrategy for PyroscopeCollector {
     type State = ();
     type Stack = PreparedPyroscopeStack;
+    type Batch = Vec<ReplaySampleInfo>;
     type Error = io::Error;
 
     fn local_sample_count(&self) -> Option<u64> {
@@ -309,7 +303,7 @@ impl ReplayStrategy for PyroscopeCollector {
         thread_id: u64,
         _stack_id: PreparedStackId,
         stack: &Self::Stack,
-        samples: &[ReplaySampleInfo],
+        samples: &Self::Batch,
     ) -> io::Result<()> {
         for sample in samples {
             self.record_interned_stack(
@@ -388,9 +382,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::super::config::PyroscopeProfileKind;
-    use super::super::encode::RemoteFrame;
-    use super::super::units::Nanos;
     use super::*;
+    use crate::collectors::pprof::frames::ProfileFrame;
+    use crate::collectors::pprof::units::Nanos;
 
     fn test_collector(
         kind: PyroscopeProfileKind,
@@ -398,7 +392,7 @@ mod tests {
         upload_interval_us: u64,
     ) -> PyroscopeCollector {
         let mut interner = FrameInterner::new(FrameFilters::default(), false);
-        interner.frames.push(RemoteFrame {
+        interner.frames.push(ProfileFrame {
             name: Arc::from("f"),
             file: Arc::from("f.py"),
             line: 1,

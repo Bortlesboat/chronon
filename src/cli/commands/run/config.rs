@@ -43,6 +43,9 @@ impl RunOptions {
     pub(super) fn merge_replay_options(&self, bundle: &BundleConfig) -> MergeReplayOptions {
         MergeReplayOptions {
             downsample_stride: bundle.merge_root_downsample(),
+            pprof_kind: crate::profiler::collector::pprof_profile_kind(
+                self.capture.mode().to_profiling_mode(),
+            ),
             collector: CollectorOptions {
                 filters: chronon_formats::collectors::FrameFilters {
                     importlib: self.capture.hide_importlib(),
@@ -331,9 +334,12 @@ pub(super) fn format_rate(rate: u64) -> String {
 mod tests {
     use std::time::Duration;
 
+    use chronon_formats::collectors::PprofProfileKind;
+
     use super::{
         high_overhead_warning, parse_rate_arg, RunOptions, SampleRate, SampleRateParseError,
     };
+    use crate::cli::ProfileMode;
 
     fn parsed_hz(value: &str) -> Option<u64> {
         parse_rate_arg(value)
@@ -367,6 +373,20 @@ mod tests {
         assert!(!merged.collector.binary_compression);
         assert!(merged.collector.gecko_skip_idle);
         assert!(!merged.collector.full_filenames);
+    }
+
+    #[test]
+    fn merged_replay_preserves_the_live_pprof_kind() {
+        // GIVEN
+        let mut options = RunOptions::for_test();
+        options.capture.set_mode(ProfileMode::Gil);
+        let bundle = super::BundleConfig::merge_root("profile.pb.gz", None);
+
+        // WHEN
+        let merged = options.merge_replay_options(&bundle);
+
+        // THEN
+        assert_eq!(merged.pprof_kind, PprofProfileKind::Gil);
     }
 
     #[test]

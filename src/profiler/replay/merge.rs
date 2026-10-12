@@ -133,6 +133,7 @@ pub fn build_merged_replay<P: MergeReplayProgress>(
             .first()
             .and_then(|source| source.opcode_labels.clone()),
         &options.collector,
+        options.pprof_kind,
     )
     .map_err(MergeWorkflowError::Collector)?;
 
@@ -190,17 +191,24 @@ pub fn summarize_merged_sources(
     })
 }
 
+/// Scale the retained sample's weight by the downsample stride for formats
+/// that use a fixed interval. Trace events retain their original timestamps.
+/// Missing source intervals remain absent; multiplication saturates at `u64::MAX`.
 fn merged_replay_sample_interval(
     format: OutputFormat,
     sample_interval: Option<NonZeroU64>,
     options: &MergeReplayOptions,
 ) -> Option<NonZeroU64> {
     match (format, options.downsample_stride) {
-        (OutputFormat::Gecko | OutputFormat::Speedscope | OutputFormat::Binary, Some(stride)) => {
-            sample_interval.and_then(|interval| {
-                NonZeroU64::new(interval.get().saturating_mul(stride.get() as u64))
-            })
-        }
+        (
+            OutputFormat::Gecko
+            | OutputFormat::Speedscope
+            | OutputFormat::Binary
+            | OutputFormat::Pprof,
+            Some(stride),
+        ) => sample_interval.and_then(|interval| {
+            NonZeroU64::new(interval.get().saturating_mul(stride.get() as u64))
+        }),
         _ => sample_interval,
     }
 }
