@@ -193,6 +193,10 @@ impl ProcessController {
             }
 
             if Instant::now() >= deadline {
+                self.detach_pass(Instant::now())?;
+                if self.threads.is_empty() {
+                    return Ok(());
+                }
                 return Err(Error::OperationTimedOut {
                     operation: "detach threads",
                     target: format!(
