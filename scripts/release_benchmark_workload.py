@@ -37,13 +37,17 @@ def main():
     elif kind == "churn":
         functions = {}
         for index in range(size):
-            exec(f"def work_{index}():\n    return sum(i * i for i in range({index + 150}))", functions)
+            exec(
+                f"def work_{index}():\n    return sum(i * i for i in range({index + 150}))",
+                functions,
+            )
         work = [functions[f"work_{index}"] for index in range(size)]
         print("ready", flush=True)
         while True:
             for function in work:
                 function()
     elif kind == "threads":
+
         def sleeper():
             while True:
                 time.sleep(0.07)

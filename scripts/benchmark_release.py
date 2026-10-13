@@ -19,7 +19,6 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-
 CASES = (
     ("max-shallow", "stack", 3, "max", []),
     ("max-deep", "stack", 384, "max", []),
@@ -42,7 +41,11 @@ def sha256(path: Path) -> str:
 
 def extract_binary(archive: Path, destination: Path) -> dict:
     with tarfile.open(archive, "r:gz") as stream:
-        members = [m for m in stream.getmembers() if m.isfile() and Path(m.name).name == "chronon"]
+        members = [
+            m
+            for m in stream.getmembers()
+            if m.isfile() and Path(m.name).name == "chronon"
+        ]
         if len(members) != 1:
             raise RuntimeError(f"expected one chronon binary in {archive}")
         destination.write_bytes(stream.extractfile(members[0]).read())
@@ -51,20 +54,31 @@ def extract_binary(archive: Path, destination: Path) -> dict:
         "archive_sha256": sha256(archive),
         "binary_sha256": sha256(destination),
         "binary_bytes": destination.stat().st_size,
-        "version": subprocess.check_output([destination, "--version"], text=True).strip(),
+        "version": subprocess.check_output(
+            [destination, "--version"], text=True
+        ).strip(),
     }
 
 
 @contextmanager
 def workload(kind: str, size: int, cpu: int | None):
-    command = [sys.executable, "-u", str(Path(__file__).with_name("release_benchmark_workload.py")), kind, str(size)]
+    command = [
+        sys.executable,
+        "-u",
+        str(Path(__file__).with_name("release_benchmark_workload.py")),
+        kind,
+        str(size),
+    ]
     if cpu is not None:
         command.append(str(cpu))
     process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ)
-            if not selector.select(timeout=15) or process.stdout.readline().strip() != "ready":
+            if (
+                not selector.select(timeout=15)
+                or process.stdout.readline().strip() != "ready"
+            ):
                 raise RuntimeError(f"{kind} workload did not become ready")
         yield process.pid
     finally:
@@ -79,30 +93,63 @@ def execute(binary: Path, arguments: list[str], log: Path) -> dict:
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.monotonic()
     with log.open("w") as stream:
-        result = subprocess.run([binary, *arguments], stdout=stream, stderr=subprocess.STDOUT, timeout=180)
+        result = subprocess.run(
+            [binary, *arguments], stdout=stream, stderr=subprocess.STDOUT, timeout=180
+        )
     elapsed = time.monotonic() - start
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     if result.returncode:
         raise RuntimeError(f"command failed: {binary} {arguments}\n{log.read_text()}")
     return {
         "wall_seconds": elapsed,
-        "cpu_seconds": after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime,
+        "cpu_seconds": after.ru_utime
+        + after.ru_stime
+        - before.ru_utime
+        - before.ru_stime,
     }
 
 
-def capture(binary: Path, pid: int, seconds: float, rate: str, flags: list[str], output: Path, format="stackcollapse") -> dict:
-    row = execute(binary, [
-        "run", "--pid", str(pid), "--duration", f"{seconds}s", "--rate", rate,
-        "--format", format, "--output", str(output), "--quiet", *flags,
-    ], output.with_suffix(".log"))
+def capture(
+    binary: Path,
+    pid: int,
+    seconds: float,
+    rate: str,
+    flags: list[str],
+    output: Path,
+    format="stackcollapse",
+) -> dict:
+    row = execute(
+        binary,
+        [
+            "run",
+            "--pid",
+            str(pid),
+            "--duration",
+            f"{seconds}s",
+            "--rate",
+            rate,
+            "--format",
+            format,
+            "--output",
+            str(output),
+            "--quiet",
+            *flags,
+        ],
+        output.with_suffix(".log"),
+    )
     if not output.is_file() or not output.stat().st_size:
         raise RuntimeError(f"empty capture: {output}")
     if format == "stackcollapse":
-        records = sum(int(line.rsplit(" ", 1)[1]) for line in output.read_text().splitlines())
+        records = sum(
+            int(line.rsplit(" ", 1)[1]) for line in output.read_text().splitlines()
+        )
         if not records:
             raise RuntimeError(f"no samples: {output}")
-        row.update(records=records, records_per_second=records / seconds,
-                   cpu_us_per_record=row["cpu_seconds"] * 1e6 / records)
+        row.update(
+            records=records,
+            records_per_second=records / seconds,
+            cpu_us_per_record=row["cpu_seconds"] * 1e6 / records,
+        )
     return row
 
 
@@ -110,31 +157,47 @@ def summarize(rows: list[dict]) -> list[dict]:
     summary = []
     for case in sorted({row["case"] for row in rows}):
         selected = [row for row in rows if row["case"] == case]
-        baseline = {row["repeat"]: row for row in selected if row["variant"] == "baseline"}
-        candidate = {row["repeat"]: row for row in selected if row["variant"] == "candidate"}
+        baseline = {
+            row["repeat"]: row for row in selected if row["variant"] == "baseline"
+        }
+        candidate = {
+            row["repeat"]: row for row in selected if row["variant"] == "candidate"
+        }
         metrics = ["cpu_seconds", "wall_seconds"]
         if not case.startswith("replay-"):
             metrics += ["records_per_second", "cpu_us_per_record"]
         for metric in metrics:
-            changes = [100 * (candidate[i][metric] / baseline[i][metric] - 1) for i in sorted(baseline)]
-            summary.append({
-                "case": case, "metric": metric,
-                "baseline_median": statistics.median(row[metric] for row in baseline.values()),
-                "candidate_median": statistics.median(row[metric] for row in candidate.values()),
-                "paired_change_percent": statistics.median(changes),
-                "paired_changes_percent": changes,
-            })
+            changes = [
+                100 * (candidate[i][metric] / baseline[i][metric] - 1)
+                for i in sorted(baseline)
+            ]
+            summary.append(
+                {
+                    "case": case,
+                    "metric": metric,
+                    "baseline_median": statistics.median(
+                        row[metric] for row in baseline.values()
+                    ),
+                    "candidate_median": statistics.median(
+                        row[metric] for row in candidate.values()
+                    ),
+                    "paired_change_percent": statistics.median(changes),
+                    "paired_changes_percent": changes,
+                }
+            )
     return summary
 
 
 def write_report(directory: Path, metadata: dict, summary: list[dict]) -> None:
     lines = [
-        "Release PGO performance comparison", "",
+        "Release PGO performance comparison",
+        "",
         f"Target: {metadata['target']}. Python: {metadata['python'].splitlines()[0]}.",
         "Percentages are medians of paired changes. Ranges show all pairs.",
         "Capture CPU excludes the Python workload. Rates count records across all sampled threads.",
         "Fixed-rate cases request 1,000 Hz; achieved rates are reported alongside CPU microseconds per record.",
-        "Replay CPU is seconds per invocation.", "",
+        "Replay CPU is seconds per invocation.",
+        "",
         "| Case | Metric | Baseline | PGO | Change | Pair range |",
         "|---|---|---:|---:|---:|---:|",
     ]
@@ -149,8 +212,14 @@ def write_report(directory: Path, metadata: dict, summary: list[dict]) -> None:
         if metric not in expected:
             continue
         changes = row["paired_changes_percent"]
-        lines.append(f"| {case} | {metric} | {row['baseline_median']:.4f} | {row['candidate_median']:.4f} | {row['paired_change_percent']:+.1f}% | {min(changes):+.1f}% to {max(changes):+.1f}% |")
-    lines += ["", "Shared CI runners can produce noisy timings. Review the paired observations before treating a small difference as a regression.", ""]
+        lines.append(
+            f"| {case} | {metric} | {row['baseline_median']:.4f} | {row['candidate_median']:.4f} | {row['paired_change_percent']:+.1f}% | {min(changes):+.1f}% to {max(changes):+.1f}% |"
+        )
+    lines += [
+        "",
+        "Shared CI runners can produce noisy timings. Review the paired observations before treating a small difference as a regression.",
+        "",
+    ]
     (directory / "report.md").write_text("\n".join(lines))
 
 
@@ -171,21 +240,36 @@ def main() -> None:
     binaries = {name: directory / name for name in ("baseline", "candidate")}
     metadata = {
         "target": os.environ.get("TARGET", platform.machine()),
-        "platform": platform.platform(), "python": sys.version,
-        "repeats": args.repeats, "seconds": args.seconds,
-        "binaries": {name: extract_binary(getattr(args, name), binary) for name, binary in binaries.items()},
+        "platform": platform.platform(),
+        "python": sys.version,
+        "repeats": args.repeats,
+        "seconds": args.seconds,
+        "binaries": {
+            name: extract_binary(getattr(args, name), binary)
+            for name, binary in binaries.items()
+        },
     }
-    if metadata["binaries"]["baseline"]["version"] != metadata["binaries"]["candidate"]["version"]:
+    if (
+        metadata["binaries"]["baseline"]["version"]
+        != metadata["binaries"]["candidate"]["version"]
+    ):
         raise RuntimeError("baseline and candidate versions differ")
-    if metadata["binaries"]["baseline"]["binary_sha256"] == metadata["binaries"]["candidate"]["binary_sha256"]:
+    if (
+        metadata["binaries"]["baseline"]["binary_sha256"]
+        == metadata["binaries"]["candidate"]["binary_sha256"]
+    ):
         raise RuntimeError("baseline and candidate binaries are identical")
     if hasattr(os, "sched_getaffinity"):
         allowed = sorted(os.sched_getaffinity(0))
         if len(allowed) >= 2:
             if args.profiler_cpu is None:
-                args.profiler_cpu = next(cpu for cpu in allowed if cpu != args.workload_cpu)
+                args.profiler_cpu = next(
+                    cpu for cpu in allowed if cpu != args.workload_cpu
+                )
             if args.workload_cpu is None:
-                args.workload_cpu = next(cpu for cpu in allowed if cpu != args.profiler_cpu)
+                args.workload_cpu = next(
+                    cpu for cpu in allowed if cpu != args.profiler_cpu
+                )
         if args.profiler_cpu is not None:
             os.sched_setaffinity(0, {args.profiler_cpu})
     elif args.profiler_cpu is not None or args.workload_cpu is not None:
@@ -194,6 +278,7 @@ def main() -> None:
     (directory / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
     rows = []
+
     def save(row):
         rows.append(row)
         with (directory / "measurements.jsonl").open("a") as stream:
@@ -201,7 +286,9 @@ def main() -> None:
 
     rng = random.Random(20261011)
     for repeat in range(args.repeats):
-        order = ("baseline", "candidate") if repeat % 2 == 0 else ("candidate", "baseline")
+        order = (
+            ("baseline", "candidate") if repeat % 2 == 0 else ("candidate", "baseline")
+        )
         cases = list(CASES)
         rng.shuffle(cases)
         for name, kind, size, rate, flags in cases:
@@ -213,28 +300,72 @@ def main() -> None:
                     row.update(case=name, repeat=repeat, variant=variant)
                     save(row)
                     output.unlink()
-            print(f"completed capture pair {repeat + 1}/{args.repeats}: {name}", flush=True)
+            print(
+                f"completed capture pair {repeat + 1}/{args.repeats}: {name}",
+                flush=True,
+            )
 
     corpus = directory / "holdout.bin"
     with workload("churn", 53, args.workload_cpu) as pid:
-        capture(binaries["baseline"], pid, max(10, args.seconds * 4), "max", [], corpus, "binary")
+        capture(
+            binaries["baseline"],
+            pid,
+            max(10, args.seconds * 4),
+            "max",
+            [],
+            corpus,
+            "binary",
+        )
     metadata["corpus_sha256"] = sha256(corpus)
     for format in REPLAY_FORMATS:
         expected_hash = None
         # Warm both executables and the shared input before measured replay.
         for variant in binaries:
-            execute(binaries[variant], ["replay", str(corpus), "--format", format, "--output", str(directory / "warmup.out")], directory / f"warmup-{format}-{variant}.log")
+            execute(
+                binaries[variant],
+                [
+                    "replay",
+                    str(corpus),
+                    "--format",
+                    format,
+                    "--output",
+                    str(directory / "warmup.out"),
+                ],
+                directory / f"warmup-{format}-{variant}.log",
+            )
         for repeat in range(args.repeats):
-            order = ("baseline", "candidate") if repeat % 2 == 0 else ("candidate", "baseline")
+            order = (
+                ("baseline", "candidate")
+                if repeat % 2 == 0
+                else ("candidate", "baseline")
+            )
             for variant in order:
                 output = directory / "replay.out"
                 output.unlink(missing_ok=True)
-                row = execute(binaries[variant], ["replay", str(corpus), "--format", format, "--output", str(output)], directory / f"{repeat}-replay-{format}-{variant}.log")
+                row = execute(
+                    binaries[variant],
+                    [
+                        "replay",
+                        str(corpus),
+                        "--format",
+                        format,
+                        "--output",
+                        str(output),
+                    ],
+                    directory / f"{repeat}-replay-{format}-{variant}.log",
+                )
                 digest = sha256(output)
-                if not output.stat().st_size or (expected_hash is not None and digest != expected_hash):
+                if not output.stat().st_size or (
+                    expected_hash is not None and digest != expected_hash
+                ):
                     raise RuntimeError(f"empty or unequal {format} replay output")
                 expected_hash = digest
-                row.update(case=f"replay-{format}", repeat=repeat, variant=variant, output_sha256=digest)
+                row.update(
+                    case=f"replay-{format}",
+                    repeat=repeat,
+                    variant=variant,
+                    output_sha256=digest,
+                )
                 save(row)
         print(f"completed replay pairs: {format}", flush=True)
     (directory / "replay.out").unlink()
