@@ -134,7 +134,7 @@ def profile_process_blocking(
     native: bool = False,
     blocking: bool = False,
     opcodes: bool = False,
-    retries: int = 2,
+    retries: int = 0,
 ) -> int:
     """Run profile_process synchronously and return sample_count.
 

@@ -3,14 +3,9 @@ fail-fast = false
 global-timeout = "45m"
 slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }
 
-# The root crate's integration test binaries spawn chronon, ptrace-attach to
-# Python, or otherwise race scheduler timing, so they get bounded retries. New
-# binaries under tests/ are covered automatically. Workspace lib and crate-local
-# tests are not matched and fail fast on the first run. The stderr deadlock
-# regression test is not retried, so a reintroduced deadlock fails on its first run.
 [[profile.default.overrides]]
 filter = "package(chronon) & kind(test) & !test(/^stderr_deadlock::/)"
-retries = { count = 3, backoff = "exponential", delay = "1s", jitter = true }
+retries = 0
 
 # This timing-sensitive test spawns ten Python worker threads. Letting it
 # compete with the default num-cpus worth of test processes can starve the
