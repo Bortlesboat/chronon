@@ -751,7 +751,7 @@ fn search_process_maps_macos(
     process: &chronon_process::Process,
 ) -> Result<Option<PyRuntimeLocation>> {
     use crate::offsets::{probe_debug_offsets, DebugOffsetsError};
-    use mach2::kern_return::KERN_SUCCESS;
+    use mach2::kern_return::{KERN_INVALID_ADDRESS, KERN_SUCCESS};
     use mach2::vm::mach_vm_read_overwrite;
     use mach2::vm_types::mach_vm_size_t;
     use std::ops::ControlFlow;
@@ -794,6 +794,10 @@ fn search_process_maps_macos(
                 &raw mut read_size,
             )
         };
+        // An image can disappear between enumeration and reading its header.
+        if kr == KERN_INVALID_ADDRESS {
+            continue;
+        }
         if kr != KERN_SUCCESS {
             header_reads_denied += 1;
             continue;
