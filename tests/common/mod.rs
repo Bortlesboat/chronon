@@ -351,6 +351,8 @@ sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.connect(('localhost', {port}))
 sock.sendall(b'ready\n')
 time.sleep({sleep_secs})
+# Keep the target alive until the test closes its socket.
+sock.recv(1)
 "
     )
 }
