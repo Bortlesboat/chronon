@@ -1515,7 +1515,8 @@ mod gdb_jit {
             "-DLIFECYCLE"
         };
         let mut fixture = registered_fixture_with_options(true, &[scenario]);
-        let initial_profile = NamedTempFile::new().unwrap();
+        let directory = TempDir::new().unwrap();
+        let initial_profile = NamedTempFile::new_in(directory.path()).unwrap();
         let (status, text) = record_until(
             &[
                 "run",
@@ -1538,7 +1539,7 @@ mod gdb_jit {
                 "unreadable CFI unexpectedly recovered the caller: {before}"
             );
         }
-        let profile = NamedTempFile::new().unwrap();
+        let profile = NamedTempFile::new_in(directory.path()).unwrap();
         let final_name = if recover_cfi {
             "registered_leaf"
         } else {

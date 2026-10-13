@@ -51,13 +51,14 @@ fn native_only_marks_partial_stacks_in_live_dumps() {
 #[test]
 fn native_only_reports_truncation_in_deferred_profiles_and_stats() {
     let fixture = NativeFixture::spawn_c(LARGE_NATIVE_FRAME);
+    let directory = TempDir::new().unwrap();
     for (size, max_frames, expected_error) in [
         (1024, 1024, Some("Stack copy too small (truncated unwind)")),
         (131072, 1024, None),
         (131072, 1, Some("Frame limit reached (truncated unwind)")),
     ] {
         let truncated = expected_error.is_some();
-        let profile = NamedTempFile::new().unwrap();
+        let profile = NamedTempFile::new_in(directory.path()).unwrap();
         let args = [
             "run",
             "--native-only",
@@ -123,7 +124,8 @@ fn native_only_reports_truncation_in_deferred_profiles_and_stats() {
 #[test]
 fn native_only_binary_replay_keeps_truncation_without_stats() {
     let fixture = NativeFixture::spawn_c(LARGE_NATIVE_FRAME);
-    let binary = NamedTempFile::new().unwrap();
+    let directory = TempDir::new().unwrap();
+    let binary = NamedTempFile::new_in(directory.path()).unwrap();
     let args = [
         "run",
         "--native-only",
