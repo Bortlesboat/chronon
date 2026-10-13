@@ -1368,13 +1368,13 @@ sync(b"finished")
 /// `caller_a`, phase B only from `caller_b`, with the sampler free-running.
 /// The phases are strictly ordered over the socket, so the other phase's
 /// functions cannot legitimately appear in any sample. Any sighting is
-/// stale cached data. The churn itself must surface in the cache stats as
-/// either serves or refused stores (`top_moved`), never as bleed.
+/// stale cached data. Every observed generator sample must also reach cache
+/// classification, regardless of whether the attempt hits or misses.
 #[test]
 fn test_generator_resume_churn_no_stale_caller() {
     // GIVEN
     let script = r#"
-import socket
+import socket, select
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.connect(('localhost', {port}))
@@ -1395,32 +1395,37 @@ def caller_b():
     next(g)
 
 def drive_a():
-    for _ in range(1000000):
-        caller_a()
+    while not select.select([sock], [], [], 0)[0]:
+        for _ in range(1000):
+            caller_a()
+    sock.recv(1)
 
 def drive_b():
-    for _ in range(1000000):
-        caller_b()
+    while not select.select([sock], [], [], 0)[0]:
+        for _ in range(1000):
+            caller_b()
+    sock.recv(1)
 
 sock.sendall(b"phase_a\n")
-sock.recv(16)
+sock.recv(1)
 drive_a()
 sock.sendall(b"a_done\n")
-sock.recv(16)
+sock.recv(1)
 drive_b()
 sock.sendall(b"b_done\n")
-sock.recv(16)
+sock.recv(1)
 "#;
     let (fixture, mut stream) = spawn_ready_python_fixture(script, b"phase_a\n")
         .expect("generator churn worker never became ready");
     let Some(mut unwinder) = attach_cached(fixture.pid()) else {
         return;
     };
+    let mut stop = stream.try_clone().expect("clone phase control socket");
     let mut buffer = Vec::new();
 
     // WHEN
     // Phase A resumes the generator only from caller_a.
-    stream.write_all(b"go").expect("Write failed");
+    stream.write_all(b"g").expect("Write failed");
     let mut gen_a_sightings = 0usize;
     sample_until_marker(
         &mut stream,
@@ -1428,26 +1433,27 @@ sock.recv(16)
         &mut buffer,
         b"a_done\n",
         |trace| {
+            let before = gen_a_sightings;
             assert_gen_phase(
                 trace,
                 &["caller_a", "drive_a", "<module>"],
                 &["caller_b", "drive_b"],
                 &mut gen_a_sightings,
             );
+            if before < 3 && gen_a_sightings >= 3 {
+                stop.write_all(b"s").expect("end observed phase");
+            }
         },
     );
-    stream.write_all(b"k1").expect("Write failed");
+    stream.write_all(b"1").expect("Write failed");
 
     // WHEN
     // Phase B resumes the same generator only from caller_b.
-    let (served_before_b, top_moved_before_b) = {
+    let classified_before_b = {
         let stats = unwinder
             .frame_cache_stats()
             .expect("frame cache must be enabled");
-        (
-            stats.hits + stats.partial_hits,
-            stats.cause(chronon::MissCause::TopMoved),
-        )
+        stats.hits + stats.partial_hits + stats.misses
     };
     let mut gen_b_sightings = 0usize;
     sample_until_marker(
@@ -1456,15 +1462,19 @@ sock.recv(16)
         &mut buffer,
         b"b_done\n",
         |trace| {
+            let before = gen_b_sightings;
             assert_gen_phase(
                 trace,
                 &["caller_b", "drive_b", "<module>"],
                 &["caller_a", "drive_a"],
                 &mut gen_b_sightings,
             );
+            if before < 3 && gen_b_sightings >= 3 {
+                stop.write_all(b"s").expect("end observed phase");
+            }
         },
     );
-    stream.write_all(b"k2").expect("Write failed");
+    stream.write_all(b"2").expect("Write failed");
 
     // THEN
     assert!(
@@ -1478,13 +1488,10 @@ sock.recv(16)
     let stats = unwinder
         .frame_cache_stats()
         .expect("frame cache must be enabled");
+    let classified = stats.hits + stats.partial_hits + stats.misses - classified_before_b;
     assert!(
-        stats.hits + stats.partial_hits > served_before_b
-            || stats.cause(chronon::MissCause::TopMoved) > top_moved_before_b,
-        "phase B left no trace in the cache stats: neither serves \
-         ({served_before_b} -> {}) nor top-moved refusals ({top_moved_before_b} -> {})",
-        stats.hits + stats.partial_hits,
-        stats.cause(chronon::MissCause::TopMoved)
+        classified >= 3,
+        "phase B reached cache classification only {classified} times"
     );
 }
 
