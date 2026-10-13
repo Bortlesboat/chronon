@@ -426,3 +426,158 @@ fn test_validate_frame_result_reports_the_offending_owner_byte() {
         );
     }
 }
+
+#[test]
+fn returned_top_cannot_publish_a_stack_from_a_newer_chunk() {
+    use crate::cache::{FrameBookmark, PythonCaches};
+    use crate::python::stack::bookmark::BookmarkOffsets;
+    use chronon_process::{ProcessMemory, StructOffset};
+    use chronon_python_engine::intern::CodeMeta;
+    use chronon_python_engine::offsets::{PY_DATA_STACK_CHUNK_SIZE, STACK_CHUNK_SIZE_OFFSET};
+    use chronon_test_support::MockProcess;
+    use std::cell::Cell;
+
+    const TSTATE: usize = 0x1000;
+    const CHUNK: usize = 0x3000;
+    const LEAF: usize = 0x3100;
+    const MIDDLE: usize = 0x3200;
+    const OUTER: usize = 0x3300;
+    const NEW_LEAF: usize = 0x3400;
+    const BOOKMARK: usize = 40;
+    const SEQUENCE: usize = 48;
+
+    struct ReturningFrame {
+        memory: MockProcess,
+        return_on_chunk_read: Cell<bool>,
+    }
+    impl ProcessMemory for ReturningFrame {
+        fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> chronon_process::Result<()> {
+            if addr.as_usize() == CHUNK && self.return_on_chunk_read.replace(false) {
+                // Model the captured leaf and its caller returning: the bookmark
+                // advances twice. A later call has a different top; the retired
+                // leaf slot can retain its code but lose its caller link.
+                self.memory
+                    .write(RemoteAddress::new(NEW_LEAF + 8), &0usize.to_ne_bytes())?;
+                self.memory
+                    .set_value(TSTATE, [LEAF, 0, 42, CHUNK, 0x2000, OUTER, 10]);
+            }
+            self.memory.read(addr, buf)
+        }
+        fn write(&self, addr: RemoteAddress, data: &[u8]) -> chronon_process::Result<()> {
+            self.memory.write(addr, data)
+        }
+        fn pid(&self) -> chronon_process::Pid {
+            self.memory.pid()
+        }
+        #[cfg(target_os = "macos")]
+        fn task(&self) -> mach2::mach_types::task_t {
+            0
+        }
+    }
+
+    let mut offsets = chronon_python_engine::offsets::test_support::thread_debug_offsets();
+    offsets.thread_state.last_profiled_frame = Some(StructOffset::new(BOOKMARK));
+    offsets.thread_state.last_profiled_frame_seq = Some(StructOffset::new(SEQUENCE));
+    let memory = MockProcess::new(1);
+    memory.set_value(TSTATE, [LEAF, 0, 42, CHUNK, 0x2000, 0, 7]);
+    let mut chunk = vec![0; PY_DATA_STACK_CHUNK_SIZE];
+    chunk[STACK_CHUNK_SIZE_OFFSET..STACK_CHUNK_SIZE_OFFSET + 8]
+        .copy_from_slice(&PY_DATA_STACK_CHUNK_SIZE.to_ne_bytes());
+    for (frame, code, caller) in [
+        (LEAF, 0x8000usize, MIDDLE),
+        (MIDDLE, 0x9000, OUTER),
+        (OUTER, 0xa000, 0),
+        (NEW_LEAF, 0x8000, MIDDLE),
+    ] {
+        let index = frame - CHUNK;
+        chunk[index..index + 8].copy_from_slice(&code.to_ne_bytes());
+        chunk[index + 8..index + 16].copy_from_slice(&caller.to_ne_bytes());
+    }
+    memory.set_memory(CHUNK, &chunk);
+    let mut unwinder = crate::unwinder::RemoteUnwinder::new_for_test(
+        ReturningFrame {
+            memory,
+            return_on_chunk_read: Cell::new(false),
+        },
+        offsets,
+    )
+    .unwrap();
+    let state = &mut unwinder.state;
+    state.caches = PythonCaches::new(state.runtime, Some(Default::default()));
+    let (interner, code_table) = state.caches.intern_state_mut();
+    for (code, name) in [(0x8000, "leaf"), (0x9000, "middle"), (0xa000, "outer")] {
+        let meta = CodeMeta {
+            func_name: interner.intern(name).unwrap(),
+            file_name: interner.intern("race.py").unwrap(),
+            basename_start: 0,
+            first_lineno: 1,
+            linetable: [].into(),
+            addr_code_adaptive: RemoteAddress::new(0),
+        };
+        code_table.insert(CodeObjectAddr::new(code), meta).unwrap();
+    }
+    let collect = |state: &mut crate::unwinder::RemoteUnwinderState<ReturningFrame>| {
+        let snapshot: [usize; 7] = state.handle.read_value(RemoteAddress::new(TSTATE)).unwrap();
+        collect_frames(
+            state,
+            FrameWalkContext {
+                track_entry_frames: false,
+                initial_frame: addr(snapshot[0]),
+                base_frame: FrameAddr::NULL,
+                gc_frame: FrameAddr::NULL,
+                thread_id: NativeThreadId::try_from(42u64).unwrap(),
+            },
+            ThreadStateAddr::new(TSTATE),
+            None,
+            Some(FrameReuseInput {
+                offsets: BookmarkOffsets {
+                    frame: StructOffset::new(BOOKMARK),
+                    sequence: StructOffset::new(SEQUENCE),
+                },
+                bookmark: FrameBookmark {
+                    frame: addr(snapshot[5]),
+                    sequence: snapshot[6],
+                },
+            }),
+        )
+    };
+    let names = |result: CollectedFrames| {
+        let CollectedFrames::Complete(frames) = result else {
+            panic!("unexpected incomplete stack")
+        };
+        frames
+            .iter()
+            .map(|f| f.func_name.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(collect(state).unwrap()), ["leaf", "middle", "outer"]);
+    // LEAF returns, moving the cached anchor to MIDDLE. A new leaf call
+    // starts before the next thread snapshot. Its top differs from the anchor.
+    state
+        .handle
+        .memory
+        .set_value(TSTATE, [NEW_LEAF, 0, 42, CHUNK, 0x2000, MIDDLE, 8]);
+    state.handle.return_on_chunk_read.set(true);
+    let raced = collect(state);
+    match raced {
+        Ok(frames) => panic!("published frames from a returned top: {:?}", names(frames)),
+        Err(error) => assert!(
+            chronon_process::error_chain(&error).any(|source| {
+                matches!(
+                    source.downcast_ref::<FrameStructureError>(),
+                    Some(FrameStructureError::ChangedDuringRead)
+                )
+            }),
+            "unexpected read failure: {error}"
+        ),
+    }
+    assert!(!state.handle.return_on_chunk_read.get());
+    assert_eq!(
+        state
+            .handle
+            .read_value::<usize>(RemoteAddress::new(TSTATE + BOOKMARK))
+            .unwrap(),
+        0
+    );
+    assert_eq!(names(collect(state).unwrap()), ["leaf", "middle", "outer"]);
+}

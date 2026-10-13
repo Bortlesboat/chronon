@@ -238,6 +238,10 @@ pub mod test_support {
         wire.thread_state.native_thread_id = 16;
         wire.thread_state.datastack_chunk = 24;
         wire.thread_state.interp = 32;
+        wire.interpreter_frame.previous = 8;
+        wire.interpreter_frame.instr_ptr = 16;
+        wire.interpreter_frame.owner = 24;
+        wire.interpreter_frame.localsplus = 32;
         wire.to_canonical().expect("valid test thread offsets")
     }
 
