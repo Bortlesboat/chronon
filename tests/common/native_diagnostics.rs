@@ -124,7 +124,7 @@ fn native_only_reports_truncation_in_deferred_profiles_and_stats() {
 fn native_only_binary_replay_keeps_truncation_without_stats() {
     let fixture = NativeFixture::spawn_c(LARGE_NATIVE_FRAME);
     let binary = NamedTempFile::new().unwrap();
-    let output = run_chronon(&[
+    let args = [
         "run",
         "--native-only",
         "--pid",
@@ -133,18 +133,15 @@ fn native_only_binary_replay_keeps_truncation_without_stats() {
         "1024",
         "--rate",
         "100",
-        "-d",
-        "1",
         "-f",
         "binary",
         "-o",
         binary.path().to_str().unwrap(),
-    ]);
-    assert!(
-        output.status.success(),
-        "{}",
-        common::combined_output(&output)
-    );
+    ];
+    let (status, text) = record_until(&args, |control| {
+        wait_for_profile_sample(control.unwrap(), &["large_native_frame"]);
+    });
+    assert!(status.success(), "{text}");
     drop(fixture);
     let profile = NamedTempFile::new().unwrap();
     let output = run_chronon(&[
