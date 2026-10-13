@@ -2942,12 +2942,43 @@ mod run_spawn_process {
     ) {
         let python = common::python_path();
         let (listener, port) = create_server_socket_ephemeral();
-        let temp_output = NamedTempFile::new().expect("Failed to create temp file");
-        let output_path = temp_output.path().to_string_lossy().to_string();
+        let temp_dir = TempDir::new().expect("profile directory");
+        let output_path = temp_dir.path().join("profile.svg").display().to_string();
+        let control_path = temp_dir.path().join("control.fifo");
+        let control_spec = format!("fifo:{}", control_path.display());
         let inline_code = build_inline_code(port);
 
-        let child = spawn_chronon_run(&output_path, "30", &[&python, "-c", &inline_code]);
+        let child = spawn_chronon_run_with_options(
+            &["--control", &control_spec],
+            &output_path,
+            "30",
+            &[&python, "-c", &inline_code],
+        );
         let mut stream = wait_for_ready_or_panic(&listener, connect_context, ready_context);
+        // Keep Python alive until initialization and a sample have completed.
+        // FIFO readiness alone precedes sampling and can leave the SVG empty.
+        let timeout = std::time::Duration::from_secs(30);
+        common::wait_for_path(&control_path, timeout, "exec control FIFO");
+        let mut control = common::retry_with_backoff(9, || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&control_path)
+        })
+        .expect("open exec control FIFO");
+        let started = std::time::Instant::now();
+        while !std::fs::read_dir(temp_dir.path()).unwrap().any(|entry| {
+            let path = entry.unwrap().path();
+            path != Path::new(&output_path)
+                && path.extension().is_some_and(|extension| extension == "svg")
+                && std::fs::read_to_string(path).is_ok_and(|text| text.contains("<svg"))
+        }) {
+            assert!(started.elapsed() < timeout, "no sample before exec");
+            control
+                .write_all(b"snapshot\n")
+                .expect("request exec snapshot");
+            std::thread::sleep(SNAPSHOT_RETRY_INTERVAL);
+        }
         stream
             .write_all(b"x")
             .expect("Failed to signal python exec transition");
@@ -3810,7 +3841,7 @@ profiled_sleep()
                 format!(
                     "import os,socket; \
                      s=socket.socket(); s.connect(('127.0.0.1',{port})); s.sendall(b'ready\\n'); \
-                     s.recv(1); import time; time.sleep(1); \
+                     assert s.recv(1) == b'x'; \
                      {setup} os.execv('{sleeper}', ['{sleeper}', '{release_arg}', '{marker_arg}'])"
                 )
             },
@@ -3850,7 +3881,7 @@ profiled_sleep()
                 format!(
                     "import os,socket; \
                      s=socket.socket(); s.connect(('127.0.0.1',{port})); s.sendall(b'ready\\n'); \
-                     s.recv(1); import time; time.sleep(1); \
+                     assert s.recv(1) == b'x'; \
                      {setup} os.execv('{python_escaped}', ['{python_escaped}', '{script_arg}'])"
                 )
             },
