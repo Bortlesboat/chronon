@@ -6,13 +6,14 @@ static TEST_SERIAL_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 impl ProcessController {
     fn set_pending_stop_delay_for_test(&mut self, tid: i32, delay: Duration) {
-        self.test_stop_delay.insert(tid, Instant::now() + delay);
+        self.test_stop_delay
+            .insert(tid, Some(Instant::now() + delay));
     }
 
     fn stop_is_delayed(&self, tid: i32) -> bool {
         self.test_stop_delay
             .get(&tid)
-            .is_some_and(|until| Instant::now() < *until)
+            .is_some_and(|until| until.is_none_or(|until| Instant::now() < until))
     }
 
     pub(super) fn waitpid_observed_tid(
@@ -346,12 +347,14 @@ fn setup_slow_stop_fixture() -> Option<(ChildGuard, ProcessController, i32)> {
         .seize_all_threads()
         .expect("failed to seize sleep fixture threads");
 
-    controller.set_pending_stop_delay_for_test(pid, STOP_WAIT_TIMEOUT + Duration::from_millis(25));
+    // Keep the event hidden until the timeout has been observed, regardless of scheduling.
+    controller.test_stop_delay.insert(pid, None);
 
     let err = controller
         .stop_thread(native_tid(pid))
         .expect_err("first stop should time out under simulated slow delivery");
     assert_stop_timeout(err, pid);
+    controller.test_stop_delay.remove(&pid);
 
     Some((fixture, controller, pid))
 }
@@ -498,7 +501,6 @@ fn release_outstanding_stops_resumes_a_late_stop() {
     let Some((_fixture, mut controller, pid)) = setup_slow_stop_fixture() else {
         return;
     };
-    controller.test_stop_delay.remove(&pid);
     controller
         .release_outstanding_stops()
         .expect("release late stop");
@@ -595,7 +597,6 @@ fn simulated_slow_stop_timeout_then_drain_recovers_late_stop() {
         return;
     };
 
-    std::thread::sleep(Duration::from_millis(50));
     controller
         .drain_events()
         .expect("drain should claim late stop instead of resuming it");

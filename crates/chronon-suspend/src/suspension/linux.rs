@@ -140,7 +140,7 @@ pub struct ProcessController {
     #[cfg(test)]
     test_continue_calls: Vec<(i32, Option<Signal>)>,
     #[cfg(test)]
-    test_stop_delay: BTreeMap<i32, Instant>,
+    test_stop_delay: BTreeMap<i32, Option<Instant>>,
     _not_send: PhantomData<Rc<()>>,
 }
 
