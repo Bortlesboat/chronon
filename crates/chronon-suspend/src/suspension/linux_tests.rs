@@ -350,11 +350,10 @@ fn setup_slow_stop_fixture() -> Option<(ChildGuard, ProcessController, i32)> {
     // Keep the event hidden until the timeout has been observed, regardless of scheduling.
     controller.test_stop_delay.insert(pid, None);
 
-    let err = controller
-        .stop_thread(native_tid(pid))
-        .expect_err("first stop should time out under simulated slow delivery");
-    assert_stop_timeout(err, pid);
+    let stop_result = controller.stop_thread(native_tid(pid));
     controller.test_stop_delay.remove(&pid);
+    let err = stop_result.expect_err("first stop should time out under simulated slow delivery");
+    assert_stop_timeout(err, pid);
 
     Some((fixture, controller, pid))
 }
