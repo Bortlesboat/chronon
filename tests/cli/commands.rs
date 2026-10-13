@@ -3505,10 +3505,10 @@ time.sleep(30)
         std::fs::write(
             &child_script_path,
             r"
-import time
+import sys
 
 def profiled_sleep():
-    time.sleep(1.0)
+    sys.stdin.read()
 
 profiled_sleep()
 ",
@@ -3516,35 +3516,58 @@ profiled_sleep()
         .expect("Failed to write subprocess child script");
 
         let root_script = format!(
-            "import socket, subprocess, time\n\
+            "import socket, subprocess\n\
              sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
              sock.connect(('127.0.0.1', {port}))\n\
              child = subprocess.Popen(\n\
                  ['{python_escaped}', '{child_script_escaped}'],\n\
+                 stdin=subprocess.PIPE,\n\
                  stdout=subprocess.DEVNULL,\n\
                  stderr=subprocess.DEVNULL,\n\
              )\n\
              sock.sendall(f'ready:{{child.pid}}\\n'.encode())\n\
-             time.sleep(4)\n"
+             sock.recv(1)\n\
+             child.stdin.close()\n\
+             assert child.wait() == 0\n\
+             sock.sendall(b'exited')\n\
+             sock.recv(1)\n"
         );
         std::fs::write(&root_script_path, root_script).expect("Failed to write root script");
 
         let output_path_str = output_path.to_string_lossy().to_string();
+        let control_path = temp_dir.path().join("control.fifo");
+        let control_spec = format!("fifo:{}", control_path.display());
         let child = spawn_chronon_run_with_options(
-            &["--subprocesses"],
+            &["--subprocesses", "--control", &control_spec],
             &output_path_str,
-            "3",
+            "30",
             &[&python, root_script_path.to_str().unwrap()],
         );
-        let child_pid = wait_for_ready_pid_or_panic(
-            &listener,
-            "Short-lived child parent did not connect",
-            "Short-lived child parent did not send ready pid",
+        let mut stream = accept_with_timeout(&listener).expect("Child parent did not connect");
+        let child_pid = parse_ready_pid(&wait_for_signal(&mut stream, b"\n").unwrap());
+        let subprocess_output = chronon_process::children::subprocess_output_path(
+            &output_path_str,
+            chronon_process::Pid::from_raw(child_pid),
         );
-
-        let output = child
-            .wait_with_output()
-            .expect("Failed to wait for chronon");
+        let timeout = std::time::Duration::from_secs(30);
+        let output = std::thread::scope(|scope| {
+            let output = scope.spawn(|| wait_for_controlled_exit_or_panic(child, timeout, context));
+            common::wait_for_path(&control_path, common::CONTROL_WAIT_TIMEOUT, context);
+            let mut control = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&control_path)
+                .unwrap();
+            wait_for_subprocess_sample(&mut control, temp_dir.path(), child_pid, context);
+            stream.write_all(b"x").unwrap();
+            wait_for_signal(&mut stream, b"exited").unwrap();
+            common::wait_for_path(
+                std::path::Path::new(&subprocess_output),
+                common::CONTROL_WAIT_TIMEOUT,
+                context,
+            );
+            control.write_all(b"stop\n").unwrap();
+            output.join().unwrap()
+        });
 
         assert_chronon_success(&output, context);
         assert_stderr_contains(
@@ -3563,10 +3586,6 @@ profiled_sleep()
             "stderr should not warn when an attached subprocess profiler already exited cleanly",
         );
 
-        let subprocess_output = chronon_process::children::subprocess_output_path(
-            &output_path_str,
-            chronon_process::Pid::from_raw(child_pid),
-        );
         assert_svg_output(&subprocess_output);
         super::assert_file_contains(
             &subprocess_output,
