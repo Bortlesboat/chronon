@@ -830,7 +830,9 @@ def native_fixture_build_dir(temporary: Path) -> Path:
     root = target / "test-fixtures"
     root.mkdir(parents=True, exist_ok=True)
     # syspolicyd can reopen these images after their process has exited.
-    return Path(tempfile.mkdtemp(prefix="native-", dir=root))
+    directory = Path(tempfile.mkdtemp(prefix="native-", dir=root))
+    directory.chmod(0o755)  # Allow workspace scans after tests run under sudo.
+    return directory
 
 
 def build_native_sleep_fixture(tmp_path: Path) -> Path:
