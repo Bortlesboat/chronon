@@ -450,19 +450,19 @@ struct NativeFixture {
 
 impl NativeFixture {
     fn spawn_c(source: &str) -> Self {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = common::native_fixture_build_dir();
         let bin_path = compile_c_fixture(temp_dir.path(), "fixture", source);
         Self::spawn_binary(&bin_path, temp_dir)
     }
 
     fn spawn_cpp(source: &str) -> Self {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = common::native_fixture_build_dir();
         let bin_path = compile_cpp_fixture(temp_dir.path(), "fixture_cpp", source);
         Self::spawn_binary(&bin_path, temp_dir)
     }
 
     fn spawn_rust(source: &str) -> Self {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = common::native_fixture_build_dir();
         let bin_path = compile_rust_fixture(temp_dir.path(), "fixture_rust", source);
         Self::spawn_binary(&bin_path, temp_dir)
     }
@@ -981,7 +981,7 @@ mod spawn_fallback {
     #[test]
     fn test_spawn_native_binary_with_symbols() {
         // GIVEN
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = common::native_fixture_build_dir();
         let bin_path = compile_c_fixture(temp_dir.path(), "spawn_fixture", C_SPAWN_UNTIL_EXIT);
 
         // WHEN
@@ -1072,7 +1072,7 @@ mod native_only_flag {
     #[test]
     fn test_spawn_non_python_without_native_fails() {
         // GIVEN
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = common::native_fixture_build_dir();
         let bin_path = compile_c_fixture(temp_dir.path(), "spawn_no_flag", C_SINGLE_THREAD);
 
         // WHEN
@@ -1090,7 +1090,7 @@ mod native_only_flag {
     #[test]
     fn test_spawn_native_flag_on_non_python_requires_python_process() {
         // GIVEN
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_dir = common::native_fixture_build_dir();
         let bin_path = compile_c_fixture(temp_dir.path(), "spawn_native", C_SINGLE_THREAD);
 
         // WHEN

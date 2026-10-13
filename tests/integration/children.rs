@@ -13,7 +13,7 @@ struct NativeSleeper {
 
 impl NativeSleeper {
     fn spawn() -> Self {
-        let directory = tempfile::tempdir().expect("create native sleeper directory");
+        let directory = crate::common::native_fixture_build_dir();
         let source_path = directory.path().join("sleeper.c");
         let binary_path = directory.path().join("chronon-test-sleeper");
         std::fs::write(

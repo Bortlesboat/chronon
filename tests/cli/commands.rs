@@ -467,7 +467,7 @@ fn assert_profile_output(
 /// Compile a minimal C program from source and return its path plus a guard
 /// that keeps the temp dir alive.
 fn build_native_program(source_name: &str, source: &str) -> (PathBuf, TempDir) {
-    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_dir = common::native_fixture_build_dir();
     let src = temp_dir.path().join(source_name);
     let bin = temp_dir.path().join("chronon-test-program");
     std::fs::write(&src, source)

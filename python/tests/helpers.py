@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import textwrap
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -821,6 +822,17 @@ def _marker_line(text: str, marker: str) -> int:
     raise AssertionError(f"Expected marker {marker!r} not found in fixture text")
 
 
+def native_fixture_build_dir(temporary: Path) -> Path:
+    """Keep macOS native build artifacts available until cargo clean."""
+    if sys.platform != "darwin":
+        return temporary
+    target = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
+    root = target / "test-fixtures"
+    root.mkdir(parents=True, exist_ok=True)
+    # syspolicyd can reopen these images after their process has exited.
+    return Path(tempfile.mkdtemp(prefix="native-", dir=root))
+
+
 def build_native_sleep_fixture(tmp_path: Path) -> Path:
     """Build an inspectable native target, avoiding SIP-protected macOS sleep."""
     if sys.platform != "darwin":
@@ -830,6 +842,7 @@ def build_native_sleep_fixture(tmp_path: Path) -> Path:
     cc = shutil.which("cc")
     if cc is None:
         pytest.skip("cc is required for native process tests")
+    tmp_path = native_fixture_build_dir(tmp_path)
     binary = tmp_path / "native_sleep"
     subprocess.run(
         [cc, "-x", "c", "-o", str(binary), "-"],
@@ -857,6 +870,7 @@ def build_rust_hybrid_fixture(
     module_source_path = fixture_dir / "module.c"
     driver_template_path = fixture_dir / "driver.py.tmpl"
 
+    tmp_path = native_fixture_build_dir(tmp_path)
     suffix = ".dylib" if sys.platform == "darwin" else ".so"
     lib_path = tmp_path / f"libchronon_rust_hybrid_fixture{suffix}"
     compile_result = subprocess.run(

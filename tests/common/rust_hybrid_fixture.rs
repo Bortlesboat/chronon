@@ -104,7 +104,7 @@ impl CompiledRustHybridFixture {
         let driver_template = std::fs::read_to_string(&driver_template_path)
             .unwrap_or_else(|e| panic!("Failed to read {}: {e}", driver_template_path.display()));
 
-        let build_dir = tempfile::tempdir().expect("Failed to create Rust hybrid fixture temp dir");
+        let build_dir = crate::common::native_fixture_build_dir();
         let extension_suffix = python_extension_suffix();
         let library_file_name = format!("{DLL_PREFIX}chronon_rust_hybrid_fixture{DLL_SUFFIX}");
         let library_path = build_dir.path().join(&library_file_name);

@@ -30,6 +30,28 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const CONTROL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Allocate an isolated directory for compiled native test fixtures.
+pub(crate) fn native_fixture_build_dir() -> tempfile::TempDir {
+    #[cfg(target_os = "macos")]
+    {
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        let root = target.join("test-fixtures");
+        std::fs::create_dir_all(&root).expect("create native fixture build directory");
+        let mut directory = tempfile::Builder::new()
+            .prefix("native-")
+            .tempdir_in(root)
+            .expect("create isolated native fixture directory");
+        // syspolicyd reopens Mach-O files after the child exits. Removing them
+        // then can crash its scanner. Keep build artifacts until cargo clean.
+        directory.disable_cleanup(true);
+        directory
+    }
+    #[cfg(not(target_os = "macos"))]
+    tempfile::tempdir().expect("create native fixture directory")
+}
+
 /// Retry `f` with exponential delay and return the last error.
 ///
 /// `max_tries` must be greater than zero. The first delay is 50 milliseconds
