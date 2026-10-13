@@ -713,7 +713,9 @@ sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.connect(('localhost', {port}))
 
 def leaf(x):
-    return (x * x + 3) % 1000003
+    for _ in range(100):
+        x = (x * x + 3) % 1000003
+    return x
 
 def middle(x):
     return leaf(x) + leaf(x + 1)
@@ -770,7 +772,7 @@ top()
         "saw only {leaf_sightings} leaf samples"
     );
     assert!(
-        broken.len() * 20 <= leaf_sightings,
+        broken.is_empty(),
         "moving-top fallback lost callers in {}/{} leaf samples: {:?}",
         broken.len(),
         leaf_sightings,

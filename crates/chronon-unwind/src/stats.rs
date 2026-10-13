@@ -120,6 +120,8 @@ sample_error_kinds! {
         FrameChainBroken = 21 => "Broken chain",
         /// Incomplete walk (didn't reach base frame)
         FrameChainIncomplete = 22 => "Incomplete walk",
+        /// Bookmarked frames returned during the stack read.
+        FrameStackChanged = 23 => "Frames returned during read",
     }
 
     "Code Objects" {

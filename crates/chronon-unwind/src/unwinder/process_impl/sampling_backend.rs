@@ -26,10 +26,11 @@ const MAX_RUNNING_WALK_ATTEMPTS: u32 = 8;
 
 /// Acquisition failures that a thread running on can cause for one walk and
 /// not the next.
-const RETRYABLE_WALK_ERRORS: [SampleErrorKind; 3] = [
+const RETRYABLE_WALK_ERRORS: [SampleErrorKind; 4] = [
     SampleErrorKind::FrameUnknownOwner,
     SampleErrorKind::FrameReadFailure,
     SampleErrorKind::CodeObjectReadFailure,
+    SampleErrorKind::FrameStackChanged,
 ];
 
 /// Whether a returned thread has an incomplete frame walk. Skipped threads do not.

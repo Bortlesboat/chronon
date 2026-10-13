@@ -21,11 +21,12 @@
 //! the bookmark protects it.
 
 use super::chain::{FrameWalker, WalkOutcome};
-use super::CollectedFrames;
+use super::{invalid_frame_structure, CollectedFrames, FrameStructureError};
 use crate::cache::{CacheLookup, CachedTailCandidate, FrameBookmark, FrameCache, MissCause};
 use crate::python::stack::bookmark::{
     clear_bookmark, read_bookmark_and_top, write_bookmark, BookmarkLocation, BookmarkOffsets,
 };
+use crate::stats::SampleErrorKind;
 use crate::{Error, IncompleteFrameWalkReason, ProcessMemory, Result};
 use chronon_process::debug_log;
 use chronon_process::FrameList;
@@ -170,7 +171,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         }
 
         self.top_frame_snapshot = None;
-        if let Err(cause) = self.prepare_reads_and_confirm_top(site, expected, top) {
+        if let Some(cause) = self.prepare_reads_and_confirm_top(site, expected)? {
             // The bookmark or top changed, or the reread failed. Return a full
             // walk without saving it, then clear bookmark X.
             let outcome = self.walk_from_top(None)?;
@@ -239,7 +240,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
             let outcome = self.walk_from_top(None)?;
             return self.finish_cache_miss(outcome, MissCause::Unproven);
         }
-        if let Err(cause) = self.prepare_reads_and_confirm_top(site, expected, top) {
+        if let Some(cause) = self.prepare_reads_and_confirm_top(site, expected)? {
             // The bookmark or top changed, or the reread failed. Finish without
             // saving, and clear A only if this sample wrote it.
             let outcome = self.walk_from_top(None)?;
@@ -312,16 +313,21 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         &mut self,
         site: BookmarkLocation,
         expected: FrameBookmark,
-        top: FrameAddr,
-    ) -> std::result::Result<(), MissCause> {
+    ) -> Result<Option<MissCause>> {
         debug_assert!(self.chunks.is_empty());
-        // Copy the stack first, then re-read the expected bookmark and top. We
-        // can save this walk only if both stayed put while the copy was happening.
         self.snapshot_chunks_if_needed();
-        match self.reread_bookmark_and_top(site) {
-            Some((now, top_now)) if now == expected && top_now == top => Ok(()),
-            Some(_) => Err(MissCause::TopMoved),
-            None => Err(MissCause::Unproven),
+        match self.validate_bookmark_and_top(expected, site, false) {
+            Ok(()) => Ok(None),
+            Err(MissCause::AnchorRaced) => {
+                // Returned frames can leave an old top pointer in a newer stack copy.
+                self.frame_cache()?.record_miss(MissCause::AnchorRaced);
+                self.state
+                    .record_sample_error(SampleErrorKind::FrameStackChanged);
+                Err(invalid_frame_structure(
+                    FrameStructureError::ChangedDuringRead,
+                ))
+            }
+            Err(cause) => Ok(Some(cause)),
         }
     }
 
