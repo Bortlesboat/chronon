@@ -347,7 +347,7 @@ struct ThreadSampleCounts {
     total_samples: u32,
 }
 
-fn binary_sample_has_function(
+pub(super) fn binary_sample_has_function(
     reader: &ProfileReader,
     sample: &chronon_formats::collectors::binary_format::SampleRef<'_>,
     expected_func: &str,

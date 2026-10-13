@@ -21,6 +21,8 @@ use crate::core_file;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 use tempfile::{NamedTempFile, TempDir};
 
@@ -269,7 +271,126 @@ fn assert_minimum_samples(logical_sample_count: usize, min: usize) {
 }
 
 const MIN_SAMPLES: usize = 1;
-const MAX_RETRIES: usize = 3;
+const MAX_RETRIES: usize = 1;
+
+#[cfg(target_os = "linux")]
+fn record_until(
+    args: &[&str],
+    ready: impl FnOnce(Option<&Path>),
+) -> (std::process::ExitStatus, String) {
+    use common::ChildWaitTimeout;
+    use std::io::Write;
+    let directory = TempDir::new().unwrap();
+    let control = directory.path().join("control.sock");
+    let diagnostics = NamedTempFile::new().unwrap();
+    let timeout = Duration::from_secs(30);
+    let mut command = Command::new(common::chronon_binary_path());
+    command.args(args);
+    // The perf recorder does not support control sockets.
+    let controlled = !args.contains(&"--perf");
+    if controlled {
+        command
+            .args(["-d", "0", "--control"])
+            .arg(format!("unix:{}", control.display()));
+    } else {
+        command.args(["-d", "5"]);
+    }
+    let mut child = scopeguard::guard(
+        command
+            .stdout(diagnostics.as_file().try_clone().unwrap())
+            .stderr(diagnostics.as_file().try_clone().unwrap())
+            .spawn()
+            .unwrap(),
+        |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        },
+    );
+    let started = Instant::now();
+    while controlled && !control.exists() && child.try_wait().unwrap().is_none() {
+        assert!(
+            started.elapsed() < timeout,
+            "recorder did not open its control socket"
+        );
+        std::thread::sleep(common::CONTROL_POLL_INTERVAL);
+    }
+    if !controlled {
+        ready(None);
+    } else if control.exists() {
+        ready(Some(&control));
+        std::os::unix::net::UnixStream::connect(&control)
+            .unwrap()
+            .write_all(b"stop\n")
+            .unwrap();
+    }
+    let status = child.wait_timeout(timeout).unwrap();
+    let text = std::fs::read_to_string(diagnostics.path()).unwrap();
+    let status = status.unwrap_or_else(|| panic!("recorder timed out: {text}"));
+    (status, text)
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_profile_sample(control: &Path, names: &[&str]) {
+    use std::io::Write;
+    let timeout = Duration::from_secs(30);
+    let started = Instant::now();
+    let stream = common::connect_unix_with_retry(control, timeout, "profile readiness");
+    stream
+        .set_read_timeout(Some(common::CONTROL_POLL_INTERVAL))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    loop {
+        reader.get_mut().write_all(b"snapshot\n").unwrap();
+        let mut reply = String::new();
+        common::read_line_with_timeout(
+            &mut reader,
+            &mut reply,
+            timeout.saturating_sub(started.elapsed()),
+            "profile snapshot",
+        );
+        assert!(
+            reply.starts_with("ok snapshot")
+                || reply.trim() == "err snapshot no samples collected yet",
+            "{reply}"
+        );
+        if reply.strip_prefix("ok snapshot ").is_some_and(|path| {
+            if let Ok(reader) =
+                chronon_formats::collectors::binary_format::ProfileReader::open(path.trim())
+            {
+                let mut samples = reader.samples().unwrap();
+                while let Some(sample) = samples.next_sample() {
+                    let sample = sample.unwrap();
+                    if names.iter().all(|name| {
+                        super::commands::binary_sample_has_function(&reader, &sample, name)
+                    }) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            std::fs::read_to_string(path.trim()).is_ok_and(|text| {
+                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let frames = extract_frames(&json);
+                    extract_samples(&json).iter().any(|sample| {
+                        names
+                            .iter()
+                            .all(|name| sample.iter().any(|&i| frames[i].name.contains(name)))
+                    })
+                } else {
+                    text.lines()
+                        .any(|line| names.iter().all(|name| line.contains(name)))
+                }
+            })
+        }) {
+            return;
+        }
+        assert!(
+            started.elapsed() < timeout,
+            "missing frames {names:?}: {reply}"
+        );
+        std::thread::sleep(common::CONTROL_POLL_INTERVAL);
+    }
+}
 
 fn retry_profile<F>(mut run_profile: F) -> (Vec<Frame>, Vec<Vec<usize>>, usize)
 where
@@ -1413,38 +1534,34 @@ mod gdb_jit {
             );
         }
         let profile = NamedTempFile::new().unwrap();
-        use common::ChildWaitTimeout;
-        let diagnostics = NamedTempFile::new().unwrap();
-        let mut recorder = scopeguard::guard(
-            Command::new(common::chronon_binary_path())
-                .args([
-                    "run",
-                    mode,
-                    "-p",
-                    &fixture.pid().to_string(),
-                    "-d",
-                    "5",
-                    "-f",
-                    "speedscope",
-                    "-o",
-                ])
-                .arg(profile.path())
-                .stdout(diagnostics.as_file().try_clone().unwrap())
-                .stderr(diagnostics.as_file().try_clone().unwrap())
-                .spawn()
-                .unwrap(),
-            |mut child| {
-                let _ = child.kill();
-                let _ = child.wait();
+        let final_name = if recover_cfi {
+            "registered_leaf"
+        } else {
+            "replacement_jit"
+        };
+        let (status, text) = record_until(
+            &[
+                "run",
+                mode,
+                "-p",
+                &fixture.pid().to_string(),
+                "-f",
+                "speedscope",
+                "-o",
+                profile.path().to_str().unwrap(),
+            ],
+            |control| {
+                if let Some(control) = control {
+                    wait_for_profile_sample(control, &["registered_leaf"]);
+                } else {
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
+                change_phase(&mut fixture, libc::SIGUSR2);
+                if let Some(control) = control {
+                    wait_for_profile_sample(control, &[final_name, "jit_caller"]);
+                }
             },
         );
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        change_phase(&mut fixture, libc::SIGUSR2);
-        let status = recorder
-            .wait_timeout(std::time::Duration::from_secs(30))
-            .unwrap();
-        let text = std::fs::read_to_string(diagnostics.path()).unwrap();
-        let status = status.unwrap_or_else(|| panic!("recorder timed out: {text}"));
         if mode == "--perf"
             && !status.success()
             && (text.contains("Operation not permitted") || text.contains("Permission denied"))
@@ -1467,11 +1584,6 @@ mod gdb_jit {
                 .any(|sample| contains(sample, "registered_leaf")),
             "initial registration lost: {frames:?}"
         );
-        let final_name = if recover_cfi {
-            "registered_leaf"
-        } else {
-            "replacement_jit"
-        };
         assert!(
             samples
                 .iter()
