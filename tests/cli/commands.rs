@@ -2878,7 +2878,7 @@ mod run_spawn_process {
             .expect("Failed waiting for chronon with timeout")
         {
             Some(output) => output,
-            None => panic!("{context}: timed out waiting for chronon to exit after stop"),
+            None => panic!("{context}: timed out waiting for chronon to exit"),
         }
     }
 
@@ -3238,11 +3238,14 @@ profiled_sleep()
         std::fs::write(&root_script_path, root_script).expect("Failed to write root script");
 
         let output_path_str = output_path.to_string_lossy().to_string();
-        let start = std::time::Instant::now();
+        let control_path = temp_dir.path().join("control.fifo");
+        let control_spec = format!("fifo:{}", control_path.display());
+        let mut run_args = extra_run_args.to_vec();
+        run_args.extend(["--control", &control_spec]);
         let child = spawn_chronon_run_with_options(
-            extra_run_args,
+            &run_args,
             &output_path_str,
-            "3",
+            "30",
             &[&python, root_script_path.to_str().unwrap()],
         );
         let wrapper_pid = wait_for_ready_pid_or_panic(
@@ -3251,15 +3254,24 @@ profiled_sleep()
             "Wrapper parent process did not send ready pid",
         );
 
-        let output = child
-            .wait_with_output()
-            .expect("Failed to wait for chronon");
-        let elapsed = start.elapsed();
+        // Wait for a captured child frame before stopping, and drain both pipes
+        // while requesting snapshots so profiler diagnostics cannot block it.
+        let timeout = std::time::Duration::from_secs(30);
+        let output = std::thread::scope(|scope| {
+            let output = scope.spawn(|| wait_for_controlled_exit_or_panic(child, timeout, context));
+            common::wait_for_path(&control_path, common::CONTROL_WAIT_TIMEOUT, context);
+            let mut control = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&control_path)
+                .unwrap();
+            wait_for_subprocess_sample(&mut control, temp_dir.path(), wrapper_pid, context);
+            control.write_all(b"stop\n").unwrap();
+            output.join().unwrap()
+        });
 
         let quiet = extra_run_args.contains(&"--quiet");
 
         assert_chronon_success(&output, context);
-        assert_profile_elapsed(&output, elapsed, context);
         assert_svg_output(&output_path_str);
 
         if quiet {
@@ -3451,6 +3463,31 @@ time.sleep(30)
                 "Subprocess summary: 1 discovered, 0 attached, 1 exited before attach",
                 "stderr should count exited-before-attach subprocesses in the summary",
             );
+        }
+    }
+
+    fn wait_for_subprocess_sample(
+        control: &mut std::fs::File,
+        directory: &std::path::Path,
+        pid: i32,
+        context: &str,
+    ) {
+        let started = std::time::Instant::now();
+        loop {
+            if std::fs::read_dir(directory).unwrap().any(|entry| {
+                let path = entry.unwrap().path();
+                path.to_string_lossy().ends_with(&format!(".{pid}.svg"))
+                    && std::fs::read_to_string(path)
+                        .is_ok_and(|text| text.contains(PROFILED_FUNC_NAME))
+            }) {
+                return;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(30),
+                "{context}: child frame was never captured"
+            );
+            control.write_all(b"snapshot\n").unwrap();
+            std::thread::sleep(SNAPSHOT_RETRY_INTERVAL);
         }
     }
 
