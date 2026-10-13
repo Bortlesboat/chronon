@@ -33,3 +33,6 @@ mach2 = "0.4"
 [dev-dependencies]
 chronon-python-engine = { path = "../chronon-python-engine", features = ["test-support"] }
 chronon-test-support = { path = "../chronon-test-support" }
+
+[lib]
+bench = false

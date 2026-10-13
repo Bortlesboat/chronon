@@ -60,6 +60,7 @@ thiserror = "2"
 tracing = "0.1"
 
 [package]
+autobenches = false
 name = "chronon"
 description = "High-performance out-of-process sampling profiler for Python (3.12+) and hybrid native stacks"
 version.workspace = true
@@ -81,6 +82,7 @@ bench = false
 [[bin]]
 name = "chronon"
 path = "src/main.rs"
+bench = false
 required-features = ["cli"]
 
 [[test]]
@@ -89,6 +91,8 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
+# Instrument only the benchmark allocator; production binaries keep mimalloc.
+bench-alloc = []
 capture = ["dep:chronon-formats", "dep:chronon-native-engine", "dep:chronon-suspend", "dep:crossbeam-channel", "dep:libc", "dep:nix", "dep:rustc-hash", "dep:serde", "dep:serde_json", "dep:tracing"]
 chrometrace = ["capture", "chronon-formats/chrometrace"]
 flamegraph = ["capture", "chronon-formats/flamegraph"]
@@ -177,6 +181,7 @@ stackpulse = { version = "0.12.3", default-features = false, features = ["bench-
 [[bench]]
 name = "integration"
 harness = false
+required-features = ["cli"]
 
 [workspace.lints.clippy]
 # Enable lint groups (priority -1 so specific lints take precedence)

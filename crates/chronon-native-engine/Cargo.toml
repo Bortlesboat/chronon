@@ -47,3 +47,6 @@ tempfile = "3.10"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 gsym-cache = { workspace = true, features = ["manage"] }
+
+[lib]
+bench = false

@@ -19,3 +19,11 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.10"
 thiserror.workspace = true
+
+[lib]
+bench = false
+
+[[bin]]
+name = "chronon-query"
+path = "src/main.rs"
+bench = false

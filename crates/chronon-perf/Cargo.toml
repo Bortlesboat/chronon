@@ -26,3 +26,6 @@ tracing = { workspace = true, features = ["release_max_level_debug"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 stackpulse = { version = "0.12.3", default-features = false, features = ["bench-support"] }
+
+[lib]
+bench = false

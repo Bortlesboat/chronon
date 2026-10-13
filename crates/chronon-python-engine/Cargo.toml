@@ -36,3 +36,6 @@ mach2 = "0.4"
 chronon-test-support = { path = "../chronon-test-support" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[lib]
+bench = false

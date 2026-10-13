@@ -21,3 +21,6 @@ tracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.4"
+
+[lib]
+bench = false

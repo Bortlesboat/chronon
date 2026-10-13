@@ -62,3 +62,6 @@ required-features = ["pprof"]
 [[test]]
 name = "collectors"
 required-features = ["chrometrace", "flamegraph"]
+
+[lib]
+bench = false

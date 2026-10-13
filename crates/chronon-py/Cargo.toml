@@ -13,6 +13,7 @@ keywords = ["profiler", "python", "bindings", "pyo3"]
 workspace = true
 
 [lib]
+bench = false
 name = "_native"
 crate-type = ["cdylib"]
 
