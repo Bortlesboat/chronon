@@ -126,6 +126,8 @@ impl ProcessController {
             match state {
                 ThreadState::Running { .. } => match self.request_stop_if_running(tid) {
                     Ok(_) | Err(Error::ThreadNotFound { .. }) => {
+                        // The stop can finish before this thread gets CPU time again.
+                        self.detach_unobserved_stop(tid)?;
                         made_progress = true;
                     }
                     Err(e) => {
@@ -144,9 +146,10 @@ impl ProcessController {
                         continue;
                     }
                     match self.wait_for_owned_stop(tid, generation, per_thread_timeout) {
-                        Ok(DeferredThreadStop::Stopped(_)) | Err(Error::ThreadNotFound { .. }) => {
-                            made_progress = true;
+                        Ok(DeferredThreadStop::Stopped(_)) => {
+                            made_progress |= self.detach_single_thread(tid);
                         }
+                        Err(Error::ThreadNotFound { .. }) => made_progress = true,
                         Ok(DeferredThreadStop::Pending(_)) => {
                             // Timeout: thread stays PendingStop, will retry next iteration.
                         }
