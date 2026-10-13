@@ -131,6 +131,8 @@ jobs:
 
     name: Documentation
     timeout-minutes: 30
+    env:
+      RUSTC_WRAPPER: ""
 
     steps:
       - uses: actions/checkout@v6
@@ -141,9 +143,6 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-
-      - name: Configure Rust caches
-        uses: ./.github/actions/rust-cache
 
       - name: Build docs
         run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
