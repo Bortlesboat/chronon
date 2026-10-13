@@ -270,9 +270,6 @@ fn assert_minimum_samples(logical_sample_count: usize, min: usize) {
     );
 }
 
-const MIN_SAMPLES: usize = 1;
-const MAX_RETRIES: usize = 1;
-
 #[cfg(target_os = "linux")]
 fn record_until(
     args: &[&str],
@@ -392,29 +389,22 @@ fn wait_for_profile_sample(control: &Path, names: &[&str]) {
     }
 }
 
-fn retry_profile<F>(mut run_profile: F) -> (Vec<Frame>, Vec<Vec<usize>>, usize)
-where
-    F: FnMut() -> (NamedTempFile, std::process::Output),
-{
-    for attempt in 0..MAX_RETRIES {
-        let (temp_file, output) = run_profile();
-        let output_path = temp_file.path().to_string_lossy().to_string();
-        assert!(
-            output.status.success(),
-            "Profile failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+fn profile_once(
+    run_profile: impl FnOnce() -> (NamedTempFile, std::process::Output),
+) -> (Vec<Frame>, Vec<Vec<usize>>, usize) {
+    let (temp_file, output) = run_profile();
+    let output_path = temp_file.path().to_string_lossy().to_string();
+    assert!(
+        output.status.success(),
+        "Profile failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 
-        let json = read_json_file(&output_path);
-        let frames = extract_frames(&json);
-        let samples = extract_samples(&json);
-        let logical_count = logical_sample_count(&json);
-
-        if logical_count >= MIN_SAMPLES || attempt == MAX_RETRIES - 1 {
-            return (frames, samples, logical_count);
-        }
-    }
-    unreachable!()
+    let json = read_json_file(&output_path);
+    let frames = extract_frames(&json);
+    let samples = extract_samples(&json);
+    let logical_count = logical_sample_count(&json);
+    (frames, samples, logical_count)
 }
 
 fn profile_pid(pid: i32, duration: &str) -> (Vec<Frame>, Vec<Vec<usize>>, usize) {
@@ -428,7 +418,7 @@ fn profile_pid_with_mode(
 ) -> (Vec<Frame>, Vec<Vec<usize>>, usize) {
     let pid_str = pid.to_string();
 
-    retry_profile(|| {
+    profile_once(|| {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let output_path = temp_file.path().to_string_lossy().to_string();
 
@@ -455,7 +445,7 @@ fn profile_pid_with_mode(
 }
 
 fn spawn_and_profile(bin_path: &Path, native_only: bool) -> (Vec<Frame>, Vec<Vec<usize>>, usize) {
-    retry_profile(|| {
+    profile_once(|| {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file");
         let output_path = temp_file.path().to_string_lossy().to_string();
 

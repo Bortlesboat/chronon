@@ -134,36 +134,20 @@ def profile_process_blocking(
     native: bool = False,
     blocking: bool = False,
     opcodes: bool = False,
-    retries: int = 0,
 ) -> int:
-    """Run profile_process synchronously and return sample_count.
-
-    Retries the profiling operation up to ``retries`` times on transient
-    sampling failures (e.g. target process between frame setup/teardown).
-    """
-    last_error: RuntimeError | None = None
-    for _attempt in range(1 + retries):
-        try:
-            job = profile_process(
-                pid,
-                output_path,
-                duration_secs=duration_secs,
-                sample_interval_us=sample_interval_us,
-                mode=mode,
-                native=native,
-                blocking=blocking,
-                opcodes=opcodes,
-            )
-            result = job.wait(timeout=duration_secs + 10.0)
-            return int(result.sample_count)
-        except RuntimeError as exc:
-            if "sampling failed" not in str(exc):
-                raise
-            last_error = exc
-            time.sleep(0.1)
-    if last_error is not None:
-        raise last_error
-    raise RuntimeError("sampling failed without raising a retryable RuntimeError")
+    """Run profile_process synchronously and return sample_count."""
+    job = profile_process(
+        pid,
+        output_path,
+        duration_secs=duration_secs,
+        sample_interval_us=sample_interval_us,
+        mode=mode,
+        native=native,
+        blocking=blocking,
+        opcodes=opcodes,
+    )
+    result = job.wait(timeout=duration_secs + 10.0)
+    return int(result.sample_count)
 
 
 class SubprocessInfo(NamedTuple):
