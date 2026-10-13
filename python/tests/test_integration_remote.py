@@ -287,10 +287,12 @@ class TestThreadStatus:
                 for thread in sample:
                     assert type(thread.has_gil) is bool
 
-                gil_holders = [t for t in sample if t.has_gil]
-                assert len(gil_holders) <= 1, (
-                    f"Multiple GIL holders detected: {[t.id for t in gil_holders]}"
-                )
+                # Free-threaded builds report active threads, which can overlap.
+                if not sysconfig.get_config_var("Py_GIL_DISABLED"):
+                    gil_holders = [t for t in sample if t.has_gil]
+                    assert len(gil_holders) <= 1, (
+                        f"Multiple GIL holders detected: {[t.id for t in gil_holders]}"
+                    )
 
             finally:
                 client.close()
