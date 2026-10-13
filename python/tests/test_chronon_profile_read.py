@@ -28,12 +28,12 @@ class TestProfilePidAndReadProfile:
         script = """
 def fib(n):
     if n < 2:
+        _test_sock.sendall(b"working")
+        _test_sock.recv(1)
         return n
     return fib(n - 1) + fib(n - 2)
 
-_test_sock.sendall(b"working")
-while True:
-    fib(25)
+fib(25)
 """
         with spawn_test_subprocess(script, wait_for_working=True) as subproc:
             yield subproc.process
