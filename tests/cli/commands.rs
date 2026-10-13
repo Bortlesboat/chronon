@@ -2612,6 +2612,7 @@ mod run_spawn_process {
         fn wait_with_output_timeout(
             mut self,
             timeout: std::time::Duration,
+            stream: Option<TcpStream>,
         ) -> std::io::Result<Option<std::process::Output>> {
             let mut child = self.child.take().expect("child already consumed");
             let pid = child.id();
@@ -2619,7 +2620,10 @@ mod run_spawn_process {
             let stdout_reader = spawn_pipe_reader(child.stdout.take());
             let stderr_reader = spawn_pipe_reader(child.stderr.take());
 
-            let Some(status) = child.wait_timeout(timeout)? else {
+            let status = child.wait_timeout(timeout)?;
+            // Release inherited output pipes if the recorder exited unexpectedly.
+            drop(stream);
+            let Some(status) = status else {
                 kill_process_group(pid);
                 let _ = child.wait();
                 let _ = stdout_reader.join();
@@ -2876,7 +2880,7 @@ mod run_spawn_process {
         context: &str,
     ) -> std::process::Output {
         match child
-            .wait_with_output_timeout(timeout)
+            .wait_with_output_timeout(timeout, None)
             .expect("Failed waiting for chronon with timeout")
         {
             Some(output) => output,
@@ -3446,7 +3450,7 @@ time.sleep(30)
         write_script(&wrapper_path, "#!/bin/sh\nexec sleep 0.05\n");
 
         let root_script = format!(
-            "import socket, subprocess, time\n\
+            "import socket, subprocess\n\
              sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n\
              sock.connect(('127.0.0.1', {port}))\n\
              child = subprocess.Popen(\n\
@@ -3455,7 +3459,7 @@ time.sleep(30)
                  stderr=subprocess.DEVNULL,\n\
              )\n\
              sock.sendall(f'ready:{{child.pid}}\\n'.encode())\n\
-             time.sleep(3)\n"
+             sock.recv(1)\n"
         );
         std::fs::write(&root_script_path, root_script).expect("Failed to write root script");
 
@@ -3466,15 +3470,16 @@ time.sleep(30)
             "2",
             &[&python, root_script_path.to_str().unwrap()],
         );
-        let wrapper_pid = wait_for_ready_pid_or_panic(
-            &listener,
-            "Fast-exit subprocess parent did not connect",
-            "Fast-exit subprocess parent did not send ready pid",
-        );
+        let mut stream =
+            accept_with_timeout(&listener).expect("Fast-exit subprocess parent did not connect");
+        let response = wait_for_signal(&mut stream, b"\n")
+            .expect("Fast-exit subprocess parent did not send ready pid");
+        let wrapper_pid = parse_ready_pid(&response);
 
         let output = child
-            .wait_with_output()
-            .expect("Failed to wait for chronon");
+            .wait_with_output_timeout(std::time::Duration::from_secs(30), Some(stream))
+            .expect("Failed to wait for chronon")
+            .expect("Chronon did not finish profiling the fast-exit subprocess");
 
         assert_chronon_success(&output, context);
         assert_stderr_contains(
