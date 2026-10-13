@@ -2493,6 +2493,8 @@ mod run_spawn_process {
     use super::*;
     #[cfg(unix)]
     use common::{read_line_with_timeout, ChildWaitTimeout, CONTROL_POLL_INTERVAL};
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
     use std::process::Child;
     use std::thread::JoinHandle;
 
@@ -3259,11 +3261,13 @@ profiled_sleep()
         let timeout = std::time::Duration::from_secs(30);
         let output = std::thread::scope(|scope| {
             let output = scope.spawn(|| wait_for_controlled_exit_or_panic(child, timeout, context));
-            common::wait_for_path(&control_path, common::CONTROL_WAIT_TIMEOUT, context);
-            let mut control = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&control_path)
-                .unwrap();
+            let mut control = common::retry_with_backoff(9, || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&control_path)
+            })
+            .expect("open subprocess control FIFO");
             wait_for_subprocess_sample(&mut control, temp_dir.path(), wrapper_pid, context);
             control.write_all(b"stop\n").unwrap();
             output.join().unwrap()
@@ -3552,11 +3556,13 @@ profiled_sleep()
         let timeout = std::time::Duration::from_secs(30);
         let output = std::thread::scope(|scope| {
             let output = scope.spawn(|| wait_for_controlled_exit_or_panic(child, timeout, context));
-            common::wait_for_path(&control_path, common::CONTROL_WAIT_TIMEOUT, context);
-            let mut control = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&control_path)
-                .unwrap();
+            let mut control = common::retry_with_backoff(9, || {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&control_path)
+            })
+            .expect("open subprocess control FIFO");
             wait_for_subprocess_sample(&mut control, temp_dir.path(), child_pid, context);
             stream.write_all(b"x").unwrap();
             wait_for_signal(&mut stream, b"exited").unwrap();
