@@ -2874,6 +2874,17 @@ mod run_spawn_process {
     }
 
     #[cfg(unix)]
+    fn open_control_fifo(path: &Path, context: &str) -> std::fs::File {
+        common::retry_with_backoff(9, || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+        })
+        .expect(context)
+    }
+
+    #[cfg(unix)]
     fn wait_for_controlled_exit_or_panic(
         child: SpawnedChronon,
         timeout: std::time::Duration,
@@ -2963,13 +2974,7 @@ mod run_spawn_process {
         // FIFO readiness alone precedes sampling and can leave the SVG empty.
         let timeout = std::time::Duration::from_secs(30);
         common::wait_for_path(&control_path, timeout, "exec control FIFO");
-        let mut control = common::retry_with_backoff(9, || {
-            std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&control_path)
-        })
-        .expect("open exec control FIFO");
+        let mut control = open_control_fifo(&control_path, "open exec control FIFO");
         let started = std::time::Instant::now();
         while !std::fs::read_dir(temp_dir.path()).unwrap().any(|entry| {
             let path = entry.unwrap().path();
@@ -3296,13 +3301,7 @@ profiled_sleep()
         let timeout = std::time::Duration::from_secs(30);
         let output = std::thread::scope(|scope| {
             let output = scope.spawn(|| wait_for_controlled_exit_or_panic(child, timeout, context));
-            let mut control = common::retry_with_backoff(9, || {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&control_path)
-            })
-            .expect("open subprocess control FIFO");
+            let mut control = open_control_fifo(&control_path, "open subprocess control FIFO");
             wait_for_subprocess_sample(&mut control, temp_dir.path(), wrapper_pid, context);
             control.write_all(b"stop\n").unwrap();
             output.join().unwrap()
@@ -3593,13 +3592,7 @@ profiled_sleep()
         let output = std::thread::scope(|scope| {
             let mut stream = stream;
             let output = scope.spawn(|| wait_for_controlled_exit_or_panic(child, timeout, context));
-            let mut control = common::retry_with_backoff(9, || {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&control_path)
-            })
-            .expect("open subprocess control FIFO");
+            let mut control = open_control_fifo(&control_path, "open subprocess control FIFO");
             wait_for_subprocess_sample(&mut control, temp_dir.path(), child_pid, context);
             stream.write_all(b"x").unwrap();
             wait_for_signal(&mut stream, b"exited").unwrap();
