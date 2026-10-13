@@ -68,7 +68,9 @@ static PyObject *py_rust_leaf(PyObject *self, PyObject *arg) {
         return NULL;
     }
 
+    Py_BEGIN_ALLOW_THREADS
     rust_leaf(ready_fd);
+    Py_END_ALLOW_THREADS
     Py_UNREACHABLE();
 }
 
