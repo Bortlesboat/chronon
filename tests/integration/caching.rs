@@ -707,7 +707,7 @@ phase_two_root()
 #[test]
 fn top_moved_fallback_avoids_systematic_caller_loss() {
     let script = r#"
-import socket, time
+import socket, select
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.connect(('localhost', {port}))
@@ -721,9 +721,9 @@ def middle(x):
 def top():
     sock.sendall(b"ready\n")
     x = 0
-    deadline = time.monotonic() + 0.4
-    while time.monotonic() < deadline:
-        x = middle(x)
+    while not select.select([sock], [], [], 0)[0]:
+        for _ in range(10000):
+            x = middle(x)
     sock.sendall(b"done\n")
 
 top()
@@ -733,6 +733,7 @@ top()
     let Some(mut unwinder) = attach_cached(fixture.pid()) else {
         return;
     };
+    let mut stop = stream.try_clone().expect("clone worker control socket");
     let mut buffer = Vec::new();
     let mut leaf_sightings = 0;
     let mut broken = Vec::new();
@@ -750,6 +751,9 @@ top()
                         continue;
                     };
                     leaf_sightings += 1;
+                    if leaf_sightings == 100 {
+                        stop.write_all(b"stop").expect("stop churn worker");
+                    }
                     let middle = funcs.iter().position(|name| *name == "middle");
                     let top = funcs.iter().position(|name| *name == "top");
                     if !matches!((middle, top), (Some(middle), Some(top)) if leaf < middle && middle < top)
@@ -762,7 +766,7 @@ top()
     );
 
     assert!(
-        leaf_sightings > 10,
+        leaf_sightings >= 100,
         "saw only {leaf_sightings} leaf samples"
     );
     assert!(
@@ -1026,9 +1030,6 @@ fn poll_for_marker(stream: &mut TcpStream, buffer: &mut Vec<u8>, marker: &[u8]) 
     if buffer.windows(marker.len()).any(|w| w == marker) {
         return true;
     }
-    stream
-        .set_read_timeout(Some(Duration::from_millis(1)))
-        .expect("Failed to set poll timeout");
     let mut chunk = [0u8; 4096];
     match stream.read(&mut chunk) {
         Ok(0) => panic!(
@@ -1057,6 +1058,9 @@ fn sample_until_marker(
     marker: &[u8],
     mut check: impl FnMut(&[InterpreterResult]),
 ) -> usize {
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1)))
+        .expect("Failed to set poll timeout");
     let deadline = Instant::now() + ACCEPT_TIMEOUT;
     let mut ok_sweeps = 0;
     while !poll_for_marker(stream, buffer, marker) {
