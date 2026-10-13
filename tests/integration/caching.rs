@@ -1117,14 +1117,11 @@ sock.recv(16)
 
 /// Assert the phase invariant for one sweep of the generator test: no
 /// function from `forbidden` may appear anywhere (those frames cannot exist
-/// in this phase, so a sighting is stale cached data), and any frame
-/// directly below `gen_fn` must come from this phase's call tree.
-///
-/// Live sampling can skip an unparseable frame, so `gen_fn` may appear above
-/// any ancestor from the same phase. Cache-disabled sampling has the same shape.
+/// in this phase, so a sighting is stale cached data). The caller chain
+/// below `gen_fn` must exactly match this phase's frozen caller chain.
 fn assert_gen_phase(
     trace: &[InterpreterResult],
-    allowed_parents: &[&str],
+    expected_callers: &[&str],
     forbidden: &[&str],
     sightings: &mut usize,
 ) {
@@ -1144,13 +1141,11 @@ fn assert_gen_phase(
             }
             if let Some(pos) = funcs.iter().position(|f| *f == "gen_fn") {
                 *sightings += 1;
-                if let Some(parent) = funcs.get(pos + 1) {
-                    assert!(
-                        allowed_parents.contains(parent),
-                        "generator frame served with a wrong caller below it \
-                         (allowed {allowed_parents:?}). Got: {funcs:?}"
-                    );
-                }
+                assert_eq!(
+                    &funcs[pos + 1..],
+                    expected_callers,
+                    "generator frame must retain this phase's exact callers: {funcs:?}"
+                );
             }
         }
     }
@@ -1291,26 +1286,27 @@ sync(b"finished")
     );
 }
 
-/// The same generator alternation at full speed: phase A resumes only from
-/// `caller_a`, phase B only from `caller_b`, with the sampler free-running.
-/// The phases are strictly ordered over the socket, so the other phase's
-/// functions cannot legitimately appear in any sample. Any sighting is
-/// stale cached data. Every observed generator sample must also reach cache
-/// classification, regardless of whether the attempt hits or misses.
+/// Sample the generator itself after batches of unobserved resumes. Phase A
+/// calls it only from caller_a; phase B only from caller_b. Each socket
+/// checkpoint freezes the stack so every sample must retain the exact callers.
 #[test]
 fn test_generator_resume_churn_no_stale_caller() {
-    // GIVEN
     let script = r#"
-import socket, select
+import socket
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 sock.connect(('localhost', {port}))
 
 def gen_fn():
     x = 0
+    resumes = 0
     while True:
         for _ in range(50):
             x += 1
+        resumes += 1
+        if resumes % 1000 == 0:
+            sock.sendall(b"in_gen\n")
+            sock.recv(1)
         yield x
 
 g = gen_fn()
@@ -1322,104 +1318,57 @@ def caller_b():
     next(g)
 
 def drive_a():
-    while not select.select([sock], [], [], 0)[0]:
-        for _ in range(1000):
-            caller_a()
-    sock.recv(1)
+    for _ in range(3000):
+        caller_a()
 
 def drive_b():
-    while not select.select([sock], [], [], 0)[0]:
-        for _ in range(1000):
-            caller_b()
-    sock.recv(1)
+    for _ in range(3000):
+        caller_b()
 
-sock.sendall(b"phase_a\n")
+sock.sendall(b"ready\n")
 sock.recv(1)
 drive_a()
-sock.sendall(b"a_done\n")
-sock.recv(1)
 drive_b()
-sock.sendall(b"b_done\n")
+sock.sendall(b"done\n")
 sock.recv(1)
 "#;
-    let (fixture, mut stream) = spawn_ready_python_fixture(script, b"phase_a\n")
+    let (fixture, mut stream) = spawn_ready_python_fixture(script, b"ready\n")
         .expect("generator churn worker never became ready");
     let Some(mut unwinder) = attach_cached(fixture.pid()) else {
         return;
     };
-    let mut stop = stream.try_clone().expect("clone phase control socket");
-    let mut buffer = Vec::new();
-
-    // WHEN
-    // Phase A resumes the generator only from caller_a.
-    stream.write_all(b"g").expect("Write failed");
-    let mut gen_a_sightings = 0usize;
-    sample_until_marker(
-        &mut stream,
-        &mut unwinder,
-        &mut buffer,
-        b"a_done\n",
-        |trace| {
-            let before = gen_a_sightings;
+    stream.write_all(b"g").expect("release generator worker");
+    for (caller, driver, forbidden) in [
+        ("caller_a", "drive_a", ["caller_b", "drive_b"]),
+        ("caller_b", "drive_b", ["caller_a", "drive_a"]),
+    ] {
+        let stats = unwinder.frame_cache_stats().expect("frame cache enabled");
+        let classified_before = stats.hits + stats.partial_hits + stats.misses;
+        let mut sightings = 0;
+        for _ in 0..3 {
+            wait_for_signal(&mut stream, b"in_gen\n").expect("generator checkpoint");
+            let trace = sample_single_sweep(&mut unwinder);
+            let before = sightings;
             assert_gen_phase(
-                trace,
-                &["caller_a", "drive_a", "<module>"],
-                &["caller_b", "drive_b"],
-                &mut gen_a_sightings,
+                &trace,
+                &[caller, driver, "<module>"],
+                &forbidden,
+                &mut sightings,
             );
-            if before < 3 && gen_a_sightings >= 3 {
-                stop.write_all(b"s").expect("end observed phase");
-            }
-        },
-    );
-    stream.write_all(b"1").expect("Write failed");
-
-    // WHEN
-    // Phase B resumes the same generator only from caller_b.
-    let classified_before_b = {
-        let stats = unwinder
-            .frame_cache_stats()
-            .expect("frame cache must be enabled");
-        stats.hits + stats.partial_hits + stats.misses
-    };
-    let mut gen_b_sightings = 0usize;
-    sample_until_marker(
-        &mut stream,
-        &mut unwinder,
-        &mut buffer,
-        b"b_done\n",
-        |trace| {
-            let before = gen_b_sightings;
-            assert_gen_phase(
-                trace,
-                &["caller_b", "drive_b", "<module>"],
-                &["caller_a", "drive_a"],
-                &mut gen_b_sightings,
-            );
-            if before < 3 && gen_b_sightings >= 3 {
-                stop.write_all(b"s").expect("end observed phase");
-            }
-        },
-    );
-    stream.write_all(b"2").expect("Write failed");
-
-    // THEN
-    assert!(
-        gen_a_sightings >= 3,
-        "phase A assertions vacuous: saw gen_fn only {gen_a_sightings} times"
-    );
-    assert!(
-        gen_b_sightings >= 3,
-        "phase B assertions vacuous: saw gen_fn only {gen_b_sightings} times"
-    );
-    let stats = unwinder
-        .frame_cache_stats()
-        .expect("frame cache must be enabled");
-    let classified = stats.hits + stats.partial_hits + stats.misses - classified_before_b;
-    assert!(
-        classified >= 3,
-        "phase B reached cache classification only {classified} times"
-    );
+            assert!(sightings > before, "checkpoint has no gen_fn sample");
+            stream
+                .write_all(b"s")
+                .expect("release generator checkpoint");
+        }
+        let stats = unwinder.frame_cache_stats().expect("frame cache enabled");
+        let classified = stats.hits + stats.partial_hits + stats.misses - classified_before;
+        assert!(
+            classified >= 3,
+            "phase reached classification only {classified} times"
+        );
+    }
+    wait_for_signal(&mut stream, b"done\n").expect("generator finished");
+    stream.write_all(b"k").expect("release generator worker");
 }
 
 #[test]
