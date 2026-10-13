@@ -554,10 +554,14 @@ def after_resume():
     time.sleep(0.01)
 def late_worker(work):
     work()
+last_phase = None
 deadline = time.monotonic() + 30
 while time.monotonic() < deadline:
     work = globals().get(phase.read_text())
     if work is not None:
+        if work.__name__ != last_phase:
+            print(work.__name__, flush=True)
+            last_phase = work.__name__
         if sys.argv[1] == 'late':
             late_worker(work)
         else:
@@ -577,8 +581,19 @@ with socket.create_connection(('127.0.0.1', {port})) as sock:
             for command in commands:
                 if command.strip() == 'quit':
                     break
-                children.append(subprocess.Popen([sys.executable, '-c', {worker:?}, command.strip()]))
-                sock.sendall(b'spawned\n')
+                if command.strip() == 'sync':
+                    for child in children:
+                        while True:
+                            observed = child.stdout.readline()
+                            assert observed, 'worker exited before phase acknowledgement'
+                            if observed.strip() == 'after_resume':
+                                break
+                else:
+                    children.append(subprocess.Popen(
+                        [sys.executable, '-c', {worker:?}, command.strip()],
+                        stdout=subprocess.PIPE, text=True,
+                    ))
+                sock.sendall(b'ready\n')
         finally:
             for child in children:
                 child.terminate()
@@ -589,6 +604,9 @@ with socket.create_connection(('127.0.0.1', {port})) as sock:
         chronon::capture::run::lifecycle::kill_direct_children_best_effort(fixture.pid());
     });
     let mut target = common::accept_with_timeout(&listener).unwrap();
+    target
+        .set_read_timeout(Some(CONTROL_POLL_INTERVAL))
+        .unwrap();
     let mut target_reader = BufReader::new(target.try_clone().unwrap());
     let output = temp.path().join("profile.speedscope.json");
     let control = temp.path().join("chronon.sock");
@@ -643,16 +661,16 @@ with socket.create_connection(('127.0.0.1', {port})) as sock:
             std::thread::sleep(CONTROL_POLL_INTERVAL);
         }
     };
-    let mut spawn_worker = |kind: &str| {
+    let mut target_command = |kind: &str| {
         writeln!(target, "{kind}").unwrap();
         let mut reply = String::new();
         read_line_with_timeout(
             &mut target_reader,
             &mut reply,
             CONTROL_WAIT_TIMEOUT,
-            "spawn worker",
+            "target command",
         );
-        assert_eq!(reply, "spawned\n");
+        assert_eq!(reply, "ready\n");
     };
     let frame_names = |reply: &str| {
         let path = reply.split_whitespace().nth(2).unwrap();
@@ -664,7 +682,7 @@ with socket.create_connection(('127.0.0.1', {port})) as sock:
             .filter_map(|frame| frame["name"].as_str().map(str::to_owned))
             .collect::<Vec<_>>()
     };
-    spawn_worker("early");
+    target_command("early");
     let deadline = Instant::now() + CONTROL_WAIT_TIMEOUT;
     loop {
         let reply = request("snapshot");
@@ -680,7 +698,7 @@ with socket.create_connection(('127.0.0.1', {port})) as sock:
     let reply = request("disable");
     assert!(reply.contains("+1 subprocess"), "{reply}");
     std::fs::write(&phase, "during_pause").unwrap();
-    spawn_worker("late");
+    target_command("late");
     let deadline = Instant::now() + CONTROL_WAIT_TIMEOUT;
     loop {
         let reply = request("snapshot");
@@ -700,6 +718,8 @@ with socket.create_connection(('127.0.0.1', {port})) as sock:
         std::thread::sleep(CONTROL_POLL_INTERVAL);
     }
     std::fs::write(&phase, "after_resume").unwrap();
+    // Both workers must leave during_pause before profiling resumes.
+    target_command("sync");
     let reply = request("enable");
     assert!(reply.contains("+2 subprocess"), "{reply}");
     let deadline = Instant::now() + CONTROL_WAIT_TIMEOUT;
