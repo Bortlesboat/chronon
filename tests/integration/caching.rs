@@ -755,6 +755,7 @@ top()
                     leaf_sightings += 1;
                     if leaf_sightings == 100 {
                         stop.write_all(b"stop").expect("stop churn worker");
+                        eprintln!("sent stop after {leaf_sightings} leaf samples");
                     }
                     let middle = funcs.iter().position(|name| *name == "middle");
                     let top = funcs.iter().position(|name| *name == "top");
@@ -1062,8 +1063,9 @@ fn sample_until_marker(
     while !poll_for_marker(stream, buffer, marker) {
         assert!(
             Instant::now() < deadline,
-            "timed out sampling while waiting for {:?}",
-            String::from_utf8_lossy(marker)
+            "timed out sampling while waiting for {:?}; successful sweeps={ok_sweeps}; cache stats={:?}",
+            String::from_utf8_lossy(marker),
+            unwinder.frame_cache_stats()
         );
         if let Ok(trace) = unwinder.get_stack_trace() {
             ok_sweeps += 1;
