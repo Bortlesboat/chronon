@@ -3555,6 +3555,7 @@ profiled_sleep()
         );
         let timeout = std::time::Duration::from_secs(30);
         let output = std::thread::scope(|scope| {
+            let mut stream = stream;
             let output = scope.spawn(|| wait_for_controlled_exit_or_panic(child, timeout, context));
             let mut control = common::retry_with_backoff(9, || {
                 std::fs::OpenOptions::new()
@@ -3572,6 +3573,7 @@ profiled_sleep()
                 context,
             );
             control.write_all(b"stop\n").unwrap();
+            drop(stream);
             output.join().unwrap()
         });
 
