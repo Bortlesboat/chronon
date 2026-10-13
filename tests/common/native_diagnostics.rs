@@ -58,7 +58,7 @@ fn native_only_reports_truncation_in_deferred_profiles_and_stats() {
     ] {
         let truncated = expected_error.is_some();
         let profile = NamedTempFile::new().unwrap();
-        let output = run_chronon(&[
+        let args = [
             "run",
             "--native-only",
             "--pid",
@@ -69,8 +69,6 @@ fn native_only_reports_truncation_in_deferred_profiles_and_stats() {
             &max_frames.to_string(),
             "--rate",
             "100",
-            "-d",
-            "1",
             "-f",
             "stackcollapse",
             "-o",
@@ -78,9 +76,11 @@ fn native_only_reports_truncation_in_deferred_profiles_and_stats() {
             "--show-stats",
             "--stats-format",
             "json",
-        ]);
-        let text = common::combined_output(&output);
-        assert!(output.status.success(), "{text}");
+        ];
+        let (status, text) = record_until(&args, |control| {
+            wait_for_profile_sample(control.unwrap(), &["large_native_frame"]);
+        });
+        assert!(status.success(), "{text}");
         let stacks = std::fs::read_to_string(profile.path()).unwrap();
         let mut observed = 0;
         for line in stacks
