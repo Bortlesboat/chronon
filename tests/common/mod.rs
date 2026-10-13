@@ -131,14 +131,20 @@ pub(crate) fn read_line_with_timeout<R: std::io::BufRead>(
     context: &str,
 ) {
     let start = std::time::Instant::now();
-    buf.clear();
+    let mut bytes = Vec::new();
     loop {
-        match reader.read_line(buf) {
+        // A timeout may follow a partial read, including half a UTF-8 character.
+        // Retain those bytes and decode only after the full reply arrives.
+        match reader.read_until(b'\n', &mut bytes) {
             Ok(0) => {
                 // EOF: the other end closed the connection.
                 panic!("{context}: unexpected EOF while waiting for reply");
             }
-            Ok(_) => return,
+            Ok(_) => {
+                *buf = String::from_utf8(bytes)
+                    .unwrap_or_else(|err| panic!("{context}: invalid UTF-8 reply: {err}"));
+                return;
+            }
             Err(err)
                 if matches!(
                     err.kind(),
@@ -151,7 +157,6 @@ pub(crate) fn read_line_with_timeout<R: std::io::BufRead>(
             }
             Err(err) => panic!("{context}: failed to read reply: {err}"),
         }
-        buf.clear();
         std::thread::sleep(CONTROL_POLL_INTERVAL);
     }
 }
