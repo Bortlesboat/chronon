@@ -443,7 +443,10 @@ class TestNativeStack:
                 _wait_for_signal(client, b"ready")
 
                 profiler = Profiler(proc.pid, native=True)
-                sample = retry_sample(profiler, lambda s: len(s) >= 1)
+                # A pending native thread stop can report a thread without frames.
+                sample = retry_sample(
+                    profiler, lambda s: bool(s) and all(t.frames for t in s)
+                )
 
                 # THEN
 

@@ -623,12 +623,11 @@ thread.join()
         config.profiling.blocking = true;
         config.native.enabled = true;
         config.native.include_native_threads = native_all;
-        let trace = chronon::HybridUnwinder::attach_with_config(fixture.pid(), config)
+        let mut unwinder = chronon::HybridUnwinder::attach_with_config(fixture.pid(), config)
             .unwrap()
             .init(ThreadSelection::AllThreads)
-            .unwrap()
-            .get_stack_trace()
             .unwrap();
+        let trace = sample_with_stacks(|| unwinder.get_stack_trace().unwrap());
         let threads: Vec<_> = trace
             .iter()
             .flat_map(|interpreter| &interpreter.threads)
@@ -638,7 +637,10 @@ thread.join()
         assert_eq!(threads.len(), expected_threads);
         assert_eq!(tids.len(), expected_threads);
         let has_sub_worker = find_frame_in_trace(&trace, |name| name == "sub_only_worker");
-        assert_eq!(has_sub_worker, subinterpreters);
+        assert_eq!(
+            has_sub_worker, subinterpreters,
+            "subinterpreters={subinterpreters}, native_all={native_all}: {trace:#?}"
+        );
         if !subinterpreters && native_all {
             assert_eq!(
                 threads
