@@ -1525,7 +1525,22 @@ mod gdb_jit {
             "-DLIFECYCLE"
         };
         let mut fixture = registered_fixture_with_options(true, &[scenario]);
-        let before = dump_fixture(&fixture);
+        let initial_profile = NamedTempFile::new().unwrap();
+        let (status, text) = record_until(
+            &[
+                "run",
+                "--native-only",
+                "-p",
+                &fixture.pid().to_string(),
+                "-f",
+                "speedscope",
+                "-o",
+                initial_profile.path().to_str().unwrap(),
+            ],
+            |control| wait_for_profile_sample(control.unwrap(), &["registered_leaf"]),
+        );
+        assert!(status.success(), "{text}");
+        let before = std::fs::read_to_string(initial_profile.path()).unwrap();
         assert!(before.contains("registered_leaf"), "{before}");
         if recover_cfi {
             assert!(
