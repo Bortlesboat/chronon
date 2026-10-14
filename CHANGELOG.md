@@ -9,34 +9,62 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+## 0.16.0 - 2026-10-14
+
 ### Added
 
-- `chronon run --format pprof` and `chronon replay --format pprof` now write
-  standard gzip-compressed pprof protobuf profiles. The collector interns
-  frames and aggregates repeated stacks during capture, supports snapshots,
-  and can merge subprocess or replay inputs without retaining per-sample data.
+- Save profiles for `go tool pprof` and other pprof-compatible tools with
+  `chronon run --format pprof` or `chronon replay --format pprof`.
+  This also works with Linux perf capture and merged subprocess profiles.
+
+- On Linux, profiles now show operating-system thread names in Firefox
+  Profiler, Speedscope, and Perfetto. Binary captures retain these names
+  through replay and merge, so worker threads are easier to identify.
 
 ### Changed
 
-- With `--subprocesses --control`, `enable` and `disable` now apply to all
-  attached worker profilers. Workers attached while collection is paused
-  start paused. Snapshot replies also report unreachable workers without
-  requiring `--merge`.
+- `chronon run --subprocesses` now finds Python workers behind shell scripts
+  and other non-Python launchers. Chronon continues to profile workers after
+  their parents exit. A worker can still escape discovery if it starts a
+  new session and its parent exits before Chronon finds it.
 
-- `chronon run --subprocesses` now follows the whole process tree instead
-  of only the direct children of each profiled process. A Python worker
-  started through a shell script or another non-Python launcher is
-  profiled, including one whose launcher exits right away
-  (`sh -c 'python3 worker.py &'`): Chronon recognises it by the process
-  group it inherited. A worker that also leaves the process group
-  (`setsid`, `start_new_session=True`) is still missed if its parent
-  exits before a discovery poll.
+- With `--subprocesses --control`, pause and resume commands now apply to
+  all attached workers. New workers respect the pause state. Snapshot
+  replies identify unreachable workers with or without `--merge`.
+
+- Binary replay now accepts `--binary-compression false` for uncompressed
+  output. This also works with merged profiles. Compression remains on by default.
+
+### Performance
+
+- Binary profiles use less disk space and replay faster, particularly for
+  workloads with repeated call stacks.
+
+- On Linux, `--blocking` capture causes fewer interruptions to Python
+  threads that remain asleep.
 
 ### Fixed
 
-- With `chronon run --subprocesses`, a subprocess profile no longer stops
-  when the parent of that subprocess exits. Each subprocess is now
-  profiled until it exits itself or the run ends.
+- Profiles of Python applications in Linux containers now identify threads
+  correctly and use the application's own Python executable and libraries.
+
+- Stack dumps with source context now show source files from the target
+  container, instead of unrelated files at the same path on the host.
+
+- Python profiles no longer lose caller frames when a function returns
+  during a sample. Brief stack changes also cause fewer failed samples.
+
+- Linux perf capture loses fewer samples when it attaches to a large
+  process tree.
+
+- Native profiles find newly loaded libraries sooner, which prevents
+  incomplete stacks while an application loads extensions.
+
+- On macOS, native profiles resolve more system-library functions.
+  Libraries that disappear during attachment no longer abort startup.
+
+- Dumps of nested local variables now show an omission marker when long
+  values leave insufficient space for the rest of a container.
 
 ## 0.15.0 - 2026-09-25
 
