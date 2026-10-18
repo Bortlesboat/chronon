@@ -51,6 +51,7 @@ pub(crate) struct RemoteUnwinderState<P: ProcessMemory> {
     pub(crate) interpreter_addr: InterpreterStateAddr,
     pub(crate) tstate_addr: ThreadStateAddr,
     pub(crate) caches: PythonCaches,
+    pub(crate) locals_budget: chronon_python_engine::CaptureBudget,
     #[cfg(target_os = "linux")]
     pub(crate) quiet_reads: super::process_impl::quiet::QuietThreads,
 
@@ -317,6 +318,9 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
             interpreter_addr,
             tstate_addr: ThreadStateAddr::NULL,
             caches,
+            locals_budget: chronon_python_engine::CaptureBudget::new(
+                chronon_python_engine::CaptureLimits::ZERO,
+            ),
             seen_interpreters: FxHashSet::default(),
             seen_threads: FxHashSet::default(),
             #[cfg(target_os = "linux")]

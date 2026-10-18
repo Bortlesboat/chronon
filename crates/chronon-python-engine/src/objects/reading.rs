@@ -9,7 +9,7 @@ use crate::offsets::{
     PyDebugOffsets, PYLONG_BITS_IN_DIGIT, PYLONG_DIGIT_BYTES, PYLONG_NON_SIZE_BITS,
     PYLONG_SIGN_MASK, PYLONG_SIGN_NEGATIVE,
 };
-use crate::preview::{Bounded, Omitted};
+use crate::preview::{CapturedPart, MissingData};
 use crate::{
     Error, ErrorContext, PyLongOverflowCause, RemoteObjectErrorCause, RemoteObjectKind, Result,
 };
@@ -55,7 +55,7 @@ pub(super) fn read_py_bytes_preview<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     address: RemoteAddress,
     max_units: usize,
-) -> Result<Bounded<Vec<u8>>> {
+) -> Result<CapturedPart<Vec<u8>>> {
     let bytes_obj = RemoteBytesObject::read(handle, address, offsets)?;
 
     let len = bytes_obj.ob_size()?;
@@ -85,7 +85,10 @@ pub(super) fn read_py_bytes_preview<P: ProcessMemory>(
             })?
     };
 
-    Ok(Bounded::partial(value, Omitted::build(total, read_len)))
+    Ok(CapturedPart::partial(
+        value,
+        MissingData::build(total, read_len),
+    ))
 }
 
 /// Read a Python integer (`PyLongObject`) from remote memory.
@@ -160,9 +163,13 @@ pub(super) fn read_py_long<P: ProcessMemory>(
             let shift_amount = shift
                 .checked_mul(i as u32)
                 .ok_or_else(|| too_large(PyLongOverflowCause::ShiftAmount { digit: i }))?;
-            let factor = u128::from(digit)
-                .checked_shl(shift_amount)
-                .ok_or_else(|| too_large(PyLongOverflowCause::DigitShift { digit: i }))?;
+            if digit >= (1u32 << PYLONG_BITS_IN_DIGIT)
+                || shift_amount >= u128::BITS
+                || u128::from(digit) > (u128::MAX >> shift_amount)
+            {
+                return Err(too_large(PyLongOverflowCause::DigitShift { digit: i }));
+            }
+            let factor = u128::from(digit) << shift_amount;
             acc.checked_add(factor)
                 .ok_or_else(|| too_large(PyLongOverflowCause::Accumulation { digit: i }))
         })
@@ -209,8 +216,17 @@ pub(super) fn read_py_long<P: ProcessMemory>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::objects::capture::{CaptureBudget, CaptureLimits};
     use chronon_process::StructOffset;
     use chronon_test_support::MockProcess;
+
+    fn text_budget() -> CaptureBudget {
+        CaptureBudget::new(CaptureLimits {
+            work: usize::MAX,
+            storage: usize::MAX,
+            occurrences: usize::MAX,
+        })
+    }
 
     /// Helper to create debug offsets with `BytesObject` offsets.
     fn create_bytes_test_debug_offsets() -> PyDebugOffsets {
@@ -275,28 +291,120 @@ mod tests {
     }
 
     #[test]
+    fn unicode_preview_preserves_python_codepoints_in_every_storage_kind() {
+        for (kind, points) in [
+            (1u32, vec![0x41u32, 0xff]),
+            (2, vec![0xd800, 0xdc00, 0x4e16]),
+            (4, vec![0x1f600, 0xdfff, 0x10ffff]),
+        ] {
+            let mock = MockProcess::new(1);
+            let offsets = create_unicode_test_debug_offsets();
+            let data_offset = offsets.unicode_object.asciiobject_size.as_usize() + 16;
+            let mut bytes = vec![0; 80.max(data_offset + points.len() * kind as usize)];
+            bytes[8..12].copy_from_slice(&((kind << 2) | (1 << 5)).to_ne_bytes());
+            bytes[16..24].copy_from_slice(&(points.len() as isize).to_ne_bytes());
+            for (index, point) in points.iter().enumerate() {
+                let raw = point.to_ne_bytes();
+                let offset = data_offset + index * kind as usize;
+                bytes[offset..offset + kind as usize].copy_from_slice(&raw[..kind as usize]);
+            }
+            mock.set_memory(0x1000, &bytes);
+            let output = read_py_unicode_preview(
+                &mock,
+                &offsets,
+                RemoteAddress::new(0x1000),
+                usize::MAX,
+                &text_budget(),
+            )
+            .unwrap();
+            assert_eq!(output.value.codepoints(), points);
+            assert_eq!(output.omitted, MissingData::None);
+            let clipped = read_py_unicode_preview(
+                &mock,
+                &offsets,
+                RemoteAddress::new(0x1000),
+                1,
+                &text_budget(),
+            )
+            .unwrap();
+            assert_eq!(clipped.value.codepoints(), &points[..1]);
+            assert_eq!(clipped.omitted, MissingData::Count(points.len() - 1));
+        }
+    }
+
+    #[test]
+    fn unicode_output_allocation_is_admitted_before_body_read() {
+        use crate::objects::capture::CaptureMemory;
+        let mock = MockProcess::new(1);
+        let offsets = create_unicode_test_debug_offsets();
+        setup_unicode_object(&mock, &offsets, 0x1000, 100, &[]);
+        let budget = CaptureBudget::new(CaptureLimits {
+            work: 10_000,
+            storage: 80 + 399,
+            occurrences: 1,
+        });
+        let memory = CaptureMemory::new(&mock, &budget);
+        assert!(read_py_unicode_preview(
+            &memory,
+            &offsets,
+            RemoteAddress::new(0x1000),
+            100,
+            &budget
+        )
+        .is_err());
+        assert_eq!(budget.used().work, 80); // Only the header was requested.
+        assert_eq!(budget.used().storage, 80);
+    }
+
+    #[test]
+    fn oversized_integer_high_bits_cannot_disappear_during_shift() {
+        let mock = MockProcess::new(1);
+        let offsets = create_long_test_debug_offsets();
+        for low in [0u32, 1] {
+            let mut bytes = vec![0; offsets.long_object.size.as_usize().max(36)];
+            bytes[8..16].copy_from_slice(&(5usize << PYLONG_NON_SIZE_BITS).to_ne_bytes());
+            bytes[16..20].copy_from_slice(&low.to_ne_bytes());
+            bytes[32..36].copy_from_slice(&256u32.to_ne_bytes()); // 256 << 120 = 2^128.
+            mock.set_memory(0x1000, &bytes);
+            assert!(read_py_long(&mock, &offsets, RemoteAddress::new(0x1000)).is_err());
+        }
+    }
+
+    #[test]
     fn test_read_py_unicode_preview_simple_ascii() {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
         setup_unicode_object(&mock, &offsets, 0x10000, 5, b"hello");
 
-        let out =
-            read_py_unicode_preview(&mock, &offsets, RemoteAddress::new(0x10000), 100).unwrap();
-        assert_eq!(out.value, "hello");
-        assert_eq!(out.omitted, Omitted::None);
+        let out = read_py_unicode_preview(
+            &mock,
+            &offsets,
+            RemoteAddress::new(0x10000),
+            100,
+            &text_budget(),
+        )
+        .unwrap();
+        assert!(out.value.equals_str("hello"));
+        assert_eq!(out.omitted, MissingData::None);
     }
 
     #[test]
-    fn test_read_py_unicode_preview_with_unicode() {
+    fn compact_ascii_rejects_non_ascii_bytes() {
         let mock = MockProcess::new(1234);
         let offsets = create_unicode_test_debug_offsets();
         let string_data = "Hello 世界".as_bytes();
         let string_len = string_data.len() as isize;
         setup_unicode_object(&mock, &offsets, 0x20000, string_len, string_data);
 
-        let out =
-            read_py_unicode_preview(&mock, &offsets, RemoteAddress::new(0x20000), 100).unwrap();
-        assert_eq!(out.value, "Hello 世界");
+        // These UTF-8 bytes claim compact ASCII storage and must be rejected.
+        assert!(read_py_unicode_preview(
+            &mock,
+            &offsets,
+            RemoteAddress::new(0x20000),
+            100,
+            &text_budget()
+        )
+        .is_err());
     }
 
     #[test]
@@ -305,7 +413,13 @@ mod tests {
         let offsets = create_unicode_test_debug_offsets();
         setup_unicode_object(&mock, &offsets, 0x30000, -1, b"data");
 
-        let result = read_py_unicode_preview(&mock, &offsets, RemoteAddress::new(0x30000), 100);
+        let result = read_py_unicode_preview(
+            &mock,
+            &offsets,
+            RemoteAddress::new(0x30000),
+            100,
+            &text_budget(),
+        );
         assert!(result.is_err());
     }
 
@@ -316,9 +430,14 @@ mod tests {
         let string_data = &[0xFF, 0xFE, 0xFD, 0x41, 0x42]; // Invalid UTF-8 + "AB"
         setup_unicode_object(&mock, &offsets, 0x60000, 5, string_data);
 
-        let out =
-            read_py_unicode_preview(&mock, &offsets, RemoteAddress::new(0x60000), 100).unwrap();
-        assert!(out.value.contains("AB") || out.value.contains('\u{FFFD}'));
+        assert!(read_py_unicode_preview(
+            &mock,
+            &offsets,
+            RemoteAddress::new(0x60000),
+            100,
+            &text_budget()
+        )
+        .is_err());
     }
 
     #[test]
@@ -327,9 +446,15 @@ mod tests {
         let offsets = create_unicode_test_debug_offsets();
         setup_unicode_object(&mock, &offsets, 0x80000, 11, b"hello\x00world");
 
-        let out =
-            read_py_unicode_preview(&mock, &offsets, RemoteAddress::new(0x80000), 100).unwrap();
-        assert_eq!(out.value, "hello\x00world");
+        let out = read_py_unicode_preview(
+            &mock,
+            &offsets,
+            RemoteAddress::new(0x80000),
+            100,
+            &text_budget(),
+        )
+        .unwrap();
+        assert!(out.value.equals_str("hello\x00world"));
     }
 
     #[test]
@@ -339,11 +464,17 @@ mod tests {
         let string_data = vec![b'A'; 4096];
         setup_unicode_object(&mock, &offsets, 0x90000, 4096, &string_data);
 
-        let out =
-            read_py_unicode_preview(&mock, &offsets, RemoteAddress::new(0x90000), 10000).unwrap();
+        let out = read_py_unicode_preview(
+            &mock,
+            &offsets,
+            RemoteAddress::new(0x90000),
+            10000,
+            &text_budget(),
+        )
+        .unwrap();
         assert_eq!(out.value.len(), 4096);
-        assert!(out.value.chars().all(|c| c == 'A'));
-        assert_eq!(out.omitted, Omitted::None);
+        assert!(out.value.codepoints().iter().all(|c| *c == u32::from('A')));
+        assert_eq!(out.omitted, MissingData::None);
     }
 
     #[test]
@@ -421,17 +552,29 @@ mod tests {
         setup_unicode_object(&mock, &offsets, 0x190000, 11, b"hello world");
 
         // Fits: complete, no omission.
-        let full =
-            read_py_unicode_preview(&mock, &offsets, RemoteAddress::new(0x190000), 100).unwrap();
-        assert_eq!(full.value, "hello world");
-        assert_eq!(full.omitted, Omitted::None);
+        let full = read_py_unicode_preview(
+            &mock,
+            &offsets,
+            RemoteAddress::new(0x190000),
+            100,
+            &text_budget(),
+        )
+        .unwrap();
+        assert!(full.value.equals_str("hello world"));
+        assert_eq!(full.omitted, MissingData::None);
 
         // Clipped: keep max_units source codepoints, count the rest. No marker
         // in the value, that is the CLI's job.
-        let cut =
-            read_py_unicode_preview(&mock, &offsets, RemoteAddress::new(0x190000), 5).unwrap();
-        assert_eq!(cut.value, "hello");
-        assert_eq!(cut.omitted, Omitted::Count(6));
+        let cut = read_py_unicode_preview(
+            &mock,
+            &offsets,
+            RemoteAddress::new(0x190000),
+            5,
+            &text_budget(),
+        )
+        .unwrap();
+        assert!(cut.value.equals_str("hello"));
+        assert_eq!(cut.omitted, MissingData::Count(6));
     }
 
     #[test]
@@ -443,13 +586,13 @@ mod tests {
         let full =
             read_py_bytes_preview(&mock, &offsets, RemoteAddress::new(0x1a0000), 100).unwrap();
         assert_eq!(full.value, vec![0xff; 10]);
-        assert_eq!(full.omitted, Omitted::None);
+        assert_eq!(full.omitted, MissingData::None);
 
         // max_units counts SOURCE octets, not display width (each 0xff escapes to
         // a 4-char `\xff`). The reader keeps 4 raw octets and reports 6 dropped.
         let cut = read_py_bytes_preview(&mock, &offsets, RemoteAddress::new(0x1a0000), 4).unwrap();
         assert_eq!(cut.value, vec![0xff; 4]);
-        assert_eq!(cut.omitted, Omitted::Count(6));
+        assert_eq!(cut.omitted, MissingData::Count(6));
     }
 
     /// Helper to create debug offsets with `LongObject` offsets for testing.

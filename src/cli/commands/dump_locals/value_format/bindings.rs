@@ -1,254 +1,249 @@
 //! Per-binding line rendering and arguments/locals section assembly.
 
-use chronon_python_engine::LocalBinding;
-use colored::Colorize;
-
 use super::layout::{
-    chars_count, continuation_width_budget, value_width_budget, ARGUMENTS_TITLE, BINDING_INDENT,
-    FRAME_INDENT, GLOBALS_TITLE, INLINE_ARG_VALUE_LIMIT, LOCALS_TITLE, MAX_INLINE_ARGUMENT_WIDTH,
-    MIN_VALUE_WIDTH, MULTILINE_VALUE_INDENT, SECTION_INDENT,
+    continuation_width_budget, value_width_budget, ARGUMENTS_TITLE, BINDING_INDENT, FRAME_INDENT,
+    INLINE_ARG_VALUE_LIMIT, MAX_INLINE_ARGUMENT_WIDTH, MIN_VALUE_WIDTH, MULTILINE_VALUE_INDENT,
+    SECTION_INDENT,
 };
-use crate::cli::value_render::{
-    multiline, render_name, render_preview, style_delimiter, style_separator, style_truncation,
-    Rendered,
-};
+use crate::cli::value_render::{FormattedText, Formatter, Style};
+use chronon_python_engine::{preview::MissingData, Variable};
 
-fn style_section_title(title: &str) -> String {
-    match title {
-        ARGUMENTS_TITLE => ARGUMENTS_TITLE.cyan().bold().underline().to_string(),
-        LOCALS_TITLE | GLOBALS_TITLE => title.yellow().bold().underline().to_string(),
-        _ => title.white().bold().to_string(),
-    }
-}
-
-fn section_header(title: &str) -> String {
-    format!(
-        "{}{}{}",
-        FRAME_INDENT,
-        SECTION_INDENT,
-        style_section_title(title)
-    )
+fn indented(formatter: &mut Formatter, indent: &str) -> Option<FormattedText> {
+    let mut result = formatter.token(FRAME_INDENT, Style::Separator)?;
+    result.append(formatter.token(indent, Style::Separator)?, formatter)?;
+    Some(result)
 }
 
 fn push_binding_lines(
     lines: &mut Vec<String>,
-    binding: &LocalBinding,
+    binding: &Variable,
     width: usize,
     no_truncate: bool,
-) {
-    let name_budget = if no_truncate { usize::MAX } else { width };
-    let (styled_name, name_width) = render_name(&binding.name, name_budget);
-    let budget: usize = value_width_budget(width, BINDING_INDENT, name_width, 2);
-
-    let rendered = render_preview(&binding.value, usize::MAX);
-    if rendered.width > budget {
-        let item_budget = if no_truncate {
-            usize::MAX
-        } else {
-            continuation_width_budget(width, MULTILINE_VALUE_INDENT)
-                .saturating_sub(1)
-                .max(MIN_VALUE_WIDTH)
-        };
-        if let Some(value) = multiline(&binding.value, item_budget) {
-            lines.reserve(value.items.len() + 2);
-            lines.push(format!(
-                "{}{}{}: {}",
-                FRAME_INDENT, BINDING_INDENT, styled_name, value.open
-            ));
-            for (idx, item) in value.items.iter().enumerate() {
-                let comma = if idx + 1 == value.items.len() {
-                    String::new()
-                } else {
-                    style_separator(",")
-                };
-                lines.push(format!(
-                    "{}{}{}{}",
-                    FRAME_INDENT, MULTILINE_VALUE_INDENT, item, comma
-                ));
-            }
-            lines.push(format!("{}{}{}", FRAME_INDENT, BINDING_INDENT, value.close));
-            return;
-        }
-    }
-
-    let value = if no_truncate || rendered.width <= budget {
-        rendered.styled
+    formatter: &mut Formatter,
+) -> Option<()> {
+    let name_width = if no_truncate {
+        usize::MAX
     } else {
-        render_preview(&binding.value, budget).styled
+        width
+            .saturating_sub(FRAME_INDENT.len() + BINDING_INDENT.len() + 2 + MIN_VALUE_WIDTH)
+            .max(MIN_VALUE_WIDTH)
     };
-    lines.push(format!(
-        "{}{}{}: {}",
-        FRAME_INDENT, BINDING_INDENT, styled_name, value,
-    ));
+    let name = formatter.name(binding.name(), name_width);
+    let budget = value_width_budget(width, BINDING_INDENT, name.width, 2);
+    let mut line = indented(formatter, BINDING_INDENT)?;
+    line.append(name, formatter)?;
+    line.append(formatter.token(": ", Style::Separator)?, formatter)?;
+
+    if let Some(value) = formatter.probe(binding.value(), budget) {
+        line.append(value, formatter)?;
+        return formatter.push(lines, line.styled);
+    }
+    let item_budget = if no_truncate {
+        usize::MAX
+    } else {
+        continuation_width_budget(width, MULTILINE_VALUE_INDENT)
+            .saturating_sub(1)
+            .max(MIN_VALUE_WIDTH)
+    };
+    if let Some(value) = formatter.multiline(binding.value(), item_budget) {
+        line.append(value.open, formatter)?;
+        formatter.push(lines, line.styled)?;
+        let count = value.items.len();
+        for (index, item) in value.items.into_iter().enumerate() {
+            let mut line = indented(formatter, MULTILINE_VALUE_INDENT)?;
+            line.append(item, formatter)?;
+            if index + 1 < count {
+                line.append(formatter.token(",", Style::Separator)?, formatter)?;
+            }
+            formatter.push(lines, line.styled)?;
+        }
+        let mut line = indented(formatter, BINDING_INDENT)?;
+        line.append(value.close, formatter)?;
+        return formatter.push(lines, line.styled);
+    }
+    let value = formatter.value(
+        binding.value(),
+        if no_truncate { usize::MAX } else { budget },
+    );
+    line.append(value, formatter)?;
+    formatter.push(lines, line.styled)
 }
 
-pub(super) fn inline_arguments<'a, I>(args: I, width: usize) -> Option<String>
-where
-    I: Iterator<Item = &'a LocalBinding>,
-{
+pub(super) fn inline_arguments<'a>(
+    args: impl Iterator<Item = &'a Variable>,
+    width: usize,
+    formatter: &mut Formatter,
+) -> Option<String> {
     let limit = width.min(MAX_INLINE_ARGUMENT_WIDTH);
-    let mut raw_width = chars_count(FRAME_INDENT) + chars_count(SECTION_INDENT);
-    raw_width += chars_count(ARGUMENTS_TITLE) + chars_count(" ()");
-
-    let mut styled_inner = String::new();
-    for (idx, binding) in args.enumerate() {
-        let Rendered {
-            width: value_width,
-            styled: value,
-        } = render_preview(&binding.value, usize::MAX);
-        if value_width > INLINE_ARG_VALUE_LIMIT {
+    let mut line = indented(formatter, SECTION_INDENT)?;
+    line.append(
+        formatter.token(ARGUMENTS_TITLE, Style::Arguments)?,
+        formatter,
+    )?;
+    line.append(formatter.token(" (", Style::Delimiter)?, formatter)?;
+    for (index, binding) in args.enumerate() {
+        if index > 0 {
+            line.append(formatter.token(", ", Style::Separator)?, formatter)?;
+        }
+        let name = formatter.name(binding.name(), limit.saturating_sub(line.width + 4));
+        if name.clipped {
             return None;
         }
-        let (styled_name, name_width) = render_name(&binding.name, limit);
-
-        if idx > 0 {
-            raw_width += 2;
-        }
-        raw_width += name_width + chars_count(": ") + value_width;
-        if raw_width > limit {
+        line.append(name, formatter)?;
+        line.append(formatter.token(": ", Style::Separator)?, formatter)?;
+        let room = limit
+            .saturating_sub(line.width + 1)
+            .min(INLINE_ARG_VALUE_LIMIT);
+        line.append(formatter.probe(binding.value(), room)?, formatter)?;
+        if line.width + 1 > limit {
             return None;
         }
-        if idx > 0 {
-            styled_inner.push_str(&", ".bright_black().to_string());
-        }
-        styled_inner.push_str(&styled_name);
-        styled_inner.push_str(&style_separator(": "));
-        styled_inner.push_str(&value);
     }
-
-    Some(format!(
-        "{}{}{} {}{}{}",
-        FRAME_INDENT,
-        SECTION_INDENT,
-        style_section_title(ARGUMENTS_TITLE),
-        style_delimiter("("),
-        styled_inner,
-        style_delimiter(")")
-    ))
+    line.append(formatter.token(")", Style::Delimiter)?, formatter)?;
+    (line.width <= limit).then_some(line.styled)
 }
 
 pub(super) fn render_bindings_section<'a>(
     lines: &mut Vec<String>,
     title: &str,
-    bindings: impl IntoIterator<Item = &'a LocalBinding>,
+    bindings: impl IntoIterator<Item = &'a Variable>,
     width: usize,
     no_truncate: bool,
-) {
-    lines.push(section_header(title));
+    formatter: &mut Formatter,
+) -> Option<()> {
+    let mut header = indented(formatter, SECTION_INDENT)?;
+    let style = if title == ARGUMENTS_TITLE {
+        Style::Arguments
+    } else {
+        Style::Section
+    };
+    header.append(formatter.token(title, style)?, formatter)?;
+    formatter.push(lines, header.styled)?;
     for binding in bindings {
-        push_binding_lines(lines, binding, width, no_truncate);
+        push_binding_lines(lines, binding, width, no_truncate, formatter)?;
     }
+    Some(())
 }
 
-/// Append a marker line noting that the namespace had more entries than were
-/// rendered. `is_globals` selects the wording so it matches the section title.
-pub(super) fn push_omitted_marker(lines: &mut Vec<String>, is_globals: bool) {
-    let note = if is_globals {
-        "more globals omitted"
-    } else {
-        "more locals omitted"
+pub(super) fn push_omitted_marker(
+    lines: &mut Vec<String>,
+    is_globals: bool,
+    coverage: MissingData,
+    formatter: &mut Formatter,
+) -> Option<()> {
+    let note = match (is_globals, coverage) {
+        (true, MissingData::Unverified(_)) => "...: globals incomplete",
+        (false, MissingData::Unverified(_)) => "...: locals incomplete",
+        (true, _) => "...: more globals omitted",
+        (false, _) => "...: more locals omitted",
     };
-    lines.push(format!(
-        "{}{}{}: {}",
-        FRAME_INDENT,
-        BINDING_INDENT,
-        style_truncation("..."),
-        style_truncation(note)
-    ));
+    let mut line = indented(formatter, BINDING_INDENT)?;
+    line.append(formatter.token(note, Style::Omission)?, formatter)?;
+    formatter.push(lines, line.styled)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::value_render::test_support::{composite, Child as ChildItem};
     use chronon_python_engine::preview::{
-        AtomKind, Bounded, Edge, Omitted, Preview, ScalarPreview,
+        CapturedPart, CapturedValue, MissingData, PathType, SimpleValue,
     };
-    use chronon_python_engine::NodeKind;
+    use chronon_python_engine::ValueKind;
     use chronon_test_support::strip_ansi;
+    fn formatter() -> Formatter {
+        Formatter::new(true, 100_000_000, 100_000_000)
+    }
+    fn style_truncation(text: &str) -> String {
+        formatter().token(text, Style::Omission).unwrap().styled
+    }
 
     fn strip_ansi_lines(lines: Vec<String>) -> Vec<String> {
         lines.into_iter().map(|line| strip_ansi(&line)).collect()
     }
 
-    fn binding_lines(binding: &LocalBinding, width: usize) -> Vec<String> {
+    fn binding_lines(binding: &Variable, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
-        push_binding_lines(&mut lines, binding, width, false);
+        push_binding_lines(&mut lines, binding, width, false, &mut formatter()).unwrap();
         lines
     }
 
-    fn binding_lines_no_truncate(binding: &LocalBinding, width: usize) -> Vec<String> {
+    fn binding_lines_no_truncate(binding: &Variable, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
-        push_binding_lines(&mut lines, binding, width, true);
+        push_binding_lines(&mut lines, binding, width, true, &mut formatter()).unwrap();
         lines
     }
 
-    fn num(n: i64) -> Preview {
-        Preview::Scalar(ScalarPreview::Atom {
-            text: n.to_string(),
-            kind: AtomKind::Number,
-        })
+    fn num(n: i64) -> CapturedValue {
+        CapturedValue::simple(SimpleValue::Int(n))
     }
 
-    fn string(s: &str, omitted: Omitted) -> Preview {
-        Preview::Scalar(ScalarPreview::Str(Bounded::partial(s.to_string(), omitted)))
+    fn string(s: &str, omitted: MissingData) -> CapturedValue {
+        CapturedValue::simple(SimpleValue::Str(CapturedPart::partial(s.into(), omitted)))
     }
 
-    fn binding(name: &str, value: Preview, kind: NodeKind) -> LocalBinding {
-        LocalBinding {
-            name: Bounded::complete(name.to_string()),
-            value,
-            kind,
-            is_argument: false,
-        }
+    fn binding(name: &str, value: CapturedValue) -> Variable {
+        Variable::new(CapturedPart::complete(name.into()), value, false)
     }
 
-    fn generic(type_name: &str, attrs: &[(&str, Preview)], omitted: Omitted) -> Preview {
-        Preview::Composite {
-            kind: NodeKind::Generic,
-            type_name: type_name.to_string(),
-            items: attrs
+    fn generic(
+        type_name: &str,
+        attrs: &[(&str, CapturedValue)],
+        omitted: MissingData,
+    ) -> CapturedValue {
+        composite(
+            ValueKind::Generic,
+            type_name,
+            attrs
                 .iter()
-                .map(|(label, value)| Edge::Attr {
-                    label: Bounded::complete((*label).to_string()),
+                .map(|(label, value)| ChildItem::Attr {
+                    label: CapturedPart::complete((*label).into()),
                     value: value.clone(),
                 })
                 .collect(),
             omitted,
-        }
+        )
     }
 
-    fn list(items: Vec<Preview>, omitted: Omitted) -> Preview {
-        Preview::Composite {
-            kind: NodeKind::List,
-            type_name: String::new(),
-            items: items.into_iter().map(Edge::Value).collect(),
+    fn list(items: Vec<CapturedValue>, omitted: MissingData) -> CapturedValue {
+        composite(
+            ValueKind::List,
+            "",
+            items.into_iter().map(ChildItem::Value).collect(),
             omitted,
-        }
+        )
     }
 
     #[test]
     fn inline_arguments_fit_the_exact_character_width() {
-        let args = [
-            binding("x", num(1), NodeKind::Generic),
-            binding("café", num(2), NodeKind::Generic),
-        ];
+        let args = [binding("x", num(1)), binding("café", num(2))];
         let expected = "             Arguments: (x: 1, café: 2)";
         let width = expected.chars().count();
 
         assert_eq!(
-            strip_ansi(&inline_arguments(args.iter(), width).unwrap()),
+            strip_ansi(&inline_arguments(args.iter(), width, &mut formatter()).unwrap()),
             expected,
         );
-        assert!(inline_arguments(args.iter(), width - 1).is_none());
+        assert!(inline_arguments(args.iter(), width - 1, &mut formatter()).is_none());
+    }
+
+    #[test]
+    fn long_names_leave_room_for_values() {
+        let local = binding(&"identifier".repeat(100), num(42));
+        for width in [80, 120, 240] {
+            let lines = strip_ansi_lines(binding_lines(&local, width));
+            assert!(lines
+                .iter()
+                .all(|line| crate::cli::value_render::chars_count(line) <= width));
+            assert!(lines.join("\n").contains("..."));
+            assert!(lines.join("\n").contains(": 42"));
+        }
     }
 
     #[test]
     fn keeps_short_bindings_inline() {
-        let value = generic("Point", &[("x", num(1)), ("y", num(2))], Omitted::None);
-        let lines = strip_ansi_lines(binding_lines(
-            &binding("point", value, NodeKind::Generic),
-            120,
-        ));
+        let value = generic("Point", &[("x", num(1)), ("y", num(2))], MissingData::None);
+        let lines = strip_ansi_lines(binding_lines(&binding("point", value), 120));
         assert_eq!(lines, vec!["               point: Point<x=1, y=2>"]);
     }
 
@@ -260,20 +255,17 @@ mod tests {
                 (
                     "_raw_paths",
                     list(
-                        vec![string("/tmp/chronon-slot-demo", Omitted::None)],
-                        Omitted::None,
+                        vec![string("/tmp/chronon-slot-demo", MissingData::None)],
+                        MissingData::None,
                     ),
                 ),
-                ("_drv", string("", Omitted::None)),
-                ("_root", string("/", Omitted::None)),
-                ("_str", string("/tmp/chronon-slot-demo", Omitted::None)),
+                ("_drv", string("", MissingData::None)),
+                ("_root", string("/", MissingData::None)),
+                ("_str", string("/tmp/chronon-slot-demo", MissingData::None)),
             ],
-            Omitted::None,
+            MissingData::None,
         );
-        let lines = strip_ansi_lines(binding_lines(
-            &binding("path_obj", value, NodeKind::Generic),
-            80,
-        ));
+        let lines = strip_ansi_lines(binding_lines(&binding("path_obj", value), 80));
 
         assert_eq!(
             lines,
@@ -290,22 +282,21 @@ mod tests {
 
     #[test]
     fn splits_long_builtin_containers_across_lines() {
-        let big: Vec<Preview> = (1..=12).map(num).collect();
+        let big: Vec<CapturedValue> = (1..=12).map(num).collect();
         let cases = [
-            (NodeKind::List, String::new(), "[", "]"),
-            (NodeKind::Set, "set".to_string(), "{", "}"),
-            (NodeKind::Set, "frozenset".to_string(), "frozenset({", "})"),
+            (ValueKind::List, String::new(), "[", "]"),
+            (ValueKind::Set, "set".to_string(), "{", "}"),
+            (ValueKind::Set, "frozenset".to_string(), "frozenset({", "})"),
         ];
 
         for (kind, type_name, open, close) in cases {
-            let value = Preview::Composite {
+            let value = composite(
                 kind,
-                type_name,
-                items: big.clone().into_iter().map(Edge::Value).collect(),
-                omitted: Omitted::None,
-            };
-            let lines =
-                strip_ansi_lines(binding_lines(&binding("container_value", value, kind), 50));
+                &type_name,
+                big.clone().into_iter().map(ChildItem::Value).collect(),
+                MissingData::None,
+            );
+            let lines = strip_ansi_lines(binding_lines(&binding("container_value", value), 50));
             let mut expected = vec![format!("               container_value: {open}")];
             expected.extend((1..12).map(|n| format!("                 {n},")));
             expected.push("                 12".to_string());
@@ -316,30 +307,30 @@ mod tests {
 
     #[test]
     fn dict_multiline_uses_kv_separator() {
-        let value = Preview::Composite {
-            kind: NodeKind::Dict,
-            type_name: String::new(),
-            items: vec![
-                Edge::KeyValue {
-                    key: string("alpha", Omitted::None),
+        let value = composite(
+            ValueKind::Dict,
+            "",
+            vec![
+                ChildItem::KeyValue {
+                    key: string("alpha", MissingData::None),
                     value: num(1),
                 },
-                Edge::KeyValue {
-                    key: string("beta", Omitted::None),
+                ChildItem::KeyValue {
+                    key: string("beta", MissingData::None),
                     value: num(2),
                 },
-                Edge::KeyValue {
-                    key: string("gamma", Omitted::None),
+                ChildItem::KeyValue {
+                    key: string("gamma", MissingData::None),
                     value: num(3),
                 },
-                Edge::KeyValue {
-                    key: string("delta", Omitted::None),
+                ChildItem::KeyValue {
+                    key: string("delta", MissingData::None),
                     value: num(4),
                 },
             ],
-            omitted: Omitted::None,
-        };
-        let lines = strip_ansi_lines(binding_lines(&binding("d", value, NodeKind::Dict), 40));
+            MissingData::None,
+        );
+        let lines = strip_ansi_lines(binding_lines(&binding("d", value), 40));
         assert_eq!(
             lines,
             [
@@ -357,34 +348,31 @@ mod tests {
     fn string_marker_is_styled_separately_from_body() {
         // A long string overflows the budget: the counted marker is emitted as
         // its own truncation-styled span, after the closing quote.
-        colored::control::set_override(true);
-        let value = string(&"a".repeat(46), Omitted::None);
-        let lines = binding_lines(&binding("msg", value, NodeKind::String), 40);
+        let value = string(&"a".repeat(46), MissingData::None);
+        let lines = binding_lines(&binding("msg", value), 40);
         let line = lines.first().expect("expected a rendered line");
         assert!(
             line.contains(&style_truncation("...(+32)")),
             "expected styled `...(+32)` marker: {line:?}"
         );
-        colored::control::unset_override();
     }
 
     #[test]
-    fn upstream_omission_renders_as_marker() {
-        // A string the engine already clipped (Omitted::Count) shows a counted
-        // marker even when it fits the line budget.
-        colored::control::set_override(true);
-        let value = string("hello", Omitted::Count(5));
-        let lines = binding_lines(&binding("msg", value, NodeKind::String), 80);
-        let line = lines.first().expect("expected a rendered line");
-        assert!(
-            line.contains(&style_truncation("...(+5)")),
-            "expected upstream count marker: {line:?}"
-        );
-        assert!(
-            line.contains(&"\"hello\"".green().to_string()),
-            "expected quoted body: {line:?}"
-        );
-        colored::control::unset_override();
+    fn capture_omission_stays_visible_with_or_without_width_limits() {
+        let local = binding("msg", string("hello", MissingData::Count(5)));
+        for no_truncate in [false, true] {
+            let mut lines = Vec::new();
+            push_binding_lines(&mut lines, &local, 80, no_truncate, &mut formatter()).unwrap();
+            let line = lines.first().expect("expected a rendered line");
+            assert!(
+                line.contains(&style_truncation("...(+5)")),
+                "expected capture count marker: {line:?}"
+            );
+            assert!(
+                strip_ansi(line).contains("\"hello\""),
+                "expected quoted body: {line:?}"
+            );
+        }
     }
 
     #[test]
@@ -394,16 +382,13 @@ mod tests {
             &[
                 (
                     "alpha",
-                    string(&"abcdefghijklmnopqrstuvwxyz".repeat(3), Omitted::None),
+                    string(&"abcdefghijklmnopqrstuvwxyz".repeat(3), MissingData::None),
                 ),
                 ("beta", num(2)),
             ],
-            Omitted::None,
+            MissingData::None,
         );
-        let lines = strip_ansi_lines(binding_lines(
-            &binding("wide", value, NodeKind::Generic),
-            80,
-        ));
+        let lines = strip_ansi_lines(binding_lines(&binding("wide", value), 80));
         assert!(lines.iter().any(|line| line.contains("...(+")));
     }
 
@@ -413,40 +398,38 @@ mod tests {
             "Path",
             &[(
                 "_wrapped",
-                Preview::Scalar(ScalarPreview::ReprCall {
-                    type_name: "PosixPath".to_string(),
-                    inner: Bounded::complete(
-                        "/tmp/example/workspaces01/demo/notebooks/release_20260101-000000/environment/upstream/venv/bin/python".to_string(),
+                CapturedValue::simple(SimpleValue::Path {
+                    type_name: CapturedPart::complete(b"PosixPath".to_vec()),
+                    flavor: PathType::Posix,
+                    path: CapturedPart::complete(
+                        "/tmp/example/workspaces01/demo/notebooks/release_20260101-000000/environment/upstream/venv/bin/python".into(),
                     ),
                 }),
             )],
-            Omitted::None,
+            MissingData::None,
         );
         let args = list(
             vec![
                 path,
-                string("-c", Omitted::None),
+                string("-c", MissingData::None),
                 string(
                     "from importlib.metadata import version; print(version('jupyterlab'))",
-                    Omitted::None,
+                    MissingData::None,
                 ),
             ],
-            Omitted::None,
+            MissingData::None,
         );
         let popen = generic(
             "Popen",
             &[("args", args.clone()), ("pid", num(201387))],
-            Omitted::None,
+            MissingData::None,
         );
-        let nested = strip_ansi_lines(binding_lines(
-            &binding("self", popen, NodeKind::Generic),
-            120,
-        ));
+        let nested = strip_ansi_lines(binding_lines(&binding("self", popen), 120));
         let args_line = nested.iter().find(|line| line.contains("args=")).unwrap();
         assert!(args_line.contains("))>, ...(+2)]"), "{args_line}");
         assert!(args_line.chars().count() <= 120, "{args_line}");
 
-        let direct = strip_ansi_lines(binding_lines(&binding("args", args, NodeKind::List), 120));
+        let direct = strip_ansi_lines(binding_lines(&binding("args", args), 120));
         assert!(direct[1].ends_with("...(+36))>,"), "{direct:?}");
         assert_eq!(direct[2], "                 \"-c\",");
     }
@@ -456,7 +439,7 @@ mod tests {
         // A name carrying an ESC byte must not reach the terminal raw: it is
         // escaped the same way nested attribute labels are. Strip ANSI first so
         // the only ESC bytes we could see would be smuggled from the name.
-        let evil = binding("na\u{1b}me", num(1), NodeKind::Generic);
+        let evil = binding("na\u{1b}me", num(1));
         let lines = strip_ansi_lines(binding_lines(&evil, 120));
         let line = lines.first().expect("expected a rendered line");
         assert!(
@@ -472,25 +455,22 @@ mod tests {
     #[test]
     fn non_ascii_binding_names_pass_through_unescaped() {
         // A legitimate non-ASCII identifier is not bracket-wrapped or escaped.
-        let value = generic("Point", &[("x", num(1))], Omitted::None);
-        let lines = strip_ansi_lines(binding_lines(
-            &binding("café", value, NodeKind::Generic),
-            120,
-        ));
+        let value = generic("Point", &[("x", num(1))], MissingData::None);
+        let lines = strip_ansi_lines(binding_lines(&binding("café", value), 120));
         assert_eq!(lines, vec!["               café: Point<x=1>"]);
     }
 
     #[test]
     fn omitted_marker_wording_matches_namespace() {
         let mut globals = Vec::new();
-        push_omitted_marker(&mut globals, true);
+        push_omitted_marker(&mut globals, true, MissingData::Unknown, &mut formatter()).unwrap();
         assert_eq!(
             strip_ansi_lines(globals),
             ["               ...: more globals omitted"]
         );
 
         let mut locals = Vec::new();
-        push_omitted_marker(&mut locals, false);
+        push_omitted_marker(&mut locals, false, MissingData::Unknown, &mut formatter()).unwrap();
         assert_eq!(
             strip_ansi_lines(locals),
             ["               ...: more locals omitted"]
@@ -502,11 +482,8 @@ mod tests {
         // A string far wider than the line budget is emitted in full, with no
         // `...` marker, when no-truncate (verbose) is in force.
         let body = "a".repeat(300);
-        let value = string(&body, Omitted::None);
-        let lines = strip_ansi_lines(binding_lines_no_truncate(
-            &binding("msg", value, NodeKind::String),
-            40,
-        ));
+        let value = string(&body, MissingData::None);
+        let lines = strip_ansi_lines(binding_lines_no_truncate(&binding("msg", value), 40));
         assert_eq!(lines, [format!("               msg: \"{body}\"")]);
     }
 
@@ -514,34 +491,13 @@ mod tests {
     fn no_truncate_emits_all_container_items_without_marker() {
         // Every element of a wide list is rendered (across multiline items) with
         // no trailing `...(+N)` marker.
-        let big: Vec<Preview> = (0..40).map(num).collect();
-        let value = list(big, Omitted::None);
-        let lines = strip_ansi_lines(binding_lines_no_truncate(
-            &binding("xs", value, NodeKind::List),
-            40,
-        ));
+        let big: Vec<CapturedValue> = (0..40).map(num).collect();
+        let value = list(big, MissingData::None);
+        let lines = strip_ansi_lines(binding_lines_no_truncate(&binding("xs", value), 40));
         let mut expected = vec!["               xs: [".to_string()];
         expected.extend((0..39).map(|n| format!("                 {n},")));
         expected.push("                 39".to_string());
         expected.push("               ]".to_string());
         assert_eq!(lines, expected);
-    }
-
-    #[test]
-    fn no_truncate_keeps_engine_reported_omission_visible() {
-        // No-truncate skips the CLI's width clip, but an omission the engine
-        // itself reported still surfaces. The flag governs display fitting, not
-        // whatever the capture already dropped. (In practice verbose capture
-        // reports None, but the CLI must not silently swallow a real count.)
-
-        colored::control::set_override(true);
-        let value = string("hello", Omitted::Count(5));
-        let lines = binding_lines_no_truncate(&binding("msg", value, NodeKind::String), 80);
-        let joined = lines.join("\n");
-        assert!(
-            joined.contains(&style_truncation("...(+5)")),
-            "expected upstream count marker preserved: {joined:?}"
-        );
-        colored::control::unset_override();
     }
 }

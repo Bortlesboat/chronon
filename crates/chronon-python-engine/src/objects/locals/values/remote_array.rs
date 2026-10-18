@@ -1,26 +1,18 @@
 //! Bounded, windowed reads for fixed-width arrays in a remote process.
 
+use crate::objects::capture::CaptureBudget;
 use chronon_process::{ProcessMemory, RemoteAddress};
 use std::ops::Range;
 
 /// Maximum items requested by an automatic window refill.
 const CHUNK_ITEMS: usize = 32;
 
-#[derive(Clone, Copy)]
-/// Decides what a cursor observes when the requested item cannot be read.
-enum ReadFailure {
-    /// Return the read error to the caller.
-    Propagate,
-    /// Treat the unreadable item as the end of the array.
-    ReturnEnd,
-}
-
 /// A fixed-width remote array with a reusable, bounded read window.
 ///
-/// A failed wide read is retried for the requested item only. The caller picks
-/// whether failure of that item is an error or the end of the remote array.
+/// A failed wide read is retried for the requested item only. A failed item
+/// remains an error, so callers cannot mistake unreadable storage for its end.
 pub(super) struct RemoteArray {
-    /// Target base address; null is treated as an empty array.
+    /// Target base address. A nonempty array requires a non-null base.
     base: RemoteAddress,
     /// Byte offset from `base` to the first item.
     base_offset: usize,
@@ -28,8 +20,6 @@ pub(super) struct RemoteArray {
     item_size: usize,
     /// Logical item bound, which a caller may reduce with a scan limit.
     len: usize,
-    /// Result to expose after the single-item fallback also fails.
-    failure: ReadFailure,
     /// Half-open logical item indexes represented by `bytes`.
     loaded: Range<usize>,
     /// Local copy of the loaded window, retaining capacity across refills.
@@ -39,12 +29,7 @@ pub(super) struct RemoteArray {
 impl RemoteArray {
     /// Creates an array whose item-read failures are returned to the caller.
     pub(super) fn new(base: RemoteAddress, item_size: usize, len: usize) -> Self {
-        Self::with_failure(base, 0, item_size, len, ReadFailure::Propagate)
-    }
-
-    /// Creates an array whose item-read failures end iteration.
-    pub(super) fn ending_on_error(base: RemoteAddress, item_size: usize, len: usize) -> Self {
-        Self::with_failure(base, 0, item_size, len, ReadFailure::ReturnEnd)
+        Self::new_at_offset(base, 0, item_size, len)
     }
 
     /// Creates an error-propagating array at an offset from `base`.
@@ -54,22 +39,11 @@ impl RemoteArray {
         item_size: usize,
         len: usize,
     ) -> Self {
-        Self::with_failure(base, base_offset, item_size, len, ReadFailure::Propagate)
-    }
-
-    fn with_failure(
-        base: RemoteAddress,
-        base_offset: usize,
-        item_size: usize,
-        len: usize,
-        failure: ReadFailure,
-    ) -> Self {
         Self {
             base,
             base_offset,
             item_size,
             len,
-            failure,
             loaded: 0..0,
             bytes: Vec::new(),
         }
@@ -93,8 +67,9 @@ impl RemoteArray {
         &mut self,
         handle: &P,
         index: usize,
+        budget: &CaptureBudget,
     ) -> crate::Result<Option<&[u8]>> {
-        if !self.ensure(handle, index)? {
+        if !self.ensure(handle, index, budget)? {
             return Ok(None);
         }
         Ok(self.item(index))
@@ -105,11 +80,12 @@ impl RemoteArray {
         &mut self,
         handle: &P,
         index: usize,
+        budget: &CaptureBudget,
     ) -> crate::Result<bool> {
         if self.loaded.contains(&index) {
             return Ok(true);
         }
-        self.reload(handle, index, CHUNK_ITEMS)
+        self.reload(handle, index, CHUNK_ITEMS, budget)
     }
 
     pub(super) fn contains(&self, index: usize) -> bool {
@@ -118,17 +94,22 @@ impl RemoteArray {
 
     /// Replaces the window with at most `max_items` items starting at `index`.
     ///
-    /// If the wide read fails, this retries only the requested item before
-    /// applying the configured failure policy.
+    /// If the wide read fails, this retries only the requested item and returns that error if the item is unreadable.
     pub(super) fn reload<P: ProcessMemory>(
         &mut self,
         handle: &P,
         index: usize,
         max_items: usize,
+        budget: &CaptureBudget,
     ) -> crate::Result<bool> {
-        if self.base.is_null() || index >= self.len || max_items == 0 {
+        if index >= self.len || max_items == 0 {
             self.clear_at(index);
             return Ok(false);
+        }
+        if self.base.is_null() || self.item_size == 0 {
+            return Err(crate::Error::InvalidData(
+                "nonempty remote array has an invalid base or stride".into(),
+            ));
         }
 
         let offset = index
@@ -137,8 +118,20 @@ impl RemoteArray {
         let base = crate::types::checked_remote_add(self.base, self.base_offset)?;
         let addr = crate::types::checked_remote_add(base, offset)?;
         let requested = (self.len - index).min(max_items);
-        self.bytes
-            .resize(requested.saturating_mul(self.item_size), 0);
+        let bytes_len = requested
+            .checked_mul(self.item_size)
+            .ok_or_else(|| crate::Error::InvalidData("remote array window size overflow".into()))?;
+        if bytes_len > self.bytes.capacity() {
+            if !budget.reserve_storage(bytes_len) {
+                return Err(crate::Error::InvalidData(
+                    "remote array storage budget exhausted".into(),
+                ));
+            }
+            self.bytes
+                .try_reserve_exact(bytes_len - self.bytes.len())
+                .map_err(|_| crate::Error::InvalidData("remote array allocation failed".into()))?;
+        }
+        self.bytes.resize(bytes_len, 0);
 
         let loaded = match handle.read(addr, &mut self.bytes) {
             Ok(()) => requested,
@@ -175,18 +168,73 @@ impl RemoteArray {
         self.bytes.get(offset..offset + self.item_size)
     }
 
-    /// Clears the failed window and applies the configured failure policy.
+    /// Clears the failed window and preserves its read error.
     fn handle_read_error(&mut self, index: usize, error: crate::Error) -> crate::Result<bool> {
         self.clear_at(index);
-        match self.failure {
-            ReadFailure::Propagate => Err(error),
-            ReadFailure::ReturnEnd => Ok(false),
-        }
+        Err(error)
     }
 
     /// Clears the buffered bytes and leaves an empty window at `index`.
     fn clear_at(&mut self, index: usize) {
         self.bytes.clear();
         self.loaded = index..index;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RemoteArray;
+    use crate::objects::capture::{CaptureBudget, CaptureLimits};
+    use chronon_process::RemoteAddress;
+    use chronon_test_support::MockProcess;
+
+    fn budget() -> CaptureBudget {
+        CaptureBudget::new(CaptureLimits {
+            work: 4096,
+            storage: 4096,
+            occurrences: 32,
+        })
+    }
+
+    #[test]
+    fn unreadable_item_is_not_the_end_of_a_nonempty_array() {
+        let memory = MockProcess::new(0);
+        let mut array = RemoteArray::new(RemoteAddress::new(0x1000), 8, 2);
+        assert!(array.get(&memory, 0, &budget()).is_err());
+        assert!(array.get(&memory, 2, &budget()).unwrap().is_none());
+    }
+
+    #[test]
+    fn wide_read_fallback_preserves_the_readable_prefix() {
+        let memory = MockProcess::new(0);
+        memory.set_memory(0x1000, &17usize.to_ne_bytes());
+        let mut array = RemoteArray::new(RemoteAddress::new(0x1000), 8, 2);
+        assert_eq!(
+            array.get(&memory, 0, &budget()).unwrap().unwrap(),
+            &17usize.to_ne_bytes()
+        );
+        assert!(array.get(&memory, 1, &budget()).is_err());
+    }
+
+    #[test]
+    fn null_storage_is_valid_only_for_an_empty_array() {
+        let memory = MockProcess::new(0);
+        let mut empty = RemoteArray::new(RemoteAddress::new(0), 8, 0);
+        assert!(empty.get(&memory, 0, &budget()).unwrap().is_none());
+        let mut nonempty = RemoteArray::new(RemoteAddress::new(0), 8, 1);
+        assert!(nonempty.get(&memory, 0, &budget()).is_err());
+    }
+
+    #[test]
+    fn denied_window_storage_does_not_allocate() {
+        let memory = MockProcess::new(0);
+        let budget = CaptureBudget::new(CaptureLimits {
+            work: 100,
+            storage: 0,
+            occurrences: 1,
+        });
+        let mut array = RemoteArray::new(RemoteAddress::new(0x1000), 8, 2);
+        assert!(array.get(&memory, 0, &budget).is_err());
+        assert_eq!(array.bytes.capacity(), 0);
     }
 }

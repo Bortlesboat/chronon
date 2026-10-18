@@ -11,6 +11,7 @@ use crate::cli::output::{
     write_status_line, write_summary_line, CliDiagnostic, UnsupportedPythonRuntimeMessage,
 };
 use crate::cli::source::{SourceProvider, SourceSnapshot};
+use crate::cli::value_render::{output_width, FormatOptions};
 use crate::profiler::dump::{
     discover_descendant_dumps, dump_live_process, DescendantDiscoveryError, DumpCollectionError,
     DumpReport, DumpStacks, LiveDump, LiveDumpError,
@@ -456,8 +457,11 @@ pub(super) fn finish_dump_report(
                         .flat_map(|thread| thread.thread_info.stack.iter()),
                 )
             };
-            let color = colored::control::SHOULD_COLORIZE.should_colorize();
-            render_python_results(&interpreters, opts, version, &source, color)
+            let format = FormatOptions {
+                width: output_width(),
+                color: colored::control::SHOULD_COLORIZE.should_colorize(),
+            };
+            render_python_results(&interpreters, opts, version, &source, format)
         }
         DumpStacks::Native(rendered) => rendered,
     };

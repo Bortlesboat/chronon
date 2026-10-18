@@ -4,8 +4,9 @@
 //! version-aware field layouts.
 
 use crate::buffer::{get_member_u32, get_member_usize};
+use crate::objects::capture::CaptureBudget;
 use crate::offsets::PyDebugOffsets;
-use crate::preview::{Bounded, Omitted};
+use crate::preview::{CapturedPart, MissingData, PythonString};
 use crate::{Error, ErrorContext, RemoteObjectErrorCause, RemoteObjectKind, Result};
 use chronon_process::{ProcessMemory, RemoteAddress};
 
@@ -300,17 +301,69 @@ pub(super) fn read_py_unicode_preview<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     address: RemoteAddress,
     max_units: usize,
-) -> Result<Bounded<String>> {
+    budget: &CaptureBudget,
+) -> Result<CapturedPart<PythonString>> {
     let header = read_unicode_header(handle, offsets, address)?;
-    let total = header.total_len;
-    let read_len = total.min(max_units);
-    let value = if read_len == 0 {
-        String::new()
-    } else {
-        decode_unicode_body(handle, &header, address, read_len)?
-    };
-
-    Ok(Bounded::partial(value, Omitted::build(total, read_len)))
+    let state = header.layout.parse_state(&header.bytes, address)?;
+    if !is_supported_kind(state.kind) || (state.ascii && state.kind != 1) {
+        return Err(Error::InvalidData(
+            "invalid Python string storage kind".into(),
+        ));
+    }
+    let read_len = header.total_len.min(max_units);
+    let decoded_bytes = checked_bytes_len(read_len, std::mem::size_of::<u32>(), address)?
+        .checked_add(PythonString::allocation_bytes(0))
+        .ok_or_else(|| Error::InvalidData("decoded string allocation overflow".into()))?;
+    if !budget.reserve_storage(decoded_bytes) {
+        return Err(Error::InvalidData(
+            "Python string exceeds capture storage".into(),
+        ));
+    }
+    if read_len == 0 {
+        return Ok(CapturedPart::partial(
+            PythonString::default(),
+            MissingData::build(header.total_len, 0),
+        ));
+    }
+    let data = header
+        .layout
+        .resolve_data_address(&header.bytes, address, &state)?;
+    let raw_len = checked_bytes_len(read_len, usize::from(state.kind), address)?;
+    let raw = handle.read_memory(data, raw_len)?;
+    let mut points = Vec::with_capacity(read_len);
+    match state.kind {
+        1 => {
+            if state.ascii && !raw.is_ascii() {
+                return Err(Error::InvalidData(
+                    "non-ASCII byte in compact ASCII Python string".into(),
+                ));
+            }
+            points.extend(raw.into_iter().map(u32::from));
+        }
+        2 => points.extend(
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| u32::from(u16::from_ne_bytes(*bytes))),
+        ),
+        4 => {
+            for bytes in raw.as_chunks::<4>().0 {
+                let point = u32::from_ne_bytes(*bytes);
+                if point > 0x10ffff {
+                    return Err(Error::InvalidData(
+                        "Python string contains a code point above U+10FFFF".into(),
+                    ));
+                }
+                points.push(point);
+            }
+        }
+        _ => unreachable!("kind validated before read"),
+    }
+    let value = PythonString::from_validated_codepoints(points);
+    Ok(CapturedPart::partial(
+        value,
+        MissingData::build(header.total_len, read_len),
+    ))
 }
 
 #[cfg(test)]

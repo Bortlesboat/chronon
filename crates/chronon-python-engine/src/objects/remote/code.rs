@@ -86,6 +86,32 @@ impl RemoteCodeObject {
         get_member_i32(&self.buffer, self.offsets.argcount.as_usize())
     }
 
+    /// CPython 3.12-3.15 places flags immediately before argcount and
+    /// kwonlyargcount two ints after it. Check both exported anchors first.
+    fn locals_integer_fields(&self) -> Result<usize> {
+        let arg = self.offsets.argcount.as_usize();
+        let first_line = self.offsets.firstlineno.as_usize();
+        if arg < std::mem::size_of::<i32>()
+            || arg.checked_add(4 * std::mem::size_of::<i32>()) != Some(first_line)
+        {
+            return Err(Error::InvalidData(
+                "unsupported code locals field layout".into(),
+            ));
+        }
+        Ok(arg)
+    }
+
+    pub(in crate::objects) fn locals_flags(&self) -> Result<u32> {
+        let arg = self.locals_integer_fields()?;
+        let flags = get_member_i32(&self.buffer, arg - std::mem::size_of::<i32>())?;
+        u32::try_from(flags).map_err(|_| Error::InvalidData("negative code flags".into()))
+    }
+
+    pub(in crate::objects) fn kwonlyargcount(&self) -> Result<i32> {
+        let arg = self.locals_integer_fields()?;
+        get_member_i32(&self.buffer, arg + 2 * std::mem::size_of::<i32>())
+    }
+
     // CPython offset values fit in usize on 64-bit platforms
     #[inline]
     pub(in crate::objects) fn localsplusnames(&self) -> Result<RemoteAddress> {

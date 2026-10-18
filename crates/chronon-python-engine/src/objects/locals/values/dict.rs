@@ -23,11 +23,12 @@
 //!
 use super::{nonnegative_size, remote_array::RemoteArray};
 use crate::buffer::{get_member_i8, get_member_isize, get_member_usize};
-use crate::objects::graph::{ChildCursor, CursorItem};
+use crate::objects::capture::{CaptureBudget, ChildAddresses, ChildReader};
 use crate::objects::locals::layout::{
     dict_entry_layout, dict_keys_layout, dict_values_values_offset, DictEntryLayout, DictKeysLayout,
 };
 use crate::offsets::PyDebugOffsets;
+use crate::preview::{MissingData, StopReason};
 use chronon_process::{ProcessMemory, RemoteAddress};
 
 const U8_FIELD_WIDTH: usize = std::mem::size_of::<u8>();
@@ -48,7 +49,7 @@ fn dict_keys_and_values_addrs<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
-) -> crate::Result<(RemoteAddress, RemoteAddress)> {
+) -> crate::Result<(RemoteAddress, RemoteAddress, usize)> {
     let ma_keys_off = offsets.dict_object.ma_keys.as_usize();
     let ma_values_off = offsets.dict_object.ma_values.as_usize();
     let min_size = ma_values_off + PTR_BYTES;
@@ -56,38 +57,17 @@ fn dict_keys_and_values_addrs<P: ProcessMemory>(
     let dict_buf = handle.read_memory(addr, dict_size)?;
     let keys_addr = RemoteAddress::new(get_member_usize(&dict_buf, ma_keys_off)?);
     let values_addr = RemoteAddress::new(get_member_usize(&dict_buf, ma_values_off)?);
-    Ok((keys_addr, values_addr))
-}
-
-/// Read the allocated entry-record count as an untrusted planner hint.
-///
-/// This can exceed the number of live pairs because deleted entries remain in
-/// the entry array.
-pub(super) fn read_dict_nentries_hint<P: ProcessMemory>(
-    handle: &P,
-    offsets: &PyDebugOffsets,
-    addr: RemoteAddress,
-) -> crate::Result<usize> {
-    let (keys_addr, _) = dict_keys_and_values_addrs(handle, offsets, addr)?;
-    read_dict_keys_nentries_hint(handle, offsets, keys_addr)
-}
-
-pub(super) fn read_dict_keys_nentries_hint<P: ProcessMemory>(
-    handle: &P,
-    offsets: &PyDebugOffsets,
-    keys_addr: RemoteAddress,
-) -> crate::Result<usize> {
-    if keys_addr.is_null() {
-        return Ok(0);
-    }
-    Ok(read_dict_keys_header(handle, offsets, keys_addr)?.nentries)
+    let used = nonnegative_size(
+        get_member_isize(&dict_buf, offsets.pyobject.size.as_usize())?,
+        "dict used count",
+    )?;
+    Ok((keys_addr, values_addr, used))
 }
 
 /// Cursor over live dictionary entries in physical entry-array order.
 ///
-/// A configured scan limit marks the cursor incomplete. An unreadable combined
-/// entry array ends iteration, while errors reading a split values array are
-/// returned because keys cannot be paired safely without that array.
+/// A configured scan limit marks the cursor incomplete. Unreadable storage
+/// returns an error in both combined and split dictionaries.
 pub(super) struct DictCursor {
     /// Target keys-object address; null makes iteration empty.
     keys_addr: RemoteAddress,
@@ -99,6 +79,8 @@ pub(super) struct DictCursor {
     idx: usize,
     /// Whether a configured scan cap omitted physical slots.
     incomplete: bool,
+    /// Live count observed with the same header that selected storage.
+    used: Option<usize>,
 }
 
 /// Reads keys and values from combined or split dictionary storage.
@@ -144,7 +126,7 @@ impl DictStorage {
         let values = (!values_addr.is_null())
             .then(|| RemoteArray::new_at_offset(values_addr, values_offset, PTR_BYTES, len));
         Self {
-            entries: RemoteArray::ending_on_error(entries_base, entry_layout.size, len),
+            entries: RemoteArray::new(entries_base, entry_layout.size, len),
             values,
             key_offset: entry_layout.key,
             value_offset: entry_layout.value,
@@ -166,18 +148,19 @@ impl DictStorage {
         &mut self,
         handle: &P,
         index: usize,
+        budget: &CaptureBudget,
     ) -> crate::Result<Option<DictSlot>> {
         let values_need_reload = self
             .values
             .as_ref()
             .is_some_and(|values| !values.contains(index));
         if !self.entries.contains(index) || values_need_reload {
-            if !self.entries.ensure(handle, index)? {
+            if !self.entries.ensure(handle, index, budget)? {
                 return Ok(None);
             }
             if let Some(values) = &mut self.values {
                 let entry_count = self.entries.loaded_len();
-                if !values.reload(handle, index, entry_count)? {
+                if !values.reload(handle, index, entry_count, budget)? {
                     return Ok(None);
                 }
                 self.entries.truncate_loaded(values.loaded_len());
@@ -214,8 +197,15 @@ impl DictCursor {
         offsets: &PyDebugOffsets,
         addr: RemoteAddress,
     ) -> crate::Result<Self> {
-        let (keys_addr, values_addr) = dict_keys_and_values_addrs(handle, offsets, addr)?;
-        Self::from_keys_and_values(handle, offsets, keys_addr, values_addr)
+        let (keys_addr, values_addr, used) = dict_keys_and_values_addrs(handle, offsets, addr)?;
+        let mut cursor = Self::from_keys_and_values(handle, offsets, keys_addr, values_addr)?;
+        if used > cursor.nentries {
+            return Err(crate::Error::InvalidData(
+                "dict used count exceeds entry storage".into(),
+            ));
+        }
+        cursor.used = Some(used);
+        Ok(cursor)
     }
 
     /// Open combined or split storage from an existing keys and values pair.
@@ -249,6 +239,7 @@ impl DictCursor {
             nentries: header.nentries,
             idx: 0,
             incomplete: false,
+            used: None,
         })
     }
 
@@ -260,8 +251,16 @@ impl DictCursor {
         self
     }
 
-    pub(super) const fn is_incomplete(&self) -> bool {
-        self.incomplete
+    pub(super) const fn coverage(&self) -> MissingData {
+        if self.incomplete {
+            MissingData::Unverified(StopReason::ScanLimit)
+        } else {
+            MissingData::None
+        }
+    }
+
+    pub(super) const fn scanned(&self) -> usize {
+        self.idx
     }
 }
 
@@ -275,17 +274,19 @@ fn read_dict_keys_header<P: ProcessMemory>(
 
     let log2_index_bytes = u8::try_from(get_member_i8(&keys_buf, keys_layout.dk_log2_index_bytes)?)
         .map_err(|_| crate::Error::InvalidData("negative dict index size exponent".to_string()))?;
-    // An exponent that does not fit usize comes from corrupt remote data. Use
-    // zero to avoid a shift panic; later remote reads can still return an error.
-    let indices_bytes = if log2_index_bytes >= usize::BITS as u8 {
-        0usize
-    } else {
-        1usize << log2_index_bytes
-    };
+    let indices_bytes = 1usize
+        .checked_shl(u32::from(log2_index_bytes))
+        .ok_or_else(|| {
+            crate::Error::InvalidData("dict index size exponent exceeds address width".into())
+        })?;
+    let dk_kind = u8::try_from(get_member_i8(&keys_buf, keys_layout.dk_kind)?)
+        .map_err(|_| crate::Error::InvalidData("negative dict key kind".into()))?;
+    if dk_kind > 2 {
+        return Err(crate::Error::InvalidData("unknown dict key kind".into()));
+    }
 
     Ok(DictKeysHeader {
-        dk_kind: u8::try_from(get_member_i8(&keys_buf, keys_layout.dk_kind)?)
-            .map_err(|_| crate::Error::InvalidData("negative dict key kind".to_string()))?,
+        dk_kind,
         nentries: nonnegative_size(
             get_member_isize(&keys_buf, keys_layout.dk_nentries)?,
             "dict entry count",
@@ -300,19 +301,32 @@ fn dict_keys_header_read_len(layout: DictKeysLayout) -> usize {
         .max(layout.dk_nentries + ISIZE_FIELD_WIDTH)
 }
 
-impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
-    fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
+impl<P: ProcessMemory> ChildReader<P> for DictCursor {
+    fn exact_count(&self) -> Option<usize> {
+        self.used
+    }
+
+    fn next(
+        &mut self,
+        handle: &P,
+        budget: &CaptureBudget,
+    ) -> crate::Result<Option<ChildAddresses>> {
         if self.keys_addr.is_null() {
             return Ok(None);
         }
 
         while self.idx < self.nentries {
+            if !budget.charge_work(1) {
+                return Err(crate::Error::InvalidData(
+                    "dictionary scan budget exhausted".into(),
+                ));
+            }
             let index = self.idx;
             self.idx += 1;
-            match self.storage.read(handle, index)? {
+            match self.storage.read(handle, index, budget)? {
                 Some(DictSlot::Empty) => continue,
                 Some(DictSlot::Live { key, value }) => {
-                    return Ok(Some(CursorItem::pair(key, value)));
+                    return Ok(Some(ChildAddresses::pair(key, value)));
                 }
                 None => return Ok(None),
             }
@@ -320,7 +334,91 @@ impl<P: ProcessMemory> ChildCursor<P> for DictCursor {
         Ok(None)
     }
 
-    fn is_incomplete(&self) -> bool {
-        self.is_incomplete()
+    fn completion(&self) -> MissingData {
+        self.coverage()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::capture::CaptureLimits;
+    use crate::offsets::RemoteStructSize;
+    use chronon_process::StructOffset;
+    use chronon_test_support::MockProcess;
+
+    fn fixture(kind: u8, index_exponent: u8) -> (MockProcess, PyDebugOffsets) {
+        let memory = MockProcess::new(0);
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.pyobject.size = RemoteStructSize::try_new(16).unwrap();
+        offsets.dict_object.ma_keys = StructOffset::new(32);
+        offsets.dict_object.ma_values = StructOffset::new(40);
+        let mut dict = vec![0; 48];
+        dict[16..24].copy_from_slice(&2isize.to_ne_bytes());
+        dict[32..40].copy_from_slice(&0x2000usize.to_ne_bytes());
+        memory.set_memory(0x1000, &dict);
+        let layout = dict_keys_layout(&offsets);
+        let mut keys = vec![0; dict_keys_header_read_len(layout)];
+        keys[layout.dk_kind] = kind;
+        keys[layout.dk_log2_index_bytes] = index_exponent;
+        keys[layout.dk_nentries..layout.dk_nentries + ISIZE_FIELD_WIDTH]
+            .copy_from_slice(&7isize.to_ne_bytes());
+        memory.set_memory(0x2000, &keys);
+        (memory, offsets)
+    }
+
+    #[test]
+    fn deleted_slots_do_not_inflate_the_live_count() {
+        let (memory, offsets) = fixture(1, 3);
+        let cursor = DictCursor::new(&memory, &offsets, RemoteAddress::new(0x1000)).unwrap();
+        assert_eq!(
+            <DictCursor as ChildReader<MockProcess>>::exact_count(&cursor),
+            Some(2)
+        );
+        assert_eq!(cursor.nentries, 7);
+    }
+
+    #[test]
+    fn invalid_keys_headers_do_not_choose_another_layout() {
+        for (kind, exponent) in [(3, 0), (1, usize::BITS as u8)] {
+            let (memory, offsets) = fixture(kind, exponent);
+            assert!(DictCursor::new(&memory, &offsets, RemoteAddress::new(0x1000)).is_err());
+        }
+    }
+
+    #[test]
+    fn unreadable_combined_storage_is_an_error() {
+        let (memory, offsets) = fixture(1, 3);
+        let mut cursor = DictCursor::new(&memory, &offsets, RemoteAddress::new(0x1000)).unwrap();
+        let budget = CaptureBudget::new(CaptureLimits {
+            work: 4096,
+            storage: 4096,
+            occurrences: 32,
+        });
+        assert!(cursor.next(&memory, &budget).is_err());
+    }
+    #[test]
+    fn cursor_count_comes_from_its_storage_header_observation() {
+        let (memory, offsets) = fixture(1, 3);
+        let cursor = DictCursor::new(&memory, &offsets, RemoteAddress::new(0x1000)).unwrap();
+        memory
+            .write(RemoteAddress::new(0x1010), &8isize.to_ne_bytes())
+            .unwrap();
+        assert_eq!(
+            <DictCursor as ChildReader<MockProcess>>::exact_count(&cursor),
+            Some(2)
+        );
+        assert!(DictCursor::new(&memory, &offsets, RemoteAddress::new(0x1000)).is_err());
+        let split = DictCursor::from_keys_and_values(
+            &memory,
+            &offsets,
+            RemoteAddress::new(0x2000),
+            RemoteAddress::new(0),
+        )
+        .unwrap();
+        assert_eq!(
+            <DictCursor as ChildReader<MockProcess>>::exact_count(&split),
+            None
+        );
     }
 }

@@ -115,24 +115,24 @@ fn test_verbose_shows_full_long_local_name_process() {
     let name = long_local_name();
     let first = frame_data(&threads, &["first_func"], "first_func");
     let binding = first
-        .bindings
+        .variables()
         .iter()
-        .find(|b| b.name.value == name)
+        .find(|b| b.name().value.equals_str(&name))
         .unwrap_or_else(|| {
             panic!(
                 "long-named local missing; names: {:?}",
                 first
-                    .bindings
+                    .variables()
                     .iter()
-                    .map(|b| &b.name.value)
+                    .map(|b| &b.name().value)
                     .collect::<Vec<_>>()
             )
         });
     // Verbose keeps the whole 150-char name with no dropped codepoints.
-    assert_eq!(binding.name.value.chars().count(), LONG_NAME_LEN);
+    assert_eq!(binding.name().value.len(), LONG_NAME_LEN);
     assert_eq!(
-        binding.name.omitted,
-        chronon_python_engine::preview::Omitted::None
+        binding.name().omitted,
+        chronon_python_engine::preview::MissingData::None
     );
 }
 
@@ -140,21 +140,21 @@ fn test_verbose_shows_full_long_local_name_process() {
 fn test_normal_clips_long_local_name_with_marker_process() {
     let threads =
         run_script_and_get_frame_data_with_frames(&long_name_script(), true, &["first_func"]);
-    let name = long_local_name();
+    let name: Vec<_> = long_local_name().chars().map(u32::from).collect();
     let first = frame_data(&threads, &["first_func"], "first_func");
     // Normal mode clips the name to 96 chars but records the dropped codepoints
     // as an omission, so the CLI can render a marker instead of silently cutting.
     let binding = first
-        .bindings
+        .variables()
         .iter()
         .find(|b| {
-            name.starts_with(b.name.value.as_str())
-                && b.name.omitted != chronon_python_engine::preview::Omitted::None
+            name.starts_with(b.name().value.codepoints())
+                && b.name().omitted != chronon_python_engine::preview::MissingData::None
         })
         .expect("expected a clipped long-named local with an omission");
-    assert_eq!(binding.name.value.chars().count(), 96);
+    assert_eq!(binding.name().value.len(), 96);
     assert_eq!(
-        binding.name.omitted,
-        chronon_python_engine::preview::Omitted::Count(LONG_NAME_LEN - 96)
+        binding.name().omitted,
+        chronon_python_engine::preview::MissingData::Count(LONG_NAME_LEN - 96)
     );
 }

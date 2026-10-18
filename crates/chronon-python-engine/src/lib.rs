@@ -135,7 +135,9 @@ pub use objects::{
     InterpreterStateWalk, LinkedListWalkError, RemoteInterpreterState,
     RemoteInterpreterStateReadSpec, ThreadStateWalk,
 };
-pub use objects::{LocalBinding, LocalRenderMode, NodeKind};
+pub use objects::{
+    CaptureBudget, CaptureLimits, CaptureMemory, LocalRenderMode, ValueKind, Variable,
+};
 pub use runtime::PythonRuntime;
 pub use types::address::{
     CodeObjectAddr, FrameAddr, InterpreterStateAddr, PythonThreadId, ThreadStateAddr,

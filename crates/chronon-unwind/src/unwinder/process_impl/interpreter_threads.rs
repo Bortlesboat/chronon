@@ -295,12 +295,16 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 segments.push((candidate.interpreter_id, thread));
             }
         }
-        combine_segments_with_markers(segments, |id| {
-            markers
-                .entry(id)
-                .or_insert_with(|| FrameInfo::synthetic(&format!("<interpreter {id}>")))
-                .clone()
-        })
+        combine_segments_with_markers(
+            segments,
+            |id| {
+                markers
+                    .entry(id)
+                    .or_insert_with(|| FrameInfo::synthetic(&format!("<interpreter {id}>")))
+                    .clone()
+            },
+            &self.state.locals_budget,
+        )
     }
 }
 
@@ -308,14 +312,19 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
 /// innermost to outermost on the architectures supported by the native merger.
 #[cfg(test)]
 fn combine_segments(mut segments: Vec<(i64, ThreadInfo)>) -> Result<Option<(i64, ThreadInfo)>> {
-    combine_segments_with_markers(&mut segments, |id| {
-        FrameInfo::synthetic(&format!("<interpreter {id}>"))
-    })
+    combine_segments_with_markers(
+        &mut segments,
+        |id| FrameInfo::synthetic(&format!("<interpreter {id}>")),
+        &chronon_python_engine::CaptureBudget::new(
+            chronon_python_engine::CaptureLimits::NORMAL_DUMP,
+        ),
+    )
 }
 
 fn combine_segments_with_markers(
     segments: &mut Vec<(i64, ThreadInfo)>,
     mut marker: impl FnMut(i64) -> FrameInfo,
+    budget: &chronon_python_engine::CaptureBudget,
 ) -> Result<Option<(i64, ThreadInfo)>> {
     let incomplete_reason = segments
         .iter()
@@ -370,18 +379,48 @@ fn combine_segments_with_markers(
     };
     result.status = status;
     if multiple && has_frames {
+        let mut locals_aligned = result.python_frame_locals.as_ref().is_some_and(|locals| {
+            locals.len()
+                == result
+                    .stack
+                    .iter()
+                    .filter(|frame| !frame.is_synthetic())
+                    .count()
+        });
         let mut frames = std::mem::take(&mut result.stack).into_vec();
         frames.reserve(frame_count - frames.len());
         frames.push(marker(owner));
         for (interpreter, mut thread) in segments {
+            let next_locals_count = thread
+                .stack
+                .iter()
+                .filter(|frame| !frame.is_synthetic())
+                .count();
             frames.extend(thread.stack.into_vec());
             frames.push(marker(interpreter));
             result.incomplete_reason = result.incomplete_reason.or(thread.incomplete_reason);
+            if thread.python_frame_locals.is_none() && next_locals_count != 0 {
+                locals_aligned = false;
+            }
             if let (Some(locals), Some(more)) = (
                 &mut result.python_frame_locals,
                 thread.python_frame_locals.take(),
             ) {
-                locals.extend(more);
+                if locals_aligned {
+                    let required = locals.len().saturating_add(more.len());
+                    if required > locals.capacity() {
+                        let capacity = required.max(locals.capacity().saturating_mul(2));
+                        let bytes = capacity
+                            .saturating_mul(std::mem::size_of::<crate::python::FrameLocals>());
+                        if !budget.reserve_storage(bytes) {
+                            locals_aligned = false;
+                            continue;
+                        }
+                        locals.reserve_exact(capacity - locals.len());
+                    }
+                    locals_aligned = more.len() == next_locals_count;
+                    locals.extend(more);
+                }
             }
         }
         result.stack = FrameList::owned(frames);
@@ -438,6 +477,27 @@ mod tests {
             names,
             ["worker_2", "<interpreter 2>", "worker_0", "<interpreter 0>"]
         );
+    }
+
+    #[test]
+    fn a_missing_middle_locals_segment_ends_the_aligned_prefix() {
+        let make = |id, anchor, present: bool| {
+            let mut item = segment(id, &[anchor]);
+            let mut frames = std::mem::take(&mut item.1.stack).into_vec();
+            frames[0].file_name = "worker.py".into();
+            item.1.stack = FrameList::owned(frames);
+            item.1.python_frame_locals =
+                present.then(|| vec![crate::python::FrameLocals::default()]);
+            item
+        };
+        let (_, thread) = combine_segments(vec![
+            make(1, 0x1000, true),
+            make(2, 0x2000, false),
+            make(3, 0x3000, true),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(thread.python_frame_locals.unwrap().len(), 1);
     }
 
     #[test]

@@ -16,7 +16,7 @@
 
 use super::{nonnegative_size, remote_array::RemoteArray};
 use crate::buffer::{get_member_isize, get_member_usize};
-use crate::objects::graph::{ChildCursor, CursorItem};
+use crate::objects::capture::{CaptureBudget, ChildAddresses, ChildReader};
 use crate::objects::locals::layout::{set_entry_layout, set_object_layout, SetObjectLayout};
 use crate::offsets::PyDebugOffsets;
 use chronon_process::{ProcessMemory, RemoteAddress};
@@ -35,23 +35,9 @@ fn set_object_read_size(offsets: &PyDebugOffsets, layout: SetObjectLayout) -> us
         .max(layout.table + PTR_BYTES)
 }
 
-/// Read the active-entry count used only as an untrusted planner hint.
-pub(super) fn read_set_used_hint<P: ProcessMemory>(
-    handle: &P,
-    offsets: &PyDebugOffsets,
-    addr: RemoteAddress,
-) -> crate::Result<usize> {
-    let layout = set_object_layout(offsets);
-    let read_size = set_object_read_size(offsets, layout);
-    let buf = handle.read_memory(addr, read_size)?;
-    nonnegative_size(get_member_isize(&buf, layout.used)?, "set used count")
-}
-
 /// Cursor over live entries in physical hash-table order.
 ///
-/// Empty slots and tombstones are skipped. Failure to read the table ends the
-/// best-effort cursor, preserving the existing policy of returning a partial
-/// preview when an entry cannot be read.
+/// Empty slots and tombstones are skipped. A failed table read remains an error.
 pub(super) struct SetCursor {
     /// Buffered physical slots, including unused entries and tombstones.
     table: RemoteArray,
@@ -61,6 +47,8 @@ pub(super) struct SetCursor {
     key_off: usize,
     /// Byte offset of the cached hash, whose dummy sentinel marks deletion.
     hash_off: usize,
+    /// Live count from the header that selected this table.
+    used: usize,
 }
 
 impl SetCursor {
@@ -79,22 +67,42 @@ impl SetCursor {
         let slots = nonnegative_size(mask, "set table mask")?
             .checked_add(1)
             .ok_or_else(|| crate::Error::InvalidData("set slot count overflow".to_string()))?;
+        let used = nonnegative_size(get_member_isize(&buf, layout.used)?, "set used count")?;
+        if used > slots {
+            return Err(crate::Error::InvalidData(
+                "set used count exceeds table storage".into(),
+            ));
+        }
         let entry = set_entry_layout();
         Ok(Self {
-            table: RemoteArray::ending_on_error(table, entry.size, slots),
+            table: RemoteArray::new(table, entry.size, slots),
             idx: 0,
             key_off: entry.key,
             hash_off: entry.hash,
+            used,
         })
     }
 }
 
-impl<P: ProcessMemory> ChildCursor<P> for SetCursor {
-    fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
+impl<P: ProcessMemory> ChildReader<P> for SetCursor {
+    fn exact_count(&self) -> Option<usize> {
+        Some(self.used)
+    }
+
+    fn next(
+        &mut self,
+        handle: &P,
+        budget: &CaptureBudget,
+    ) -> crate::Result<Option<ChildAddresses>> {
         while self.idx < self.table.len() {
+            if !budget.charge_work(1) {
+                return Err(crate::Error::InvalidData(
+                    "set scan budget exhausted".into(),
+                ));
+            }
             let index = self.idx;
             self.idx += 1;
-            let Some(entry) = self.table.get(handle, index)? else {
+            let Some(entry) = self.table.get(handle, index, budget)? else {
                 return Ok(None);
             };
             let key_addr = RemoteAddress::new(get_member_usize(entry, self.key_off)?);
@@ -102,8 +110,54 @@ impl<P: ProcessMemory> ChildCursor<P> for SetCursor {
             if key_addr.is_null() || hash == SET_DUMMY_HASH {
                 continue;
             }
-            return Ok(Some(CursorItem::single(key_addr)));
+            return Ok(Some(ChildAddresses::single(key_addr)));
         }
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::objects::capture::CaptureLimits;
+    use crate::offsets::RemoteStructSize;
+    use chronon_test_support::MockProcess;
+
+    fn fixture(used: isize, mask: isize) -> (MockProcess, PyDebugOffsets) {
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.pyobject.size = RemoteStructSize::try_new(16).unwrap();
+        offsets.set_object = None;
+        let layout = set_object_layout(&offsets);
+        let memory = MockProcess::new(0);
+        let mut data = vec![0; set_object_read_size(&offsets, layout)];
+        data[layout.used..layout.used + 8].copy_from_slice(&used.to_ne_bytes());
+        data[layout.mask..layout.mask + 8].copy_from_slice(&mask.to_ne_bytes());
+        data[layout.table..layout.table + 8].copy_from_slice(&0x2000usize.to_ne_bytes());
+        memory.set_memory(0x1000, &data);
+        (memory, offsets)
+    }
+
+    #[test]
+    fn unreadable_set_storage_is_not_successful_eof() {
+        let (memory, offsets) = fixture(1, 3);
+        let mut cursor = SetCursor::new(&memory, &offsets, RemoteAddress::new(0x1000)).unwrap();
+        let budget = CaptureBudget::new(CaptureLimits {
+            work: 4096,
+            storage: 4096,
+            occurrences: 8,
+        });
+        assert_eq!(
+            <SetCursor as ChildReader<MockProcess>>::exact_count(&cursor),
+            Some(1)
+        );
+        assert!(cursor.next(&memory, &budget).is_err());
+    }
+
+    #[test]
+    fn set_count_must_fit_the_observed_table() {
+        let (memory, offsets) = fixture(5, 3);
+        assert!(SetCursor::new(&memory, &offsets, RemoteAddress::new(0x1000)).is_err());
+        let (memory, offsets) = fixture(-1, 3);
+        assert!(SetCursor::new(&memory, &offsets, RemoteAddress::new(0x1000)).is_err());
     }
 }

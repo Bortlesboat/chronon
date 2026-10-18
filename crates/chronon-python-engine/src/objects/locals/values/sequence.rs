@@ -14,7 +14,7 @@
 
 use super::{nonnegative_size, remote_array::RemoteArray};
 use crate::buffer::{get_member_isize, get_member_usize};
-use crate::objects::graph::{ChildCursor, CursorItem};
+use crate::objects::capture::{CaptureBudget, ChildAddresses, ChildReader};
 use crate::offsets::{PyDebugOffsets, RemoteStructSize};
 use crate::types::checked_remote_offset;
 use chronon_process::{ProcessMemory, RemoteAddress, StructOffset};
@@ -34,17 +34,7 @@ fn read_header<P: ProcessMemory>(
     Ok((buf, len))
 }
 
-/// Read a nonnegative list length for planner ordering and quota estimates.
-pub(super) fn read_list_len<P: ProcessMemory>(
-    handle: &P,
-    offsets: &PyDebugOffsets,
-    addr: RemoteAddress,
-) -> crate::Result<usize> {
-    let layout = offsets.list_object;
-    read_header(handle, addr, layout.size, layout.ob_size, "list size").map(|(_, len)| len)
-}
-
-/// Read a nonnegative tuple length for planner ordering and quota estimates.
+/// Read a nonnegative tuple length for capture.
 pub(in crate::objects::locals) fn read_tuple_len<P: ProcessMemory>(
     handle: &P,
     offsets: &PyDebugOffsets,
@@ -63,9 +53,18 @@ pub(in crate::objects::locals) fn read_tuple_items<P: ProcessMemory>(
     offsets: &PyDebugOffsets,
     addr: RemoteAddress,
     len: usize,
+    budget: &CaptureBudget,
 ) -> crate::Result<Vec<RemoteAddress>> {
+    let byte_count = len
+        .checked_mul(PTR_BYTES)
+        .ok_or_else(|| crate::Error::InvalidData("tuple pointer array size overflow".into()))?;
+    if !budget.reserve_storage(byte_count) {
+        return Err(crate::Error::InvalidData(
+            "tuple pointer array storage budget exhausted".into(),
+        ));
+    }
     let items_base = checked_remote_offset(addr, offsets.tuple_object.ob_item)?;
-    let items = handle.read_memory(items_base, len.saturating_mul(PTR_BYTES))?;
+    let items = handle.read_memory(items_base, byte_count)?;
     (0..len)
         .map(|i| Ok(RemoteAddress::new(get_member_usize(&items, i * PTR_BYTES)?)))
         .collect()
@@ -120,13 +119,26 @@ impl PtrSequenceCursor {
     }
 }
 
-impl<P: ProcessMemory> ChildCursor<P> for PtrSequenceCursor {
-    fn next(&mut self, handle: &P) -> crate::Result<Option<CursorItem>> {
-        let Some(item) = self.items.get(handle, self.idx)? else {
+impl<P: ProcessMemory> ChildReader<P> for PtrSequenceCursor {
+    fn exact_count(&self) -> Option<usize> {
+        Some(self.items.len())
+    }
+
+    fn next(
+        &mut self,
+        handle: &P,
+        budget: &CaptureBudget,
+    ) -> crate::Result<Option<ChildAddresses>> {
+        if !budget.charge_work(1) {
+            return Err(crate::Error::InvalidData(
+                "sequence scan budget exhausted".into(),
+            ));
+        }
+        let Some(item) = self.items.get(handle, self.idx, budget)? else {
             return Ok(None);
         };
         let addr = RemoteAddress::new(get_member_usize(item, 0)?);
         self.idx += 1;
-        Ok(Some(CursorItem::single(addr)))
+        Ok(Some(ChildAddresses::single(addr)))
     }
 }

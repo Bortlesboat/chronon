@@ -78,6 +78,17 @@ impl<'a> RemoteRead<'a> {
     pub fn new(addr: RemoteAddress, buf: &'a mut [u8]) -> Self {
         Self { addr, buf }
     }
+
+    /// Number of bytes requested by this range.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
 }
 
 /// Trait for reading memory from a remote process.

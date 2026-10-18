@@ -245,11 +245,16 @@ pub(super) fn binding_value<'a>(bindings: &'a [BoundValue], name: &str) -> Optio
 }
 
 pub(super) fn render_plain(
-    preview: &chronon_python_engine::preview::Preview,
-    budget: usize,
+    preview: &chronon_python_engine::preview::CapturedValue,
+    width: usize,
 ) -> String {
-    let styled = crate::value_render::render_preview(preview, budget).styled;
-    chronon_test_support::strip_ansi(&styled)
+    let mut formatter = crate::value_render::Formatter::new(false, 64 << 20, 64 << 20);
+    let rendered = formatter.value(preview, width);
+    assert!(
+        !formatter.exhausted(),
+        "test formatter allowance exhausted: {preview:?}"
+    );
+    rendered.styled
 }
 
 /// Render a named frame's binding at an unbounded width, so the returned string
@@ -263,11 +268,11 @@ pub(super) fn frame_binding_full(
 ) -> String {
     let data = frame_data(threads, required_frames, frame_name);
     let binding = data
-        .bindings
+        .variables()
         .iter()
-        .find(|b| b.name.value == binding_name)
+        .find(|b| b.name().value.equals_str(binding_name))
         .unwrap_or_else(|| panic!("{binding_name} missing"));
-    render_plain(&binding.value, usize::MAX)
+    render_plain(binding.value(), usize::MAX)
 }
 
 pub(super) fn local_value<'a>(bindings: &'a [BoundValue], name: &str) -> &'a str {
@@ -351,11 +356,13 @@ impl LocalFrameDataByThreadExt for LocalFrameDataByThread {
                     .map(|(name, data)| {
                         (
                             name,
-                            data.bindings
-                                .into_iter()
+                            data.variables()
+                                .iter()
                                 .map(|binding| BoundValue {
-                                    name: binding.name.value.clone(),
-                                    value: render_plain(&binding.value, TEST_RENDER_WIDTH),
+                                    name: binding.name().value.to_utf8().expect(
+                                        "fixture binding name must contain Unicode scalars",
+                                    ),
+                                    value: render_plain(binding.value(), TEST_RENDER_WIDTH),
                                 })
                                 .collect(),
                         )

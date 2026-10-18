@@ -357,7 +357,10 @@ fn python_only_render_hides_native_omissions() {
         &dump_opts_from_flags(PythonAwareArgs::default()),
         None,
         &crate::cli::source::SourceSnapshot::default(),
-        false,
+        crate::cli::value_render::FormatOptions {
+            width: 120,
+            color: false,
+        },
     );
 
     // THEN

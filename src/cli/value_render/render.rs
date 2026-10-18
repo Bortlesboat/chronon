@@ -1,758 +1,693 @@
-//! Render a [`Preview`] tree to styled, width-fitted CLI text.
-//!
-//! This is where all display decisions live: escaping and quoting scalars,
-//! choosing brackets for containers, emitting truncation markers, coloring each
-//! token by its structural role, and fitting the whole thing to a character
-//! budget. The engine handed us a marker-free tree of raw data; nothing here
-//! re-parses a rendered string.
+//! Pure presentation of owned values. Every probe shares the caller's allowance.
 
+use super::fit::{Body, ScalarText};
+use super::marker::{chars_count, marker_overhead_for, marker_text};
+use super::small_text::SmallText;
+use super::style::Style;
 use chronon_python_engine::preview::{
-    AtomKind, Bounded, Edge, Omitted, Preview, ScalarPreview, Sentinel,
-};
-use chronon_python_engine::NodeKind;
-
-use super::fit::{fit_scalar, Affixes, BodyUnits, Escape, FittedScalar};
-use super::marker::{chars_count, marker_text, ELLIPSIS};
-use super::style::{
-    style_binding_name, style_bytes, style_constant, style_delimiter, style_key, style_number,
-    style_separator, style_string, style_truncation,
+    CapturedPart, CapturedValue, ChildItem, MissingData, PathType, PythonString, SimpleValue,
+    ValueEntry, ValueIndex, ValueKind, ValueStatus,
 };
 
-/// Below these budgets a child is too cramped to bother rendering.
-const MIN_ANY_CHILD_BUDGET: usize = 6;
-const MIN_CONTAINER_CHILD_BUDGET: usize = 8;
-const EDGE_SEP: &str = ", ";
-
-/// A rendered value: the ANSI-styled text and its *visible* width (excluding
-/// escape codes), so callers can budget without stripping ANSI.
-pub(crate) struct Rendered {
+#[derive(Default)]
+pub(crate) struct FormattedText {
     pub styled: String,
     pub width: usize,
+    /// The display omitted captured data. Source omission stays in the data.
+    pub clipped: bool,
+    cost: usize,
 }
 
-impl Rendered {
-    fn empty() -> Self {
-        Self {
-            styled: String::new(),
-            width: 0,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.width == 0
-    }
-}
-
-/// Render a preview to at most `budget` visible chars.
-pub(crate) fn render_preview(pv: &Preview, budget: usize) -> Rendered {
-    let rendered = match pv {
-        Preview::Scalar(s) => render_scalar(s, budget),
-        Preview::Composite {
-            kind,
-            type_name,
-            items,
-            omitted,
-        } => render_composite(*kind, type_name, items, *omitted, budget),
-    };
-    clamp_to_budget(rendered, budget)
-}
-
-/// Enforce the character-budget limit at the render exit point.
-/// The reported width and rendered value do not exceed `budget`.
-fn clamp_to_budget(rendered: Rendered, budget: usize) -> Rendered {
-    if rendered.width <= budget {
-        return rendered;
-    }
-
-    // No room for body beside the marker: bare (unstyled) clamped ellipsis.
-    if budget <= ELLIPSIS.len() {
-        return Rendered {
-            styled: ELLIPSIS[..budget].to_string(),
-            width: budget,
-        };
-    }
-
-    let keep = budget - ELLIPSIS.len();
-    let mut out = String::new();
-    let mut visible = 0usize;
-    let mut chars = rendered.styled.chars().peekable();
-    while let Some(ch) = chars.next() {
-        // Copy an SGR escape (`\x1b[…m`) verbatim; it adds no visible width.
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            out.push(ch);
-            out.push('[');
-            chars.next();
-            for code_ch in chars.by_ref() {
-                out.push(code_ch);
-                if code_ch.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-            continue;
-        }
-        if visible == keep {
-            break;
-        }
-        out.push(ch);
-        visible += 1;
-    }
-
-    // Close any span left open by the cut, then append the styled marker.
-    out.push_str("\x1b[0m");
-    out.push_str(&style_truncation(ELLIPSIS));
-    Rendered {
-        styled: out,
-        width: visible + ELLIPSIS.len(),
-    }
-}
-
-/// A container/object preview split for multiline display: styled open/close
-/// tokens and one styled body per item, each fitted to `item_budget`. Returned
-/// only for a `Composite` with more than one item, where splitting is worthwhile.
-pub(crate) struct Multiline {
-    pub open: String,
-    pub items: Vec<String>,
-    pub close: String,
-}
-
-pub(crate) fn multiline(pv: &Preview, item_budget: usize) -> Option<Multiline> {
-    let Preview::Composite {
-        kind,
-        type_name,
-        items,
-        omitted,
-    } = pv
-    else {
-        return None;
-    };
-    if items.len() <= 1 {
-        return None;
-    }
-    let b = brackets(*kind, type_name);
-    let open = {
-        let mut s = String::new();
-        if !b.prefix.is_empty() {
-            s.push_str(&style_container_prefix(&b.prefix, *kind));
-        }
-        s.push_str(&style_delimiter(b.open));
-        s
-    };
-    let close = {
-        let mut s = style_delimiter(b.close);
-        if !b.suffix.is_empty() {
-            s.push_str(&style_delimiter(b.suffix));
-        }
-        s
-    };
-
-    let mut rendered_items: Vec<String> = Vec::with_capacity(items.len());
-    let mut dropped_for_budget = 0usize;
-
-    // skip empty lines (lines that don't fit the budget and need to be dropped)
-    for edge in items {
-        let piece = render_edge(edge, item_budget, b.kv_separator);
-        if piece.is_empty() {
-            dropped_for_budget += 1;
-            continue;
-        }
-        rendered_items.push(piece.styled);
-    }
-
-    let displayed = omitted.combine(dropped_for_budget);
-    if let Some(marker) = marker_text(displayed, item_budget) {
-        rendered_items.push(style_truncation(&marker));
-    }
-    Some(Multiline {
-        open,
-        items: rendered_items,
-        close,
-    })
-}
-
-fn render_scalar(s: &ScalarPreview, budget: usize) -> Rendered {
-    match s {
-        ScalarPreview::Atom { text, kind } => {
-            let fitted = fit_scalar(
-                &BodyUnits::Text(text),
-                Escape::None,
-                &Affixes::default(),
-                Omitted::None,
-                budget,
-            );
-            let style = match kind {
-                AtomKind::Constant => style_constant as fn(&str) -> String,
-                AtomKind::Number => style_number as fn(&str) -> String,
-            };
-            style_fitted(&fitted, style)
-        }
-        ScalarPreview::Str(b) => {
-            let fitted = fit_scalar(
-                &BodyUnits::Text(b.as_str()),
-                Escape::Str,
-                &Affixes {
-                    quote: Some('"'),
-                    ..Affixes::default()
-                },
-                b.omitted,
-                budget,
-            );
-            style_fitted(&fitted, style_string)
-        }
-        ScalarPreview::Bytes(b) => {
-            let fitted = fit_scalar(
-                &BodyUnits::Bytes(&b.value),
-                Escape::Byte,
-                &Affixes {
-                    quote: Some('"'),
-                    byte_prefix: true,
-                    ..Affixes::default()
-                },
-                b.omitted,
-                budget,
-            );
-            style_fitted(&fitted, style_bytes)
-        }
-        ScalarPreview::ReprCall { type_name, inner } => {
-            let fitted = fit_scalar(
-                &BodyUnits::Text(inner.as_str()),
-                Escape::Str,
-                &Affixes {
-                    quote: Some('\''),
-                    call: Some(type_name),
-                    ..Affixes::default()
-                },
-                inner.omitted,
-                budget,
-            );
-            // Keep the path's marker inside `Type(...)`, after its quoted string.
-            style_fitted(&fitted, style_string)
-        }
-        ScalarPreview::Addr { type_name, addr } => render_addr(type_name, *addr, budget),
-        ScalarPreview::Sentinel(kind) => {
-            let text = match kind {
-                Sentinel::Unknown => "<?>",
-                Sentinel::Recursion => "<recursion>",
-            };
-            let fitted = fit_scalar(
-                &BodyUnits::Text(text),
-                Escape::None,
-                &Affixes::default(),
-                Omitted::None,
-                budget,
-            );
-            style_fitted(&fitted, style_truncation)
-        }
-    }
-}
-
-fn render_addr(type_name: &str, addr: usize, budget: usize) -> Rendered {
-    use colored::Colorize;
-
-    let chrome = format!("< at 0x{addr:x}>");
-    let chrome_width = chars_count(&chrome);
-    let fitted = fit_scalar(
-        &BodyUnits::Text(type_name),
-        Escape::None,
-        &Affixes::default(),
-        Omitted::None,
-        budget.saturating_sub(chrome_width),
-    );
-
-    let mut styled = String::new();
-    styled.push_str(&"<".bright_black().to_string());
-    styled.push_str(&fitted.body.white().italic().to_string());
-    if !fitted.marker.is_empty() {
-        styled.push_str(&style_truncation(&fitted.marker));
-    }
-    styled.push_str(&" at ".bright_black().to_string());
-    styled.push_str(&format!("0x{addr:x}").bright_black().italic().to_string());
-    styled.push_str(&">".bright_black().to_string());
-
-    Rendered {
-        styled,
-        width: chrome_width + fitted.width,
-    }
-}
-
-/// Style a fitted scalar: the body via `body_style`, the trailing marker as
-/// truncation, distinct spans.
-fn style_fitted(fitted: &FittedScalar, body_style: fn(&str) -> String) -> Rendered {
-    let mut styled = String::new();
-    if !fitted.body.is_empty() {
-        styled.push_str(&body_style(&fitted.body));
-    }
-    if !fitted.marker.is_empty() {
-        styled.push_str(&style_truncation(&fitted.marker));
-    }
-    if !fitted.suffix.is_empty() {
-        styled.push_str(&body_style(fitted.suffix));
-    }
-    Rendered {
-        styled,
-        width: fitted.width,
-    }
-}
-
-/// Bracket/separator vocabulary for a container kind, derived CLI-side from the
-/// coarse kind and the resolved type name.
-struct Brackets {
-    open: &'static str,
-    close: &'static str,
-    prefix: String,
-    suffix: &'static str,
-    kv_separator: &'static str,
-    empty: String,
-    trailing_comma_singleton: bool,
-    /// The prefix is unbounded engine data (a generic object's type name) rather
-    /// than a fixed literal, so it must be width-fit against the budget.
-    dynamic_prefix: bool,
-}
-
-fn brackets(kind: NodeKind, type_name: &str) -> Brackets {
-    match kind {
-        NodeKind::List => Brackets {
-            open: "[",
-            close: "]",
-            prefix: String::new(),
-            suffix: "",
-            kv_separator: "",
-            empty: "[]".to_string(),
-            trailing_comma_singleton: false,
-            dynamic_prefix: false,
-        },
-        NodeKind::Tuple => Brackets {
-            open: "(",
-            close: ")",
-            prefix: String::new(),
-            suffix: "",
-            kv_separator: "",
-            empty: "()".to_string(),
-            trailing_comma_singleton: true,
-            dynamic_prefix: false,
-        },
-        NodeKind::Dict => Brackets {
-            open: "{",
-            close: "}",
-            prefix: String::new(),
-            suffix: "",
-            kv_separator: ": ",
-            empty: "{}".to_string(),
-            trailing_comma_singleton: false,
-            dynamic_prefix: false,
-        },
-        NodeKind::Set if type_name == "frozenset" => Brackets {
-            open: "{",
-            close: "}",
-            prefix: "frozenset(".to_string(),
-            suffix: ")",
-            kv_separator: "",
-            empty: "frozenset()".to_string(),
-            trailing_comma_singleton: false,
-            dynamic_prefix: false,
-        },
-        NodeKind::Set => Brackets {
-            open: "{",
-            close: "}",
-            prefix: String::new(),
-            suffix: "",
-            kv_separator: "",
-            empty: "set()".to_string(),
-            trailing_comma_singleton: false,
-            dynamic_prefix: false,
-        },
-        // Generic object: `Type<attr=…>`.
-        _ => {
-            let name = if type_name.is_empty() {
-                "object"
-            } else {
-                type_name
-            };
-            Brackets {
-                open: "<",
-                close: ">",
-                prefix: name.to_string(),
-                suffix: "",
-                kv_separator: "=",
-                // Unused: a dynamic prefix takes the assembly path even when
-                // empty, so the `Type<>` form is built there, not from here.
-                empty: String::new(),
-                trailing_comma_singleton: false,
-                dynamic_prefix: true,
-            }
-        }
-    }
-}
-
-fn render_composite(
-    kind: NodeKind,
-    type_name: &str,
-    items: &[Edge],
-    planner_omitted: Omitted,
-    budget: usize,
-) -> Rendered {
-    let b = brackets(kind, type_name);
-
-    if items.is_empty() && !planner_omitted.is_some() && !b.dynamic_prefix {
-        return style_container_text(&b.empty);
-    }
-
-    let suffix_len = chars_count(b.suffix);
-    let open_len = chars_count(b.open);
-    let close_len = chars_count(b.close);
-
-    // A dynamic prefix (a generic type name) is unbounded engine data, so fit it
-    // to what's left after the brackets.
-    let (prefix_styled, prefix_len) = fit_prefix(
-        &b,
-        kind,
-        budget.saturating_sub(open_len + close_len + suffix_len),
-    );
-
-    let mut inner = String::new(); // styled inner (between open and close)
-    let mut inner_width = 0usize; // visible width accumulated into `inner`
-    let mut remaining = budget.saturating_sub(prefix_len + suffix_len + open_len + close_len);
-    let mut first = true;
-    let total = items.len();
-    let mut shown = 0usize;
-
-    for edge in items {
-        if remaining < MIN_ANY_CHILD_BUDGET {
-            break;
-        }
-        let comma_len = if first { 0 } else { chars_count(EDGE_SEP) };
-        if remaining <= comma_len {
-            break;
-        }
-        let edge_budget = remaining - comma_len;
-
-        let mut piece = render_edge(edge, edge_budget, b.kv_separator);
-        if piece.is_empty() || piece.width > edge_budget {
-            break;
-        }
-
-        // Less than `, ...` cannot fit another child. Shorten this one only
-        // when a separate marker is needed, then stop rendering children.
-        let tail_marker = if edge_budget - piece.width < EDGE_SEP.len() + ELLIPSIS.len() {
-            marker_text(
-                planner_omitted.combine(total - shown - 1),
-                edge_budget.saturating_sub(EDGE_SEP.len()),
-            )
-        } else {
-            None
-        };
-        if let Some(marker) = &tail_marker {
-            let child_budget = edge_budget.saturating_sub(EDGE_SEP.len() + chars_count(marker));
-            piece = render_edge(edge, child_budget, b.kv_separator);
-            if piece.is_empty() {
-                break;
-            }
-        }
-
-        if !first {
-            inner.push_str(&style_separator(EDGE_SEP));
-            inner_width += chars_count(EDGE_SEP);
-        }
-        inner.push_str(&piece.styled);
-        inner_width += piece.width;
-        remaining = remaining.saturating_sub(comma_len + piece.width);
-        first = false;
-        shown += 1;
-        if tail_marker.is_some() {
-            break;
-        }
-    }
-
-    // Merge planner-omitted children with any dropped for budget.
-    let dropped_for_budget = total - shown;
-    let displayed = planner_omitted.combine(dropped_for_budget);
-
-    let marker_budget = remaining.saturating_sub(if first { 0 } else { EDGE_SEP.len() });
-    if let Some(marker) = marker_text(displayed, marker_budget) {
-        if !first {
-            inner.push_str(&style_separator(EDGE_SEP));
-            inner_width += EDGE_SEP.len();
-        }
-        inner.push_str(&style_truncation(&marker));
-        inner_width += chars_count(&marker);
-    } else if b.trailing_comma_singleton && shown == 1 && !displayed.is_some() && remaining >= 1 {
-        inner.push_str(&style_separator(","));
-        inner_width += 1;
-    }
-
-    // Assemble: prefix + open + inner + close + suffix.
-    let mut styled = String::new();
-    styled.push_str(&prefix_styled);
-    styled.push_str(&style_delimiter(b.open));
-    styled.push_str(&inner);
-    styled.push_str(&style_delimiter(b.close));
-    if !b.suffix.is_empty() {
-        styled.push_str(&style_delimiter(b.suffix));
-    }
-
-    let width = prefix_len + open_len + inner_width + close_len + suffix_len;
-    Rendered { styled, width }
-}
-
-/// Fit and style a container prefix to `budget`, returning styled text and its
-/// visible width. A fixed prefix (`frozenset(`, or none) is emitted whole and
-/// the final clamp handles it. A dynamic prefix (a generic type name) is
-/// unbounded engine data, so it is width-fit with a counted marker
-/// (`LongNa...(+66)`) rather than left to overflow into a bare `...`.
-fn fit_prefix(b: &Brackets, kind: NodeKind, budget: usize) -> (String, usize) {
-    if b.prefix.is_empty() {
-        return (String::new(), 0);
-    }
-    if !b.dynamic_prefix {
-        return (
-            style_container_prefix(&b.prefix, kind),
-            chars_count(&b.prefix),
-        );
-    }
-    let FittedScalar {
-        body,
-        marker,
-        width,
-        ..
-    } = fit_scalar(
-        &BodyUnits::Text(&b.prefix),
-        Escape::Str,
-        &Affixes::default(),
-        Omitted::None,
-        budget,
-    );
-    let mut styled = style_container_prefix(&body, kind);
-    if !marker.is_empty() {
-        styled.push_str(&style_truncation(&marker));
-    }
-    (styled, width)
-}
-
-/// Accumulates the styled fragments of one edge while tracking the visible
-/// width still available for the rest of it.
-struct EdgeBuilder {
-    styled: String,
-    width: usize,
-    remaining: usize,
-}
-
-impl EdgeBuilder {
-    fn new(budget: usize) -> Self {
-        Self {
-            styled: String::new(),
-            width: 0,
-            remaining: budget,
-        }
-    }
-
-    /// Append already-styled text of known visible width, debiting the budget.
-    fn push(&mut self, styled: &str, width: usize) {
-        self.styled.push_str(styled);
-        self.width += width;
-        self.remaining = self.remaining.saturating_sub(width);
-    }
-
-    /// Fit `child` into the remaining budget and append it. Returns `None`
-    /// when the child needs more room than is left or renders to nothing.
-    fn push_child(&mut self, child: &Preview) -> Option<()> {
-        let floor = match child {
-            Preview::Composite { .. } => MIN_CONTAINER_CHILD_BUDGET,
-            Preview::Scalar(_) => MIN_ANY_CHILD_BUDGET,
-        };
-        if self.remaining < floor {
+impl FormattedText {
+    pub(crate) fn append(&mut self, other: Self, formatter: &mut Formatter) -> Option<()> {
+        let cost = self.cost.checked_add(other.cost)?;
+        if !formatter.charge_work(other.cost) || !formatter.reserve_text(&mut self.styled, cost) {
             return None;
         }
-        let rendered = render_preview(child, self.remaining);
-        if rendered.is_empty() {
-            return None;
-        }
-        self.push(&rendered.styled, rendered.width);
+        self.styled.push_str(&other.styled);
+        self.cost = cost;
+        self.width += other.width;
+        self.clipped |= other.clipped;
         Some(())
     }
 }
 
-/// Render one edge to at most `budget`, matching its three concrete shapes: a
-/// bare list/set element, a `key: value` dict entry, or a `label=value` object
-/// attribute.
-fn render_edge(edge: &Edge, budget: usize, kv_sep: &'static str) -> Rendered {
-    let mut b = EdgeBuilder::new(budget);
-    match render_edge_into(&mut b, edge, kv_sep) {
-        Some(()) => Rendered {
-            styled: b.styled,
-            width: b.width,
-        },
-        None => Rendered::empty(),
-    }
+pub(crate) struct ValueLines {
+    pub open: FormattedText,
+    pub items: Vec<FormattedText>,
+    pub close: FormattedText,
 }
 
-/// Build the edge into `b`, or return `None` if any part cannot fit. In that
-/// case, the caller discards the whole edge.
-fn render_edge_into(b: &mut EdgeBuilder, edge: &Edge, kv_sep: &'static str) -> Option<()> {
-    let kv_sep_len = chars_count(kv_sep);
-    match edge {
-        Edge::Value(value) => b.push_child(value),
-
-        Edge::Attr { label, value } => {
-            let (label_text, label_width) = render_attr_label(label);
-            // Reserve `label=` and leave at least a scalar's minimum for the value.
-            if b.remaining < label_width + kv_sep_len + MIN_ANY_CHILD_BUDGET {
-                return None;
-            }
-            b.push(&label_text, label_width);
-            b.push(&style_delimiter(kv_sep), kv_sep_len);
-            b.push_child(value)
-        }
-
-        Edge::KeyValue { key, value } => {
-            b.push_child(key)?;
-            // Reserve `: ` and leave at least a scalar's minimum for the value.
-            if b.remaining < kv_sep_len + MIN_ANY_CHILD_BUDGET {
-                return None;
-            }
-            b.push(&style_delimiter(kv_sep), kv_sep_len);
-            b.push_child(value)
-        }
-    }
+#[derive(Clone, Copy)]
+pub(crate) struct FormatOptions {
+    pub width: usize,
+    pub color: bool,
 }
 
-/// Render an object-attribute label: bare for identifiers, `["not an id"]` for
-/// everything else. Returns styled text and its visible width.
-fn render_attr_label(label: &Bounded<String>) -> (String, usize) {
-    if is_ascii_identifier(label.as_str()) {
-        let text = label.as_str();
-        (style_key(text), chars_count(text))
-    } else {
-        // Non-identifier: quote + escape + bracket-wrap, styled as a string key.
-        let fitted = fit_scalar(
-            &BodyUnits::Text(label.as_str()),
-            Escape::Str,
-            &Affixes {
-                quote: Some('"'),
-                brackets: true,
-                ..Affixes::default()
+/// One allowance for a dump, including failed probes and discarded fragments.
+pub(crate) struct Formatter {
+    color: bool,
+    work: usize,
+    bytes: usize,
+    exhausted: bool,
+}
+
+impl Formatter {
+    pub(crate) fn new(color: bool, work: usize, bytes: usize) -> Self {
+        Self {
+            color,
+            work,
+            bytes,
+            exhausted: false,
+        }
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    pub(crate) fn charge_work(&mut self, amount: usize) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        match self.work.checked_sub(amount) {
+            Some(left) => {
+                self.work = left;
+                true
+            }
+            None => {
+                self.exhausted = true;
+                false
+            }
+        }
+    }
+
+    pub(crate) fn charge_bytes(&mut self, amount: usize) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        match self.bytes.checked_sub(amount) {
+            Some(left) => {
+                self.bytes = left;
+                true
+            }
+            None => {
+                self.exhausted = true;
+                false
+            }
+        }
+    }
+
+    pub(crate) fn push<T>(&mut self, output: &mut Vec<T>, value: T) -> Option<()> {
+        if self.exhausted {
+            return None;
+        }
+        if output.len() == output.capacity() {
+            let capacity = (output.len() + 1).max(output.capacity().saturating_mul(2));
+            if !self.charge_bytes(capacity.checked_mul(std::mem::size_of::<T>())?) {
+                return None;
+            }
+            output.reserve_exact(capacity - output.len());
+        }
+        output.push(value);
+        Some(())
+    }
+
+    pub(super) fn reserve_text(&mut self, text: &mut String, required: usize) -> bool {
+        if required <= text.capacity() {
+            return true;
+        }
+        let capacity = required.max(text.capacity().saturating_mul(2));
+        if !self.charge_bytes(capacity) {
+            return false;
+        }
+        text.reserve_exact(capacity - text.len());
+        true
+    }
+
+    pub(crate) fn token(&mut self, text: &str, style: Style) -> Option<FormattedText> {
+        if text.is_empty() {
+            return Some(FormattedText::default());
+        }
+        let mut owned = String::new();
+        if !self.reserve_text(&mut owned, text.len().checked_add(16)?) {
+            return None;
+        }
+        owned.push_str(text);
+        self.token_owned(owned, style)
+    }
+
+    pub(super) fn token_owned(&mut self, mut text: String, style: Style) -> Option<FormattedText> {
+        if text.is_empty() {
+            return Some(FormattedText::default());
+        }
+        let cost = text.len().checked_add(16)?;
+        if !self.charge_work(cost) || !self.reserve_text(&mut text, cost) {
+            return None;
+        }
+        let width = chars_count(&text);
+        if self.color {
+            let prefix = SmallText::new(format_args!("\x1b[{}m", style.code()));
+            text.insert_str(0, &prefix);
+            text.push_str("\x1b[0m");
+        }
+        Some(FormattedText {
+            styled: text,
+            width,
+            clipped: false,
+            cost,
+        })
+    }
+
+    pub(super) fn omission(
+        &mut self,
+        omitted: MissingData,
+        width: usize,
+        clipped: bool,
+    ) -> FormattedText {
+        let marker = marker_text(omitted, width).unwrap_or_default();
+        let marker = &marker[..marker.len().min(width)]; // All marker syntax is ASCII.
+        let mut result = self.token(marker, Style::Omission).unwrap_or_default();
+        result.clipped = clipped || self.exhausted;
+        result
+    }
+
+    /// A bounded probe returns reusable text only when all captured content fits.
+    pub(crate) fn probe(&mut self, value: &CapturedValue, width: usize) -> Option<FormattedText> {
+        self.format_entry(value, value.root(), width, true, 0)
+    }
+
+    pub(crate) fn value(&mut self, value: &CapturedValue, width: usize) -> FormattedText {
+        if !matches!(value.entry(value.root()), Some(ValueEntry::Simple(_))) {
+            if let Some(rendered) = self.probe(value, width) {
+                return rendered;
+            }
+        }
+        self.format_entry(value, value.root(), width, false, 0)
+            .unwrap_or_else(|| self.omission(MissingData::Unknown, width, true))
+    }
+
+    pub(crate) fn name(
+        &mut self,
+        name: &CapturedPart<PythonString>,
+        width: usize,
+    ) -> FormattedText {
+        self.scalar_text(
+            ScalarText {
+                body: Body::Points(name.value.codepoints()),
+                open: "",
+                close: "",
+                omitted: name.omitted,
+                style: Style::Name,
             },
-            label.omitted,
-            usize::MAX,
-        );
-        let styled = style_string(&fitted.body);
-        (styled, fitted.width)
+            width,
+            false,
+        )
+        .unwrap_or_else(|| self.omission(name.omitted.combine(name.value.len()), width, true))
+    }
+
+    fn format_entry(
+        &mut self,
+        value: &CapturedValue,
+        id: ValueIndex,
+        width: usize,
+        exact: bool,
+        depth: usize,
+    ) -> Option<FormattedText> {
+        if !self.charge_work(1) {
+            return None;
+        }
+        // Captured values have depth <= 3. Also bound recursion for public manual arenas.
+        if depth >= 64 {
+            return if exact {
+                None
+            } else {
+                Some(self.omission(MissingData::Unknown, width, true))
+            };
+        }
+        match value.entry(id)? {
+            ValueEntry::Simple(scalar) => self.scalar(scalar, width, exact),
+            ValueEntry::Children {
+                kind,
+                type_name,
+                items,
+                omitted,
+            } => {
+                let (open, close) = self.brackets(
+                    *kind,
+                    type_name,
+                    items.is_empty() && !omitted.is_some(),
+                    width,
+                    exact,
+                )?;
+                let singleton = *kind == ValueKind::Tuple && items.len() == 1 && !omitted.is_some();
+                let fixed = open.width + close.width + usize::from(singleton);
+                if fixed > width {
+                    return None;
+                }
+                let mut result = open;
+                let mut shown = 0usize;
+                for edge in items {
+                    let separator = usize::from(shown > 0) * 2;
+                    let tail = omitted.combine(items.len() - shown - 1);
+                    let reserve = if exact {
+                        0
+                    } else if tail.is_some() {
+                        2 + marker_overhead_for(tail)
+                    } else {
+                        0
+                    };
+                    let room = width.saturating_sub(
+                        result.width + close.width + separator + usize::from(singleton) + reserve,
+                    );
+                    let Some(piece) = self.edge(value, edge, room, exact, depth + 1) else {
+                        if exact {
+                            return None;
+                        }
+                        break;
+                    };
+                    if piece.width == 0 {
+                        if exact {
+                            return None;
+                        }
+                        break;
+                    }
+                    if shown > 0 {
+                        result.append(self.token(", ", Style::Separator)?, self)?;
+                    }
+                    result.append(piece, self)?;
+                    shown += 1;
+                }
+                let missing = omitted.combine(items.len() - shown);
+                if missing.is_some() {
+                    let separator = usize::from(shown > 0) * 2;
+                    let room = width.saturating_sub(result.width + close.width + separator);
+                    let marker = marker_text(missing, room).unwrap_or_default();
+                    if room < marker.len() {
+                        return None;
+                    }
+                    if shown > 0 {
+                        result.append(self.token(", ", Style::Separator)?, self)?;
+                    }
+                    result.append(self.omission(missing, room, shown < items.len()), self)?;
+                } else if singleton {
+                    result.append(self.token(",", Style::Separator)?, self)?;
+                }
+                result.append(close, self)?;
+                (result.width <= width).then_some(result)
+            }
+        }
+    }
+
+    fn edge(
+        &mut self,
+        value: &CapturedValue,
+        edge: &ChildItem,
+        width: usize,
+        exact: bool,
+        depth: usize,
+    ) -> Option<FormattedText> {
+        if !self.charge_work(1) {
+            return None;
+        }
+        match edge {
+            ChildItem::Value(child) => self.format_entry(value, *child, width, exact, depth),
+            ChildItem::KeyValue { key, value: child } => {
+                let mut result =
+                    self.format_entry(value, *key, width.saturating_sub(3), true, depth)?;
+                if result.width + 3 > width {
+                    return None;
+                }
+                result.append(self.token(": ", Style::Separator)?, self)?;
+                let room = width.saturating_sub(result.width);
+                result.append(self.format_entry(value, *child, room, exact, depth)?, self)?;
+                Some(result)
+            }
+            ChildItem::Attr {
+                label,
+                value: child,
+            } => {
+                if !self.charge_work(label.value.len()) {
+                    return None;
+                }
+                let identifier =
+                    !label.omitted.is_some() && ascii_identifier(label.value.codepoints());
+                let (open, close) = if identifier { ("", "") } else { ("[\"", "\"]") };
+                let mut result = self.scalar_text(
+                    ScalarText {
+                        body: Body::Points(label.value.codepoints()),
+                        open,
+                        close,
+                        omitted: label.omitted,
+                        style: Style::Key,
+                    },
+                    width.saturating_sub(4),
+                    exact,
+                )?;
+                if result.width + 2 > width {
+                    return None;
+                }
+                result.append(self.token("=", Style::Separator)?, self)?;
+                let room = width.saturating_sub(result.width);
+                result.append(self.format_entry(value, *child, room, exact, depth)?, self)?;
+                Some(result)
+            }
+        }
+    }
+
+    fn atom(
+        &mut self,
+        text: &str,
+        style: Style,
+        width: usize,
+        exact: bool,
+    ) -> Option<FormattedText> {
+        if text.len() <= width {
+            self.token(text, style)
+        } else if exact {
+            None
+        } else {
+            Some(self.omission(MissingData::Unknown, width, true))
+        }
+    }
+
+    fn scalar(&mut self, value: &SimpleValue, width: usize, exact: bool) -> Option<FormattedText> {
+        match value {
+            SimpleValue::None => self.atom("None", Style::Constant, width, exact),
+            SimpleValue::Bool(value) => self.atom(
+                if *value { "True" } else { "False" },
+                Style::Constant,
+                width,
+                exact,
+            ),
+            SimpleValue::Int(value) => self.atom(
+                &SmallText::new(format_args!("{value}")),
+                Style::Number,
+                width,
+                exact,
+            ),
+            SimpleValue::Float(bits) => {
+                let value = f64::from_bits(*bits);
+                let text = if value.is_nan() {
+                    SmallText::new(format_args!("nan"))
+                } else {
+                    SmallText::new(format_args!("{value:?}"))
+                };
+                self.atom(&text, Style::Number, width, exact)
+            }
+            SimpleValue::Str(value) => self.scalar_text(
+                ScalarText {
+                    body: Body::Points(value.value.codepoints()),
+                    open: "\"",
+                    close: "\"",
+                    omitted: value.omitted,
+                    style: Style::String,
+                },
+                width,
+                exact,
+            ),
+            SimpleValue::Bytes(value) => self.scalar_text(
+                ScalarText {
+                    body: Body::Bytes(&value.value),
+                    open: "b\"",
+                    close: "\"",
+                    omitted: value.omitted,
+                    style: Style::Bytes,
+                },
+                width,
+                exact,
+            ),
+            SimpleValue::Status(sentinel) => {
+                let text = match sentinel {
+                    ValueStatus::Recursion => "<recursion>",
+                    _ => "<?>",
+                };
+                self.atom(text, Style::Omission, width, exact)
+            }
+            SimpleValue::Addr { type_name, addr } => {
+                let mut result = self.token("<", Style::Delimiter)?;
+                let suffix = SmallText::new(format_args!(" at 0x{addr:x}>"));
+                if suffix.len() + 1 > width {
+                    return None;
+                }
+                result.append(
+                    self.type_name(type_name, width - suffix.len() - 1, exact)?,
+                    self,
+                )?;
+                result.append(self.token(&suffix, Style::Delimiter)?, self)?;
+                Some(result)
+            }
+            SimpleValue::Path {
+                type_name,
+                flavor,
+                path,
+            } => {
+                let mut result = self.type_name(type_name, width.saturating_sub(5), exact)?;
+                result.append(self.token("(", Style::Delimiter)?, self)?;
+                if result.width + 3 > width {
+                    return None;
+                }
+                let body = if *flavor == PathType::Windows {
+                    Body::WindowsPath(path.value.codepoints())
+                } else {
+                    Body::Points(path.value.codepoints())
+                };
+                let room = width.saturating_sub(result.width + 1);
+                result.append(
+                    self.scalar_text(
+                        ScalarText {
+                            body,
+                            open: "'",
+                            close: "'",
+                            omitted: path.omitted,
+                            style: Style::String,
+                        },
+                        room,
+                        exact,
+                    )?,
+                    self,
+                )?;
+                result.append(self.token(")", Style::Delimiter)?, self)?;
+                Some(result)
+            }
+        }
+    }
+
+    fn type_name(
+        &mut self,
+        name: &CapturedPart<Vec<u8>>,
+        width: usize,
+        exact: bool,
+    ) -> Option<FormattedText> {
+        if name.value.is_empty() && !name.omitted.is_some() {
+            return self.atom("object", Style::Type, width, exact);
+        }
+        self.scalar_text(
+            ScalarText {
+                body: Body::TypeName(&name.value),
+                open: "",
+                close: "",
+                omitted: name.omitted,
+                style: Style::Type,
+            },
+            width,
+            exact,
+        )
+    }
+
+    fn brackets(
+        &mut self,
+        kind: ValueKind,
+        name: &CapturedPart<Vec<u8>>,
+        empty: bool,
+        width: usize,
+        exact: bool,
+    ) -> Option<(FormattedText, FormattedText)> {
+        let frozen =
+            kind == ValueKind::Set && name.value == b"frozenset" && !name.omitted.is_some();
+        let (open, close) = match kind {
+            ValueKind::List => ("[", "]"),
+            ValueKind::Tuple => ("(", ")"),
+            ValueKind::Dict => ("{", "}"),
+            ValueKind::Set if empty => {
+                if frozen {
+                    ("frozenset(", ")")
+                } else {
+                    ("set(", ")")
+                }
+            }
+            ValueKind::Set if frozen => ("frozenset({", "})"),
+            ValueKind::Set => ("{", "}"),
+            _ => ("<", ">"),
+        };
+        let mut prefix = if kind == ValueKind::Generic {
+            self.type_name(name, width.saturating_sub(2), exact)?
+        } else {
+            FormattedText::default()
+        };
+        prefix.append(self.token(open, Style::Delimiter)?, self)?;
+        Some((prefix, self.token(close, Style::Delimiter)?))
+    }
+
+    pub(crate) fn multiline(&mut self, value: &CapturedValue, width: usize) -> Option<ValueLines> {
+        let ValueEntry::Children {
+            kind,
+            type_name,
+            items,
+            omitted,
+        } = value.entry(value.root())?
+        else {
+            return None;
+        };
+        if items.len() <= 1 {
+            return None;
+        }
+        let (open, close) = self.brackets(*kind, type_name, false, width, false)?;
+        let mut output = Vec::new();
+        let mut shown = 0;
+        for edge in items {
+            if !self.charge_work(1) {
+                break;
+            }
+            let Some(piece) = self.edge(value, edge, width, false, 1) else {
+                break;
+            };
+            if piece.width == 0 {
+                break;
+            }
+            self.push(&mut output, piece)?;
+            shown += 1;
+        }
+        if omitted.is_some() || shown < items.len() {
+            let marker = self.omission(
+                omitted.combine(items.len() - shown),
+                width,
+                shown < items.len(),
+            );
+            self.push(&mut output, marker)?;
+        }
+        Some(ValueLines {
+            open,
+            items: output,
+            close,
+        })
     }
 }
 
-/// Escape, width-fit, and style a binding/argument name.
-pub(crate) fn render_name(name: &Bounded<String>, budget: usize) -> (String, usize) {
-    let scalar = fit_scalar(
-        &BodyUnits::Text(name.as_str()),
-        Escape::Str,
-        &Affixes::default(),
-        name.omitted,
-        budget,
-    );
-    let mut styled = style_binding_name(&scalar.body);
-    if !scalar.marker.is_empty() {
-        styled.push_str(&style_truncation(&scalar.marker));
-    }
-    (styled, scalar.width)
-}
-
-fn is_ascii_identifier(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
+fn ascii_identifier(points: &[u32]) -> bool {
+    let is_start = |point: u32| {
+        point == u32::from('_') || u8::try_from(point).is_ok_and(|byte| byte.is_ascii_alphabetic())
     };
-    if !(first == b'_' || first.is_ascii_alphabetic()) {
-        return false;
-    }
-    bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
-}
-
-fn style_container_text(text: &str) -> Rendered {
-    // An empty container marker (`[]`, `set()`, `Type<>`): delimiters dim.
-    Rendered {
-        styled: style_delimiter(text),
-        width: chars_count(text),
-    }
-}
-
-fn style_container_prefix(prefix: &str, kind: NodeKind) -> String {
-    use colored::Colorize;
-    match kind {
-        // Generic object type name: white italic (matches the old renderer).
-        NodeKind::Generic => prefix.white().italic().to_string(),
-        // `frozenset(` prefix: dim like a delimiter.
-        _ => style_delimiter(prefix),
-    }
+    points.first().is_some_and(|point| is_start(*point))
+        && points.iter().all(|point| {
+            is_start(*point) || u8::try_from(*point).is_ok_and(|byte| byte.is_ascii_digit())
+        })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{composite, Child as ChildItem};
     use super::*;
+    fn formatter() -> Formatter {
+        Formatter::new(true, 100_000_000, 100_000_000)
+    }
+    fn render_preview(value: &CapturedValue, width: usize) -> FormattedText {
+        formatter().value(value, width)
+    }
+    fn multiline(value: &CapturedValue, width: usize) -> Option<ValueLines> {
+        formatter().multiline(value, width)
+    }
     use chronon_test_support::strip_ansi;
 
-    fn plain(preview: &Preview, budget: usize) -> String {
+    fn plain(preview: &CapturedValue, budget: usize) -> String {
         strip_ansi(&render_preview(preview, budget).styled)
     }
 
-    fn atom(text: &str, kind: AtomKind) -> Preview {
-        Preview::Scalar(ScalarPreview::Atom {
-            text: text.to_string(),
-            kind,
-        })
+    fn int(value: i64) -> CapturedValue {
+        CapturedValue::simple(SimpleValue::Int(value))
     }
 
-    fn str_scalar(value: &str, omitted: Omitted) -> Preview {
-        Preview::Scalar(ScalarPreview::Str(Bounded::partial(
-            value.to_string(),
+    fn str_scalar(value: &str, omitted: MissingData) -> CapturedValue {
+        CapturedValue::simple(SimpleValue::Str(CapturedPart::partial(
+            value.into(),
             omitted,
         )))
     }
 
-    fn composite(kind: NodeKind, type_name: &str, items: Vec<Edge>, omitted: Omitted) -> Preview {
-        Preview::Composite {
-            kind,
-            type_name: type_name.to_string(),
-            items,
-            omitted,
+    #[test]
+    fn allowance_exhaustion_cannot_resume_with_a_smaller_charge() {
+        let mut formatter = Formatter::new(false, 10, 10);
+        assert!(!formatter.charge_work(11));
+        assert!(!formatter.charge_work(1));
+        assert!(!formatter.charge_bytes(1));
+        assert!(formatter.token("...", Style::Omission).is_none());
+        assert!(formatter.push(&mut Vec::with_capacity(1), 1).is_none());
+    }
+
+    #[test]
+    fn exhausted_container_never_loses_its_omission_marker() {
+        let value = composite(
+            ValueKind::List,
+            "",
+            vec![ChildItem::Value(int(1)), ChildItem::Value(int(2))],
+            MissingData::Count(3),
+        );
+        for allowance in 0..2_000 {
+            for color in [false, true] {
+                let mut formatter = Formatter::new(color, allowance, allowance);
+                let rendered = formatter.value(&value, 80);
+                let text = strip_ansi(&rendered.styled);
+                assert!(
+                    text.is_empty() || text.contains("..."),
+                    "allowance={allowance}, output={text:?}"
+                );
+            }
         }
     }
 
     #[test]
     fn scalar_string_is_quoted() {
-        assert_eq!(plain(&str_scalar("hello", Omitted::None), 80), "\"hello\"");
+        assert_eq!(
+            plain(&str_scalar("hello", MissingData::None), 80),
+            "\"hello\""
+        );
     }
 
     #[test]
     fn string_marker_sits_after_closing_quote() {
         // The counted marker is a separate span *after* the closing quote.
-        let pv = str_scalar("AAAA", Omitted::Count(59));
+        let pv = str_scalar("AAAA", MissingData::Count(59));
         assert_eq!(plain(&pv, 80), "\"AAAA\"...(+59)");
 
-        let pv = str_scalar("é🦀\nrest", Omitted::Count(59));
+        let pv = str_scalar("é🦀\nrest", MissingData::Count(59));
         for (budget, expected) in [
             (11, "\"é\"...(+65)"),
             (13, "\"é🦀\"...(+64)"),
-            (14, "\"é🦀\\n\"...(+63)"),
+            (14, "\"é🦀\"...(+64)"),
+            (15, "\"é🦀\\n\"...(+63)"),
         ] {
             assert_eq!(plain(&pv, budget), expected);
         }
         assert_eq!(
-            plain(&str_scalar("\u{202e}rest", Omitted::Count(59)), 11),
+            plain(&str_scalar("\u{202e}rest", MissingData::Count(59)), 11),
             "\"\"...(+64)"
         );
     }
 
     #[test]
     fn bytes_render_as_b_literal() {
-        let pv = Preview::Scalar(ScalarPreview::Bytes(Bounded::complete(vec![0xff, b'A'])));
+        let pv =
+            CapturedValue::simple(SimpleValue::Bytes(CapturedPart::complete(vec![0xff, b'A'])));
         assert_eq!(plain(&pv, 80), "b\"\\xffA\"");
 
-        let pv = Preview::Scalar(ScalarPreview::Bytes(Bounded::partial(
+        let pv = CapturedValue::simple(SimpleValue::Bytes(CapturedPart::partial(
             vec![0xff, b'A', b'\n'],
-            Omitted::Count(9),
+            MissingData::Count(9),
         )));
         for (budget, expected) in [
             (14, "b\"\"...(+12)"),
             (16, "b\"\\xffA\"...(+10)"),
-            (17, "b\"\\xffA\"...(+10)"),
+            (17, "b\"\\xffA\\n\"...(+9)"),
             (18, "b\"\\xffA\\n\"...(+9)"),
         ] {
             assert_eq!(plain(&pv, budget), expected);
@@ -760,54 +695,63 @@ mod tests {
     }
 
     #[test]
-    fn atoms_render_verbatim() {
-        assert_eq!(plain(&atom("None", AtomKind::Constant), 80), "None");
-        assert_eq!(plain(&atom("42", AtomKind::Number), 80), "42");
+    fn none_and_integers_render_as_python_literals() {
+        assert_eq!(plain(&CapturedValue::simple(SimpleValue::None), 80), "None");
+        assert_eq!(plain(&int(42), 80), "42");
     }
 
     #[test]
     fn empty_and_populated_list() {
         assert_eq!(
-            plain(&composite(NodeKind::List, "", vec![], Omitted::None), 80),
+            plain(
+                &composite(ValueKind::List, "", vec![], MissingData::None),
+                80
+            ),
             "[]"
         );
-        let items = vec![
-            Edge::Value(atom("1", AtomKind::Number)),
-            Edge::Value(atom("2", AtomKind::Number)),
-        ];
+        let items = vec![ChildItem::Value(int(1)), ChildItem::Value(int(2))];
         assert_eq!(
-            plain(&composite(NodeKind::List, "", items, Omitted::None), 80),
+            plain(
+                &composite(ValueKind::List, "", items, MissingData::None),
+                80
+            ),
             "[1, 2]"
         );
     }
 
     #[test]
     fn singleton_tuple_has_trailing_comma() {
-        let items = vec![Edge::Value(atom("1", AtomKind::Number))];
+        let items = vec![ChildItem::Value(int(1))];
         assert_eq!(
-            plain(&composite(NodeKind::Tuple, "", items, Omitted::None), 80),
+            plain(
+                &composite(ValueKind::Tuple, "", items, MissingData::None),
+                80
+            ),
             "(1,)"
         );
     }
 
     #[test]
     fn dict_uses_kv_separator() {
-        let items = vec![Edge::KeyValue {
-            key: str_scalar("k", Omitted::None),
-            value: atom("1", AtomKind::Number),
+        let items = vec![ChildItem::KeyValue {
+            key: str_scalar("k", MissingData::None),
+            value: int(1),
         }];
         assert_eq!(
-            plain(&composite(NodeKind::Dict, "", items, Omitted::None), 80),
+            plain(
+                &composite(ValueKind::Dict, "", items, MissingData::None),
+                80
+            ),
             "{\"k\": 1}"
         );
     }
 
     #[test]
     fn frozenset_wraps_in_call() {
-        let items = vec![Edge::Value(atom("1", AtomKind::Number))];
+        let items = vec![ChildItem::Value(int(1))];
         assert_eq!(
             plain(
-                &composite(NodeKind::Set, "frozenset", items, Omitted::None),
+                &composite(ValueKind::Set, "frozenset", items, MissingData::None),
                 80
             ),
             "frozenset({1})"
@@ -815,39 +759,36 @@ mod tests {
     }
 
     #[test]
-    fn planner_omitted_container_shows_counted_marker() {
-        let items = vec![
-            Edge::Value(atom("1", AtomKind::Number)),
-            Edge::Value(atom("2", AtomKind::Number)),
-        ];
-        // 12 total, 2 planned -> 10 omitted.
-        let pv = composite(NodeKind::List, "", items, Omitted::Count(10));
+    fn capture_omitted_container_shows_counted_marker() {
+        let items = vec![ChildItem::Value(int(1)), ChildItem::Value(int(2))];
+        // 12 total, 2 captured, 10 omitted.
+        let pv = composite(ValueKind::List, "", items, MissingData::Count(10));
         assert_eq!(plain(&pv, 80), "[1, 2, ...(+10)]");
     }
 
     #[test]
     fn object_attrs_render_as_type_angle_brackets() {
         let items = vec![
-            Edge::Attr {
-                label: Bounded::complete("x".to_string()),
-                value: atom("1", AtomKind::Number),
+            ChildItem::Attr {
+                label: CapturedPart::complete("x".into()),
+                value: int(1),
             },
-            Edge::Attr {
-                label: Bounded::complete("y".to_string()),
-                value: atom("2", AtomKind::Number),
+            ChildItem::Attr {
+                label: CapturedPart::complete("y".into()),
+                value: int(2),
             },
         ];
-        let pv = composite(NodeKind::Generic, "Point", items, Omitted::None);
+        let pv = composite(ValueKind::Generic, "Point", items, MissingData::None);
         assert_eq!(plain(&pv, 80), "Point<x=1, y=2>");
     }
 
     #[test]
     fn non_identifier_attr_label_is_bracket_wrapped() {
-        let items = vec![Edge::Attr {
-            label: Bounded::complete("not an id".to_string()),
-            value: atom("1", AtomKind::Number),
+        let items = vec![ChildItem::Attr {
+            label: CapturedPart::complete("not an id".into()),
+            value: int(1),
         }];
-        let pv = composite(NodeKind::Generic, "T", items, Omitted::None);
+        let pv = composite(ValueKind::Generic, "T", items, MissingData::None);
         assert_eq!(plain(&pv, 80), "T<[\"not an id\"]=1>");
     }
 
@@ -855,23 +796,10 @@ mod tests {
     fn depth_limited_nonempty_container_shows_marker_not_empty() {
         // Composite with no items but Unknown omission (depth cutoff) must render
         // a marker, never look like an empty `[]`.
-        let pv = composite(NodeKind::Dict, "", vec![], Omitted::Unknown);
+        let pv = composite(ValueKind::Dict, "", vec![], MissingData::Unknown);
         let out = plain(&pv, 80);
         assert!(out.contains("..."), "expected marker, got {out}");
         assert_ne!(out, "{}");
-    }
-
-    #[test]
-    fn narrow_budget_never_exceeds_it() {
-        // `width` (the reported column count) must stay within budget...
-        let items: Vec<Edge> = (0..12)
-            .map(|i| Edge::Value(atom(&i.to_string(), AtomKind::Number)))
-            .collect();
-        let pv = composite(NodeKind::List, "", items, Omitted::Count(0));
-        for budget in 4..=40 {
-            let w = render_preview(&pv, budget).width;
-            assert!(w <= budget, "budget {budget}: width {w}");
-        }
     }
 
     /// Every container shape, empty and populated (incl. a long generic type
@@ -880,21 +808,27 @@ mod tests {
     #[test]
     fn no_container_shape_ever_exceeds_its_budget() {
         let long = "T".repeat(96);
-        let one = || vec![Edge::Value(atom("1", AtomKind::Number))];
+        let one = || vec![ChildItem::Value(int(1))];
         let kv = || {
-            vec![Edge::KeyValue {
-                key: str_scalar("k", Omitted::None),
-                value: atom("1", AtomKind::Number),
+            vec![ChildItem::KeyValue {
+                key: str_scalar("k", MissingData::None),
+                value: int(1),
             }]
         };
         let cases = vec![
-            composite(NodeKind::Generic, &long, vec![], Omitted::None),
-            composite(NodeKind::Generic, &long, one(), Omitted::None),
-            composite(NodeKind::Tuple, "", one(), Omitted::None),
-            composite(NodeKind::List, "", one(), Omitted::None),
-            composite(NodeKind::Set, "frozenset", one(), Omitted::None),
-            composite(NodeKind::Set, "", one(), Omitted::None),
-            composite(NodeKind::Dict, "", kv(), Omitted::None),
+            composite(ValueKind::Generic, &long, vec![], MissingData::None),
+            composite(ValueKind::Generic, &long, one(), MissingData::None),
+            composite(ValueKind::Tuple, "", one(), MissingData::None),
+            composite(ValueKind::List, "", one(), MissingData::None),
+            composite(
+                ValueKind::List,
+                "",
+                (0..12).map(|i| ChildItem::Value(int(i))).collect(),
+                MissingData::Count(0),
+            ),
+            composite(ValueKind::Set, "frozenset", one(), MissingData::None),
+            composite(ValueKind::Set, "", one(), MissingData::None),
+            composite(ValueKind::Dict, "", kv(), MissingData::None),
         ];
         for pv in &cases {
             for budget in 0..=100 {
@@ -910,30 +844,12 @@ mod tests {
     }
 
     #[test]
-    fn clamp_preserves_styling_and_closes_the_span() {
-        // A fixed empty container below its literal width is clamped. The cut
-        // keeps ANSI styling, ends the body with an explicit reset before the
-        // marker (so color can't bleed), and still fits the budget visibly.
-        colored::control::set_override(true);
-        let pv = composite(NodeKind::Set, "frozenset", vec![], Omitted::None);
+    fn a_shape_that_cannot_fit_has_a_closed_omission_span() {
+        let pv = composite(ValueKind::Set, "frozenset", vec![], MissingData::None);
         let r = render_preview(&pv, 5);
-
-        assert_eq!(strip_ansi(&r.styled), "fr...");
-        assert_eq!(r.width, 5);
-        // The body carried color (not a plain cut) ...
-        assert!(
-            r.styled.contains("\u{1b}["),
-            "expected styling preserved: {:?}",
-            r.styled
-        );
-        // ... and a reset precedes the trailing marker, so nothing bleeds.
-        assert!(
-            r.styled
-                .contains(&format!("\u{1b}[0m{}", style_truncation("..."))),
-            "expected reset before marker: {:?}",
-            r.styled
-        );
-        colored::control::unset_override();
+        assert_eq!(strip_ansi(&r.styled), "...");
+        assert!(r.styled.ends_with("\x1b[0m"));
+        assert!(r.clipped);
     }
 
     #[test]
@@ -943,7 +859,12 @@ mod tests {
         // *counted* marker inside the angle brackets, not flattened to a bare
         // `...` by the clamp, which would throw the drop count away.
 
-        let pv = composite(NodeKind::Generic, &"T".repeat(96), vec![], Omitted::None);
+        let pv = composite(
+            ValueKind::Generic,
+            &"T".repeat(96),
+            vec![],
+            MissingData::None,
+        );
         let out = plain(&pv, 40);
         assert!(
             chars_count(&out) <= 40,
@@ -959,7 +880,7 @@ mod tests {
         // A generic with no attrs still shows its (bounded) type name.
         assert_eq!(
             plain(
-                &composite(NodeKind::Generic, "Point", vec![], Omitted::None),
+                &composite(ValueKind::Generic, "Point", vec![], MissingData::None),
                 80
             ),
             "Point<>"
@@ -967,34 +888,31 @@ mod tests {
     }
 
     #[test]
-    fn singleton_tuple_comma_is_dropped_at_the_boundary() {
-        // A singleton whose element fills the budget exactly leaves no column for
-        // the trailing comma: it is dropped rather than overflowing. `"abcd"`
-        // renders 6 wide, so `("abcd")` is 8 and `("abcd",)` is 9.
+    fn singleton_tuple_reserves_its_comma_at_the_width_boundary() {
         let pv = composite(
-            NodeKind::Tuple,
+            ValueKind::Tuple,
             "",
-            vec![Edge::Value(str_scalar("abcd", Omitted::None))],
-            Omitted::None,
+            vec![ChildItem::Value(str_scalar("abcd", MissingData::None))],
+            MissingData::None,
         );
-        assert_eq!(plain(&pv, 8), "(\"abcd\")");
-        // With room, the comma returns.
+        assert_eq!(plain(&pv, 8), "(...,)");
         assert_eq!(plain(&pv, 9), "(\"abcd\",)");
     }
 
     #[test]
-    fn repr_call_wraps_path() {
-        let pv = Preview::Scalar(ScalarPreview::ReprCall {
-            type_name: "PosixPath".to_string(),
-            inner: Bounded::complete("/tmp/x".to_string()),
+    fn path_renders_type_and_quoted_value() {
+        let pv = CapturedValue::simple(SimpleValue::Path {
+            type_name: CapturedPart::complete(b"PosixPath".to_vec()),
+            flavor: PathType::Posix,
+            path: CapturedPart::complete("/tmp/x".into()),
         });
         assert_eq!(plain(&pv, 80), "PosixPath('/tmp/x')");
     }
 
     #[test]
     fn addr_scalar_formats_hex() {
-        let pv = Preview::Scalar(ScalarPreview::Addr {
-            type_name: "module".to_string(),
+        let pv = CapturedValue::simple(SimpleValue::Addr {
+            type_name: CapturedPart::complete(b"module".to_vec()),
             addr: 0xabc,
         });
         assert_eq!(plain(&pv, 80), "<module at 0xabc>");
@@ -1003,8 +921,8 @@ mod tests {
     #[test]
     fn addr_long_type_name_is_fit_with_a_counted_marker() {
         // Only the (unbounded) type name is fit; the address stays whole.
-        let pv = Preview::Scalar(ScalarPreview::Addr {
-            type_name: "T".repeat(96),
+        let pv = CapturedValue::simple(SimpleValue::Addr {
+            type_name: CapturedPart::complete(vec![b'T'; 96]),
             addr: 0xabc,
         });
         // chrome `< at 0xabc>` = 11; budget 30 leaves 19 for the name: 11 kept
@@ -1019,77 +937,237 @@ mod tests {
     }
 
     /// The plain (ANSI-stripped) item lines a multiline split produces.
-    fn multiline_items(pv: &Preview, item_budget: usize) -> Vec<String> {
+    fn multiline_items(pv: &CapturedValue, item_budget: usize) -> Vec<String> {
         multiline(pv, item_budget)
             .expect("expected multiline split")
             .items
             .iter()
-            .map(|item| strip_ansi(item))
+            .map(|item| strip_ansi(&item.styled))
             .collect()
     }
 
     #[test]
     fn multiline_appends_marker_only_when_truncated() {
-        // A planner-truncated container ends with a marker line (counted when
+        // A capture-truncated container ends with a marker line (counted when
         // known, bare for Unknown); a complete one gets none.
         let cases = [
-            (Omitted::Count(24), vec!["1", "2", "...(+24)"]),
-            (Omitted::Unknown, vec!["1", "2", "..."]),
-            (Omitted::None, vec!["1", "2"]),
+            (MissingData::Count(24), vec!["1", "2", "...(+24)"]),
+            (MissingData::Unknown, vec!["1", "2", "..."]),
+            (MissingData::None, vec!["1", "2"]),
         ];
         for (omitted, expected) in cases {
-            let items = vec![
-                Edge::Value(atom("1", AtomKind::Number)),
-                Edge::Value(atom("2", AtomKind::Number)),
-            ];
-            let pv = composite(NodeKind::List, "", items, omitted);
+            let items = vec![ChildItem::Value(int(1)), ChildItem::Value(int(2))];
+            let pv = composite(ValueKind::List, "", items, omitted);
             assert_eq!(multiline_items(&pv, 40), expected);
         }
     }
 
     #[test]
-    fn multiline_skips_edges_that_cannot_fit_and_counts_them() {
-        // A dict entry whose key alone exhausts the line budget renders empty in
-        // render_edge. It must be skipped, not emitted as a blank comma-only line
-        // that swallows the value, and it must be counted in the trailing marker.
-        let items = vec![
-            Edge::KeyValue {
-                key: str_scalar("k", Omitted::None),
-                value: atom("1", AtomKind::Number),
-            },
-            Edge::KeyValue {
-                key: str_scalar(&"x".repeat(60), Omitted::None),
-                value: atom("2", AtomKind::Number),
-            },
-        ];
-        let pv = composite(NodeKind::Dict, "", items, Omitted::None);
-        let lines = multiline_items(&pv, 40);
-
-        // The fittable entry survives; the un-fittable one becomes a counted
-        // marker instead of a blank line. No line is empty.
-        assert_eq!(lines, vec!["\"k\": 1".to_string(), "...(+1)".to_string()]);
-        assert!(
-            lines.iter().all(|l| !l.is_empty()),
-            "no blank comma-only line: {lines:?}"
-        );
+    fn multiline_counts_unfitted_entries_with_capture_omissions() {
+        // A key that cannot fit drops the whole pair. Add it to capture omissions.
+        for (omitted, marker) in [
+            (MissingData::None, "...(+1)"),
+            (MissingData::Count(5), "...(+6)"),
+        ] {
+            let items = vec![
+                ChildItem::KeyValue {
+                    key: str_scalar("k", MissingData::None),
+                    value: int(1),
+                },
+                ChildItem::KeyValue {
+                    key: str_scalar(&"x".repeat(60), MissingData::None),
+                    value: int(2),
+                },
+            ];
+            let pv = composite(ValueKind::Dict, "", items, omitted);
+            let lines = multiline_items(&pv, 40);
+            assert_eq!(lines, ["\"k\": 1", marker]);
+            assert!(
+                lines.iter().all(|line| !line.is_empty()),
+                "no blank comma-only line: {lines:?}"
+            );
+        }
     }
 
     #[test]
-    fn multiline_folds_skipped_edges_into_planner_omission() {
-        // A dropped-for-budget edge adds to whatever the planner already omitted:
-        // one un-fittable entry on top of Count(5) reads as (+6).
-        let items = vec![
-            Edge::KeyValue {
-                key: str_scalar("k", Omitted::None),
-                value: atom("1", AtomKind::Number),
-            },
-            Edge::KeyValue {
-                key: str_scalar(&"x".repeat(60), Omitted::None),
-                value: atom("2", AtomKind::Number),
-            },
+    fn color_preserves_content_and_status_under_every_small_limit() {
+        let points = PythonString::from_codepoints(vec![
+            0x1f980, 0x4e2d, 0x301, 0xd800, 0x1b, 0x200d, 0x10ffff,
+        ])
+        .unwrap();
+        let cases = [
+            CapturedValue::simple(SimpleValue::Str(CapturedPart::partial(
+                points,
+                MissingData::Count(2),
+            ))),
+            CapturedValue::simple(SimpleValue::Bytes(CapturedPart::complete(
+                (0..=255).collect(),
+            ))),
+            composite(
+                ValueKind::Tuple,
+                "",
+                vec![ChildItem::Value(int(1234))],
+                MissingData::None,
+            ),
+            composite(
+                ValueKind::Generic,
+                "危険\u{1b}Type",
+                vec![ChildItem::Attr {
+                    label: CapturedPart::complete("strange\nname".into()),
+                    value: str_scalar("🦀中café", MissingData::None),
+                }],
+                MissingData::Unverified(chronon_python_engine::preview::StopReason::ReadError),
+            ),
         ];
-        let pv = composite(NodeKind::Dict, "", items, Omitted::Count(5));
-        let lines = multiline_items(&pv, 40);
-        assert_eq!(lines, vec!["\"k\": 1".to_string(), "...(+6)".to_string()]);
+        for value in cases {
+            for width in 0..=240 {
+                for allowance in [0, 1, 16, 64, 256, 1024, 16_384] {
+                    let mut plain = Formatter::new(false, allowance, allowance);
+                    let mut colored = Formatter::new(true, allowance, allowance);
+                    let a = plain.value(&value, width);
+                    let b = colored.value(&value, width);
+                    assert_eq!(
+                        a.styled,
+                        strip_ansi(&b.styled),
+                        "width={width}, allowance={allowance}"
+                    );
+                    assert_eq!(
+                        (a.width, a.clipped, plain.exhausted()),
+                        (b.width, b.clipped, colored.exhausted())
+                    );
+                    assert!(!a.styled.contains('\x1b'));
+                    assert_eq!(a.width, chars_count(&a.styled));
+                    assert!(a.width <= width);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fitting_a_long_string_reads_only_a_bounded_prefix() {
+        let value = str_scalar(&"x".repeat(1 << 20), MissingData::None);
+        let mut formatter = Formatter::new(false, 20_000, 20_000);
+        let output = formatter.value(&value, 80);
+        assert!(output.styled.contains("...(+"));
+        assert!(output.clipped);
+        assert!(!formatter.exhausted());
+        assert!(output.width <= 80);
+    }
+
+    #[test]
+    fn repeated_manual_references_cannot_exhaust_unbounded_work() {
+        let mut nodes = Vec::new();
+        for index in 0..40 {
+            nodes.push(ValueEntry::Children {
+                kind: ValueKind::List,
+                type_name: CapturedPart::complete(Vec::new()),
+                items: vec![
+                    chronon_python_engine::preview::ChildItem::Value(ValueIndex::new(
+                        index + 1
+                    ));
+                    2
+                ],
+                omitted: MissingData::None,
+            });
+        }
+        nodes.push(ValueEntry::Simple(SimpleValue::None));
+        let value = CapturedValue::new(ValueIndex::new(0), nodes).unwrap();
+        let mut formatter = Formatter::new(false, 10_000, 10_000);
+        let output = formatter.value(&value, usize::MAX);
+        assert!(formatter.exhausted());
+        assert!(output.clipped);
+    }
+
+    #[test]
+    fn python_surrogates_and_invalid_type_bytes_remain_distinct() {
+        let value = CapturedValue::simple(SimpleValue::Str(CapturedPart::complete(
+            PythonString::from_codepoints(vec![0xd800, 0xfffd]).unwrap(),
+        )));
+        assert_eq!(plain(&value, 80), "\"\\ud800�\"");
+        let value = CapturedValue::simple(SimpleValue::Addr {
+            type_name: CapturedPart::complete(vec![b'A', 0xff, 0x1b, b'B']),
+            addr: 0x123,
+        });
+        assert_eq!(plain(&value, 80), "<A\\xff\\x1bB at 0x123>");
+    }
+
+    #[test]
+    fn floats_keep_the_existing_text_contract_after_moving_to_the_cli() {
+        for (value, expected) in [
+            (1.0, "1.0"),
+            (-0.0, "-0.0"),
+            (f64::INFINITY, "inf"),
+            (f64::NEG_INFINITY, "-inf"),
+            (f64::NAN, "nan"),
+            (5e-324, "5e-324"),
+        ] {
+            assert_eq!(
+                plain(
+                    &CapturedValue::simple(SimpleValue::Float(value.to_bits())),
+                    80
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn empty_address_type_name_respects_every_narrow_width() {
+        let value = CapturedValue::simple(SimpleValue::Addr {
+            type_name: CapturedPart::complete(Vec::new()),
+            addr: 1,
+        });
+        for color in [false, true] {
+            for width in 0..=20 {
+                let mut formatter = Formatter::new(color, 100_000, 100_000);
+                let probe = formatter.probe(&value, width);
+                assert_eq!(probe.is_some(), width >= 15, "width={width}");
+                let output = formatter.value(&value, width);
+                assert!(
+                    output.width <= width,
+                    "width={width}, text={:?}",
+                    output.styled
+                );
+                assert_eq!(output.width, chars_count(&strip_ansi(&output.styled)));
+                assert_eq!(output.clipped, width < 15);
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_source_omission_does_not_claim_display_clipping() {
+        for omitted in [
+            MissingData::Count(2),
+            MissingData::Unknown,
+            MissingData::Unverified(chronon_python_engine::preview::StopReason::ReadError),
+        ] {
+            let value = composite(
+                ValueKind::List,
+                "",
+                vec![ChildItem::Value(int(1)), ChildItem::Value(int(2))],
+                omitted,
+            );
+            let output = formatter().multiline(&value, 80).unwrap();
+            assert_eq!(output.items.len(), 3);
+            assert!(output.items.iter().all(|item| !item.clipped));
+        }
+        let value = composite(
+            ValueKind::Dict,
+            "",
+            vec![
+                ChildItem::KeyValue {
+                    key: str_scalar("key", MissingData::None),
+                    value: int(1),
+                },
+                ChildItem::KeyValue {
+                    key: str_scalar(&"x".repeat(100), MissingData::None),
+                    value: int(2),
+                },
+            ],
+            MissingData::Count(2),
+        );
+        let output = formatter().multiline(&value, 20).unwrap();
+        assert_eq!(output.items.len(), 2);
+        assert!(output.items.last().unwrap().clipped);
     }
 }

@@ -110,6 +110,7 @@ cli = [
     "dep:chronon-suspend",
     "dep:clap",
     "dep:colored",
+    "dep:unicode-width",
     "dep:ctrlc",
     "dep:crossbeam-channel",
     "dep:gsym-cache",
@@ -147,6 +148,7 @@ tracing = { workspace = true, features = ["release_max_level_debug"], optional =
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], optional = true }
 tracing-error = { version = "0.2", optional = true }
 colored = { version = "2.1", optional = true }
+unicode-width = { version = "0.2.2", optional = true }
 indicatif = { version = "0.17", optional = true }
 clap = { version = "4", features = ["derive", "wrap_help", "suggestions", "error-context"], optional = true }
 ctrlc = { version = "3.4", features = ["termination"], optional = true }
@@ -174,6 +176,7 @@ perfetto_protos.workspace = true
 scopeguard = "1.2.0"
 tempfile.workspace = true
 serde_json = "1.0"
+unicode-width = "0.2.2"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 stackpulse = { version = "0.12.3", default-features = false, features = ["bench-support"] }

@@ -1,223 +1,186 @@
-//! Width-fitting for CLI scalar previews.
-//!
-//! Fitting a scalar to a character budget: reserve the affixes' fixed width
-//! (quotes, `b` prefix, `Type(…)` call, `[…]` brackets) and a truncation marker,
-//! then take leading *whole* units whose escaped width fits the rest, without
-//! splitting a code point or an escape sequence.
+//! Bounded scalar scans. A width probe stops at the first unit that cannot fit.
 
-use chronon_python_engine::preview::Omitted;
+use super::escape::{push_codepoint, push_escaped_byte_with_quote};
+use super::marker::{chars_count, marker_overhead_for, marker_text};
+use super::render::Formatter;
+use super::style::Style;
+use chronon_python_engine::preview::MissingData;
 
-use super::escape::{escape_bytes, escape_str, escaped_byte_width, escaped_char_width};
-use super::marker::{chars_count, marker_overhead_for, marker_text, ELLIPSIS};
-
-/// The leading `budget` bytes of the ellipsis (`.`, `..`, `...`), for the case
-/// where not even a bare `...` fits the remaining room.
-fn clamped_ellipsis(budget: usize) -> String {
-    ELLIPSIS[..budget.min(ELLIPSIS.len())].to_string()
-}
-
-/// How a scalar body is escaped when fitting.
 #[derive(Clone, Copy)]
-pub(super) enum Escape {
-    /// Verbatim UTF-8 (atoms, assembled fragments): renders 1:1.
-    None,
-    /// A `str` body: per-char escaping, evil-codepoint aware.
-    Str,
-    /// A `bytes` body: per-octet escaping (`\xNN`).
-    Byte,
-}
-
-/// The affixes wrapped around a fitted body, whose fixed width is reserved out
-/// of the budget and re-applied after the body is cut.
-#[derive(Default)]
-pub(super) struct Affixes<'a> {
-    /// Quote char (`'` or `"`) wrapping the body, if any.
-    pub(super) quote: Option<char>,
-    /// Emit a `b` before the opening quote (Python `bytes` literal).
-    pub(super) byte_prefix: bool,
-    /// A `Name(…)` call wrapper (pathlib repr).
-    pub(super) call: Option<&'a str>,
-    /// Wrap the (quoted) body in `[…]` (non-identifier attribute names).
-    pub(super) brackets: bool,
-}
-
-impl Affixes<'_> {
-    /// Fixed rendered width the affixes add around the inner body.
-    fn width(&self) -> usize {
-        (if self.quote.is_some() { 2 } else { 0 })
-            + usize::from(self.byte_prefix)
-            + self.call.as_ref().map_or(0, |name| chars_count(name) + 2)
-            + if self.brackets { 2 } else { 0 }
-    }
-}
-
-/// A fitted scalar: the escaped, affixed body, the separated marker text,
-/// a closing wrapper, and the total rendered width. Keeping the marker
-/// separate lets the caller style it distinctly from the body.
-pub(super) struct FittedScalar {
-    /// The affixed, escaped body, e.g. `"hello`, `b"\xff`, `PosixPath('/tm`.
-    /// Includes the opening (and, when it fits, closing) affixes.
-    pub(super) body: String,
-    /// The marker (`...` / `...(+N)`), or empty.
-    pub(super) marker: String,
-    /// Close a repr call after its inner string's marker.
-    pub(super) suffix: &'static str,
-    /// Total rendered width of `body + marker + suffix`.
-    pub(super) width: usize,
-}
-
-/// Fit a scalar body + affixes + source omission to `budget` chars.
-///
-/// `units` is the raw kept data; `escape` says how to escape it; `source` is
-/// what the reader already dropped. Any further drop here is folded into the
-/// marker's count. The result never exceeds `budget`.
-pub(super) fn fit_scalar(
-    body: &BodyUnits<'_>,
-    escape: Escape,
-    affixes: &Affixes<'_>,
-    source: Omitted,
-    budget: usize,
-) -> FittedScalar {
-    let affix_w = affixes.width();
-    let inner_budget = budget.saturating_sub(affix_w);
-    let quote = affixes.quote.unwrap_or('"');
-
-    // Fast path: the whole (escaped) body fits, no further truncation.
-    let full_w = body.escaped_width(escape, quote);
-    if source == Omitted::None && full_w <= inner_budget {
-        let inner = body.escape(escape, quote);
-        return finish(inner, String::new(), affixes);
-    }
-
-    // Reserve marker overhead, then take whole units that fit what remains.
-    let marker_upper = marker_overhead_for(source.combine(body.len()));
-    if inner_budget <= marker_upper {
-        // No room for body + counted marker: bare marker (clamped to budget).
-        let marker = clamped_ellipsis(budget);
-        let width = chars_count(&marker);
-        return FittedScalar {
-            body: String::new(),
-            marker,
-            suffix: "",
-            width,
-        };
-    }
-    let body_budget = inner_budget - marker_upper;
-    let (kept, kept_units) = body.take_to_width(escape, quote, body_budget);
-    let dropped = body.len() - kept_units;
-    let displayed = source.combine(dropped);
-    let inner = kept.escape(escape, quote);
-    let marker = marker_text(displayed, inner_budget).unwrap_or_default();
-    finish(inner, marker, affixes)
-}
-
-/// Apply the outer affixes to an already-escaped inner body + marker, returning
-/// the fitted parts. The marker follows the quote but stays inside repr calls.
-fn finish(inner: String, marker: String, affixes: &Affixes<'_>) -> FittedScalar {
-    let mut body = String::new();
-    if let Some(name) = &affixes.call {
-        body.push_str(name);
-        body.push('(');
-    }
-    if affixes.brackets {
-        body.push('[');
-    }
-    if affixes.byte_prefix {
-        body.push('b');
-    }
-    if let Some(q) = affixes.quote {
-        body.push(q);
-    }
-    body.push_str(&inner);
-    if let Some(q) = affixes.quote {
-        body.push(q);
-    }
-    if affixes.brackets {
-        body.push(']');
-    }
-    let mut suffix = if affixes.call.is_some() { ")" } else { "" };
-    if marker.is_empty() {
-        body.push_str(suffix);
-        suffix = "";
-    }
-    let width = chars_count(&body) + chars_count(&marker) + suffix.len();
-    FittedScalar {
-        body,
-        marker,
-        suffix,
-        width,
-    }
-}
-
-/// The raw kept units of a scalar body: either text (str/atom/path) or octets
-/// (bytes). Abstracts unit counting/taking/escaping so `fit_scalar` is shared.
-pub(super) enum BodyUnits<'a> {
-    Text(&'a str),
+pub(super) enum Body<'a> {
+    Points(&'a [u32]),
+    WindowsPath(&'a [u32]),
+    TypeName(&'a [u8]),
     Bytes(&'a [u8]),
 }
 
-impl BodyUnits<'_> {
-    /// Number of source units (chars for text, octets for bytes).
-    fn len(&self) -> usize {
+impl Body<'_> {
+    fn len(self) -> usize {
         match self {
-            BodyUnits::Text(s) => chars_count(s),
-            BodyUnits::Bytes(b) => b.len(),
+            Self::Points(points) | Self::WindowsPath(points) => points.len(),
+            Self::Bytes(bytes) | Self::TypeName(bytes) => bytes.len(),
         }
     }
 
-    /// Escaped rendered width of the whole body.
-    fn escaped_width(&self, escape: Escape, quote: char) -> usize {
-        match (self, escape) {
-            (BodyUnits::Text(s), Escape::None) => chars_count(s),
-            (BodyUnits::Text(s), _) => s.chars().map(|c| escaped_char_width(c, quote)).sum(),
-            (BodyUnits::Bytes(b), _) => b.iter().map(|&x| escaped_byte_width(x, quote)).sum(),
-        }
+    fn plain_ascii(self, index: usize, quote: char) -> Option<u8> {
+        let point = match self {
+            Self::Points(points) => points[index],
+            Self::WindowsPath(points) if points[index] == u32::from('\\') => u32::from('/'),
+            Self::WindowsPath(points) => points[index],
+            Self::TypeName(bytes) | Self::Bytes(bytes) => u32::from(bytes[index]),
+        };
+        ((0x20..=0x7e).contains(&point) && point != u32::from('\\') && point != u32::from(quote))
+            .then_some(point as u8)
     }
 
-    /// Escape the whole body to a string.
-    fn escape(&self, escape: Escape, quote: char) -> String {
-        match (self, escape) {
-            (BodyUnits::Text(s), Escape::None) => (*s).to_string(),
-            (BodyUnits::Text(s), _) => escape_str(s, quote),
-            (BodyUnits::Bytes(b), _) => escape_bytes(b, quote),
-        }
-    }
-
-    /// Take leading whole units whose escaped width is `<= width`; return the
-    /// kept prefix and its unit count. Never splits a code point or escape.
-    fn take_to_width(&self, escape: Escape, quote: char, width: usize) -> (BodyUnits<'_>, usize) {
+    // Returns the number of source units consumed. The scratch buffer is reused.
+    fn unit(self, index: usize, quote: char, text: &mut String) -> usize {
+        text.clear();
         match self {
-            BodyUnits::Text(s) => {
-                let mut used = 0;
-                let mut end_byte = 0;
-                let mut n = 0;
-                for (index, ch) in s.char_indices() {
-                    let w = match escape {
-                        Escape::None => 1,
-                        _ => escaped_char_width(ch, quote),
-                    };
-                    if used + w > width {
-                        break;
-                    }
-                    used += w;
-                    n += 1;
-                    end_byte = index + ch.len_utf8();
-                }
-                (BodyUnits::Text(&s[..end_byte]), n)
+            Self::Points(points) => push_codepoint(text, points[index], quote),
+            Self::WindowsPath(points) => {
+                let point = if points[index] == u32::from('\\') {
+                    u32::from('/')
+                } else {
+                    points[index]
+                };
+                push_codepoint(text, point, quote);
             }
-            BodyUnits::Bytes(b) => {
-                let mut used = 0;
-                let mut n = 0;
-                for &byte in *b {
-                    let w = escaped_byte_width(byte, quote);
-                    if used + w > width {
-                        break;
-                    }
-                    used += w;
-                    n += 1;
+            Self::Bytes(bytes) => push_escaped_byte_with_quote(text, bytes[index], quote),
+            Self::TypeName(bytes) => {
+                let first = bytes[index];
+                let count = match first {
+                    0..=0x7f => 1,
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => 0,
+                };
+                if let Some(ch) = bytes
+                    .get(index..index.saturating_add(count))
+                    .and_then(|unit| std::str::from_utf8(unit).ok())
+                    .and_then(|unit| unit.chars().next())
+                {
+                    push_codepoint(text, u32::from(ch), quote);
+                    return count;
                 }
-                (BodyUnits::Bytes(&b[..n]), n)
+                use std::fmt::Write;
+                let _ = write!(text, "\\x{first:02x}");
             }
         }
+        1
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ScalarText<'a> {
+    pub body: Body<'a>,
+    pub open: &'a str,
+    pub close: &'a str,
+    pub omitted: MissingData,
+    pub style: Style,
+}
+
+impl Formatter {
+    pub(super) fn scalar_text(
+        &mut self,
+        value: ScalarText<'_>,
+        width: usize,
+        exact: bool,
+    ) -> Option<super::FormattedText> {
+        if !exact {
+            if let Some(result) = self.scalar_text(value, width, true) {
+                return Some(result);
+            }
+        }
+        let ScalarText {
+            body,
+            open,
+            close,
+            omitted,
+            style,
+        } = value;
+        let affixes = chars_count(open) + chars_count(close);
+        let source_marker = marker_text(omitted, width).unwrap_or_default();
+        let reserve = if exact {
+            source_marker.len()
+        } else {
+            marker_overhead_for(omitted.combine(body.len()))
+        };
+        if width < affixes.saturating_add(reserve) {
+            return if exact {
+                None
+            } else {
+                Some(self.omission(omitted.combine(body.len()), width, true))
+            };
+        }
+        let room = width - affixes - reserve;
+        if !self.charge_bytes(16) {
+            return None;
+        }
+        let mut unit = String::with_capacity(16);
+        let mut text = String::new();
+        let capacity = body
+            .len()
+            .min(width)
+            .checked_add(open.len())?
+            .checked_add(close.len())?
+            .checked_add(16)?;
+        if !self.reserve_text(&mut text, capacity) {
+            return None;
+        }
+        text.push_str(open);
+        let mut used = 0usize;
+        let mut kept = 0usize;
+        let quote = if open.ends_with('\'') { '\'' } else { '"' };
+        while kept < body.len() {
+            if !self.charge_work(1) {
+                break;
+            }
+            // Most source names and long strings need neither escaping nor a width scan.
+            if let Some(byte) = body.plain_ascii(kept, quote) {
+                if used == room {
+                    break;
+                }
+                let required = text.len().checked_add(close.len())?.checked_add(17)?;
+                if !self.reserve_text(&mut text, required) {
+                    break;
+                }
+                text.push(char::from(byte));
+                used += 1;
+                kept += 1;
+                continue;
+            }
+            let consumed = body.unit(kept, quote, &mut unit);
+            let columns = chars_count(&unit);
+            if used.saturating_add(columns) > room {
+                break;
+            }
+            let required = text
+                .len()
+                .checked_add(unit.len())?
+                .checked_add(close.len())?
+                .checked_add(16)?;
+            if !self.reserve_text(&mut text, required) {
+                break;
+            }
+            text.push_str(&unit);
+            used += columns;
+            kept += consumed;
+        }
+        if exact && kept < body.len() {
+            return None;
+        }
+        text.push_str(close);
+        let mut result = self.token_owned(text, style)?;
+        let missing = omitted.combine(body.len() - kept);
+        if missing.is_some() {
+            result.append(
+                self.omission(missing, width.saturating_sub(result.width), false),
+                self,
+            )?;
+        }
+        result.clipped |= kept < body.len();
+        Some(result)
     }
 }

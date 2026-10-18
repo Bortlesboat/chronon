@@ -328,7 +328,8 @@ pub struct ThreadInfo {
     pub stack: chronon_process::FrameList,
     /// Set when frame walk was incomplete (e.g., missing memory in core file)
     pub incomplete_reason: Option<crate::IncompleteFrameWalkReason>,
-    /// Python-frame locals in stack order (one entry per non-synthetic Python frame).
+    /// Python-frame locals in stack order, as an aligned prefix of non-synthetic frames.
+    /// A missing tail means capture could not reserve result storage.
     pub python_frame_locals: Option<Vec<crate::python::FrameLocals>>,
     #[cfg(target_os = "linux")]
     /// Syscall captured while the thread was stopped, when requested.

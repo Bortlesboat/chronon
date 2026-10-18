@@ -348,6 +348,7 @@ dependencies = [
  "tracing",
  "tracing-error",
  "tracing-subscriber",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]

@@ -54,6 +54,8 @@ pub(super) struct TypeObjectLayout {
     pub(super) tp_flags: usize,
     pub(super) tp_flags_from_debug_offsets: bool,
     pub(super) tp_dict: usize,
+    pub(super) tp_base: usize,
+    pub(super) tp_descr_get: usize,
     pub(super) tp_descr_set: usize,
     pub(super) tp_dictoffset: usize,
     pub(super) tp_mro: usize,
@@ -61,6 +63,7 @@ pub(super) struct TypeObjectLayout {
 
 #[derive(Clone, Copy)]
 pub(super) struct MemberDescriptorLayout {
+    pub(super) d_type: usize,
     pub(super) d_member: usize,
     pub(super) size: usize,
 }
@@ -408,6 +411,8 @@ pub(super) fn type_object_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
         tp_flags: offsets.type_object.tp_flags.as_usize(),
         tp_flags_from_debug_offsets: true,
         tp_dict: fallback.tp_dict,
+        tp_base: fallback.tp_base,
+        tp_descr_get: fallback.tp_descr_get,
         tp_descr_set: fallback.tp_descr_set,
         tp_dictoffset: offsets
             .type_object
@@ -426,6 +431,8 @@ fn type_object_fallback_layout(offsets: &PyDebugOffsets) -> TypeObjectLayout {
         tp_flags: payload + std::mem::offset_of!(TypeObjectPayload, tp_flags),
         tp_flags_from_debug_offsets: false,
         tp_dict: payload + std::mem::offset_of!(TypeObjectPayload, tp_dict),
+        tp_base: payload + std::mem::offset_of!(TypeObjectPayload, tp_base),
+        tp_descr_get: payload + std::mem::offset_of!(TypeObjectPayload, tp_descr_get),
         tp_descr_set: payload + std::mem::offset_of!(TypeObjectPayload, tp_descr_set),
         tp_dictoffset: payload + std::mem::offset_of!(TypeObjectPayload, tp_dictoffset),
         tp_mro: payload + std::mem::offset_of!(TypeObjectPayload, tp_mro),
@@ -444,6 +451,7 @@ pub(super) fn member_descriptor_layout(offsets: &PyDebugOffsets) -> MemberDescri
     let payload = pyobject_payload_offset(offsets);
     let d_member = payload + std::mem::offset_of!(PyMemberDescrObjectPayload, d_member);
     MemberDescriptorLayout {
+        d_type: payload + std::mem::offset_of!(PyMemberDescrObjectPayload, d_type),
         d_member,
         size: d_member + PTR_BYTES,
     }
@@ -530,6 +538,18 @@ mod tests {
                 + ISIZE_BYTES
                 + std::mem::offset_of!(TypeObjectPayload, tp_mro)
         );
+        assert_eq!(
+            layout.tp_base,
+            offsets.pyobject.size.as_usize()
+                + ISIZE_BYTES
+                + std::mem::offset_of!(TypeObjectPayload, tp_base)
+        );
+        assert_eq!(
+            layout.tp_descr_get,
+            offsets.pyobject.size.as_usize()
+                + ISIZE_BYTES
+                + std::mem::offset_of!(TypeObjectPayload, tp_descr_get)
+        );
         assert!(layout.tp_dict < layout.tp_descr_set);
         assert!(layout.tp_descr_set < layout.tp_dictoffset);
         assert!(layout.tp_dictoffset < layout.tp_mro);
@@ -576,6 +596,7 @@ mod tests {
             offsets.pyobject.size.as_usize()
                 + std::mem::offset_of!(PyMemberDescrObjectPayload, d_member)
         );
+        assert_eq!(layout.d_type, offsets.pyobject.size.as_usize());
         assert_eq!(layout.size, layout.d_member + PTR_BYTES);
     }
 
@@ -598,6 +619,7 @@ mod tests {
             std::mem::size_of::<FreeThreadedPyObjectPrefix>()
                 + std::mem::offset_of!(PyMemberDescrObjectPayload, d_member)
         );
+        assert_eq!(layout.d_type, offsets.pyobject.size.as_usize());
         assert_eq!(layout.size, layout.d_member + PTR_BYTES);
     }
 

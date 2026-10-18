@@ -1,9 +1,12 @@
 //! Live locals extraction and direct one-shot dump costs.
 
 use chronon::{LocalRenderMode, ProfilingMode, PythonUnwinder, ThreadSelection, UnwinderConfig};
-use chronon_python_engine::objects::locals::{FrameBindings, LocalBinding};
-use chronon_python_engine::preview::{Edge, Omitted, Preview, ScalarPreview, Sentinel};
-use chronon_python_engine::NodeKind;
+use chronon_python_engine::objects::locals::{FrameVariables, Variable};
+use chronon_python_engine::preview::{
+    CapturedValue, ChildItem, MissingData, SimpleValue, StopReason, ValueEntry, ValueIndex,
+    ValueStatus,
+};
+use chronon_python_engine::ValueKind;
 use chronon_unwind::DumpInterpreterResult;
 use divan::Bencher;
 
@@ -186,11 +189,13 @@ fn config(mode: Mode) -> UnwinderConfig {
     config
 }
 
-fn fixture_locals(results: &[DumpInterpreterResult]) -> Option<&FrameBindings> {
+fn fixture_locals(results: &[DumpInterpreterResult]) -> Option<&FrameVariables> {
     fixture_frame_locals(results).next()
 }
 
-fn fixture_frame_locals(results: &[DumpInterpreterResult]) -> impl Iterator<Item = &FrameBindings> {
+fn fixture_frame_locals(
+    results: &[DumpInterpreterResult],
+) -> impl Iterator<Item = &FrameVariables> {
     results
         .iter()
         .flat_map(|interpreter| &interpreter.threads)
@@ -220,7 +225,7 @@ fn has_complete_capture(results: &[DumpInterpreterResult], mode: Mode) -> bool {
                 .python_frame_locals
                 .as_ref()
                 .is_some_and(|frames| {
-                    !frames.is_empty() && frames.iter().all(|locals| !locals.bindings.is_empty())
+                    !frames.is_empty() && frames.iter().all(|locals| !locals.variables().is_empty())
                 })
         {
             return false;
@@ -235,7 +240,7 @@ fn usable(results: &[DumpInterpreterResult], mode: Mode) -> bool {
         return false;
     }
     if mode.render_mode().is_some() {
-        return fixture_locals(results).is_some_and(|locals| !locals.bindings.is_empty());
+        return fixture_locals(results).is_some_and(|locals| !locals.variables().is_empty());
     }
     results
         .iter()
@@ -249,20 +254,32 @@ fn usable(results: &[DumpInterpreterResult], mode: Mode) -> bool {
         })
 }
 
-fn binding<'a>(locals: &'a FrameBindings, name: &str) -> &'a LocalBinding {
+fn binding<'a>(locals: &'a FrameVariables, name: &str) -> &'a Variable {
     locals
-        .bindings
+        .variables()
         .iter()
-        .find(|binding| binding.name.as_str() == name)
+        .find(|binding| binding.name().value.equals_str(name))
         .unwrap_or_else(|| panic!("fixture did not capture local {name}"))
 }
 
-fn contains_recursion(preview: &Preview) -> bool {
-    match preview {
-        Preview::Scalar(ScalarPreview::Sentinel(Sentinel::Recursion)) => true,
-        Preview::Composite { items, .. } => items.iter().any(|edge| match edge {
-            Edge::Value(value) | Edge::Attr { value, .. } => contains_recursion(value),
-            Edge::KeyValue { key, value } => contains_recursion(key) || contains_recursion(value),
+fn entry(preview: &CapturedValue, id: ValueIndex) -> &ValueEntry {
+    preview.entry(id).expect("fixture arena contains the node")
+}
+
+fn root(preview: &CapturedValue) -> &ValueEntry {
+    entry(preview, preview.root())
+}
+
+fn contains_recursion(preview: &CapturedValue, id: ValueIndex) -> bool {
+    match entry(preview, id) {
+        ValueEntry::Simple(SimpleValue::Status(ValueStatus::Recursion)) => true,
+        ValueEntry::Children { items, .. } => items.iter().any(|edge| match edge {
+            ChildItem::Value(value) | ChildItem::Attr { value, .. } => {
+                contains_recursion(preview, *value)
+            }
+            ChildItem::KeyValue { key, value } => {
+                contains_recursion(preview, *key) || contains_recursion(preview, *value)
+            }
         }),
         _ => false,
     }
@@ -285,12 +302,18 @@ fn validate(results: &[DumpInterpreterResult], mode: Mode, fixture: Fixture) {
         .flatten()
         .find(|locals| locals.is_globals_namespace())
         .expect("module globals are missing");
-    assert_eq!(binding(globals, "module_value").kind, NodeKind::Dict);
-    let argument = binding(locals, "argument");
-    assert!(argument.is_argument, "argument metadata is missing");
     assert!(matches!(
-        &argument.value,
-        Preview::Scalar(ScalarPreview::Atom { text, .. }) if text == "123"
+        root(binding(globals, "module_value").value()),
+        ValueEntry::Children {
+            kind: ValueKind::Dict,
+            ..
+        }
+    ));
+    let argument = binding(locals, "argument");
+    assert!(argument.is_argument(), "argument metadata is missing");
+    assert!(matches!(
+        root(argument.value()),
+        ValueEntry::Simple(SimpleValue::Int(123))
     ));
     match fixture {
         Fixture::Scalars => validate_scalars(locals),
@@ -302,83 +325,95 @@ fn validate(results: &[DumpInterpreterResult], mode: Mode, fixture: Fixture) {
     }
 }
 
-fn validate_scalars(locals: &FrameBindings) {
-    assert_eq!(binding(locals, "integer").kind, NodeKind::Int);
+fn validate_scalars(locals: &FrameVariables) {
     assert!(matches!(
-        &binding(locals, "text").value,
-        Preview::Scalar(ScalarPreview::Str(text)) if text.as_str().contains('☃')
+        root(binding(locals, "integer").value()),
+        ValueEntry::Simple(SimpleValue::Int(42))
     ));
-    assert_eq!(binding(locals, "octets").kind, NodeKind::Bytes);
+    assert!(matches!(
+        root(binding(locals, "text").value()),
+        ValueEntry::Simple(SimpleValue::Str(text))
+            if text.value.codepoints().contains(&u32::from('☃'))
+    ));
+    assert!(matches!(
+        root(binding(locals, "octets").value()),
+        ValueEntry::Simple(SimpleValue::Bytes(_))
+    ));
 }
 
-fn validate_containers(locals: &FrameBindings) {
+fn validate_containers(locals: &FrameVariables) {
     for (name, expected) in [
-        ("sequence", NodeKind::List),
-        ("mapping", NodeKind::Dict),
-        ("unique", NodeKind::Set),
-        ("record", NodeKind::Generic),
-        ("slotted", NodeKind::Generic),
+        ("sequence", ValueKind::List),
+        ("mapping", ValueKind::Dict),
+        ("unique", ValueKind::Set),
+        ("record", ValueKind::Generic),
+        ("slotted", ValueKind::Generic),
     ] {
-        assert_eq!(binding(locals, name).kind, expected);
         assert!(matches!(
-            &binding(locals, name).value,
-            Preview::Composite { items, .. } if !items.is_empty()
+            root(binding(locals, name).value()),
+            ValueEntry::Children { kind, items, .. } if *kind == expected && !items.is_empty()
         ));
     }
 }
 
-fn validate_sharing_and_cycles(locals: &FrameBindings) {
-    assert!(contains_recursion(&binding(locals, "cycle").value));
-    assert!(contains_recursion(&binding(locals, "mapping_cycle").value));
+fn validate_sharing_and_cycles(locals: &FrameVariables) {
+    for name in ["cycle", "mapping_cycle"] {
+        let preview = binding(locals, name).value();
+        assert!(contains_recursion(preview, preview.root()));
+    }
     assert!(matches!(
-        &binding(locals, "aliases").value,
-        Preview::Composite { items, .. } if items.len() == 4
+        root(binding(locals, "aliases").value()),
+        ValueEntry::Children { items, .. } if items.len() == 4
     ));
 }
 
-fn validate_object_fields(preview: &Preview, index: usize, label: &str) {
-    let Preview::Composite {
-        kind: NodeKind::Generic,
+fn validate_object_fields(preview: &CapturedValue, id: ValueIndex, index: usize, label: &str) {
+    let ValueEntry::Children {
+        kind: ValueKind::Generic,
         items,
         ..
-    } = preview
+    } = entry(preview, id)
     else {
         panic!("object attributes are missing");
     };
-    for (name, expected) in [("index", index.to_string()), ("label", label.to_string())] {
+    for name in ["index", "label"] {
         let value = items
             .iter()
             .find_map(|edge| match edge {
-                Edge::Attr { label, value } if label.as_str() == name => Some(value),
+                ChildItem::Attr { label, value } if label.value.equals_str(name) => Some(*value),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("object attribute {name} is missing"));
-        match value {
-            Preview::Scalar(ScalarPreview::Atom { text, .. }) if name == "index" => {
-                assert_eq!(text, &expected);
+        match entry(preview, value) {
+            ValueEntry::Simple(SimpleValue::Int(value)) if name == "index" => {
+                assert_eq!(
+                    *value,
+                    i64::try_from(index).expect("fixture index fits i64")
+                );
             }
-            Preview::Scalar(ScalarPreview::Str(text)) if name == "label" => {
-                assert_eq!(text.as_str(), expected);
-                assert_eq!(text.omitted, Omitted::None);
+            ValueEntry::Simple(SimpleValue::Str(text)) if name == "label" => {
+                assert!(text.value.equals_str(label));
+                assert_eq!(text.omitted, MissingData::None);
             }
             _ => panic!("object attribute {name} has an unreadable value"),
         }
     }
 }
 
-fn validate_distinct_objects(locals: &FrameBindings, mode: Mode) {
+fn validate_distinct_objects(locals: &FrameVariables, mode: Mode) {
     let count = match mode {
         Mode::Normal => 16,
         Mode::Verbose => 256,
         Mode::Disabled => unreachable!("disabled mode has no locals"),
     };
     for (name, start, prefix) in [("records", 1000, "record"), ("slots", 2000, "slots")] {
-        let Preview::Composite {
-            kind: NodeKind::List,
+        let preview = binding(locals, name).value();
+        let ValueEntry::Children {
+            kind: ValueKind::List,
             items,
             omitted,
             ..
-        } = &binding(locals, name).value
+        } = root(preview)
         else {
             panic!("distinct {name} are missing");
         };
@@ -386,22 +421,22 @@ fn validate_distinct_objects(locals: &FrameBindings, mode: Mode) {
         assert_eq!(
             *omitted,
             if count == 256 {
-                Omitted::None
+                MissingData::None
             } else {
-                Omitted::Count(256 - count)
+                MissingData::Count(256 - count)
             }
         );
         for (index, edge) in items.iter().enumerate() {
-            let Edge::Value(value) = edge else {
+            let ChildItem::Value(value) = edge else {
                 panic!("distinct {name} is not a sequence");
             };
             let index = start + index;
-            validate_object_fields(value, index, &format!("{prefix}-{index}"));
+            validate_object_fields(preview, *value, index, &format!("{prefix}-{index}"));
         }
     }
 }
 
-fn validate_budget_limits(locals: &FrameBindings, mode: Mode) {
+fn validate_budget_limits(locals: &FrameVariables, mode: Mode) {
     // Match the public modes' limits. These assertions prevent a faster row
     // from passing because it silently reads less than its intended workload.
     let (item_limit, text_limit) = match mode {
@@ -410,46 +445,48 @@ fn validate_budget_limits(locals: &FrameBindings, mode: Mode) {
         Mode::Disabled => unreachable!("disabled mode has no locals"),
     };
     assert!(matches!(
-        &binding(locals, "wide").value,
-        Preview::Composite { items, omitted, .. }
-            if items.len() == item_limit && *omitted == Omitted::Count(32768 - item_limit)
+        root(binding(locals, "wide").value()),
+        ValueEntry::Children { items, omitted, .. }
+            if items.len() == item_limit && *omitted == MissingData::Count(32768 - item_limit)
     ));
-    let Preview::Scalar(ScalarPreview::Str(text)) = &binding(locals, "long_text").value else {
+    let ValueEntry::Simple(SimpleValue::Str(text)) = root(binding(locals, "long_text").value())
+    else {
         panic!("long text preview is missing");
     };
-    assert_eq!(text.as_str(), "☃\n".repeat(text_limit / 2));
+    assert!(text.value.equals_str(&"☃\n".repeat(text_limit / 2)));
     assert_eq!(
         text.omitted,
         match mode {
-            Mode::Normal => Omitted::Count(8192 - text_limit),
-            Mode::Verbose => Omitted::None,
+            Mode::Normal => MissingData::Count(8192 - text_limit),
+            Mode::Verbose => MissingData::None,
             Mode::Disabled => unreachable!(),
         },
     );
 
-    // Both modes stop after three edges, preserving the final list's omission
-    // marker rather than replacing a successful read with an unknown value.
-    let mut deep = &binding(locals, "deep").value;
+    // Both modes stop after three edges. The final list remains a composite,
+    // with depth-limited coverage because its children were not observed.
+    let preview = binding(locals, "deep").value();
+    let mut deep = preview.root();
     for depth in 0..=3 {
-        let Preview::Composite {
+        let ValueEntry::Children {
             kind,
             items,
             omitted,
             ..
-        } = deep
+        } = entry(preview, deep)
         else {
             panic!("deep list is missing at depth {depth}");
         };
-        assert_eq!(*kind, NodeKind::List);
+        assert_eq!(*kind, ValueKind::List);
         if depth == 3 {
             assert!(items.is_empty(), "depth limit was not applied");
-            assert_eq!(*omitted, Omitted::Count(1));
+            assert_eq!(*omitted, MissingData::Unverified(StopReason::DepthLimit));
         } else {
-            assert_eq!(*omitted, Omitted::None);
-            let [Edge::Value(child)] = items.as_slice() else {
+            assert_eq!(*omitted, MissingData::None);
+            let [ChildItem::Value(child)] = items.as_slice() else {
                 panic!("deep list is incomplete at depth {depth}");
             };
-            deep = child;
+            deep = *child;
         }
     }
 }
@@ -457,33 +494,41 @@ fn validate_budget_limits(locals: &FrameBindings, mode: Mode) {
 fn validate_deep_frames(results: &[DumpInterpreterResult]) {
     let captured_frames = fixture_frame_locals(results)
         .inspect(|locals| {
-            // A free-variable slot holds its cell. The fast-local copy holds
-            // the tuple itself, so validate both forms without unwrapping the
-            // cell in the benchmark.
-            assert!(matches!(
-                &binding(locals, "captured").value,
-                Preview::Scalar(ScalarPreview::Addr { type_name, .. }) if type_name == "cell"
-            ));
-            assert!(matches!(
-                &binding(locals, "closure_value").value,
-                Preview::Composite { kind: NodeKind::Tuple, items, omitted: Omitted::None, .. }
-                    if matches!(items.as_slice(), [
-                        Edge::Value(Preview::Scalar(ScalarPreview::Str(label))),
-                        Edge::Value(Preview::Scalar(ScalarPreview::Atom { text, .. })),
-                    ] if label.as_str() == "closure" && text == "456")
-            ));
-            assert_eq!(binding(locals, "depth").kind, NodeKind::Int);
-            assert!(binding(locals, "argument").is_argument);
-            let Preview::Scalar(ScalarPreview::Atom { text, .. }) = &binding(locals, "depth").value
+            // An initialized free-variable cell and its fast-local copy both
+            // expose the captured tuple.
+            for name in ["captured", "closure_value"] {
+                let preview = binding(locals, name).value();
+                let ValueEntry::Children {
+                    kind: ValueKind::Tuple,
+                    items,
+                    omitted: MissingData::None,
+                    ..
+                } = root(preview)
+                else {
+                    panic!("closure tuple {name} is missing or incomplete");
+                };
+                let [ChildItem::Value(label), ChildItem::Value(integer)] = items.as_slice() else {
+                    panic!("closure tuple {name} has the wrong shape");
+                };
+                assert!(matches!(
+                    entry(preview, *label),
+                    ValueEntry::Simple(SimpleValue::Str(label))
+                        if label.omitted == MissingData::None && label.value.equals_str("closure")
+                ));
+                assert!(matches!(
+                    entry(preview, *integer),
+                    ValueEntry::Simple(SimpleValue::Int(456))
+                ));
+            }
+            assert!(binding(locals, "argument").is_argument());
+            let ValueEntry::Simple(SimpleValue::Int(depth)) =
+                root(binding(locals, "depth").value())
             else {
                 panic!("frame depth is unreadable");
             };
-            let depth: usize = text.parse().expect("frame depth is an integer");
-            validate_object_fields(
-                &binding(locals, "slotted").value,
-                depth,
-                &format!("depth-{depth}"),
-            );
+            let depth = usize::try_from(*depth).expect("frame depth is nonnegative");
+            let slotted = binding(locals, "slotted").value();
+            validate_object_fields(slotted, slotted.root(), depth, &format!("depth-{depth}"));
         })
         .count();
     assert_eq!(captured_frames, 33, "closure slots are missing from frames");

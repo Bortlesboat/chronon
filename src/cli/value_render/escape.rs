@@ -1,15 +1,14 @@
 //! Python-repr escaping for CLI scalar bodies.
 //!
-//! A display concern, so it lives in the CLI: turn a code point or byte into its
-//! printable, terminal-safe form and report the rendered width so the fitter can
-//! budget without materializing the escaped text.
+//! Append one escaped code point or byte to the fitter's scratch string.
+//! The fitter measures the escaped text before it admits that unit to the output.
 
 use std::fmt::Write;
 
 /// Escape one byte: named escapes for `\n\r\t\\\"`, `\xNN` for anything outside
 /// printable ASCII. Shared by the `bytes` path and the `str` ASCII path so they
 /// can't drift apart.
-fn push_escaped_byte_with_quote(out: &mut String, b: u8, quote: char) {
+pub(super) fn push_escaped_byte_with_quote(out: &mut String, b: u8, quote: char) {
     match b {
         b'\\' => out.push_str("\\\\"),
         b'"' if quote == '"' => out.push_str("\\\""),
@@ -55,42 +54,18 @@ fn push_escaped_char(out: &mut String, ch: char, quote: char) {
     }
 }
 
-/// Rendered width (in chars) of one char after escaping for `quote`.
-///
-/// Arithmetic mirror of [`push_escaped_char`]
-pub(super) fn escaped_char_width(ch: char, quote: char) -> usize {
-    if ch.is_ascii() {
-        escaped_byte_width(ch as u8, quote)
-    } else if is_evil_codepoint(ch) {
-        // `\xNN` / `\uNNNN` / `\UNNNNNNNN`, per `write_unicode_escape`.
-        match ch as u32 {
-            0..=0xFF => 4,
-            0x100..=0xFFFF => 6,
-            _ => 10,
-        }
+/// Escape a Python code point without merging or replacing surrogate values.
+pub(super) fn push_codepoint(out: &mut String, point: u32, quote: char) {
+    if let Some(ch) = char::from_u32(point) {
+        push_escaped_char(out, ch, quote);
     } else {
-        // Printable non-ASCII characters are one display unit in this renderer.
-        1
-    }
-}
-
-/// Rendered width (in chars) of one byte after escaping for `quote`.
-///
-/// Arithmetic mirror of [`push_escaped_byte_with_quote`]; see
-/// [`escaped_char_width`] for the anti-drift cross-check.
-pub(super) fn escaped_byte_width(b: u8, quote: char) -> usize {
-    match b {
-        b'\\' | b'\n' | b'\r' | b'\t' => 2,
-        b'"' if quote == '"' => 2,
-        b'\'' if quote == '\'' => 2,
-        b' '..=b'~' => 1,
-        // `\xNN`
-        _ => 4,
+        let _ = write!(out, "\\u{point:04x}");
     }
 }
 
 /// Escape a UTF-8 string for display inside `quote` (evil-codepoint aware).
-pub(super) fn escape_str(s: &str, quote: char) -> String {
+#[cfg(test)]
+fn escape_str(s: &str, quote: char) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         push_escaped_char(&mut out, ch, quote);
@@ -99,7 +74,8 @@ pub(super) fn escape_str(s: &str, quote: char) -> String {
 }
 
 /// Escape raw octets for display inside `quote` (each byte independently).
-pub(super) fn escape_bytes(bytes: &[u8], quote: char) -> String {
+#[cfg(test)]
+fn escape_bytes(bytes: &[u8], quote: char) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         push_escaped_byte_with_quote(&mut out, b, quote);
@@ -109,7 +85,6 @@ pub(super) fn escape_bytes(bytes: &[u8], quote: char) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::marker::chars_count;
     use super::*;
 
     /// One-char string from a codepoint, keeps the source ASCII-clean.
@@ -158,58 +133,5 @@ mod tests {
         // Quote/backslash still get their named escapes.
         assert_eq!(escape_str("a\"b\\c", '"'), r#"a\"b\\c"#);
         assert_eq!(escape_str("can't", '\''), r"can\'t");
-    }
-
-    #[test]
-    fn ascii_byte_and_str_escape_widths_match() {
-        for ch in ['A', '~', ' ', '\n', '\t'] {
-            assert_eq!(
-                escaped_byte_width(ch as u8, '"'),
-                escaped_char_width(ch, '"'),
-                "width mismatch for {ch:?}"
-            );
-        }
-        assert_eq!(escaped_byte_width(0xff, '"'), 4);
-    }
-
-    /// The arithmetic width helpers must equal the width of the actually-rendered
-    /// escape for every input, under both quote styles. This is what lets
-    /// `escaped_*_width` skip the per-char allocation without risking drift.
-    #[test]
-    fn escaped_widths_match_rendering() {
-        fn rendered_char_width(ch: char, quote: char) -> usize {
-            let mut buf = String::new();
-            push_escaped_char(&mut buf, ch, quote);
-            chars_count(&buf)
-        }
-        fn rendered_byte_width(b: u8, quote: char) -> usize {
-            let mut buf = String::new();
-            push_escaped_byte_with_quote(&mut buf, b, quote);
-            chars_count(&buf)
-        }
-
-        for quote in ['"', '\''] {
-            // Every byte.
-            for b in 0u8..=255 {
-                assert_eq!(
-                    escaped_byte_width(b, quote),
-                    rendered_byte_width(b, quote),
-                    "byte 0x{b:02x} quote {quote:?}"
-                );
-            }
-            // A spread of codepoints: ASCII, Latin-1, BMP, evil, astral.
-            let cps = [
-                0x00u32, 0x07, 0x1b, 0x22, 0x27, 0x41, 0x7e, 0x7f, 0xa9, 0xff, 0x200b, 0x202e,
-                0x4e2d, 0xfeff, 0x1f980, 0xe007f,
-            ];
-            for cp in cps {
-                let ch = char::from_u32(cp).expect("valid codepoint");
-                assert_eq!(
-                    escaped_char_width(ch, quote),
-                    rendered_char_width(ch, quote),
-                    "U+{cp:04X} quote {quote:?}"
-                );
-            }
-        }
     }
 }

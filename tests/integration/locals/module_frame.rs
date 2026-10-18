@@ -102,11 +102,11 @@ fn assert_class_body_locals(threads: LocalFrameDataByThread) {
 
 fn binding_value(frame: &chronon_unwind::FrameLocals, name: &str) -> Option<String> {
     frame
-        .bindings
+        .variables()
         .iter()
-        .find(|binding| binding.name.as_str() == name)
+        .find(|binding| binding.name().value.equals_str(name))
         .map(|binding| {
-            super::support::render_plain(&binding.value, super::support::TEST_RENDER_WIDTH)
+            super::support::render_plain(binding.value(), super::support::TEST_RENDER_WIDTH)
         })
 }
 

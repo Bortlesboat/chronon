@@ -690,6 +690,14 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         }
         #[cfg(target_os = "macos")]
         self.maybe_refresh_native_modules()?;
+        self.state.locals_budget =
+            chronon_python_engine::CaptureBudget::new(match self.state.python_config.locals {
+                Some(chronon_python_engine::LocalRenderMode::Verbose) => {
+                    chronon_python_engine::CaptureLimits::VERBOSE_DUMP
+                }
+                Some(_) => chronon_python_engine::CaptureLimits::NORMAL_DUMP,
+                None => chronon_python_engine::CaptureLimits::ZERO,
+            });
         self.state.caches.begin_sample();
         self.state.seen_threads.clear();
         let result = (|| {

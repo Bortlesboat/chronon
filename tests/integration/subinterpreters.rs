@@ -447,16 +447,14 @@ fn nested_interpreter_locals_stay_with_their_frames() {
                 .position(|frame| frame.func_name.as_ref() == name)
                 .unwrap();
             let binding = locals[index]
-                .bindings
+                .variables()
                 .iter()
-                .find(|binding| binding.name.value == "sentinel")
+                .find(|binding| binding.name().value.equals_str("sentinel"))
                 .unwrap();
-            let rendered = crate::value_render::render_preview(&binding.value, usize::MAX).styled;
-            assert_eq!(
-                chronon_test_support::strip_ansi(&rendered),
-                value,
-                "{name}, native={native}"
-            );
+            let mut formatter = crate::value_render::Formatter::new(false, 1 << 20, 1 << 20);
+            let rendered = formatter.value(binding.value(), usize::MAX);
+            assert!(!formatter.exhausted(), "{name}, native={native}");
+            assert_eq!(rendered.styled, value, "{name}, native={native}");
         }
     }
 }

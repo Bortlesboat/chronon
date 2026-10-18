@@ -4,10 +4,12 @@ use crate::python::stack::frames::{validate_frame, FrameSkipReason};
 use crate::stats::SampleErrorKind;
 use crate::unwinder::RemoteUnwinderState;
 use crate::ProcessMemory;
-pub use chronon_python_engine::objects::locals::FrameBindings as FrameLocals;
+pub use chronon_python_engine::objects::locals::FrameVariables as FrameLocals;
 use chronon_python_engine::objects::locals::LocalsReader;
 use chronon_python_engine::objects::remote::RemoteInterpreterFrame;
-use chronon_python_engine::{FrameAddr, LocalRenderMode};
+use chronon_python_engine::{
+    preview::StopReason, CaptureLimits, CaptureMemory, FrameAddr, LocalRenderMode,
+};
 
 /// Read locals for selected frames without failing the enclosing stack sample.
 pub(crate) fn collect_thread_frame_locals<P: ProcessMemory>(
@@ -20,18 +22,41 @@ pub(crate) fn collect_thread_frame_locals<P: ProcessMemory>(
     // requested Python-frame count, so locals stay aligned with sampled frames.
     const MAX_FRAMES: usize = 4096;
 
+    let limits = if render_mode == LocalRenderMode::Verbose {
+        CaptureLimits::VERBOSE_DUMP
+    } else {
+        CaptureLimits::NORMAL_DUMP
+    };
+    state.locals_budget.begin_frame(limits);
+    let Some(bytes) = expected_python_frames.checked_mul(std::mem::size_of::<FrameLocals>()) else {
+        return Vec::new();
+    };
+    if !state.locals_budget.reserve_storage(bytes) {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(expected_python_frames);
+    let mut stopped = StopReason::ReadError;
     let mut current = start_frame;
     let mut seen = 0usize;
     let mut local_reader = LocalsReader::default();
 
     while !current.is_null() && seen < MAX_FRAMES && out.len() < expected_python_frames {
         seen += 1;
+        state.locals_budget.begin_frame(limits);
 
-        let frame = match RemoteInterpreterFrame::read(&state.handle, current, &state.debug_offsets)
-        {
+        let frame = match RemoteInterpreterFrame::read(
+            &CaptureMemory::new(&state.handle, &state.locals_budget),
+            current,
+            &state.debug_offsets,
+        ) {
             Ok(frame) => frame,
-            Err(_) => break,
+            Err(_) => {
+                stopped = state
+                    .locals_budget
+                    .stop_reason()
+                    .unwrap_or(StopReason::ReadError);
+                break;
+            }
         };
 
         let (Ok(next), Ok(code_addr)) = (frame.previous(), frame.executable()) else {
@@ -40,16 +65,14 @@ pub(crate) fn collect_thread_frame_locals<P: ProcessMemory>(
 
         match validate_frame(&frame, code_addr) {
             Ok(Ok(())) => {
-                let locals = local_reader
-                    .read_frame(
-                        &state.handle,
-                        &state.debug_offsets,
-                        &frame,
-                        current,
-                        code_addr,
-                        render_mode,
-                    )
-                    .unwrap_or_default();
+                let locals = local_reader.read_frame(
+                    &state.handle,
+                    &state.debug_offsets,
+                    &frame,
+                    current,
+                    render_mode,
+                    &state.locals_budget,
+                );
 
                 out.push(locals);
             }
@@ -68,5 +91,11 @@ pub(crate) fn collect_thread_frame_locals<P: ProcessMemory>(
         current = next;
     }
 
+    if seen >= MAX_FRAMES {
+        stopped = StopReason::ScanLimit;
+    }
+    // Storage for every aligned result was admitted before the first frame read.
+    out.resize_with(expected_python_frames, || FrameLocals::unavailable(stopped));
+    state.locals_budget.end_frame();
     out
 }
