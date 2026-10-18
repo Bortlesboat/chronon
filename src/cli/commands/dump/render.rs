@@ -9,7 +9,7 @@ use colored::Colorize;
 
 use crate::cli::formatter::{DisplayFilters, FrameFormatter};
 use crate::cli::output::{print_no_frames, print_thread_header, symbols};
-use crate::cli::source::SourceProvider;
+use crate::cli::source::SourceSnapshot;
 use crate::cli::PythonVersion;
 use crate::profiler::unwinder::InitUnwinder;
 
@@ -27,10 +27,11 @@ pub(super) fn display_filters(opts: &DumpOptions) -> DisplayFilters {
 
 fn build_frame_formatter<'a>(
     opts: &DumpOptions,
-    source_provider: &'a mut SourceProvider,
+    source: &'a SourceSnapshot,
     python_version: Option<PythonVersion>,
+    color: bool,
 ) -> FrameFormatter<'a> {
-    let mut formatter = FrameFormatter::new()
+    let mut formatter = FrameFormatter::new(color)
         .with_opcodes(opts.capture.opcodes())
         .with_source_context(opts.display.source_context);
     if let Some(version) = python_version {
@@ -39,7 +40,7 @@ fn build_frame_formatter<'a>(
     if opts.display.no_source {
         formatter
     } else {
-        formatter.with_source(source_provider)
+        formatter.with_source(source)
     }
 }
 
@@ -60,9 +61,14 @@ fn collect_native_only_threads<U: InitUnwinder>(
     unwinder: &mut U,
     opts: &DumpOptions,
 ) -> chronon::Result<RenderedDump> {
-    let mut source_provider = SourceProvider::for_process(unwinder.pid());
+    let source = SourceSnapshot::default();
     let filters = display_filters(opts).for_native_only();
-    let mut formatter = build_frame_formatter(opts, &mut source_provider, None);
+    let mut formatter = build_frame_formatter(
+        opts,
+        &source,
+        None,
+        colored::control::SHOULD_COLORIZE.should_colorize(),
+    );
     let mut threads = Vec::new();
     unwinder.for_each_thread_sample(|sample| {
         threads.push(RenderedThread {
@@ -104,21 +110,21 @@ fn render_native_only_stack(
 
 /// Format Python-aware stacks. Show native stop issues only in hybrid mode.
 pub(super) fn render_python_results(
-    result: Vec<chronon_unwind::DumpInterpreterResult>,
+    result: &[chronon_unwind::DumpInterpreterResult],
     opts: &DumpOptions,
     python_version: Option<PythonVersion>,
-    pid: i32,
+    source: &SourceSnapshot,
+    color: bool,
 ) -> RenderedDump {
     let filters = display_filters(opts);
-    let mut source_provider = SourceProvider::for_process(pid);
-    let mut formatter = build_frame_formatter(opts, &mut source_provider, python_version);
+    let mut formatter = build_frame_formatter(opts, source, python_version, color);
     let interpreters = result
-        .into_iter()
+        .iter()
         .map(|interpreter| RenderedInterpreter {
             interpreter_id: Some(interpreter.interpreter_id),
             threads: interpreter
                 .threads
-                .into_iter()
+                .iter()
                 .map(|thread| {
                     let chronon_unwind::DumpThreadResult {
                         thread_info,
@@ -138,7 +144,7 @@ pub(super) fn render_python_results(
                         frames,
                         incomplete_reason: thread_info.incomplete_reason,
                         native_stack_omission: if opts.capture.native() {
-                            stop_issue
+                            *stop_issue
                         } else {
                             None
                         },

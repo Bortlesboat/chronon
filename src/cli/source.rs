@@ -1,16 +1,16 @@
-//! Source file provider with caching.
+//! Bounded source acquisition and rendering from owned source text.
 
 use chronon::LocationInfo;
-use colored::Colorize;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 
-/// Caches successful source-file reads for one dump.
-///
-/// Missing files are not cached, so a later frame can retry the read.
+use super::formatter::style_text;
+
+/// Source acquisition for one dump. Each requested path is read at most once.
 pub(super) struct SourceProvider {
-    cache: HashMap<String, Vec<String>>,
+    cache: HashMap<String, Option<SourceFile>>,
+    remaining_bytes: usize,
     #[cfg(target_os = "linux")]
     pid: Option<i32>,
 }
@@ -19,6 +19,7 @@ impl SourceProvider {
     pub(super) fn new() -> Self {
         Self {
             cache: HashMap::new(),
+            remaining_bytes: 8 << 20,
             #[cfg(target_os = "linux")]
             pid: None,
         }
@@ -32,59 +33,33 @@ impl SourceProvider {
         }
     }
 
-    fn get_lines(&mut self, file_path: &str) -> Option<&[String]> {
-        if !self.cache.contains_key(file_path) {
-            let lines = self.read_file(file_path)?;
-            self.cache.insert(file_path.to_string(), lines);
+    /// Finish source acquisition before the dump formatter receives the snapshot.
+    pub(super) fn capture<'a>(
+        mut self,
+        frames: impl IntoIterator<Item = &'a chronon::FrameInfo>,
+    ) -> SourceSnapshot {
+        for frame in frames {
+            let path = frame.file_name.as_ref();
+            if frame.is_synthetic() || path.starts_with('<') || self.cache.contains_key(path) {
+                continue;
+            }
+            if self.cache.len() >= 1024 || self.remaining_bytes == 0 {
+                break;
+            }
+            let metadata_cost = path.len().saturating_mul(2).saturating_add(128);
+            let Some(remaining) = self.remaining_bytes.checked_sub(metadata_cost) else {
+                break;
+            };
+            self.remaining_bytes = remaining;
+            let source = self.read_file(path, remaining.saturating_sub(1).min(1 << 20));
+            self.cache.insert(path.to_owned(), source);
         }
-
-        self.cache.get(file_path).map(Vec::as_slice)
+        SourceSnapshot { files: self.cache }
     }
 
-    pub(super) fn get_highlighted_context(
-        &mut self,
-        file_path: &str,
-        location: &LocationInfo,
-        context_lines: usize,
-    ) -> Option<String> {
-        let lineno = location.lineno;
-        if lineno <= 0 || file_path == "~" || file_path.starts_with('<') {
-            return None;
-        }
-
-        let target_idx = (lineno - 1) as usize;
-        let lines = self.get_lines(file_path)?;
-        if target_idx >= lines.len() {
-            return None;
-        }
-
-        let start = target_idx.saturating_sub(context_lines);
-        let end = target_idx
-            .saturating_add(context_lines)
-            .min(lines.len().saturating_sub(1));
-        let number_width = (end + 1).to_string().len().max(2);
-
-        let rendered = (start..=end)
-            .zip(&lines[start..=end])
-            .map(|(idx, line)| {
-                format_source_context_line(
-                    idx + 1,
-                    number_width,
-                    line,
-                    idx == target_idx,
-                    location.column,
-                    location.end_column,
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        Some(rendered)
-    }
-
-    fn read_file(&self, path: &str) -> Option<Vec<String>> {
+    fn read_file(&mut self, path: &str, limit: usize) -> Option<SourceFile> {
         #[cfg(target_os = "linux")]
-        let file = if let Some(pid) = self.pid {
+        let mut file = if let Some(pid) = self.pid {
             let root = std::path::PathBuf::from(format!("/proc/{pid}/root"));
             let mut path = std::path::PathBuf::from(path);
             if path.is_relative() {
@@ -108,9 +83,121 @@ impl SourceProvider {
             File::open(path).ok()?
         };
         #[cfg(not(target_os = "linux"))]
-        let file = File::open(path).ok()?;
-        let reader = BufReader::new(file);
-        Some(reader.lines().map_while(Result::ok).collect())
+        let mut file = File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let cap = usize::try_from(metadata.len())
+            .unwrap_or(limit)
+            .min(limit)
+            .saturating_add(1);
+        self.remaining_bytes = self.remaining_bytes.checked_sub(cap)?;
+        let mut bytes = vec![0; cap];
+        let mut filled = 0;
+        while filled < cap {
+            let read = file.read(&mut bytes[filled..]).ok()?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        let complete = filled < cap;
+        bytes.truncate(filled);
+        if !complete {
+            // A byte cap must not turn a partial line into apparently complete source.
+            bytes.truncate(limit);
+            let end = bytes
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |index| index + 1);
+            bytes.truncate(end);
+        }
+        Some(SourceFile {
+            text: String::from_utf8(bytes).ok()?,
+            complete,
+        })
+    }
+}
+
+struct SourceFile {
+    text: String,
+    complete: bool,
+}
+
+/// Owned source text with no process or filesystem capability.
+#[derive(Default)]
+pub(super) struct SourceSnapshot {
+    files: HashMap<String, Option<SourceFile>>,
+}
+
+impl SourceSnapshot {
+    pub(super) fn get_highlighted_context(
+        &self,
+        file_path: &str,
+        location: &LocationInfo,
+        context_lines: usize,
+        remaining_bytes: &mut usize,
+        color: bool,
+    ) -> Option<String> {
+        let lineno = location.lineno;
+        if lineno <= 0 || file_path == "~" || file_path.starts_with('<') {
+            return None;
+        }
+
+        let target_idx = (lineno - 1) as usize;
+        let source = self.files.get(file_path)?.as_ref()?;
+        // The scan to the requested line also consumes work, even when no line exists.
+        let Some(left) = remaining_bytes.checked_sub(source.text.len()) else {
+            *remaining_bytes = 0;
+            return None;
+        };
+        *remaining_bytes = left;
+        let start = target_idx.saturating_sub(context_lines);
+        let count = target_idx
+            .saturating_add(context_lines)
+            .saturating_add(1)
+            .saturating_sub(start);
+        // A source line can contain a whole file. Bound both copies and line metadata.
+        let mut lines = Vec::new();
+        let mut cut = false;
+        for line in source.text.lines().skip(start).take(count) {
+            let cost = line.len().saturating_mul(8).saturating_add(256);
+            let Some(left) = remaining_bytes.checked_sub(cost) else {
+                *remaining_bytes = 0;
+                cut = true;
+                break;
+            };
+            *remaining_bytes = left;
+            lines.push(line);
+        }
+        if target_idx - start >= lines.len() {
+            return None;
+        }
+        let end = start + lines.len() - 1;
+        let number_width = (end + 1).to_string().len().max(2);
+        let mut rendered = lines
+            .iter()
+            .enumerate()
+            .map(|(offset, line)| {
+                let index = start + offset;
+                format_source_context_line(
+                    index + 1,
+                    number_width,
+                    line,
+                    index == target_idx,
+                    location.column,
+                    location.end_column,
+                    color,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if cut || (!source.complete && lines.len() < count) {
+            rendered.push_str("\n          ... source context incomplete");
+        }
+
+        Some(rendered)
     }
 }
 
@@ -121,52 +208,48 @@ fn format_source_context_line(
     is_target: bool,
     column: i32,
     end_column: i32,
+    color: bool,
 ) -> String {
     let marker = if is_target {
-        ">".green().bold().to_string()
+        style_text(">", "1;32", color)
     } else {
         " ".to_string()
     };
     let line_number = if is_target {
-        format!("{line_number:>number_width$}")
-            .green()
-            .bold()
-            .to_string()
+        style_text(&format!("{line_number:>number_width$}"), "1;32", color)
     } else {
-        format!("{line_number:>number_width$}")
-            .bright_black()
-            .to_string()
+        style_text(&format!("{line_number:>number_width$}"), "90", color)
     };
 
     let code = if is_target {
-        highlight_source_line(line, column, end_column)
+        highlight_source_line(line, column, end_column, color)
     } else {
-        line.bright_black().to_string()
+        style_text(line, "90", color)
     };
 
     format!(
         "          {} {} {} {}",
         marker,
         line_number,
-        "|".bright_black(),
+        style_text("|", "90", color),
         code
     )
 }
 
-fn highlight_source_line(line: &str, column: i32, end_column: i32) -> String {
+fn highlight_source_line(line: &str, column: i32, end_column: i32, color: bool) -> String {
     if column < 0 || end_column < 0 {
-        return line.white().to_string();
+        return style_text(line, "37", color);
     }
 
     let col_start = column as usize;
     let col_end = end_column as usize;
     if col_start >= line.len() || col_end <= col_start {
-        return line.white().to_string();
+        return style_text(line, "37", color);
     }
 
     let actual_end = col_end.min(line.len());
     if !line.is_char_boundary(col_start) || !line.is_char_boundary(actual_end) {
-        return line.white().to_string();
+        return style_text(line, "37", color);
     }
 
     let before = &line[..col_start];
@@ -175,9 +258,9 @@ fn highlight_source_line(line: &str, column: i32, end_column: i32) -> String {
 
     format!(
         "{}{}{}",
-        before.white(),
-        highlight.white().bold().underline(),
-        after.white()
+        style_text(before, "37", color),
+        style_text(highlight, "1;4;37", color),
+        style_text(after, "37", color)
     )
 }
 
@@ -185,21 +268,64 @@ fn highlight_source_line(line: &str, column: i32, end_column: i32) -> String {
 mod tests {
     use std::fs;
 
-    use super::SourceProvider;
+    use super::{SourceProvider, SourceSnapshot};
 
     #[test]
-    fn missing_source_files_are_retried() {
+    fn captured_source_is_owned_after_the_file_is_deleted() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("missing.py");
-        let path = path.to_str().unwrap();
+        let path = dir.path().join("owned.py");
+        fs::write(&path, "first\nsecond\n").unwrap();
         let mut provider = SourceProvider::new();
+        let source = provider.read_file(path.to_str().unwrap(), 1024).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(source.text, "first\nsecond\n");
+        assert!(source.complete);
+        let snapshot = SourceSnapshot {
+            files: [(path.to_string_lossy().into_owned(), Some(source))].into(),
+        };
+        let location = chronon::LocationInfo {
+            lineno: 2,
+            ..Default::default()
+        };
+        let first = snapshot
+            .get_highlighted_context(path.to_str().unwrap(), &location, 0, &mut 10_000, false)
+            .unwrap();
+        let second = snapshot
+            .get_highlighted_context(path.to_str().unwrap(), &location, 0, &mut 10_000, false)
+            .unwrap();
+        assert_eq!(first, second);
+        assert!(!first.contains('\x1b'));
+        assert!(first.contains("second"));
+        let colored = snapshot
+            .get_highlighted_context(path.to_str().unwrap(), &location, 0, &mut 10_000, true)
+            .unwrap();
+        assert!(colored.contains('\x1b'));
+        assert_eq!(chronon_test_support::strip_ansi(&colored), first);
+    }
 
-        assert!(provider.get_lines(path).is_none());
-        fs::write(path, "print('created later')\n").unwrap();
-        assert_eq!(
-            provider.get_lines(path).unwrap(),
-            ["print('created later')"]
-        );
+    #[test]
+    fn failed_source_decoding_still_consumes_the_attempted_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.py");
+        fs::write(&path, [0xff; 100]).unwrap();
+        let mut provider = SourceProvider::new();
+        provider.remaining_bytes = 200;
+        assert!(provider.read_file(path.to_str().unwrap(), 150).is_none());
+        assert_eq!(provider.remaining_bytes, 99);
+        assert!(provider.read_file(path.to_str().unwrap(), 150).is_none());
+        assert_eq!(provider.remaining_bytes, 99);
+    }
+
+    #[test]
+    fn source_limit_keeps_only_complete_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.py");
+        fs::write(&path, "first\nsecond\n").unwrap();
+        let source = SourceProvider::new()
+            .read_file(path.to_str().unwrap(), 9)
+            .unwrap();
+        assert_eq!(source.text, "first\n");
+        assert!(!source.complete);
     }
 
     #[test]
@@ -209,7 +335,7 @@ mod tests {
         let path = dir.path().join("host.py");
         fs::write(&path, "host source").unwrap();
         assert!(SourceProvider::for_process(i32::MAX)
-            .get_lines(path.to_str().unwrap())
+            .read_file(path.to_str().unwrap(), 1024)
             .is_none());
     }
 }

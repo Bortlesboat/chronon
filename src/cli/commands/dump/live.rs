@@ -10,6 +10,7 @@ use crate::cli::output::{
     process_missing_diagnostic, symbols, target_error_diagnostic, target_pid_diagnostic, warn_with,
     write_status_line, write_summary_line, CliDiagnostic, UnsupportedPythonRuntimeMessage,
 };
+use crate::cli::source::{SourceProvider, SourceSnapshot};
 use crate::profiler::dump::{
     discover_descendant_dumps, dump_live_process, DescendantDiscoveryError, DumpCollectionError,
     DumpReport, DumpStacks, LiveDump, LiveDumpError,
@@ -444,7 +445,20 @@ pub(super) fn finish_dump_report(
         DumpStacks::Python {
             interpreters,
             version,
-        } => render_python_results(interpreters, opts, version, pid),
+        } => {
+            let source = if opts.display.no_source {
+                SourceSnapshot::default()
+            } else {
+                SourceProvider::for_process(pid).capture(
+                    interpreters
+                        .iter()
+                        .flat_map(|interpreter| &interpreter.threads)
+                        .flat_map(|thread| thread.thread_info.stack.iter()),
+                )
+            };
+            let color = colored::control::SHOULD_COLORIZE.should_colorize();
+            render_python_results(&interpreters, opts, version, &source, color)
+        }
         DumpStacks::Native(rendered) => rendered,
     };
     if let Some(syscalls) = syscalls.as_ref() {

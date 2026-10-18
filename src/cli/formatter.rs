@@ -3,9 +3,8 @@
 use chronon::{FrameInfo, FrameRef, NativeFrame};
 use chronon_formats::collectors::is_importlib_frame;
 use chronon_formats::opcodes;
-use colored::Colorize;
 
-use super::source::SourceProvider;
+use super::source::SourceSnapshot;
 use super::PythonVersion;
 
 /// Filters applied while rendering frames for the `dump` command.
@@ -30,43 +29,56 @@ impl DisplayFilters {
     }
 }
 
-fn format_func_name(name: &str, is_native: bool) -> String {
-    if name == "<module>" {
-        name.bright_black().italic().to_string()
-    } else if is_native || name == "<native>" {
-        name.magenta().italic().to_string()
-    } else if name.starts_with('<') && name.ends_with('>') {
-        name.bright_black().to_string()
+/// Apply a style using the dump's resolved color option.
+pub(super) fn style_text(text: &str, style: &str, color: bool) -> String {
+    if color && !text.is_empty() {
+        format!("\x1b[{style}m{text}\x1b[0m")
     } else {
-        name.yellow().bold().to_string()
+        text.to_owned()
     }
 }
 
-fn format_file_path(path: &str, is_synthetic: bool) -> String {
+fn format_func_name(name: &str, is_native: bool, color: bool) -> String {
+    if name == "<module>" {
+        style_text(name, "3;90", color)
+    } else if is_native || name == "<native>" {
+        style_text(name, "3;35", color)
+    } else if name.starts_with('<') && name.ends_with('>') {
+        style_text(name, "90", color)
+    } else {
+        style_text(name, "1;33", color)
+    }
+}
+
+fn format_file_path(path: &str, is_synthetic: bool, color: bool) -> String {
     if is_synthetic {
-        "~".bright_black().italic().to_string()
+        style_text("~", "3;90", color)
     } else if let Some(last_slash) = path.rfind('/') {
         let (dir, name) = path.split_at(last_slash + 1);
-        format!("{}{}", dir.bright_black(), name.blue())
+        format!(
+            "{}{}",
+            style_text(dir, "90", color),
+            style_text(name, "34", color)
+        )
     } else {
-        path.blue().to_string()
+        style_text(path, "34", color)
     }
 }
 
-fn format_start_location(lineno: i32, column: i32) -> String {
+fn format_start_location(lineno: i32, column: i32, color: bool) -> String {
     if lineno < 0 {
         return String::new();
     }
-    let mut loc = format!("{lineno}").green().to_string();
+    let mut loc = style_text(&lineno.to_string(), "32", color);
     if column >= 0 {
         // Editors use 1-based column numbers.
-        loc += &format!(":{}", column + 1).bright_black().to_string();
+        loc += &style_text(&format!(":{}", column + 1), "90", color);
     }
     loc
 }
 
-fn frame_label(index: usize) -> String {
-    format!("Frame {index}").bright_black().bold().to_string()
+fn frame_label(index: usize, color: bool) -> String {
+    style_text(&format!("Frame {index}"), "1;90", color)
 }
 
 /// Rendered frame plus whether source context was appended.
@@ -91,25 +103,31 @@ impl FormattedFrame {
 
 /// Stateful dump formatter with optional source and opcode context.
 pub(super) struct FrameFormatter<'a> {
-    source_provider: Option<&'a mut SourceProvider>,
+    color: bool,
+    source: Option<&'a SourceSnapshot>,
     /// Python (major, minor) version for opcode name resolution.
     python_version: Option<PythonVersion>,
     show_opcodes: bool,
     source_context: usize,
+    source_bytes: usize,
+    source_limit_reported: bool,
 }
 
 impl<'a> FrameFormatter<'a> {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(color: bool) -> Self {
         Self {
-            source_provider: None,
+            color,
+            source: None,
             python_version: None,
             show_opcodes: false,
             source_context: 0,
+            source_bytes: 8 << 20,
+            source_limit_reported: false,
         }
     }
 
-    pub(super) fn with_source(mut self, provider: &'a mut SourceProvider) -> Self {
-        self.source_provider = Some(provider);
+    pub(super) fn with_source(mut self, source: &'a SourceSnapshot) -> Self {
+        self.source = Some(source);
         self
     }
 
@@ -129,26 +147,36 @@ impl<'a> FrameFormatter<'a> {
     }
 
     fn format_frame_info_detailed(&mut self, index: usize, frame: &FrameInfo) -> FormattedFrame {
-        let base = self.format_frame_info_basic(index, frame);
-
-        if let Some(ref mut provider) = self.source_provider {
-            if let Some(source_line) = provider.get_highlighted_context(
+        let mut text = self.format_frame_info_basic(index, frame);
+        let mut has_source = false;
+        if let Some(source) = self.source {
+            if let Some(context) = source.get_highlighted_context(
                 frame.file_name.as_ref(),
                 &frame.location,
                 self.source_context,
+                &mut self.source_bytes,
+                self.color,
             ) {
-                return FormattedFrame::new(format!("{base}\n{source_line}"), true);
+                text.push('\n');
+                text.push_str(&context);
+                has_source = true;
+            }
+            if self.source_bytes == 0 && !self.source_limit_reported {
+                text.push_str(
+                    "\n          ... remaining source context omitted: format limit reached",
+                );
+                self.source_limit_reported = true;
             }
         }
-
-        FormattedFrame::new(base, false)
+        FormattedFrame::new(text, has_source)
     }
 
     fn format_frame_info_basic(&self, index: usize, frame: &FrameInfo) -> String {
-        let func_display = format_func_name(frame.func_name.as_ref(), false);
-        let file_display = format_file_path(frame.file_name.as_ref(), frame.is_synthetic());
+        let func_display = format_func_name(frame.func_name.as_ref(), false, self.color);
+        let file_display =
+            format_file_path(frame.file_name.as_ref(), frame.is_synthetic(), self.color);
         let loc = &frame.location;
-        let loc_display = format_start_location(loc.lineno, loc.column);
+        let loc_display = format_start_location(loc.lineno, loc.column, self.color);
 
         let opcode_display = match (self.show_opcodes, frame.opcode) {
             (false, _) | (true, None) => String::new(),
@@ -158,15 +186,21 @@ impl<'a> FrameFormatter<'a> {
                     .and_then(|v| opcodes::opcode_name(v.major, v.minor, op))
                     .unwrap_or_default();
                 if name.is_empty() {
-                    format!(" {}", format!("opcode:{op}").bright_black().italic())
+                    format!(
+                        " {}",
+                        style_text(&format!("opcode:{op}"), "3;90", self.color)
+                    )
                 } else {
-                    format!(" {}", format!("opcode:{name}").bright_black().italic())
+                    format!(
+                        " {}",
+                        style_text(&format!("opcode:{name}"), "3;90", self.color)
+                    )
                 }
             }
         };
 
-        let index_display = frame_label(index);
-        let separator = "@".bright_black();
+        let index_display = frame_label(index, self.color);
+        let separator = style_text("@", "90", self.color);
 
         if loc_display.is_empty() {
             format!(
@@ -205,7 +239,7 @@ impl<'a> FrameFormatter<'a> {
         match frame {
             FrameRef::Python(f) => self.format_frame_info_detailed(index, f),
             FrameRef::Native(f) => {
-                FormattedFrame::new(Self::format_native_frame_ref(index, f), false)
+                FormattedFrame::new(self.format_native_frame_ref(index, f), false)
             }
         }
     }
@@ -214,7 +248,7 @@ impl<'a> FrameFormatter<'a> {
         self.format_frame_ref_detailed(index, frame).into_text()
     }
 
-    fn format_native_frame_ref(index: usize, frame: &NativeFrame) -> String {
+    fn format_native_frame_ref(&self, index: usize, frame: &NativeFrame) -> String {
         let frame_ref = FrameRef::Native(frame);
         let func_name = frame_ref.display_name();
         let symbol = frame.symbol();
@@ -225,18 +259,21 @@ impl<'a> FrameFormatter<'a> {
         let function_start_line = symbol.and_then(|sym| sym.function_start_line());
         let function_start_column = symbol.and_then(|sym| sym.function_start_column());
         let offset = frame.module_offset();
-        let index_display = frame_label(index);
-        let func_display = format_func_name(&func_name, true);
+        let index_display = frame_label(index, self.color);
+        let func_display = format_func_name(&func_name, true, self.color);
         let source_display = if let Some(file) = file {
-            let file_display = format_file_path(file, false);
+            let file_display = format_file_path(file, false, self.color);
             match (line, column) {
                 (Some(line), Some(column)) => format!(
                     " ({file_display}:{}:{})",
-                    line.to_string().green(),
-                    column.to_string().bright_black()
+                    style_text(&line.to_string(), "32", self.color),
+                    style_text(&column.to_string(), "90", self.color)
                 ),
                 (Some(line), None) => {
-                    format!(" ({file_display}:{})", line.to_string().green())
+                    format!(
+                        " ({file_display}:{})",
+                        style_text(&line.to_string(), "32", self.color)
+                    )
                 }
                 (None, _) => format!(" ({file_display})"),
             }
@@ -244,17 +281,15 @@ impl<'a> FrameFormatter<'a> {
             String::new()
         };
         let function_start_display = match (function_start_line, function_start_column) {
-            (Some(line), Some(column)) => format!(" [start {line}:{column}]")
-                .bright_black()
-                .to_string(),
-            (Some(line), None) => format!(" [start {line}]").bright_black().to_string(),
+            (Some(line), Some(column)) => {
+                style_text(&format!(" [start {line}:{column}]"), "90", self.color)
+            }
+            (Some(line), None) => style_text(&format!(" [start {line}]"), "90", self.color),
             _ => String::new(),
         };
         let module_display = match offset {
-            Some(offset) => format!(" [{module} +0x{offset:x}]")
-                .bright_black()
-                .to_string(),
-            None => format!(" [{module}]").bright_black().to_string(),
+            Some(offset) => style_text(&format!(" [{module} +0x{offset:x}]"), "90", self.color),
+            None => style_text(&format!(" [{module}]"), "90", self.color),
         };
 
         format!(
@@ -390,8 +425,6 @@ mod tests {
 
     #[test]
     fn formats_native_frame_ref_with_column_start_and_offset() {
-        colored::control::set_override(false);
-
         let frame = NativeFrame {
             pc: 0x1234,
             resolution: NativeFrameResolution::Symbol(
@@ -413,7 +446,7 @@ mod tests {
             kind: Default::default(),
         };
 
-        let rendered = FrameFormatter::new().format_frame_ref(0, &FrameRef::Native(&frame));
+        let rendered = FrameFormatter::new(false).format_frame_ref(0, &FrameRef::Native(&frame));
 
         assert!(rendered.contains("src/native.c:42:7"));
         assert!(rendered.contains("[start 40:3]"));
@@ -422,7 +455,30 @@ mod tests {
 
     #[test]
     fn start_location_displays_column_one_based() {
-        colored::control::set_override(false);
-        assert_eq!(format_start_location(355, 16), "355:17");
+        assert_eq!(format_start_location(355, 16, false), "355:17");
+    }
+
+    #[test]
+    fn explicit_color_preserves_python_and_native_frame_text() {
+        let mut python = make_python_frame();
+        python.opcode = Some(42);
+        let native = make_native_frame(false, Some(false));
+        for frame in [FrameRef::Python(&python), FrameRef::Native(&native)] {
+            let plain = FrameFormatter::new(false)
+                .with_opcodes(true)
+                .format_frame_ref(0, &frame);
+            let colored = FrameFormatter::new(true)
+                .with_opcodes(true)
+                .format_frame_ref(0, &frame);
+            assert!(!plain.contains('\x1b'));
+            assert!(colored.contains('\x1b'));
+            assert_eq!(chronon_test_support::strip_ansi(&colored), plain);
+            assert_eq!(
+                FrameFormatter::new(false)
+                    .with_opcodes(true)
+                    .format_frame_ref(0, &frame),
+                plain
+            );
+        }
     }
 }

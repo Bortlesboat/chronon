@@ -353,10 +353,11 @@ fn python_only_render_hides_native_omissions() {
 
     // WHEN
     let rendered = super::render::render_python_results(
-        results,
+        &results,
         &dump_opts_from_flags(PythonAwareArgs::default()),
         None,
-        0,
+        &crate::cli::source::SourceSnapshot::default(),
+        false,
     );
 
     // THEN
