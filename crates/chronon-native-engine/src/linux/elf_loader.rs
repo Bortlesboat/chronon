@@ -303,8 +303,12 @@ impl MappedImage {
         let oops = |detail: String| elf_recovery(pid, "ELF", detail);
         let read = |avma: u64, len: u64| -> Result<Vec<u8>> {
             let len = usize::try_from(len).map_err(|_| oops("length overflow".into()))?;
+            let address = usize::try_from(avma).map_err(|_| oops("address overflow".into()))?;
+            address
+                .checked_add(len)
+                .ok_or_else(|| oops("read range overflow".into()))?;
             process
-                .read_memory(RemoteAddress::new(avma as usize), len)
+                .read_memory(RemoteAddress::new(address), len)
                 .map_err(|source| {
                     elf_recovery_with_source(
                         pid,
@@ -315,17 +319,15 @@ impl MappedImage {
                 })
         };
 
-        // ELF header and program-header table both live at the start of the
-        // first PT_LOAD, so file offsets == image offsets and we can let goblin
-        // decode the phdrs straight from the read.
+        // The program-header table can be far from the ELF header, in a later
+        // PT_LOAD. Its mapped address is assumed to be header_avma + e_phoff.
+        // Bytes between the header and table need not be readable.
         let header = Elf::parse_header(&read(header_avma, 64)?).map_err(|source| {
             elf_recovery_with_source(pid, "ELF", "failed to parse ELF header", source)
         })?;
         if header.e_phnum == 0 {
             return Err(oops("no program headers".into()));
         }
-        let phdr_end = header.e_phoff + u64::from(header.e_phnum) * u64::from(header.e_phentsize);
-        let image = read(header_avma, phdr_end)?;
         let mut elf = Elf::lazy_parse(header).map_err(|source| {
             elf_recovery_with_source(pid, "ELF", "failed to parse ELF metadata", source)
         })?;
@@ -341,15 +343,18 @@ impl MappedImage {
                 Endian::Big
             },
         );
-        elf.program_headers = ProgramHeader::parse(
-            &image,
-            header.e_phoff as usize,
-            header.e_phnum as usize,
-            ctx,
-        )
-        .map_err(|source| {
-            elf_recovery_with_source(pid, "ELF", "failed to parse program headers", source)
-        })?;
+        if usize::from(header.e_phentsize) != ProgramHeader::size(ctx) {
+            return Err(oops("invalid program-header entry size".into()));
+        }
+        let phdr_avma = header_avma
+            .checked_add(header.e_phoff)
+            .ok_or_else(|| oops("program-header address overflow".into()))?;
+        let phdr_size = u64::from(header.e_phnum) * u64::from(header.e_phentsize);
+        let phdrs = read(phdr_avma, phdr_size)?;
+        elf.program_headers = ProgramHeader::parse(&phdrs, 0, header.e_phnum as usize, ctx)
+            .map_err(|source| {
+                elf_recovery_with_source(pid, "ELF", "failed to parse program headers", source)
+            })?;
 
         let base_svma = calculate_base_svma(&elf);
         let load_bias = header_avma.wrapping_sub(base_svma);
@@ -883,6 +888,226 @@ pub(super) fn module_to_framehop_with_section_info(
 mod tests {
     use super::*;
     use crate::linux::test_fixtures::fake_hard_case_section_info;
+
+    #[test]
+    fn mapped_program_headers_skip_an_unreadable_gap() {
+        use chronon_process::{
+            LinuxMemoryReader, LinuxProcess, ProcessAttachOptions, ProcessMemory, RemoteAddress,
+        };
+        use goblin::elf::header::Header;
+        use goblin::elf::program_header::{PF_R, PT_NOTE, PT_PHDR};
+        use memmap2::MmapMut;
+        use scroll::{ctx::IntoCtx, Pwrite};
+
+        // SAFETY: sysconf has no pointer arguments or side effects on memory.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let phdr_offset = 2 * page_size;
+        let process = LinuxProcess::with_options(
+            i32::try_from(std::process::id()).unwrap(),
+            ProcessAttachOptions::default().with_memory_reader(LinuxMemoryReader::ProcessVmReadv),
+        )
+        .unwrap();
+
+        for container in [Container::Little, Container::Big] {
+            for endian in [Endian::Little, Endian::Big] {
+                let ctx = Ctx::new(container, endian);
+                let file = tempfile::NamedTempFile::new().unwrap();
+                file.as_file().set_len((3 * page_size) as u64).unwrap();
+                // SAFETY: this test owns the file and does not resize it while mapped.
+                let mut bytes = unsafe { MmapMut::map_mut(file.as_file()) }.unwrap();
+                let mut header = Header::new(ctx);
+                header.e_phoff = phdr_offset as u64;
+                header.e_phnum = 4;
+                let table_size = u64::from(header.e_phnum) * u64::from(header.e_phentsize);
+                let note_offset = phdr_offset + table_size as usize;
+                header.into_ctx(&mut bytes[..64], ctx);
+                bytes[note_offset..note_offset + 20].copy_from_slice(&build_id_note(endian));
+                let base_svma = 0x40_0000;
+                let headers = [
+                    ProgramHeader {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R,
+                        p_vaddr: base_svma,
+                        p_filesz: page_size as u64,
+                        p_memsz: page_size as u64,
+                        ..ProgramHeader::default()
+                    },
+                    ProgramHeader {
+                        p_type: PT_LOAD,
+                        p_flags: PF_R,
+                        p_offset: phdr_offset as u64,
+                        p_vaddr: base_svma + phdr_offset as u64,
+                        p_filesz: page_size as u64,
+                        p_memsz: page_size as u64,
+                        ..ProgramHeader::default()
+                    },
+                    ProgramHeader {
+                        p_type: PT_PHDR,
+                        p_flags: PF_R,
+                        p_offset: phdr_offset as u64,
+                        p_vaddr: base_svma + phdr_offset as u64,
+                        p_filesz: table_size,
+                        p_memsz: table_size,
+                        ..ProgramHeader::default()
+                    },
+                    ProgramHeader {
+                        p_type: PT_NOTE,
+                        p_flags: PF_R,
+                        p_offset: note_offset as u64,
+                        p_vaddr: base_svma + note_offset as u64,
+                        p_filesz: 20,
+                        p_memsz: 20,
+                        ..ProgramHeader::default()
+                    },
+                ];
+                for (index, phdr) in headers.iter().enumerate() {
+                    bytes
+                        .pwrite_with(
+                            phdr.clone(),
+                            phdr_offset + index * ProgramHeader::size(ctx),
+                            ctx,
+                        )
+                        .unwrap();
+                }
+                let header_avma = bytes.as_ptr() as u64;
+                // SAFETY: the range is one complete page inside this owned map.
+                // No Rust reference to that page is used after this call.
+                assert_eq!(
+                    unsafe {
+                        libc::mprotect(
+                            bytes.as_mut_ptr().add(page_size).cast(),
+                            page_size,
+                            libc::PROT_NONE,
+                        )
+                    },
+                    0
+                );
+                assert!(process
+                    .read_memory(RemoteAddress::new(header_avma as usize + page_size), 1)
+                    .is_err());
+
+                let image = MappedImage::map(&process, header_avma).unwrap();
+                assert_eq!(image.elf.program_headers, headers);
+                assert_eq!(image.base_svma, base_svma);
+                assert_eq!(image.load_bias, header_avma.wrapping_sub(base_svma));
+                let linked = load_build_id_from_memory(&process, header_avma).unwrap();
+                assert_eq!(linked.bytes, b"test");
+                assert_eq!(linked.little_endian, endian == Endian::Little);
+                file.close().unwrap();
+                let unlinked = load_build_id_from_memory(&process, header_avma).unwrap();
+                assert_eq!(unlinked.bytes, linked.bytes);
+                assert_eq!(unlinked.little_endian, linked.little_endian);
+            }
+        }
+    }
+
+    #[test]
+    fn mapped_program_headers_reject_address_overflow() {
+        use goblin::elf::header::Header;
+        use scroll::ctx::IntoCtx;
+
+        let process =
+            chronon_process::LinuxProcess::new(i32::try_from(std::process::id()).unwrap()).unwrap();
+        let ctx = Ctx::new(Container::Big, Endian::Little);
+        let mut bytes = [0; 64];
+        let header_avma = bytes.as_ptr() as u64;
+        for (offset, expected) in [
+            (u64::MAX, "program-header address overflow"),
+            (usize::MAX as u64 - header_avma, "read range overflow"),
+        ] {
+            let mut header = Header::new(ctx);
+            header.e_phoff = offset;
+            header.e_phnum = 1;
+            header.into_ctx(&mut bytes, ctx);
+
+            let error = MappedImage::map(&process, header_avma).err().unwrap();
+            assert!(
+                matches!(error, Error::ElfRecovery { stage: "ELF", detail, .. } if detail == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn mapped_program_headers_reject_invalid_entry_sizes() {
+        use goblin::elf::header::Header;
+        use scroll::ctx::IntoCtx;
+
+        let process =
+            chronon_process::LinuxProcess::new(i32::try_from(std::process::id()).unwrap()).unwrap();
+        for container in [Container::Little, Container::Big] {
+            let ctx = Ctx::new(container, Endian::Little);
+            let size = ProgramHeader::size(ctx) as u16;
+            for entry_size in [0, size - 1, size + 1, u16::MAX] {
+                let mut bytes = [0; 64];
+                let mut header = Header::new(ctx);
+                header.e_phoff = 64;
+                header.e_phnum = 1;
+                header.e_phentsize = entry_size;
+                header.into_ctx(&mut bytes, ctx);
+
+                let error = MappedImage::map(&process, bytes.as_ptr() as u64)
+                    .err()
+                    .unwrap();
+                assert!(
+                    matches!(error, Error::ElfRecovery { stage: "ELF", detail, .. }
+                    if detail == "invalid program-header entry size")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mapped_program_headers_reject_a_truncated_table() {
+        use chronon_process::{LinuxMemoryReader, LinuxProcess, ProcessAttachOptions};
+        use goblin::elf::header::Header;
+        use memmap2::MmapMut;
+        use scroll::ctx::IntoCtx;
+
+        // SAFETY: sysconf has no pointer arguments or side effects on memory.
+        let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        let ctx = Ctx::new(Container::Big, Endian::Little);
+        let mut bytes = MmapMut::map_anon(2 * page_size).unwrap();
+        let mut header = Header::new(ctx);
+        header.e_phoff = (page_size - ProgramHeader::size(ctx) / 2) as u64;
+        header.e_phnum = 1;
+        header.into_ctx(&mut bytes[..64], ctx);
+        let header_avma = bytes.as_ptr() as u64;
+        // SAFETY: the range is one complete page inside this owned map.
+        // No Rust reference to that page is used after this call.
+        assert_eq!(
+            unsafe {
+                libc::mprotect(
+                    bytes.as_mut_ptr().add(page_size).cast(),
+                    page_size,
+                    libc::PROT_NONE,
+                )
+            },
+            0
+        );
+        let process = LinuxProcess::with_options(
+            i32::try_from(std::process::id()).unwrap(),
+            ProcessAttachOptions::default().with_memory_reader(LinuxMemoryReader::ProcessVmReadv),
+        )
+        .unwrap();
+
+        let error = MappedImage::map(&process, header_avma).err().unwrap();
+        assert!(
+            matches!(error, Error::ElfRecovery { stage: "ELF", detail, source: Some(_), .. }
+            if detail == format!("failed to read 56 bytes at 0x{:x}", header_avma + header.e_phoff))
+        );
+    }
+
+    fn build_id_note(endian: Endian) -> [u8; 20] {
+        use scroll::Pwrite;
+
+        let mut note = [0; 20];
+        note.pwrite_with(4u32, 0, endian).unwrap();
+        note.pwrite_with(4u32, 4, endian).unwrap();
+        note.pwrite_with(3u32, 8, endian).unwrap();
+        note[12..16].copy_from_slice(b"GNU\0");
+        note[16..20].copy_from_slice(b"test");
+        note
+    }
 
     #[test]
     fn test_extract_sections_from_libc() {
