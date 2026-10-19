@@ -17,6 +17,7 @@ fn quiet_config() -> RunConfig {
         duration: None,
         rate: super::super::SampleRate::PerSecond(std::num::NonZeroU64::new(1_000).unwrap()),
         control: None,
+        control_mode: None,
         stats_format: Some(crate::cli::StatsFormat::Text),
         quiet: true,
         subprocesses: false,

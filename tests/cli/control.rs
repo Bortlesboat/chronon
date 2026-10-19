@@ -1,5 +1,7 @@
 use crate::common;
 use std::io::{BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -16,13 +18,9 @@ use common::{
     ChildWaitTimeout, CONTROL_POLL_INTERVAL, CONTROL_WAIT_TIMEOUT,
 };
 
-fn spawn_chronon_with_control(
-    pid: i32,
-    format: &str,
-    output: &Path,
-    control_spec: &str,
-) -> std::process::Child {
-    Command::new(chronon_binary_path())
+fn chronon_control_command(pid: i32, format: &str, output: &Path, control_spec: &str) -> Command {
+    let mut command = Command::new(chronon_binary_path());
+    command
         .args([
             "run",
             "-p",
@@ -31,15 +29,81 @@ fn spawn_chronon_with_control(
             format,
             "-o",
             output.to_str().expect("utf8 output path"),
-            "-d",
-            "30",
             "--control",
             control_spec,
         ])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn spawn_chronon_with_control(
+    pid: i32,
+    format: &str,
+    output: &Path,
+    control_spec: &str,
+) -> std::process::Child {
+    chronon_control_command(pid, format, output, control_spec)
+        .args(["-d", "30"])
         .spawn()
         .expect("spawn chronon")
+}
+
+#[test]
+fn test_control_mode_overrides_umask() {
+    let (fixture, _stream) = setup_python_with_socket(60);
+    for (prefix, mask, mode) in [("unix:", 0o077, 0o660), ("fifo:", 0o777, 0o000)] {
+        let temp = TempDir::new().expect("temp dir");
+        let output = temp.path().join("profile.folded");
+        let control = temp.path().join("chronon.ctl");
+        // FIFOs use a finite run because mode 0000 prevents clients from
+        // opening the channel to send stop. The socket is stopped below.
+        let duration = if prefix == "unix:" { "30" } else { "100ms" };
+        let mut command = chronon_control_command(
+            fixture.pid(),
+            "stackcollapse",
+            &output,
+            &format!("{prefix}{}", control.display()),
+        );
+        command.args([
+            "--duration",
+            duration,
+            "--control-mode",
+            &format!("{mode:04o}"),
+        ]);
+        command.stdout(Stdio::null());
+        // SAFETY: umask is async-signal-safe and only changes the child.
+        unsafe {
+            command.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        let mut chronon = guard(command.spawn().expect("spawn chronon"), |mut child| {
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        if prefix == "unix:" {
+            let mut stream =
+                connect_unix_with_retry(&control, CONTROL_WAIT_TIMEOUT, "control socket");
+            // The socket starts listening only after its permissions are set.
+            assert_eq!(
+                std::fs::metadata(&control).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            stream.write_all(b"stop\n").unwrap();
+        }
+        let status = chronon
+            .wait_timeout(CONTROL_WAIT_TIMEOUT)
+            .unwrap()
+            .expect("chronon did not finish profiling");
+        let stderr = std::io::read_to_string(chronon.stderr.take().unwrap()).unwrap();
+        assert!(
+            status.success(),
+            "{prefix} mode={mode:04o} umask={mask:04o}: {status}\n{stderr}"
+        );
+        assert!(!control.exists(), "control channel was not cleaned up");
+    }
 }
 
 #[test]

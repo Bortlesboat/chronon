@@ -65,6 +65,7 @@ assert_surface run "
 --binary-compression
 --blocking
 --control
+--control-mode
 --duration
 --format
 --full-filenames

@@ -252,11 +252,12 @@ fn run_profiling_loop(
         .control
         .as_ref()
         .map(|spec| -> Result<_, CliDiagnostic> {
-            let channel = control::parse_control_spec(spec).map_err(|err| {
-                CliDiagnostic::error("Chronon couldn't create the control channel.")
+            let channel =
+                control::parse_control_spec(spec, session.config.control_mode).map_err(|err| {
+                    CliDiagnostic::error("Chronon couldn't create the control channel.")
                     .cause(err.to_string())
                     .fix("Check the control-channel path/spec and make sure the directory exists.")
-            })?;
+                })?;
             if !internal_subprocess_profiler_active() {
                 write_status_line(format_args!(
                     "{} Control channel listening on {}",

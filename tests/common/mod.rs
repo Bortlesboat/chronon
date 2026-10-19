@@ -175,9 +175,9 @@ pub(crate) fn wait_for_path(path: &std::path::Path, timeout: Duration, context: 
 
 /// Connect to a Unix domain socket at `path`, retrying past `ECONNREFUSED`
 /// and `ENOENT` until `timeout`. Covers the window between `bind()` creating
-/// the socket file and chronon's main loop calling `listen()`, which
-/// `wait_for_path` alone misses under load. Other connection errors panic
-/// immediately.
+/// the socket file and Chronon's control-channel constructor calling `listen()`.
+/// `wait_for_path` alone misses this window under load. Other connection errors
+/// panic immediately.
 #[cfg(unix)]
 pub(crate) fn connect_unix_with_retry(
     path: &std::path::Path,

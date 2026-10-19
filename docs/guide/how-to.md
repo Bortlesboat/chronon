@@ -924,6 +924,17 @@ printf 'stop\n' | socat - UNIX-CONNECT:/tmp/chronon.sock
 Responses follow a simple format: `ok <command> [detail]` on success,
 `err <command> <message>` on failure.
 
+### Control channel permissions
+
+To set explicit permissions on the FIFO or socket, add `--control-mode`:
+
+```bash
+chronon run --control unix:/tmp/chronon.sock --control-mode 0777 -- python3 app.py
+```
+
+The mode is octal (`777` and `0777` are equivalent), from `0000` to `0777`,
+and overrides the process umask.
+
 ### Supported commands
 
 | Command | Description |

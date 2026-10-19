@@ -69,6 +69,17 @@ fn parse_pyroscope_duration(value: &str) -> Result<PyroscopeDuration, DurationPa
     parse_positive_millis_default(value).map(PyroscopeDuration)
 }
 
+fn parse_control_mode(value: &str) -> Result<u32, &'static str> {
+    const ERROR: &str = "expected octal permissions between 0000 and 0777 (e.g. 0660)";
+    if !value.bytes().all(|byte| matches!(byte, b'0'..=b'7')) {
+        return Err(ERROR);
+    }
+    u32::from_str_radix(value, 8)
+        .ok()
+        .filter(|mode| *mode <= 0o777)
+        .ok_or(ERROR)
+}
+
 #[derive(Args, Default)]
 /// Stack-capture flags shared by run and dump commands.
 pub(crate) struct BaseProfileArgs {
@@ -198,6 +209,7 @@ pub(crate) struct RunCaptureArgs {
             "show_importlib",
             "startup_timeout",
             "control",
+            "control_mode",
             "merge",
             "merge_downsample",
             "poll_interval"
@@ -537,6 +549,16 @@ pub(crate) struct RunArgs {
     #[arg(long, help_heading = "Advanced", value_name = "SPEC")]
     control: Option<String>,
 
+    /// Set control channel permissions in octal (e.g. 0660), overriding umask
+    #[arg(
+        long,
+        requires = "control",
+        value_parser = parse_control_mode,
+        help_heading = "Advanced",
+        value_name = "MODE"
+    )]
+    control_mode: Option<u32>,
+
     /// Print unwinder and failed-sample statistics after profiling
     #[arg(long, help_heading = "Advanced")]
     show_stats: bool,
@@ -802,6 +824,7 @@ impl RunArgs {
             duration: (!self.duration.is_zero()).then_some(self.duration),
             rate: self.rate,
             control: self.control,
+            control_mode: self.control_mode,
             stats_format,
             quiet: self.quiet,
             subprocesses: self.subprocesses,

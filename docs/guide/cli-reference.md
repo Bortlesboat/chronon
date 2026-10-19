@@ -124,7 +124,7 @@ For hybrid Python + native stack behavior and trade-offs, see
     `--blocking`, `--native`, `--native-only`, `--native-all-threads`,
     `--native-symbols`, `--native-max-frames`,
     `--no-gc`, `--no-cache`, `--opcodes`,
-    `--show-importlib`, `--control`,
+    `--show-importlib`, `--control`, `--control-mode`,
     `--startup-timeout`, `--poll-interval`, `--merge`, and
     `--merge-downsample`. Unprivileged runs usually need
     `kernel.perf_event_paranoid=-1` or CAP_PERFMON; failures can also
@@ -235,6 +235,7 @@ and [Concepts: Runtime control channel](concepts.md#runtime-control-channel).
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--control <SPEC>` | off | Runtime control channel: `fifo:<path>` or `unix:<path>` |
+| `--control-mode <MODE>` | OS default (umask applies) | Exact octal permissions, such as `0660` or `0777`; overrides umask |
 
 The control channel lets external processes send commands to a running
 profiling session without stopping collection. Two transport types are

@@ -738,7 +738,7 @@ mod tests {
             std::fs::create_dir(dir.path().join("collection.part")).unwrap();
             let path = dir.path().join("control.sock");
             let mut channel =
-                control::parse_control_spec(&format!("unix:{}", path.display())).unwrap();
+                control::parse_control_spec(&format!("unix:{}", path.display()), None).unwrap();
             let mut client = UnixStream::connect(path).unwrap();
             client
                 .set_read_timeout(Some(Duration::from_secs(1)))
@@ -787,7 +787,8 @@ mod tests {
         let workers = dir.path().join("workers");
         std::fs::create_dir(&workers).unwrap();
         let path = dir.path().join("control.sock");
-        let mut channel = control::parse_control_spec(&format!("unix:{}", path.display())).unwrap();
+        let mut channel =
+            control::parse_control_spec(&format!("unix:{}", path.display()), None).unwrap();
         let mut client = UnixStream::connect(path).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(1)))

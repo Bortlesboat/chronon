@@ -446,6 +446,7 @@ fn run_cli_rejects_perf_conflicting_flags() {
         &["--startup-timeout", "1s"],
         &["--mode", "wall"],
         &["--control", "fifo:/tmp/chronon-test"],
+        &["--control-mode", "0777"],
         &["--subprocesses", "--merge"],
         &["--subprocesses", "--merge", "--merge-downsample", "2"],
         &["--poll-interval", "10ms"],
@@ -461,6 +462,14 @@ fn run_cli_rejects_perf_conflicting_flags() {
         };
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
+}
+
+#[test]
+fn run_cli_control_mode_requires_control() {
+    let error = Cli::try_parse_from(["chronon", "run", "--pid", "1234", "--control-mode", "0777"])
+        .err()
+        .expect("control mode should require a control channel");
+    assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
 }
 
 #[cfg(target_os = "linux")]

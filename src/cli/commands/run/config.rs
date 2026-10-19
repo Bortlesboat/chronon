@@ -85,6 +85,8 @@ pub(crate) struct RunConfig {
     pub(in crate::cli) rate: SampleRate,
     /// Control channel spec (e.g. "fifo:/tmp/chronon-ctl").
     pub(in crate::cli) control: Option<String>,
+    /// Explicit control channel permissions, independent of umask.
+    pub(in crate::cli) control_mode: Option<u32>,
     /// Show unwinder and failed-sample statistics after profiling, in the
     /// selected format.
     pub(in crate::cli) stats_format: Option<StatsFormat>,
