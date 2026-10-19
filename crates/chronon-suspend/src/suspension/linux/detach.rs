@@ -17,7 +17,9 @@ impl ProcessController {
                 true
             }
             Err(nix::errno::Errno::ESRCH) => {
-                if self.reap_detach_race(tid) || thread_is_zombie(self.pid, tid) {
+                if self.reap_detach_race(tid)
+                    || (tid == self.pid && thread_is_zombie(self.pid, tid))
+                {
                     self.threads.remove(&tid);
                     true
                 } else {
@@ -239,8 +241,7 @@ impl ProcessController {
 
     /// Consume a terminal status that raced with `PTRACE_DETACH`.
     fn reap_detach_race(&mut self, tid: i32) -> bool {
-        let nix_tid = Pid::from_raw(tid);
-        match waitpid_tid_only(nix_tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
+        match self.waitpid_observed_tid(tid, Some(WaitPidFlag::__WALL | WaitPidFlag::WNOHANG)) {
             Ok(status) => self.record_terminal_wait_status(status).is_some(),
             Err(nix::errno::Errno::ECHILD) => true,
             Err(_) => false,

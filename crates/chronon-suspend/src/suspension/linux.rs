@@ -922,8 +922,10 @@ impl ProcessController {
                             return Ok(DeferredThreadStop::Pending(generation));
                         }
                         // A delayed-zombie leader cannot report the requested
-                        // stop while other threads remain alive.
-                        if thread_is_zombie(self.pid, target) {
+                        // stop while other threads remain alive. Draining polls
+                        // the leader separately; workers must stay tracked until
+                        // their terminal wait status has been consumed.
+                        if target == self.pid && thread_is_zombie(self.pid, target) {
                             self.threads.remove(&target);
                             return Err(Error::ThreadNotFound {
                                 tid: NativeThreadId::try_from(target)?,
