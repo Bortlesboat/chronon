@@ -365,23 +365,6 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Uninitialized> {
             self.state.caches.disable_frame_cache();
         }
 
-        if self.state.frame_cache_offsets().is_some() {
-            let first = if self.state.python_config.subinterpreters {
-                chronon_python_engine::read_interpreters_head(
-                    &self.state.handle,
-                    runtime_start_address,
-                    &self.state.debug_offsets,
-                )?
-            } else {
-                self.state.interpreter_addr
-            };
-            chronon_python_engine::clear_last_profiled_frames(
-                &self.state.handle,
-                first,
-                &self.state.debug_offsets,
-            )?;
-        }
-
         // Initialize process controller for blocking mode or native unwinding.
         // Core files never use a live controller.
         let needs_controller = self.state.profiling_config.blocking || self.native_enabled();

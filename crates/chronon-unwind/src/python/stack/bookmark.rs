@@ -7,8 +7,9 @@
 //! reads and writes are kept here.
 //!
 //! Callers create a [`BookmarkLocation`] only after checking that the thread
-//! state still belongs to the interpreter being sampled. That prevents writes
-//! through a recycled thread-state address.
+//! state still belongs to the interpreter being sampled. The thread can still
+//! exit and free it before a write lands, so the bookmark is only ever set
+//! right before a walk and never cleared afterwards.
 
 use crate::{Error, ProcessMemory, Result};
 use chronon_process::{NativeThreadId, RemoteAddress, RemoteRead, StructOffset};
@@ -132,18 +133,6 @@ pub(crate) fn write_bookmark<P: ProcessMemory>(
     )
 }
 
-/// Clear the bookmark when the saved stack is no longer safe to use. A null
-/// bookmark makes the next sample miss the cache.
-#[must_use = "a failed clear requires disabling the frame cache"]
-pub(crate) fn clear_bookmark<P: ProcessMemory>(process: &P, site: BookmarkLocation) -> bool {
-    store_bookmark(
-        process,
-        site,
-        FrameAddr::NULL,
-        "failed to reset last_profiled_frame; disabling the frame cache",
-    )
-}
-
 fn store_bookmark<P: ProcessMemory>(
     process: &P,
     site: BookmarkLocation,
@@ -245,9 +234,6 @@ mod tests {
         assert!(write_bookmark(&process, site, FrameAddr::new(0x4_000)));
         let read = read_bookmark_and_top(&process, site, top_offset).expect("read");
         assert_eq!(read.bookmark.frame, FrameAddr::new(0x4_000));
-        assert!(clear_bookmark(&process, site));
-        let read = read_bookmark_and_top(&process, site, top_offset).expect("read");
-        assert_eq!(read.bookmark.frame, FrameAddr::NULL);
         assert_eq!(read.bookmark.sequence, 17, "only the frame word is written");
     }
 }

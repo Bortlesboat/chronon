@@ -24,7 +24,7 @@ use super::chain::{FrameWalker, WalkOutcome};
 use super::{invalid_frame_structure, CollectedFrames, FrameStructureError};
 use crate::cache::{CacheLookup, CachedTailCandidate, FrameBookmark, FrameCache, MissCause};
 use crate::python::stack::bookmark::{
-    clear_bookmark, read_bookmark_and_top, write_bookmark, BookmarkLocation, BookmarkOffsets,
+    read_bookmark_and_top, write_bookmark, BookmarkLocation, BookmarkOffsets,
 };
 use crate::stats::SampleErrorKind;
 use crate::{Error, IncompleteFrameWalkReason, ProcessMemory, Result};
@@ -88,8 +88,8 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         };
         if result.is_err() {
             // A failed walk may leave a new bookmark with no matching cache
-            // entry. Clear it before the next sample tries to reuse it.
-            self.clear_bookmark_or_disable_cache(site);
+            // entry. Forget the saved stack so the next sample misses.
+            self.forget_cached_stack();
         }
         result
     }
@@ -133,7 +133,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
             // Keep fresh [A] and continue from A's caller so A is not read twice.
             let outcome = self.continue_after_rejected_tail(caller, bookmark.frame)?;
             let output = self.finish_cache_miss(outcome, cause);
-            self.clear_bookmark_or_disable_cache(site);
+            self.forget_cached_stack();
             return output;
         }
         self.ensure_frame_limit(candidate.remaining_walked_frames)?;
@@ -173,10 +173,10 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         self.top_frame_snapshot = None;
         if let Some(cause) = self.prepare_reads_and_confirm_top(site, expected)? {
             // The bookmark or top changed, or the reread failed. Return a full
-            // walk without saving it, then clear bookmark X.
+            // walk without saving it, then forget the saved stack.
             let outcome = self.walk_from_top(None)?;
             let output = self.finish_cache_miss(outcome, cause);
-            self.clear_bookmark_or_disable_cache(site);
+            self.forget_cached_stack();
             return output;
         }
 
@@ -192,7 +192,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
             // Keep fresh [X, A] and continue from A's live caller.
             let outcome = self.continue_after_rejected_tail(caller, old_bookmark.frame)?;
             let output = self.finish_cache_miss(outcome, cause);
-            self.clear_bookmark_or_disable_cache(site);
+            self.forget_cached_stack();
             return output;
         }
         self.ensure_frame_limit(candidate.remaining_walked_frames)?;
@@ -204,8 +204,8 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         let output = CollectedFrames::Complete(frames);
         if !stored {
             // The full sample is fine, but the bigger stack did not fit. The old
-            // slot was not updated for bookmark X, so clear X.
-            self.clear_bookmark_or_disable_cache(site);
+            // slot was not updated for bookmark X, so forget it.
+            self.forget_cached_stack();
         }
         Ok(output)
     }
@@ -242,11 +242,11 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         }
         if let Some(cause) = self.prepare_reads_and_confirm_top(site, expected)? {
             // The bookmark or top changed, or the reread failed. Finish without
-            // saving, and clear A only if this sample wrote it.
+            // saving, and forget the saved stack only if this sample wrote A.
             let outcome = self.walk_from_top(None)?;
             let output = self.finish_cache_miss(outcome, cause);
             if bookmark_was_written {
-                self.clear_bookmark_or_disable_cache(site);
+                self.forget_cached_stack();
             }
             return output;
         }
@@ -261,11 +261,13 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         })
     }
 
-    fn clear_bookmark_or_disable_cache(&mut self, site: BookmarkLocation) {
-        // If clearing fails, disable reuse. Leaving this bookmark active could
-        // make the next sample match it to a slot we did not update.
-        if !clear_bookmark(&self.state.handle, site) {
-            self.state.caches.disable_frame_cache();
+    // Forget the saved stack instead of clearing the bookmark in the target: a
+    // write that late can land in a thread state that was already freed. With
+    // no saved stack, a leftover bookmark can only cause a miss.
+    fn forget_cached_stack(&mut self) {
+        let tstate = self.owner_tstate;
+        if let Some(frame_cache) = self.state.caches.frame_cache_mut() {
+            frame_cache.forget(tstate);
         }
     }
 
@@ -452,7 +454,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
 
     // Save [A, B, C] only if the final reread still says bookmark A and top A.
     // If either changed or the reread fails, return the fresh frames without
-    // saving them. Clear the bookmark only if this sample wrote it.
+    // saving them. Forget the saved stack only if this sample wrote the bookmark.
     fn finish_full_walk(
         &mut self,
         outcome: WalkOutcome,
@@ -470,7 +472,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
             WalkOutcome::MissingExpectedBase { .. } => {
                 let output = self.finish_cache_miss(outcome, MissCause::WalkIncomplete);
                 if bookmark_was_written {
-                    self.clear_bookmark_or_disable_cache(site);
+                    self.forget_cached_stack();
                 }
                 return output;
             }
@@ -486,7 +488,7 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         if let Err(cause) = validation {
             let output = self.finish_cache_miss(outcome, cause);
             if bookmark_was_written {
-                self.clear_bookmark_or_disable_cache(site);
+                self.forget_cached_stack();
             }
             return output;
         }
@@ -500,8 +502,8 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         let output = CollectedFrames::Complete(frames);
         if !stored && bookmark_was_written {
             // We still return fresh [A, B, C], but no saved stack now matches
-            // bookmark A, so clear it.
-            self.clear_bookmark_or_disable_cache(site);
+            // bookmark A, so forget the old one.
+            self.forget_cached_stack();
         }
         Ok(output)
     }

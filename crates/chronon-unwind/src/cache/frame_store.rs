@@ -413,6 +413,17 @@ impl FrameCache {
             .map(|address| FrameAddr::new(address.as_usize()))
     }
 
+    /// Drop this thread's saved stack so the next lookup misses. The slot
+    /// becomes the oldest candidate for eviction.
+    pub(crate) fn forget(&mut self, tstate: ThreadStateAddr) {
+        if let Some(i) = self.find(tstate) {
+            let slot = &mut self.slots[i];
+            slot.tstate = ThreadStateAddr::NULL;
+            slot.epoch = 0;
+            slot.snapshot = None;
+        }
+    }
+
     /// Count a cache miss by cause.
     pub(crate) fn record_miss(&mut self, cause: MissCause) {
         self.stats.misses += 1;

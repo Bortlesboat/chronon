@@ -572,12 +572,5 @@ fn returned_top_cannot_publish_a_stack_from_a_newer_chunk() {
         ),
     }
     assert!(!state.handle.return_on_chunk_read.get());
-    assert_eq!(
-        state
-            .handle
-            .read_value::<usize>(RemoteAddress::new(TSTATE + BOOKMARK))
-            .unwrap(),
-        0
-    );
     assert_eq!(names(collect(state).unwrap()), ["leaf", "middle", "outer"]);
 }
