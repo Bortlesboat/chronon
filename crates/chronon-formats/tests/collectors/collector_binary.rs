@@ -79,6 +79,47 @@ mod binary_collector {
     }
 
     #[test]
+    fn average_survives_binary_snapshots_and_selected_replay() {
+        use chronon_formats::collectors::SpeedscopeCollector;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("capture.bin");
+        let snapshot = dir.path().join("snapshot.bin");
+        let output = dir.path().join("selected.json");
+        let frames = FrameList::owned(vec![FrameInfo::synthetic("work")]);
+        let mut writer = new_binary_collector(binary.to_str().unwrap());
+        writer.set_sample_interval_ns(2_500.5);
+        writer
+            .collect(1, 1, 10, &frames, ThreadStatus::empty())
+            .unwrap();
+        writer.snapshot(snapshot.to_str().unwrap()).unwrap();
+        writer.set_sample_interval_ns(5_000.5);
+        writer
+            .collect(1, 1, 20, &frames, ThreadStatus::empty())
+            .unwrap();
+        Box::new(writer).finish().unwrap();
+        for (path, count, average) in [(&snapshot, 1, 2_500.5), (&binary, 2, 5_000.5)] {
+            let reader = ProfileReader::open(path).unwrap();
+            assert_eq!(reader.sample_count(), count);
+            assert_eq!(reader.sample_interval().unwrap().get(), 1_000);
+            assert_eq!(
+                reader.capture_metadata().unwrap().sample_interval_ns(),
+                Some(average)
+            );
+        }
+        let reader = ProfileReader::open(binary).unwrap();
+        let mut selected = SpeedscopeCollector::new(output.to_str().unwrap(), None).unwrap();
+        selected.set_capture_metadata(reader.capture_metadata().unwrap());
+        selected
+            .collect(1, 1, 20, &frames, ThreadStatus::empty())
+            .unwrap();
+        Box::new(selected).finish().unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+        assert_eq!(json["profiles"][0]["endValue"], 5.0005);
+        assert_eq!(json["profiles"][0]["weights"], serde_json::json!([5.0005]));
+    }
+
+    #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn prepared_binary_matches_live_with_filtered_and_mixed_stacks() {
         let directory = tempfile::tempdir().unwrap();

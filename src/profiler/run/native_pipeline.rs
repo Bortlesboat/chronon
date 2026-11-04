@@ -30,6 +30,7 @@ const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 enum WorkerMessage {
     Iteration {
         timestamp_us: u64,
+        interval_ns: Option<f64>,
         batch: CapturedSampleBatch,
         clear_deferred: bool,
         capture_succeeded: bool,
@@ -37,9 +38,10 @@ enum WorkerMessage {
     Barrier(Sender<NativePipelineStats>),
     Snapshot {
         output: String,
+        interval_ns: Option<f64>,
         reply: Sender<io::Result<()>>,
     },
-    Finish,
+    Finish(Option<f64>),
 }
 
 #[derive(Default)]
@@ -108,6 +110,7 @@ pub struct NativePipeline {
     capture: DeferredCaptureState,
     counters: Arc<PipelineCounters>,
     submitted_iterations: u64,
+    interval_ns: Option<f64>,
     supports_snapshot: bool,
     cancel: Sender<()>,
     join: Option<JoinHandle<Result<(), NativePipelineError>>>,
@@ -162,6 +165,7 @@ impl NativePipeline {
                 capture,
                 counters,
                 submitted_iterations: 0,
+                interval_ns: None,
                 supports_snapshot,
                 cancel: cancel_tx,
                 join: Some(join),
@@ -169,6 +173,10 @@ impl NativePipeline {
             },
             warning,
         ))
+    }
+
+    pub fn set_sample_interval_ns(&mut self, interval_ns: f64) {
+        self.interval_ns = Some(interval_ns);
     }
 
     pub fn collect_iteration(
@@ -197,6 +205,7 @@ impl NativePipeline {
         let clear_deferred = std::mem::take(&mut self.clear_deferred_on_next_iteration);
         let iteration = WorkerMessage::Iteration {
             timestamp_us,
+            interval_ns: self.interval_ns,
             batch,
             clear_deferred,
             capture_succeeded: capture_result.is_ok(),
@@ -235,8 +244,10 @@ impl NativePipeline {
     }
 
     pub fn snapshot(&mut self, output: &str) -> io::Result<()> {
+        let interval_ns = self.interval_ns;
         self.request(|reply| WorkerMessage::Snapshot {
             output: output.to_string(),
+            interval_ns,
             reply,
         })
         .map_err(pipeline_error_to_io)?
@@ -262,7 +273,7 @@ impl NativePipeline {
 
     pub fn finish(mut self) -> Result<(), NativePipelineError> {
         self.filled
-            .send(WorkerMessage::Finish)
+            .send(WorkerMessage::Finish(self.interval_ns))
             .map_err(|_| self.worker_stopped_error())?;
         self.join
             .take()
@@ -403,12 +414,22 @@ fn run_worker(
                 Err(_) => return Ok(()),
             },
         };
+        let interval_ns = match &message {
+            WorkerMessage::Iteration { interval_ns, .. }
+            | WorkerMessage::Snapshot { interval_ns, .. }
+            | WorkerMessage::Finish(interval_ns) => *interval_ns,
+            WorkerMessage::Barrier(_) => None,
+        };
+        if let Some(interval_ns) = interval_ns {
+            collector.set_sample_interval_ns(interval_ns);
+        }
         match message {
             WorkerMessage::Iteration {
                 timestamp_us,
                 batch,
                 clear_deferred,
                 capture_succeeded,
+                ..
             } => {
                 let processing_started = Instant::now();
                 #[cfg(target_os = "linux")]
@@ -465,11 +486,11 @@ fn run_worker(
                     failed_iterations: counters.failed_iterations.load(Ordering::Relaxed),
                 });
             }
-            WorkerMessage::Snapshot { output, reply } => {
+            WorkerMessage::Snapshot { output, reply, .. } => {
                 let result = collector.snapshot(&output);
                 let _ = reply.send(result);
             }
-            WorkerMessage::Finish => {
+            WorkerMessage::Finish(_) => {
                 return collector.finish().map_err(NativePipelineError::Output);
             }
         }

@@ -22,7 +22,7 @@ impl GeckoCollector {
         write!(
             writer,
             r#"{{"meta":{{"interval":{},"#,
-            self.sample_interval_us as f64 / 1000.0
+            self.sample_interval_ms
         )?;
         write!(writer, r#""startTime":{},"#, self.start_time_ms)?;
         write!(writer, r#""abi":"{arch}","#)?;

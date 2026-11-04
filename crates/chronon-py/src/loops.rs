@@ -98,6 +98,7 @@ fn build_writer(
 enum SamplingEvent<'a> {
     /// Gives a file writer time to handle control requests before sampling.
     Tick,
+    Interval(f64),
     /// One successful unwinder result with its capture time.
     Sample {
         timestamp_us: u64,
@@ -160,6 +161,9 @@ where
     F: FnMut(SamplingEvent<'_>) -> Result<bool, SamplingError>,
 {
     type Error = SamplingError;
+    fn set_sample_interval_ns(&mut self, interval_ns: f64) -> Result<(), SamplingError> {
+        (self.handle)(SamplingEvent::Interval(interval_ns)).map(|_| ())
+    }
     fn before_sample(&mut self) -> Result<bool, SamplingError> {
         (self.handle)(SamplingEvent::Tick)
     }
@@ -253,6 +257,9 @@ impl AttachedSampler {
             start_timestamp_us,
             |event| {
                 match event {
+                    SamplingEvent::Interval(interval_ns) => {
+                        writer.set_sample_interval_ns(interval_ns)
+                    }
                     SamplingEvent::Tick => {
                         if let Ok(request) = snapshot_rx.try_recv() {
                             let result =
@@ -320,7 +327,7 @@ pub(crate) fn sample_until_stream(
         duration,
         start_timestamp_us,
         |event| match event {
-            SamplingEvent::Tick => Ok(true),
+            SamplingEvent::Tick | SamplingEvent::Interval(_) => Ok(true),
             SamplingEvent::Sample {
                 timestamp_us,
                 interpreters,

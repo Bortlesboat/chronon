@@ -124,6 +124,7 @@ pub struct SpeedscopeCollector {
     spool_dir: SpoolDir,
 
     sample_interval_us: u64,
+    weight_scale: f64,
     sample_count: u64,
     sample_buf: Vec<u32>,
     filters: FrameFilters,
@@ -157,6 +158,7 @@ impl SpeedscopeCollector {
             ),
             profiles: FxHashMap::default(),
             sample_interval_us: super::effective_sample_interval_us(sample_interval_us),
+            weight_scale: 1.0,
             sample_count: 0,
             sample_buf: Vec::with_capacity(64),
             filters: FrameFilters::default(),
@@ -320,6 +322,7 @@ impl SpeedscopeCollector {
     fn write_profiles_json(
         profiles: &[(&ThreadKey, &ProfileData)],
         metadata: &CaptureMetadata,
+        weight_scale: f64,
         writer: &mut impl Write,
     ) -> io::Result<()> {
         write!(writer, r#""profiles":["#)?;
@@ -339,7 +342,8 @@ impl SpeedscopeCollector {
             write!(writer, r#"","#)?;
             write!(writer, r#""unit":"microseconds","#)?;
             write!(writer, r#""startValue":0,"#)?;
-            write!(writer, r#""endValue":{},"#, profile.end_value_us)?;
+            let end_value_us = profile.end_value_us as f64 * weight_scale;
+            write!(writer, r#""endValue":{end_value_us},"#)?;
 
             write!(writer, r#""samples":["#)?;
             let mut run_sep = Separator::default();
@@ -356,7 +360,7 @@ impl SpeedscopeCollector {
             let mut weight_sep = Separator::default();
             profile.spool.for_each_record(|record| {
                 weight_sep.next(writer)?;
-                write!(writer, "{}", record.weight_us)
+                write!(writer, "{}", record.weight_us as f64 * weight_scale)
             })?;
             write!(writer, "]}}")?;
         }
@@ -369,6 +373,7 @@ impl SpeedscopeCollector {
         profiles: &FxHashMap<ThreadKey, ProfileData>,
         full_filenames: bool,
         capture_metadata: &CaptureMetadata,
+        weight_scale: f64,
         writer: &mut impl Write,
     ) -> io::Result<()> {
         let mut profiles: Vec<_> = profiles.iter().collect();
@@ -394,7 +399,7 @@ impl SpeedscopeCollector {
         if let Some(active_profile_index) = active_profile_index {
             write!(writer, r#""activeProfileIndex":{active_profile_index},"#)?;
         }
-        Self::write_profiles_json(&profiles, capture_metadata, writer)?;
+        Self::write_profiles_json(&profiles, capture_metadata, weight_scale, writer)?;
         write!(writer, ",")?;
         Self::write_frames_json(frames, full_filenames, writer)?;
         write!(writer, "}}")?;
@@ -438,6 +443,10 @@ impl ReplayStrategy for SpeedscopeCollector {
 }
 
 impl Collector for SpeedscopeCollector {
+    fn set_sample_interval_ns(&mut self, interval: f64) {
+        self.weight_scale = interval / (self.sample_interval_us as f64 * 1_000.0);
+    }
+
     fn collect(
         &mut self,
         process_id: i32,
@@ -472,6 +481,7 @@ impl Collector for SpeedscopeCollector {
                 &self.profiles,
                 self.full_filenames,
                 &self.capture_metadata,
+                self.weight_scale,
                 writer,
             )
         })
@@ -492,6 +502,7 @@ impl Collector for SpeedscopeCollector {
                 &this.profiles,
                 this.full_filenames,
                 &this.capture_metadata,
+                this.weight_scale,
                 writer,
             )
         })?;
@@ -504,6 +515,9 @@ impl Collector for SpeedscopeCollector {
     }
 
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        if let Some(interval) = metadata.sample_interval_ns() {
+            self.set_sample_interval_ns(interval);
+        }
         self.process_names = metadata.process_names();
         self.capture_metadata = metadata.clone();
     }
@@ -577,6 +591,7 @@ mod tests {
             &FxHashMap::default(),
             false,
             &CaptureMetadata::default(),
+            1.0,
             &mut output,
         )
         .expect("serialize empty profile set");
@@ -596,6 +611,7 @@ mod tests {
             &FxHashMap::default(),
             false,
             &metadata,
+            1.0,
             &mut output,
         )
         .expect("serialize with metadata");

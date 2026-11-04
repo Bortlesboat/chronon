@@ -167,6 +167,10 @@ impl PprofCollector {
 }
 
 impl Collector for PprofCollector {
+    fn set_sample_interval_ns(&mut self, interval: f64) {
+        self.sample_interval = Nanos(interval.round() as i64);
+    }
+
     fn collect(
         &mut self,
         _process_id: i32,

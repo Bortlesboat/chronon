@@ -19,17 +19,15 @@ struct DeferredSample {
 pub struct DeferredSamples {
     process_id: i32,
     by_thread: HashMap<chronon::NativeThreadId, DeferredSample>,
-    interval_us: Option<u64>,
     weighted: bool,
     thread_names: chronon_process::state::ThreadNameCache,
 }
 
 impl DeferredSamples {
-    pub fn new(process_id: i32, interval_us: Option<u64>, weighted: bool) -> Self {
+    pub fn new(process_id: i32, _interval_us: Option<u64>, weighted: bool) -> Self {
         Self {
             process_id,
             by_thread: HashMap::new(),
-            interval_us,
             weighted,
             thread_names: Default::default(),
         }
@@ -57,7 +55,7 @@ impl DeferredSamples {
             if completed {
                 // Count the completion tick before emitting the run. Prefer the
                 // syscall read at completion, then the earlier pending read.
-                extend(&mut pending, timestamp_us, self.interval_us);
+                extend(&mut pending, timestamp_us);
                 if sample.frames.is_empty() {
                     return Ok(());
                 }
@@ -111,7 +109,7 @@ impl DeferredSamples {
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 let pending = entry.get_mut();
-                extend(pending, timestamp_us, self.interval_us);
+                extend(pending, timestamp_us);
                 if pending.syscall_frame.is_none() {
                     pending.syscall_frame = syscall_frame(&sample);
                 }
@@ -137,15 +135,9 @@ fn deferred_sample(sample: &ThreadSample<'_>, stop_id: u64, timestamp_us: u64) -
     }
 }
 
-fn extend(sample: &mut DeferredSample, timestamp_us: u64, interval_us: Option<u64>) {
-    // Recover missed ticks from elapsed profile time. Saturation keeps cleanup
-    // deterministic when timestamps regress or the count reaches its limit.
-    let count = interval_us
-        .filter(|interval| *interval > 0)
-        .map_or(1, |interval| {
-            (timestamp_us.saturating_sub(sample.run.last_timestamp_us) / interval).max(1)
-        });
-    sample.run.count = sample.run.count.saturating_add(count);
+fn extend(sample: &mut DeferredSample, timestamp_us: u64) {
+    // The measured mean already accounts for slow rounds; count each attempt once.
+    sample.run.count = sample.run.count.saturating_add(1);
     sample.run.last_timestamp_us = timestamp_us;
 }
 
@@ -210,9 +202,9 @@ mod tests {
             syscall_frame: None,
         };
 
-        extend(&mut sample, 251_001, Some(2_500));
+        extend(&mut sample, 251_001);
 
-        assert_eq!(sample.run.count, 101);
+        assert_eq!(sample.run.count, 2);
         assert_eq!(sample.run.last_timestamp_us, 251_001);
     }
 

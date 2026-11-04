@@ -163,6 +163,10 @@ impl SampleRun {
 /// shared `output_fs::write_atomic` helper and `output_fs::TemporaryFileGuard` provide
 /// the temp-then-rename machinery every local-file collector uses.
 pub trait Collector {
+    /// Set the measured mean interval for duration-based output, in nanoseconds.
+    /// Install a finite positive value before the first sample; later calls update it.
+    fn set_sample_interval_ns(&mut self, _interval_ns: f64) {}
+
     /// Process a single profiling sample.
     ///
     /// # Errors
@@ -225,8 +229,12 @@ pub trait Collector {
     /// per-process labels) to the profile.
     ///
     /// Called once after construction by both live capture and replay/merge.
-    /// Formats that can persist or display it override this; the rest ignore it.
-    fn set_capture_metadata(&mut self, _metadata: &capture::CaptureMetadata) {}
+    /// The default applies recorded timing; formats can also retain the metadata.
+    fn set_capture_metadata(&mut self, metadata: &capture::CaptureMetadata) {
+        if let Some(interval) = metadata.sample_interval_ns() {
+            self.set_sample_interval_ns(interval);
+        }
+    }
 
     /// Record a live thread's latest OS name, retaining its PID/TID identity.
     fn set_thread_name(

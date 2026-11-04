@@ -186,7 +186,7 @@ pub struct GeckoCollector {
 
     start_timestamp_us: u64,
     start_time_ms: f64,
-    sample_interval_us: u64,
+    sample_interval_ms: f64,
     /// Advanced for every sample, including dropped ones, so trailing marker
     /// intervals close at the observed run end.
     last_seen_time_ms: f64,
@@ -229,7 +229,7 @@ impl GeckoCollector {
             start_timestamp_us,
             // Microsecond timestamps converted to millisecond f64 for Gecko format
             start_time_ms: start_timestamp_us as f64 / 1000.0,
-            sample_interval_us,
+            sample_interval_ms: sample_interval_us as f64 / 1000.0,
             last_seen_time_ms: 0.0,
             sample_count: 0,
             options,
@@ -479,6 +479,10 @@ impl GeckoCollector {
 }
 
 impl Collector for GeckoCollector {
+    fn set_sample_interval_ns(&mut self, interval: f64) {
+        self.sample_interval_ms = interval / 1_000_000.0;
+    }
+
     fn collect(
         &mut self,
         process_id: i32,
@@ -571,6 +575,9 @@ impl Collector for GeckoCollector {
     }
 
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        if let Some(interval) = metadata.sample_interval_ns() {
+            self.set_sample_interval_ns(interval);
+        }
         self.process_names = metadata.process_names();
         self.capture_metadata = metadata.clone();
     }

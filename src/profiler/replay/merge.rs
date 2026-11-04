@@ -138,7 +138,25 @@ pub fn build_merged_replay<P: MergeReplayProgress>(
     .map_err(MergeWorkflowError::Collector)?;
 
     let mut identity_namespaces = MergeIdentityNamespaces::new(sources);
-    let merged_metadata = merge_capture_metadata(sources, &mut identity_namespaces);
+    let mut merged_metadata = merge_capture_metadata(sources, &mut identity_namespaces);
+    let mut total_ns = 0.0;
+    let mut has_measured_interval = false;
+    for source in sources.iter() {
+        let average = source
+            .capture_metadata
+            .as_ref()
+            .and_then(CaptureMetadata::sample_interval_ns);
+        has_measured_interval |= average.is_some();
+        let interval = average
+            .unwrap_or(source.sample_interval.map_or(1_000, NonZeroU64::get) as f64 * 1_000.0);
+        total_ns += interval * f64::from(source.sample_count);
+    }
+    if has_measured_interval && summary.total_samples > 0 {
+        merged_metadata.set_sample_interval_ns(
+            total_ns / summary.total_samples as f64
+                * options.downsample_stride.map_or(1, NonZeroUsize::get) as f64,
+        );
+    }
     if !merged_metadata.is_empty() {
         replay.set_capture_metadata(&merged_metadata);
     }

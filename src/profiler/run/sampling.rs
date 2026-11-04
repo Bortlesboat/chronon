@@ -349,6 +349,13 @@ pub fn current_profile_timestamp(timing: &SampleTiming) -> Result<u64, SamplingE
 
 impl super::sample_loop::CaptureSink for SamplingCollector {
     type Error = SamplingError;
+    fn set_sample_interval_ns(&mut self, interval_ns: f64) -> Result<(), SamplingError> {
+        match self {
+            Self::Inline { collector, .. } => collector.set_sample_interval_ns(interval_ns),
+            Self::Deferred(pipeline) => pipeline.set_sample_interval_ns(interval_ns),
+        }
+        Ok(())
+    }
     fn collect_iteration(
         &mut self,
         u: &mut InitializedAnyUnwinder,

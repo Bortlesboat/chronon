@@ -19,6 +19,10 @@ pub trait BatchHandler {
         interpreters: &[InterpreterResult],
     ) -> Result<bool, Self::Error>;
 
+    fn set_sample_interval_ns(&mut self, _interval_ns: f64) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     fn before_sample(&mut self) -> Result<bool, Self::Error> {
         Ok(true)
     }
@@ -33,6 +37,10 @@ pub struct BatchSink<H>(pub H);
 
 impl<H: BatchHandler> CaptureSink for BatchSink<H> {
     type Error = H::Error;
+
+    fn set_sample_interval_ns(&mut self, interval_ns: f64) -> Result<(), Self::Error> {
+        self.0.set_sample_interval_ns(interval_ns)
+    }
 
     fn collect_iteration(
         &mut self,

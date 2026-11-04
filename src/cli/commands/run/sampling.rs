@@ -126,6 +126,33 @@ impl fmt::Display for SampleRateDisplay {
     }
 }
 
+fn sampling_rate_warning(requested: Duration, observed: Duration) -> CliDiagnostic {
+    let achieved = observed.as_secs_f64().recip();
+    let percent = 100.0 * requested.as_secs_f64() * achieved;
+    let percent = if percent < 0.1 {
+        "<0.1".to_owned()
+    } else {
+        format!("{percent:.1}")
+    };
+    let help = if achieved >= 1.0 {
+        // Pacing adds wakeup delay, so recommend at most the default 100 Hz.
+        let rate = (achieved * 0.8).clamp(1.0, 100.0) as u64;
+        format!("Try --rate {rate} or lower to leave room below the measured rate.")
+    } else {
+        "The measured rate is below --rate 1, the lowest supported rate.".to_owned()
+    };
+    CliDiagnostic::warning(format!(
+        "Sampling reached {percent}% of the requested rate."
+    ))
+    .detail(format!(
+        "Requested {}; achieved {}.",
+        SampleRateDisplay(requested.as_secs_f64().recip()),
+        SampleRateDisplay(achieved)
+    ))
+    .detail("The profile has less timing detail. Duration estimates use the measured average.")
+    .fix(help)
+}
+
 fn progress_style_prefix(style: ProgressStyle) -> &'static str {
     match style {
         ProgressStyle::BrightBlack => "\x1b[90m",
@@ -366,6 +393,9 @@ impl SamplingFrontend for CliSamplingFrontend<'_> {
     }
     fn event(&mut self, event: LoopEvent) {
         match event {
+            LoopEvent::SamplingRateLow { requested_interval, observed_interval } => warn_with(
+                sampling_rate_warning(requested_interval, observed_interval),
+            ),
             LoopEvent::Interrupted => {
                 if !internal_subprocess_profiler_active() {
                     write_status_line(format_args!(
@@ -847,5 +877,29 @@ mod tests {
         assert_eq!(SampleRateDisplay(10_001.8).to_string(), "10.002 kHz");
         assert_eq!(SampleRateDisplay(999_999.5).to_string(), "1.000 MHz");
         assert_eq!(SampleRateDisplay(1_234_567.8).to_string(), "1.235 MHz");
+    }
+
+    #[test]
+    fn sampling_rate_warning_recommends_supported_rates_with_headroom() {
+        for (requested, observed, percent, rate) in [
+            (1_000_000, 5_000_000, "20.0%", Some("100")),
+            (10_000_000, 50_000_000, "20.0%", Some("16")),
+            (1, 12_293, "<0.1%", Some("100")),
+            (1_000_000, 900_000_000, "0.1%", Some("1")),
+            (1_000_000, 2_000_000_000, "<0.1%", None),
+        ] {
+            let message = super::sampling_rate_warning(
+                Duration::from_nanos(requested),
+                Duration::from_nanos(observed),
+            )
+            .render();
+            assert!(message.contains(percent) && message.contains("measured average"));
+            let recommendation = message
+                .split_once("Try --rate ")
+                .map(|(_, help)| help.split_whitespace().next().unwrap());
+            assert_eq!(recommendation, rate);
+            assert!(recommendation.is_none_or(|rate| super::super::parse_rate_arg(rate).is_ok()));
+            assert!(recommendation.is_some() || message.contains("lowest supported rate"));
+        }
     }
 }

@@ -222,17 +222,8 @@ fn logical_sample_count(json: &serde_json::Value) -> usize {
         .expect("speedscope JSON missing /profiles");
     assert!(!profiles.is_empty(), "speedscope JSON has empty /profiles");
 
-    fn gcd(mut a: u64, mut b: u64) -> u64 {
-        while b != 0 {
-            let tmp = b;
-            b = a % b;
-            a = tmp;
-        }
-        a
-    }
-
-    let mut total = 0u64;
-    let mut weight_gcd = 0u64;
+    let mut total = 0.0;
+    let mut min_weight = f64::INFINITY;
 
     for (profile_idx, profile) in profiles.iter().enumerate() {
         let weights = profile
@@ -241,24 +232,24 @@ fn logical_sample_count(json: &serde_json::Value) -> usize {
             .unwrap_or_else(|| panic!("speedscope profile {profile_idx} missing weights"));
 
         for (weight_idx, weight) in weights.iter().enumerate() {
-            let weight_us = weight.as_u64().unwrap_or_else(|| {
-                panic!("Weight {weight_idx} in profile {profile_idx} is not an integer: {weight}")
+            let weight_us = weight.as_f64().unwrap_or_else(|| {
+                panic!("Weight {weight_idx} in profile {profile_idx} is not a number: {weight}")
             });
             assert!(
-                weight_us > 0,
+                weight_us > 0.0,
                 "Weight {weight_idx} in profile {profile_idx} must be positive"
             );
-            total = total.saturating_add(weight_us);
-            weight_gcd = if weight_gcd == 0 {
-                weight_us
-            } else {
-                gcd(weight_gcd, weight_us)
-            };
+            total += weight_us;
+            min_weight = min_weight.min(weight_us);
         }
     }
 
-    assert!(weight_gcd > 0, "at least one positive weight is required");
-    (total / weight_gcd) as usize
+    assert!(
+        min_weight.is_finite(),
+        "at least one positive weight is required"
+    );
+    // Weights are measured intervals, so the smallest run gives a lower bound.
+    (total / min_weight).round() as usize
 }
 
 fn assert_minimum_samples(logical_sample_count: usize, min: usize) {

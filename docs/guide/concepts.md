@@ -211,6 +211,15 @@ is spent.
 Chronon produces output in eight formats. Each serves a different analysis
 workflow.
 
+Duration outputs use the average interval between capture rounds. CLI pauses
+and snapshots are excluded. Speedscope and pprof scale sample counts;
+Perfetto uses uniformly spaced estimates, so late thread positions are approximate.
+Gecko retains timestamps and counts and updates its header interval. Binary v5
+stores the average in existing metadata; older readers ignore it. Merged replay
+uses one average weighted by source sample counts. Pyroscope applies the current
+average when each window is uploaded; earlier uploads stay fixed. SVG and
+collapsed output retain sample counts. No empty stacks are added for elapsed time.
+
 ### Flamegraph
 
 The default format. A self-contained, interactive SVG that opens in any

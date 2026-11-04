@@ -160,6 +160,10 @@ impl ReplayStrategy for BinaryCollector {
 }
 
 impl Collector for BinaryCollector {
+    fn set_sample_interval_ns(&mut self, interval: f64) {
+        self.writer.set_sample_interval_ns(interval);
+    }
+
     fn collect(
         &mut self,
         process_id: i32,

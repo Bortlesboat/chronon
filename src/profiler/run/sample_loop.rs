@@ -28,6 +28,10 @@ pub enum LoopEvent {
     Paused,
     StoppedViaControl,
     SnapshotUnsupported,
+    SamplingRateLow {
+        requested_interval: Duration,
+        observed_interval: Duration,
+    },
     ExecTransition {
         pid: i32,
         previous: String,
@@ -85,6 +89,10 @@ pub trait CaptureSink {
     ) -> Result<SampleCollection, Self::Error>;
 
     fn sample_count(&self) -> u64;
+
+    fn set_sample_interval_ns(&mut self, _interval_ns: f64) -> Result<(), Self::Error> {
+        Ok(())
+    }
 
     fn before_sample(&mut self) -> Result<bool, Self::Error> {
         Ok(true)
@@ -287,6 +295,11 @@ fn run<S: CaptureSink>(
     let mut target = TargetState::new(policy.target, unwinder);
     let mut next_sample_deadline = timing.sample_interval.map(|_| timing.clock.started_at);
     let mut needs_sleep = false;
+    let mut previous_capture: Option<Instant> = None;
+    let (mut elapsed_ns, mut intervals) = (0.0, 0_u64);
+    let mut interval_ns = timing
+        .sample_interval
+        .map_or(1_000.0, |d| d.as_nanos() as f64);
 
     loop {
         if timing.clock.expired(timing.end_duration) {
@@ -307,6 +320,7 @@ fn run<S: CaptureSink>(
                 collector,
                 &mut session_control,
                 &mut result,
+                &mut previous_capture,
                 frontend,
             )?
         {
@@ -349,6 +363,7 @@ fn run<S: CaptureSink>(
                 collector,
                 &mut session_control,
                 &mut result,
+                &mut previous_capture,
                 frontend,
             )?
         {
@@ -376,6 +391,7 @@ fn run<S: CaptureSink>(
         }
         collector.check_health(unwinder)?;
         if !session_control.collection_enabled() {
+            previous_capture = None;
             // Deferred collectors can still hold stopped threads. Let the
             // collector release them while normal capture is paused.
             collector.while_paused(unwinder)?;
@@ -391,6 +407,12 @@ fn run<S: CaptureSink>(
             break;
         }
         let work_start = Instant::now();
+        if let Some(previous) = previous_capture.replace(work_start) {
+            elapsed_ns += work_start.duration_since(previous).as_nanos() as f64;
+            intervals += 1;
+            interval_ns = elapsed_ns / intervals as f64;
+        }
+        collector.set_sample_interval_ns(interval_ns)?;
         let collection = collector.collect_iteration(unwinder, timing)?;
         result.total_work_time_secs += work_start.elapsed().as_secs_f64();
         result.total_attempts += 1;
@@ -445,6 +467,14 @@ fn run<S: CaptureSink>(
             progress_tick = progress_tick.wrapping_add(1);
         }
     }
+    if let Some(requested) = timing.sample_interval {
+        if elapsed_ns >= 1e9 && intervals >= 10 && requested.as_nanos() as f64 / interval_ns < 0.8 {
+            frontend.event(LoopEvent::SamplingRateLow {
+                requested_interval: requested,
+                observed_interval: Duration::from_secs_f64(interval_ns / 1e9),
+            });
+        }
+    }
     Ok(result)
 }
 
@@ -454,6 +484,7 @@ fn handle_command<S: CaptureSink>(
     collector: &mut S,
     session_control: &mut SessionControl,
     result: &mut SampleLoopResult,
+    previous_capture: &mut Option<Instant>,
     frontend: &mut dyn SamplingFrontend<S>,
 ) -> Result<bool, S::Error> {
     let Some(command) = frontend
@@ -464,6 +495,7 @@ fn handle_command<S: CaptureSink>(
     };
     match command {
         SessionCommand::Snapshot => {
+            *previous_capture = None;
             let outcome = if collector.supports_snapshot() {
                 collector.prepare_snapshot(unwinder)?;
                 frontend.snapshot(session_control, collector)

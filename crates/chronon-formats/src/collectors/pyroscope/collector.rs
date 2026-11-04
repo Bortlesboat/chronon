@@ -23,7 +23,7 @@ use super::window::{
     compact_window, sample_span_start, WindowAccumulator, WindowSnapshot, MAX_SAMPLE_GAP_INTERVALS,
 };
 use crate::collectors::pprof::frames::FrameInterner;
-use crate::collectors::pprof::units::{FrameId, Micros};
+use crate::collectors::pprof::units::{FrameId, Micros, Nanos};
 
 /// A remote-only collector with bounded background uploads.
 ///
@@ -46,6 +46,7 @@ pub struct PyroscopeCollector {
     bridge_gaps: bool,
     thread_last_timestamp: FxHashMap<ThreadKey, Micros>,
     sample_interval: Micros,
+    measured_interval_ns: Option<f64>,
     upload_interval: Micros,
     sample_count: u64,
     opcode_labels: Option<OpcodeLabels>,
@@ -90,6 +91,7 @@ impl PyroscopeCollector {
             bridge_gaps,
             thread_last_timestamp: FxHashMap::default(),
             sample_interval: Micros(sample_interval_us.get()),
+            measured_interval_ns: None,
             upload_interval: Micros(upload_interval),
             sample_count: 0,
             opcode_labels,
@@ -126,6 +128,19 @@ impl PyroscopeCollector {
         self.flush_late_correction();
         if self.flushed_through != Micros::ZERO && timestamp <= self.flushed_through {
             // A normal late sample cannot reopen an uploaded time range.
+            return;
+        }
+        if self.measured_interval_ns.is_some() {
+            let start = timestamp.align_down(self.upload_interval);
+            let window = self
+                .windows
+                .entry(start)
+                .or_insert_with(|| WindowAccumulator::new(start));
+            window.add(stack, Nanos(1));
+            window.sample_count += 1;
+            self.sample_count += 1;
+            self.max_seen = self.max_seen.max(timestamp);
+            self.flush_ready_windows();
             return;
         }
         let thread_key = ThreadKey::new(process_id, thread_id);
@@ -190,7 +205,11 @@ impl PyroscopeCollector {
         }
         let start = Micros(run.first_timestamp_us).saturating_sub(self.sample_interval);
         let end = Micros(run.last_timestamp_us).max(start.saturating_add(Micros(1)));
-        let weight = self.sample_interval.scale(run.count).as_nanos();
+        let weight = if self.measured_interval_ns.is_some() {
+            Nanos(i64::try_from(run.count).unwrap_or(i64::MAX))
+        } else {
+            self.sample_interval.scale(run.count).as_nanos()
+        };
         let (window, correction_end) = self
             .late_correction
             .get_or_insert_with(|| (WindowAccumulator::new(start), end));
@@ -202,15 +221,16 @@ impl PyroscopeCollector {
     }
 
     fn flush_late_correction(&mut self) {
-        let Some((window, end)) = self.late_correction.take() else {
+        let Some((mut window, end)) = self.late_correction.take() else {
             return;
         };
+        let sample_interval = self.normalize_window(&mut window);
         let duration = end.saturating_sub(window.start).max(Micros(1));
         let (frames, stacks) = compact_window(&self.interner.frames, window.stacks);
         self.uploads.enqueue_preserving(WindowSnapshot {
             start: window.start,
             duration,
-            sample_interval: self.sample_interval.as_nanos(),
+            sample_interval,
             frames,
             stacks,
             sample_count: window.sample_count,
@@ -252,18 +272,30 @@ impl PyroscopeCollector {
         }
     }
 
-    fn emit_window(&mut self, window: WindowAccumulator) {
+    fn normalize_window(&self, window: &mut WindowAccumulator) -> Nanos {
+        let Some(interval) = self.measured_interval_ns else {
+            return self.sample_interval.as_nanos();
+        };
+        // Counts use the latest capture mean when queued. Uploaded windows stay fixed.
+        for weight in window.stacks.values_mut() {
+            *weight = Nanos((weight.get() as f64 * interval).round() as i64);
+        }
+        Nanos(interval.round() as i64)
+    }
+
+    fn emit_window(&mut self, mut window: WindowAccumulator) {
         self.flushed_through = self
             .flushed_through
             .max(window.start.saturating_add(self.upload_interval));
         if window.stacks.is_empty() {
             return;
         }
+        let sample_interval = self.normalize_window(&mut window);
         let (frames, stacks) = compact_window(&self.interner.frames, window.stacks);
         self.uploads.enqueue(WindowSnapshot {
             start: window.start,
             duration: self.upload_interval,
-            sample_interval: self.sample_interval.as_nanos(),
+            sample_interval,
             frames,
             stacks,
             sample_count: window.sample_count,
@@ -318,6 +350,10 @@ impl ReplayStrategy for PyroscopeCollector {
 }
 
 impl Collector for PyroscopeCollector {
+    fn set_sample_interval_ns(&mut self, interval: f64) {
+        self.measured_interval_ns = Some(interval);
+    }
+
     fn collect(
         &mut self,
         process_id: i32,
@@ -409,6 +445,7 @@ mod tests {
             bridge_gaps: kind.bridges_gaps(),
             thread_last_timestamp: FxHashMap::default(),
             sample_interval: Micros(sample_interval_us),
+            measured_interval_ns: None,
             upload_interval: Micros(upload_interval_us),
             sample_count: 0,
             opcode_labels: None,
@@ -422,6 +459,29 @@ mod tests {
             .flat_map(|window| window.stacks.values().copied())
             .sum();
         open.get() + collector.uploads.queued_weight().get()
+    }
+
+    #[test]
+    fn measured_mean_weights_samples_and_deferred_runs_at_enqueue() {
+        let mut collector = test_collector(PyroscopeProfileKind::Wall, 10, 100);
+        let stack = [FrameId(0)];
+        for (timestamp, interval) in [(10, 1_000.0), (20, 4_000.0)] {
+            collector.set_sample_interval_ns(interval);
+            collector.record_interned_stack(1, 1, Micros(timestamp), &stack);
+        }
+        collector.record_late_correction(
+            SampleRun {
+                first_timestamp_us: 30,
+                last_timestamp_us: 50,
+                count: 3,
+                status: ThreadStatus::empty(),
+            },
+            &stack,
+        );
+        collector.flush_all_windows();
+        collector.flush_late_correction();
+        assert_eq!(recorded_weight_ns(&collector), 5 * 4_000);
+        assert_eq!(collector.sample_count(), 5);
     }
 
     #[test]

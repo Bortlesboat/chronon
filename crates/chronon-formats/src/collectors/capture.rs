@@ -51,6 +51,26 @@ impl ProcessNames {
 }
 
 impl CaptureMetadata {
+    /// Average capture interval, independent of the requested rate.
+    pub fn sample_interval_ns(&self) -> Option<f64> {
+        self.processes.iter().find_map(|process| {
+            let value = process.labels.get("chronon.sample_interval_ns")?;
+            let interval = value.parse::<f64>().ok()?;
+            (interval > 0.0 && interval <= u64::MAX as f64).then_some(interval)
+        })
+    }
+
+    /// Store timing in existing process metadata so older readers can ignore it.
+    pub fn set_sample_interval_ns(&mut self, interval: f64) {
+        if interval.is_finite() && interval > 0.0 {
+            if let Some(process) = self.processes.first_mut() {
+                process
+                    .labels
+                    .insert("chronon.sample_interval_ns".into(), interval.to_string());
+            }
+        }
+    }
+
     /// Describe a capture of one process by this version of Chronon.
     #[must_use]
     pub fn for_process(process: ProcessCaptureInfo) -> Self {

@@ -143,7 +143,7 @@ pub(super) struct ThreadDescriptor {
 
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct TrackEvent {
-    #[prost(uint64, repeated, tag = "3")]
+    #[prost(uint64, repeated, packed = "false", tag = "3")]
     pub(super) category_iids: Vec<u64>,
     // Only the `name_iid` (tag 10) variant of the `name_field` oneof is used.
     #[prost(uint64, optional, tag = "10")]

@@ -144,6 +144,8 @@ impl StackInterner {
 pub struct ChrometraceCollector {
     sample_interval_us: u64,
     sample_count: u64,
+    start_timestamp_us: u64,
+    ticks: FxHashMap<ThreadKey, u64>,
     stacks: StackInterner,
     trace: TraceWriter,
     threads: LruCache<ThreadKey, ThreadTrack>,
@@ -178,6 +180,8 @@ impl ChrometraceCollector {
         Ok(Self {
             sample_interval_us: super::effective_sample_interval_us(sample_interval_us),
             sample_count: 0,
+            start_timestamp_us,
+            ticks: FxHashMap::default(),
             stacks: StackInterner::new(),
             trace,
             threads: LruCache::new(thread_capacity),
@@ -213,6 +217,22 @@ impl ChrometraceCollector {
         self
     }
 
+    fn sample_timestamp(&mut self, key: ThreadKey, timestamp: u64, count: u64) -> u64 {
+        let Some(average) = self.trace.average_ns else {
+            return timestamp;
+        };
+        if count != 0 {
+            self.trace.first_sample_us.get_or_insert(timestamp);
+        }
+        let first_sample_us = self.trace.first_sample_us.unwrap_or(timestamp);
+        let next = self.ticks.entry(key).or_insert_with(|| {
+            (timestamp.saturating_sub(first_sample_us) as f64 * 1_000.0 / average).round() as u64
+        });
+        let timestamp = self.start_timestamp_us.saturating_add(*next);
+        *next = next.saturating_add(count);
+        timestamp
+    }
+
     /// Clear interned frames once the table is full.
     ///
     /// Returns whether previously interned frame IDs were invalidated.
@@ -225,6 +245,7 @@ impl ChrometraceCollector {
             return Ok(false);
         }
 
+        let timestamp_us = self.sample_timestamp(incoming, timestamp_us, 0);
         for (key, track) in self.threads.iter_mut() {
             let end_timestamp_us = if *key == incoming {
                 track.sample_end_timestamp(timestamp_us, self.sample_interval_us)
@@ -266,6 +287,8 @@ impl ChrometraceCollector {
         }
 
         let key = ThreadKey::new(process_id, thread_id);
+        let timestamp_us =
+            self.sample_timestamp(key, timestamp_us, u64::from(!self.stacks.sample.is_empty()));
         if self.stacks.sample.is_empty() {
             // A filtered sample still ends the visible stack. This keeps the
             // gap from being charged to the previous stack.
@@ -472,6 +495,9 @@ impl Collector for ChrometraceCollector {
         // A compact run advances by the configured interval. Its last input
         // timestamp is not used because TrackEvent stores sample durations.
         track.advance_samples(self.sample_interval_us, run.count - 1);
+        if let Some(ticks) = self.ticks.get_mut(&ThreadKey::new(process_id, thread_id)) {
+            *ticks = ticks.saturating_add(run.count - 1);
+        }
         self.sample_count = self.sample_count.saturating_add(run.count - 1);
         Ok(())
     }
@@ -483,7 +509,7 @@ impl Collector for ChrometraceCollector {
 
         // Add synthetic end events to the copy only. The live track stacks stay
         // open so later samples can continue them.
-        self.trace.flush()?;
+        self.trace.update_clock()?;
         write_atomic(
             Path::new(output),
             "snap.tmp",
@@ -508,13 +534,23 @@ impl Collector for ChrometraceCollector {
         for (_, track) in self.threads.iter() {
             self.trace.close_track(track, self.sample_interval_us)?;
         }
-        self.trace.flush()?;
+        self.trace.update_clock()?;
 
         let Self { guard, .. } = *self;
         guard.persist()
     }
 
+    fn set_sample_interval_ns(&mut self, interval: f64) {
+        if interval.is_finite() && interval > 0.0 {
+            self.trace.average_ns = Some(interval);
+            self.sample_interval_us = 1;
+        }
+    }
+
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
+        if let Some(interval) = metadata.sample_interval_ns() {
+            self.set_sample_interval_ns(interval);
+        }
         self.capture_metadata = metadata.clone();
         self.capture_metadata_written = false;
         self.process_names.clear();
@@ -571,6 +607,8 @@ mod tests {
     use perfetto_protos::track_event::track_event::Type;
     use protobuf::Message;
     use std::collections::HashSet;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
 
     fn frame_list(file: &str, name: &str) -> FrameList {
         FrameList::owned(vec![FrameInfo {
@@ -581,6 +619,45 @@ mod tests {
             entry_frame: Default::default(),
             basename_start: 0,
         }])
+    }
+
+    #[test]
+    fn average_clock_scales_snapshots_and_final_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("final.pftrace");
+        let snapshot = dir.path().join("snapshot.pftrace");
+        let mut collector = ChrometraceCollector::new(&output, 1_000_000, None).unwrap();
+        #[cfg(unix)]
+        let inode = std::fs::metadata(collector.guard.path()).unwrap().ino();
+        let frames = frame_list("test.py", "work");
+        for (index, interval) in [2_500.0, 5_000.0].into_iter().enumerate() {
+            collector.set_sample_interval_ns(interval);
+            let timestamp = 2_000_000 + index as u64 * 1_000_000;
+            collector
+                .collect(1, 1, timestamp, &frames, ThreadStatus::empty())
+                .unwrap();
+            collector.snapshot(snapshot.to_str().unwrap()).unwrap();
+            let trace = Trace::parse_from_bytes(&std::fs::read(&snapshot).unwrap()).unwrap();
+            let mut clocks = trace
+                .packet
+                .iter()
+                .filter(|packet| packet.has_clock_snapshot());
+            let clock = clocks.next().unwrap().clock_snapshot();
+            assert!(clocks.next().is_none());
+            assert_eq!(clock.clocks[0].unit_multiplier_ns(), interval as u64);
+            assert_eq!(clock.clocks[1].timestamp(), 2_000_000_000);
+            assert_eq!(
+                trace.packet.iter().map(|packet| packet.timestamp()).max(),
+                Some(index as u64 + 1)
+            );
+        }
+        Box::new(collector).finish().unwrap();
+        #[cfg(unix)]
+        assert_eq!(std::fs::metadata(&output).unwrap().ino(), inode);
+        assert_eq!(
+            std::fs::read(output).unwrap(),
+            std::fs::read(snapshot).unwrap()
+        );
     }
 
     fn native_stack(name: &str, is_python_runtime: bool) -> FrameList {

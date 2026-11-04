@@ -79,6 +79,12 @@ impl Collector for MultiplexCollector {
         }
     }
 
+    fn set_sample_interval_ns(&mut self, interval_ns: f64) {
+        for collector in &mut self.collectors {
+            collector.set_sample_interval_ns(interval_ns);
+        }
+    }
+
     fn set_capture_metadata(&mut self, metadata: &super::capture::CaptureMetadata) {
         for collector in &mut self.collectors {
             collector.set_capture_metadata(metadata);

@@ -159,6 +159,7 @@ pub struct ProfileWriter<W: Write + Seek> {
     threads: rustc_hash::FxHashSet<(NativeThreadId, ProfileProcessId)>,
     sample_count: u32,
     metadata: CaptureMetadata,
+    sample_interval_ns: Option<f64>,
 }
 
 impl ProfileWriter<BufWriter<File>> {
@@ -221,6 +222,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
             threads: rustc_hash::FxHashSet::default(),
             sample_count: 0,
             metadata: CaptureMetadata::default(),
+            sample_interval_ns: None,
         })
     }
 
@@ -241,7 +243,29 @@ impl<W: Write + Seek> ProfileWriter<W> {
 
     /// Attach capture metadata to the finalized file.
     pub fn set_capture_metadata(&mut self, metadata: CaptureMetadata) {
+        self.sample_interval_ns = metadata.sample_interval_ns().or(self.sample_interval_ns);
         self.metadata = metadata;
+    }
+
+    /// Set the measured capture mean without changing the version 5 sample layout.
+    pub fn set_sample_interval_ns(&mut self, interval: f64) {
+        self.sample_interval_ns = Some(interval);
+    }
+
+    fn sync_sample_interval(&mut self) {
+        if let Some(interval) = self.sample_interval_ns {
+            if self.metadata.processes.is_empty() {
+                if let Some((_, pid)) = self.threads.iter().next() {
+                    self.metadata
+                        .processes
+                        .push(crate::collectors::ProcessCaptureInfo {
+                            pid: pid.as_u32(),
+                            ..Default::default()
+                        });
+                }
+            }
+            self.metadata.set_sample_interval_ns(interval);
+        }
     }
 
     /// Persist the last observed OS name of a native thread.
@@ -371,6 +395,7 @@ impl<W: Write + Seek> ProfileWriter<W> {
     /// Returns an error if flushing, writing tables, or updating the header fails.
     pub fn finish(mut self) -> Result<()> {
         self.blocks.flush(&mut self.writer)?;
+        self.sync_sample_interval();
         let Self {
             mut writer,
             options,
@@ -444,6 +469,7 @@ impl ProfileWriter<BufWriter<File>> {
     /// Returns an error if writing the snapshot fails.
     pub(crate) fn snapshot_to_file(&mut self, file: File) -> Result<()> {
         self.blocks.flush(&mut self.writer)?;
+        self.sync_sample_interval();
         let mut out = BufWriter::with_capacity(WRITE_BUFFER_SIZE, file);
         self.writer.flush()?;
         let end = self.writer.stream_position()?;
