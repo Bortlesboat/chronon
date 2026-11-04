@@ -9,6 +9,15 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+### Added
+
+- Link Pyroscope samples to OpenTelemetry spans with `chronon run --otel-context`.
+  On Linux x86-64 with glibc, Chronon reads published thread context and adds
+  `trace_id` and `span_id` labels to Pyroscope samples. The application must
+  publish the shared context. See the
+  [setup guide](https://hudson-trading.github.io/chronon/guide/how-to/#how-to-link-pyroscope-profiles-to-opentelemetry-spans)
+  for Grafana and Tempo configuration.
+
 ## 0.16.0 - 2026-10-14
 
 ### Added

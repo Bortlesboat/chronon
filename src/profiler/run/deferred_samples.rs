@@ -21,6 +21,7 @@ pub struct DeferredSamples {
     by_thread: HashMap<chronon::NativeThreadId, DeferredSample>,
     weighted: bool,
     thread_names: chronon_process::state::ThreadNameCache,
+    trace_context: Option<chronon_process::TraceContext>,
 }
 
 impl DeferredSamples {
@@ -30,6 +31,7 @@ impl DeferredSamples {
             by_thread: HashMap::new(),
             weighted,
             thread_names: Default::default(),
+            trace_context: None,
         }
     }
 
@@ -44,6 +46,10 @@ impl DeferredSamples {
             sample.thread_id,
         ) {
             collector.set_thread_name(self.process_id, sample.thread_id.as_u64(), name)?;
+        }
+        if sample.trace_context != self.trace_context {
+            self.trace_context = sample.trace_context;
+            collector.set_trace_context(self.trace_context);
         }
         if let ThreadStopState::Pending(stop_id) = sample.stop_state {
             self.defer(timestamp_us, sample, stop_id);

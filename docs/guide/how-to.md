@@ -595,6 +595,112 @@ exposes it via `Profile.host`, `.user`, `.command_line`, `.labels`, and
 
 ---
 
+## How to link Pyroscope profiles to OpenTelemetry spans
+
+`--otel-context` adds `trace_id` and `span_id` labels to Pyroscope samples.
+Grafana can use these labels to show a profile for a span in Tempo.
+The feature requires Linux x86-64 with glibc and a supported Python runtime.
+
+### Prepare the application
+
+Configure your OpenTelemetry SDK to export traces to Tempo.
+Use an instrumentation bridge that publishes the shared process and thread
+context described below. An OpenTelemetry SDK alone does not supply this context.
+
+Chronon reads an `OTEL_CTX` process mapping and the `otel_thread_ctx_v1` TLS
+variable. It accepts process context version 2 with the `tlsdesc_v1_dev` or
+`tls_v1` thread schema. The publisher must update each thread's record when its
+active span changes. Chronon does not install this publisher or export traces.
+
+Set the `pyroscope.profile.id` attribute on each span that needs a profile link.
+Use the span ID as 16 lowercase hexadecimal digits. For example, an SDK span
+processor can set this attribute when the span starts:
+
+```python
+from opentelemetry.sdk.trace import SpanProcessor
+
+
+class ProfileIdProcessor(SpanProcessor):
+    def on_start(self, span, parent_context=None):
+        span.set_attribute("pyroscope.profile.id", f"{span.context.span_id:016x}")
+
+
+# Add this processor to your application's TracerProvider before it creates spans.
+provider.add_span_processor(ProfileIdProcessor())
+```
+
+This processor adds the Grafana attribute. Your instrumentation bridge must
+also publish the shared context for Chronon to read.
+
+### Capture the profiles
+
+Set the Pyroscope service name to the trace resource's `service.name` value:
+
+```bash
+chronon run --otel-context -f pyroscope \
+  --pyroscope-base-url http://127.0.0.1:4040 \
+  --pyroscope-service-name checkout \
+  -- python3 app.py
+```
+
+For an active process, replace `-- python3 app.py` with `--pid 12345`.
+To save a local profile too, add `-f pprof -o profile.pb.gz`.
+Only the Pyroscope stream receives the span labels.
+
+### Connect Tempo to Pyroscope in Grafana
+
+Add Tempo and Pyroscope as data sources in Grafana.
+In the Tempo data source, configure **Trace to profiles** with these values:
+
+| Setting | Value |
+|---------|-------|
+| Data source | Your Pyroscope data source |
+| Tag | Map `service.name` to `service_name` |
+| Profile type for `--mode wall` or `--mode all` | `wall:wall:nanoseconds:wall:nanoseconds` |
+| Profile type for `--mode cpu` | `process_cpu:cpu:nanoseconds:cpu:nanoseconds` |
+| Profile type for `--mode gil` | `gil:gil:nanoseconds:gil:nanoseconds` |
+
+For provisioned data sources, add this configuration to the Tempo data source.
+Replace `pyroscope` with your Pyroscope data source UID:
+
+```yaml
+jsonData:
+  tracesToProfiles:
+    datasourceUid: pyroscope
+    profileTypeId: "wall:wall:nanoseconds:wall:nanoseconds"
+    tags:
+      - key: service.name
+        value: service_name
+```
+
+Open a trace in Grafana Explore. Expand a span with the `pyroscope.profile.id`
+attribute. Select **Profiles for this span** to view its profile.
+Grafana also shows an embedded flame graph when profile data is available.
+See [Grafana's trace-to-profiles guide](https://grafana.com/docs/grafana/latest/datasources/tempo/configure-tempo-data-source/configure-trace-to-profiles/)
+for more configuration options.
+
+### Capture behavior and missing profiles
+
+`--otel-context` does not enable `--blocking`. Default Python capture keeps
+threads active. A span can change between the context read and the stack read,
+so nonblocking capture does not guarantee an exact association at span boundaries.
+Use `--blocking` when you need to stop the target thread during capture.
+
+Chronon retries discovery once per second until it finds the shared context.
+Early samples can have no span labels if the application initializes its
+publisher after capture starts. Missing or invalid context does not stop capture.
+Samples outside an active span also have no span labels.
+
+If a profile link is missing, check the span's `pyroscope.profile.id` attribute
+and the Tempo data source configuration. If the linked profile is empty, check
+the shared context publisher, service name, profile type, and time range.
+A short span can finish between samples and have no profile.
+
+The option cannot be combined with `--perf` or `--native-only`.
+Musl-based processes do not produce span labels through this reader.
+
+---
+
 ## How to analyze a core dump
 
 A Python process crashed and the operating system wrote a core dump. You

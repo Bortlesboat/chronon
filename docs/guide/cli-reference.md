@@ -164,6 +164,7 @@ Pyroscope output uses `http://127.0.0.1:4040` by default.
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `--otel-context` | off | Add `trace_id` and `span_id` sample labels from published Python thread context. Requires `-f pyroscope` and Linux x86-64 with glibc. |
 | `--pyroscope-base-url <URL>` | `http://127.0.0.1:4040` | Server base URL; Chronon appends the push path |
 | `--pyroscope-service-name <NAME>` | generated | Set the `service_name` label |
 | `--pyroscope-label <KEY=VALUE>` | none | Add a static label; repeat for several |
@@ -179,6 +180,14 @@ Pyroscope output uses `http://127.0.0.1:4040` by default.
 
 Prefer the authentication environment variables documented below so secrets
 do not appear in process listings.
+
+`--otel-context` requires an application that publishes shared OpenTelemetry
+context. It does not install instrumentation or export traces. It cannot be
+combined with `--perf` or `--native-only`. The option only labels the Pyroscope
+stream, even when the run also produces a local profile.
+
+See [Link Pyroscope profiles to OpenTelemetry spans](how-to.md#how-to-link-pyroscope-profiles-to-opentelemetry-spans)
+for application requirements and Grafana configuration.
 
 !!! tip "Choose output format before tuning sample settings"
 

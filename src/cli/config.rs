@@ -276,6 +276,11 @@ impl CaptureOptions {
         self.unwinder.profiling.capture_syscalls
     }
 
+    #[must_use]
+    pub(crate) fn otel_context(self) -> bool {
+        self.unwinder.profiling.otel_thread_context
+    }
+
     #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn enable_syscalls(&mut self) {
         self.unwinder.profiling.capture_syscalls = true;
@@ -376,6 +381,7 @@ impl CaptureOptions {
         }
         .apply_to(&mut unwinder);
         unwinder.profiling.capture_syscalls = args.syscalls;
+        unwinder.profiling.otel_thread_context = args.otel_context;
 
         Self {
             engine,
@@ -410,6 +416,7 @@ impl CaptureOptions {
                 kernel: None,
                 opcodes,
                 syscalls: false,
+                otel_context: false,
             },
         );
         capture.unwinder.python.locals = locals_mode;
@@ -513,6 +520,10 @@ impl CaptureOptions {
         #[cfg(target_os = "linux")]
         if self.syscalls() {
             cmd.arg("--syscalls");
+        }
+        #[cfg(target_os = "linux")]
+        if self.otel_context() {
+            cmd.arg("--otel-context");
         }
         // Tracking and hiding move together on the run/dump side; one
         // --show-importlib flag opts out of both for a raw bootstrap view.

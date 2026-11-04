@@ -163,6 +163,13 @@ pub(crate) fn run(target: Result<RunTarget, CliDiagnostic>, config: &RunConfig) 
         fatal_with(diagnostic);
     }
 
+    if config.opts.capture.otel_context() && !config.has_format(OutputFormat::Pyroscope) {
+        fatal_with(
+            CliDiagnostic::error("`--otel-context` labels only Pyroscope output.")
+                .fix("Add `-f pyroscope`, or remove `--otel-context`."),
+        );
+    }
+
     if config.has_format(OutputFormat::Pyroscope) {
         if let Err(err) = config.opts.pyroscope.validate() {
             fatal_with(

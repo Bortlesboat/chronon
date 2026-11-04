@@ -286,6 +286,12 @@ Best for continuous or centralized profiling where a local file is not the
 primary artifact. Repeat `--format` to pair it with one local output, such as
 `-f flamegraph -f pyroscope`, without sampling the target twice.
 
+With `--otel-context`, Pyroscope samples can include the active Python thread's
+`trace_id` and `span_id`. The application must publish shared OpenTelemetry
+context. Samples without readable, valid context retain no span labels.
+The local output does not retain these labels. See the
+[OpenTelemetry setup guide](how-to.md#how-to-link-pyroscope-profiles-to-opentelemetry-spans).
+
 ### Choosing a format
 
 | Situation | Format |
