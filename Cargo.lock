@@ -447,6 +447,7 @@ dependencies = [
  "memmap2",
  "nix",
  "procfs",
+ "prost",
  "rustix 1.1.4",
  "scroll 0.13.0",
  "smallvec",

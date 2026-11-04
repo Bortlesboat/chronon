@@ -33,6 +33,7 @@ mach2 = "0.4"
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-raw-sys = { workspace = true, features = ["ptrace"] }
 procfs = { version = "0.18", default-features = false }
+prost = "0.14"
 rustix = { version = "1", features = ["fs"] }
 syscalls = { version = "0.8", default-features = false }
 

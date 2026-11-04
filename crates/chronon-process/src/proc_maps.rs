@@ -153,6 +153,12 @@ impl ProcMapEntry {
         (!self.path.is_empty() && !self.is_special()).then(|| self.path.into())
     }
 
+    /// Return the mapping name as recorded, without the ` (deleted)` suffix.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.path
+    }
+
     /// Return whether the kernel marked the mapped file as deleted.
     #[must_use]
     pub fn is_deleted(&self) -> bool {

@@ -81,6 +81,8 @@ pub mod command;
 pub mod elf;
 mod error;
 #[cfg(target_os = "linux")]
+pub mod otel_context;
+#[cfg(target_os = "linux")]
 pub mod proc_maps;
 pub mod process;
 mod python;
