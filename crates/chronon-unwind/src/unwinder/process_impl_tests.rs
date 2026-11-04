@@ -181,6 +181,7 @@ fn owned_sample(
             stack: FrameList::owned(vec![crate::FrameInfo::synthetic("<test>")]),
             incomplete_reason: incomplete_reason.copied(),
             python_frame_locals: None,
+            trace_context: None,
             #[cfg(target_os = "linux")]
             syscall: None,
         },

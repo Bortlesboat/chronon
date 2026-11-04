@@ -120,6 +120,7 @@ impl CoreNativeOnlyUnwinder {
                     status: ThreadStatus::UNKNOWN,
                     frames: &frame_list,
                     incomplete_reason: None,
+                    trace_context: None,
                     stop_state: ThreadStopState::None,
                     syscall_description: None,
                 })?;

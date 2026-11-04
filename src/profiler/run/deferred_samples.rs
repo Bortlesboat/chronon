@@ -184,6 +184,7 @@ mod tests {
             status: ThreadStatus::empty(),
             frames,
             incomplete_reason: None,
+            trace_context: None,
             stop_state,
             syscall_description: Some("read(fd=0)"),
         }

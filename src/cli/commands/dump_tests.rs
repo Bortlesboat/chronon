@@ -344,6 +344,7 @@ fn python_only_render_hides_native_omissions() {
                 stack: FrameList::default(),
                 incomplete_reason: None,
                 python_frame_locals: None,
+                trace_context: None,
                 #[cfg(target_os = "linux")]
                 syscall: None,
             },

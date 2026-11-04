@@ -38,6 +38,7 @@ struct EncodedThread {
     raw_native: Option<RawNativeStack>,
     fatal_native_truncation: crate::FatalNativeTruncation,
     incomplete_reason: Option<IncompleteFrameWalkReason>,
+    trace_context: Option<chronon_process::TraceContext>,
     stop_state: ThreadStopState,
     #[cfg(target_os = "linux")]
     syscall: Option<usize>,
@@ -168,6 +169,7 @@ impl DeferredCaptureState {
             raw_native,
             fatal_native_truncation,
             incomplete_reason: sample.incomplete_reason.copied(),
+            trace_context: sample.trace_context,
             stop_state: sample.stop_state,
             #[cfg(target_os = "linux")]
             syscall,
@@ -295,6 +297,7 @@ impl NativeSampleProcessor {
                 status: thread.status,
                 frames: &frames,
                 incomplete_reason: thread.incomplete_reason.as_ref(),
+                trace_context: thread.trace_context,
                 stop_state: thread.stop_state,
                 #[cfg(target_os = "linux")]
                 syscall_description,

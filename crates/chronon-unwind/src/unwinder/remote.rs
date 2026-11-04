@@ -59,6 +59,8 @@ pub(crate) struct RemoteUnwinderState<P: ProcessMemory> {
     pub(crate) seen_threads: FxHashSet<NativeThreadId>,
     #[cfg(target_os = "linux")]
     pub(super) namespace_tids: Option<NamespaceThreadIds>,
+    #[cfg(target_os = "linux")]
+    pub(crate) otel_context: Option<chronon_process::otel_context::ThreadContextReader>,
     pub(crate) interpreter_walk: InterpreterStateWalk,
     pub(crate) thread_walk: ThreadStateWalk,
     pub(crate) interpreter_threads:
@@ -325,6 +327,8 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
             seen_threads: FxHashSet::default(),
             #[cfg(target_os = "linux")]
             namespace_tids: None,
+            #[cfg(target_os = "linux")]
+            otel_context: config.profiling.otel_thread_context.then(Default::default),
             interpreter_walk: InterpreterStateWalk::default(),
             thread_walk: ThreadStateWalk::default(),
             interpreter_threads: None,

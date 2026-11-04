@@ -58,6 +58,7 @@ fn captured_native_thread_sample<'a>(
             status,
             frames,
             incomplete_reason: None,
+            trace_context: None,
             stop_state,
             #[cfg(target_os = "linux")]
             syscall_description: syscall.and_then(|syscall| syscall.description.as_deref()),

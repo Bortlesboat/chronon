@@ -404,6 +404,8 @@ pub struct ThreadSample<'a> {
     pub frames: &'a FrameList,
     /// Reason a Python walk stopped before its expected base.
     pub incomplete_reason: Option<&'a IncompleteFrameWalkReason>,
+    /// OpenTelemetry span the thread published as active, when requested.
+    pub trace_context: Option<chronon_process::TraceContext>,
     /// Linux sampling-stop state used by the CLI's delayed-sample path.
     #[doc(hidden)]
     pub stop_state: ThreadStopState,

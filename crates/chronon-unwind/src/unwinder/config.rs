@@ -50,6 +50,8 @@ pub struct ProfilingConfig {
     pub capture_syscalls: bool,
     /// Skip threads that don't match the profiling mode criteria.
     pub skip_non_matching_threads: bool,
+    /// Read the OpenTelemetry span each Linux thread publishes.
+    pub otel_thread_context: bool,
 }
 
 impl ProfilingConfig {
@@ -298,6 +300,7 @@ mod tests {
                 blocking: false,
                 capture_syscalls: false,
                 skip_non_matching_threads: false,
+                otel_thread_context: false,
             },
             native: NativeUnwindConfig {
                 enabled: false,

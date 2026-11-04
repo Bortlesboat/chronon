@@ -331,6 +331,8 @@ pub struct ThreadInfo {
     /// Python-frame locals in stack order, as an aligned prefix of non-synthetic frames.
     /// A missing tail means capture could not reserve result storage.
     pub python_frame_locals: Option<Vec<crate::python::FrameLocals>>,
+    /// OpenTelemetry span the thread published as active.
+    pub trace_context: Option<chronon_process::TraceContext>,
     #[cfg(target_os = "linux")]
     /// Syscall captured while the thread was stopped, when requested.
     pub syscall: Option<chronon_process::syscall::SampledSyscall>,
@@ -644,6 +646,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
                 stack: chronon_process::FrameList::default(),
                 incomplete_reason: None,
                 python_frame_locals: None,
+                trace_context: None,
                 #[cfg(target_os = "linux")]
                 syscall: None,
             }),
@@ -651,6 +654,17 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
             next_tstate,
         });
     }
+
+    // Read the span before the frames, close to the thread state the walk
+    // starts from. On x86-64 glibc a pthread handle is the address of the
+    // thread's TCB, which is also its thread pointer.
+    #[cfg(target_os = "linux")]
+    let trace_context = unwinder_state
+        .otel_context
+        .as_ref()
+        .and_then(|reader| reader.read(&unwinder_state.handle, ts.thread_id().ok()?.as_u64()));
+    #[cfg(not(target_os = "linux"))]
+    let trace_context = None;
 
     // From here the thread is included, so collect its Python frames and
     // optional locals.
@@ -767,6 +781,7 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
         stack: frame_list,
         incomplete_reason,
         python_frame_locals,
+        trace_context,
         #[cfg(target_os = "linux")]
         syscall: None,
     };

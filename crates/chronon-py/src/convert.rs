@@ -183,6 +183,7 @@ mod tests {
             stack,
             incomplete_reason: None,
             python_frame_locals: None,
+            trace_context: None,
             #[cfg(target_os = "linux")]
             syscall: None,
         };
