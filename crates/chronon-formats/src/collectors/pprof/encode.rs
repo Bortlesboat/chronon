@@ -6,15 +6,19 @@
 //! that resolve to the same emitted locations, and sorts samples so hash-table
 //! iteration cannot change the resulting protobuf bytes.
 
+#[cfg(any(feature = "pyroscope", test))]
+use chronon_model::TraceContext;
 use prost::Message as _;
 use rustc_hash::FxHashMap;
 
 use super::frames::ProfileFrame;
+#[cfg(any(feature = "pyroscope", test))]
+use super::proto::Label;
 use super::proto::{Function, Line, Location, Mapping, Profile, Sample, ValueType};
 use super::stacks::StackTable;
-#[cfg(any(feature = "pyroscope", test))]
-use super::units::FrameId;
 use super::units::Nanos;
+#[cfg(any(feature = "pyroscope", test))]
+use super::weighted::{StackWeights, WeightedStacks};
 
 const NANOSECONDS: &str = "nanoseconds";
 const SAMPLES: &str = "samples";
@@ -24,7 +28,7 @@ const COUNT: &str = "count";
 pub(crate) enum ProfileStacks<'a> {
     Counted(&'a StackTable),
     #[cfg(any(feature = "pyroscope", test))]
-    Weighted(&'a FxHashMap<Vec<FrameId>, Nanos>),
+    Weighted(&'a WeightedStacks),
 }
 
 /// Borrowed aggregates; stack frame IDs index `frames`.
@@ -132,9 +136,25 @@ pub(crate) fn encode_pprof(snapshot: ProfileData<'_>, sample_type: &'static str)
             build_counted_samples(stacks, &frame_to_location, snapshot.sample_interval)
         }
         #[cfg(any(feature = "pyroscope", test))]
-        ProfileStacks::Weighted(stacks) => build_weighted_samples(stacks, &frame_to_location),
+        ProfileStacks::Weighted(stacks) => {
+            let mut samples: Vec<_> =
+                build_weighted_samples(&stacks.unlabelled, &frame_to_location, &[]).collect();
+            // Sorted so label strings get the same table indexes on every run.
+            let mut span_stacks: Vec<_> = stacks.by_span.iter().collect();
+            span_stacks.sort_unstable_by_key(|(span, _)| **span);
+            for (span, stacks) in span_stacks {
+                let labels = span_labels(*span, &mut strings);
+                samples.extend(build_weighted_samples(stacks, &frame_to_location, &labels));
+            }
+            samples
+        }
     };
-    samples.sort_unstable_by(|a, b| a.location_id.cmp(&b.location_id));
+    samples.sort_unstable_by(|a, b| {
+        a.location_id.cmp(&b.location_id).then_with(|| {
+            let (a, b) = (a.label.iter(), b.label.iter());
+            a.map(|label| label.str).cmp(b.map(|label| label.str))
+        })
+    });
 
     let default_sample_type = sample_type_id.get();
     let profile = Profile {
@@ -268,10 +288,11 @@ fn build_counted_samples(
 
 /// Build time-only samples for Pyroscope, coalescing equal emitted locations.
 #[cfg(any(feature = "pyroscope", test))]
-fn build_weighted_samples(
-    stacks: &FxHashMap<Vec<FrameId>, Nanos>,
+fn build_weighted_samples<'a>(
+    stacks: &StackWeights,
     frame_to_location: &[LocationId],
-) -> Vec<Sample> {
+    labels: &'a [Label],
+) -> impl Iterator<Item = Sample> + 'a {
     let mut sample_weights: FxHashMap<Vec<u64>, Nanos> = FxHashMap::default();
     for (frames, &weight) in stacks {
         if !weight.is_positive() {
@@ -285,12 +306,23 @@ fn build_weighted_samples(
     }
     sample_weights
         .into_iter()
-        .map(|(location_ids, weight)| Sample {
+        .map(move |(location_ids, weight)| Sample {
             location_id: location_ids,
             value: vec![weight.get()],
-            label: Vec::new(),
+            label: labels.to_vec(),
         })
-        .collect()
+}
+
+/// The labels Pyroscope stores per sample to link profiles to traces.
+#[cfg(any(feature = "pyroscope", test))]
+fn span_labels(span: TraceContext, strings: &mut StringTable) -> [Label; 2] {
+    let span_id = format!("{:016x}", u64::from_be_bytes(span.span_id));
+    let trace_id = format!("{:032x}", u128::from_be_bytes(span.trace_id));
+    [("span_id", span_id), ("trace_id", trace_id)].map(|(key, value)| Label {
+        key: strings.index(key).get(),
+        str: strings.index(&value).get(),
+        ..Label::default()
+    })
 }
 
 /// Deduplicated pprof strings with the required empty value at index zero.
@@ -363,8 +395,8 @@ mod tests {
         let stack = FrameList::owned(vec![frame("leaf"), frame("caller")]);
         let mut ids = Vec::new();
         assert!(interner.intern_stack(&stack, None, &mut ids));
-        let mut stacks = FxHashMap::default();
-        stacks.insert(ids, Nanos(1_000_000));
+        let mut stacks = WeightedStacks::default();
+        stacks.add(&ids, None, Nanos(1_000_000));
         let frames = interner.frames;
         let snapshot = ProfileData {
             start: Micros(1_000_000),
@@ -489,5 +521,57 @@ mod tests {
         // THEN
         assert_eq!(profile.sample.len(), 1);
         assert_eq!(profile.sample[0].value, vec![5, i64::MAX]);
+    }
+
+    #[test]
+    fn weighted_samples_carry_span_labels() {
+        // GIVEN
+        let frames = vec![ProfileFrame {
+            name: Arc::from("work"),
+            file: Arc::from("app.py"),
+            line: 7,
+            start_line: 0,
+        }];
+        let span = TraceContext {
+            trace_id: [0x11; 16],
+            span_id: [0x0a; 8],
+        };
+        let mut stacks = WeightedStacks::default();
+        stacks.add(&[FrameId(0)], None, Nanos(1));
+        stacks.add(&[FrameId(0)], Some(span), Nanos(1));
+        let snapshot = ProfileData {
+            start: Micros(1),
+            duration: Micros(1),
+            sample_interval: Nanos(1),
+            frames: &frames,
+            stacks: ProfileStacks::Weighted(&stacks),
+        };
+
+        // WHEN
+        let bytes = encode_pprof(snapshot, "cpu");
+        let profile = Profile::decode(bytes.as_slice()).unwrap();
+
+        // THEN
+        let string = |id: i64| profile.string_table[id as usize].as_str();
+        let labels: Vec<Vec<_>> = profile
+            .sample
+            .iter()
+            .map(|sample| {
+                let labels = sample.label.iter();
+                labels
+                    .map(|label| (string(label.key), string(label.str)))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                vec![],
+                vec![
+                    ("span_id", "0a0a0a0a0a0a0a0a"),
+                    ("trace_id", "11111111111111111111111111111111"),
+                ],
+            ]
+        );
     }
 }

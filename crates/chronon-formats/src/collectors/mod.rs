@@ -246,6 +246,12 @@ pub trait Collector {
         Ok(())
     }
 
+    /// Attribute later `collect` and `collect_run` calls to an OpenTelemetry span.
+    ///
+    /// Live capture calls this when the span changes between samples.
+    /// Formats that cannot record spans ignore it.
+    fn set_trace_context(&mut self, _context: Option<chronon_model::TraceContext>) {}
+
     /// Update opcode labels used to expand synthetic opcode frames.
     ///
     /// Merged replay can switch tables between spools when subprocesses come

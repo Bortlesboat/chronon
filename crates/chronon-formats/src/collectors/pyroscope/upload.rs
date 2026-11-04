@@ -263,7 +263,7 @@ impl UploadQueue {
         state
             .items
             .iter()
-            .flat_map(|(snapshot, _)| snapshot.stacks.values().copied())
+            .flat_map(|(snapshot, _)| snapshot.stacks.weights())
             .sum()
     }
 }
@@ -509,17 +509,17 @@ fn gzip_bytes(input: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use flate2::read::GzDecoder;
-    use rustc_hash::FxHashMap;
 
     use super::super::config::{PyroscopeConfig, PyroscopeOptions, PyroscopeProfileKind};
     use super::super::proto::PushRequest;
     use super::*;
     use crate::collectors::pprof::frames::ProfileFrame;
     use crate::collectors::pprof::units::{Micros, Nanos};
+    use crate::collectors::pprof::weighted::WeightedStacks;
 
     fn snapshot(start: u64) -> WindowSnapshot {
-        let mut stacks = FxHashMap::default();
-        stacks.insert(Vec::new(), Nanos(1));
+        let mut stacks = WeightedStacks::default();
+        stacks.add(&[], None, Nanos(1));
         WindowSnapshot {
             start: Micros(start),
             duration: Micros(1),

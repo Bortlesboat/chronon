@@ -97,6 +97,12 @@ impl Collector for MultiplexCollector {
         })
     }
 
+    fn set_trace_context(&mut self, context: Option<chronon_model::TraceContext>) {
+        for collector in &mut self.collectors {
+            collector.set_trace_context(context);
+        }
+    }
+
     fn sample_count(&self) -> u64 {
         self.collectors
             .iter()

@@ -7,8 +7,7 @@ use std::thread;
 
 use rustc_hash::FxHashMap;
 
-use chronon_model::FrameList;
-use chronon_model::ThreadStatus;
+use chronon_model::{FrameList, ThreadStatus, TraceContext};
 
 use crate::collectors::prepared_replay::ReplayStrategy;
 use crate::collectors::thread_key::ThreadKey;
@@ -19,9 +18,7 @@ use crate::collectors::{
 use super::config::PyroscopeConfig;
 use super::error::{PyroscopeConfigError, PyroscopeError, Result as PyroscopeResult};
 use super::upload::{build_client, uploader_loop, UploadQueue, Uploader};
-use super::window::{
-    compact_window, sample_span_start, WindowAccumulator, WindowSnapshot, MAX_SAMPLE_GAP_INTERVALS,
-};
+use super::window::{sample_span_start, WindowAccumulator, MAX_SAMPLE_GAP_INTERVALS};
 use crate::collectors::pprof::frames::FrameInterner;
 use crate::collectors::pprof::units::{FrameId, Micros, Nanos};
 
@@ -50,6 +47,7 @@ pub struct PyroscopeCollector {
     upload_interval: Micros,
     sample_count: u64,
     opcode_labels: Option<OpcodeLabels>,
+    trace_context: Option<TraceContext>,
 }
 
 /// Interned frame ids reused when collecting samples for one prepared stack.
@@ -95,6 +93,7 @@ impl PyroscopeCollector {
             upload_interval: Micros(upload_interval),
             sample_count: 0,
             opcode_labels,
+            trace_context: None,
         })
     }
 
@@ -136,7 +135,7 @@ impl PyroscopeCollector {
                 .windows
                 .entry(start)
                 .or_insert_with(|| WindowAccumulator::new(start));
-            window.add(stack, Nanos(1));
+            window.stacks.add(stack, None, Nanos(1));
             window.sample_count += 1;
             self.sample_count += 1;
             self.max_seen = self.max_seen.max(timestamp);
@@ -189,7 +188,7 @@ impl PyroscopeCollector {
                 .windows
                 .entry(win_start)
                 .or_insert_with(|| WindowAccumulator::new(win_start));
-            window.add(stack, weight);
+            window.stacks.add(stack, self.trace_context, weight);
             if first_segment {
                 window.sample_count += 1;
                 first_segment = false;
@@ -214,7 +213,7 @@ impl PyroscopeCollector {
             .late_correction
             .get_or_insert_with(|| (WindowAccumulator::new(start), end));
         window.start = window.start.min(start);
-        window.add(stack, weight);
+        window.stacks.add(stack, self.trace_context, weight);
         window.sample_count = window.sample_count.saturating_add(run.count);
         *correction_end = (*correction_end).max(end);
         self.sample_count = self.sample_count.saturating_add(run.count);
@@ -226,15 +225,11 @@ impl PyroscopeCollector {
         };
         let sample_interval = self.normalize_window(&mut window);
         let duration = end.saturating_sub(window.start).max(Micros(1));
-        let (frames, stacks) = compact_window(&self.interner.frames, window.stacks);
-        self.uploads.enqueue_preserving(WindowSnapshot {
-            start: window.start,
+        self.uploads.enqueue_preserving(window.into_snapshot(
+            &self.interner.frames,
             duration,
             sample_interval,
-            frames,
-            stacks,
-            sample_count: window.sample_count,
-        });
+        ));
     }
 
     /// Flushes windows old enough that no still-arriving sample could bridge back into
@@ -277,7 +272,7 @@ impl PyroscopeCollector {
             return self.sample_interval.as_nanos();
         };
         // Counts use the latest capture mean when queued. Uploaded windows stay fixed.
-        for weight in window.stacks.values_mut() {
+        for weight in window.stacks.weights_mut() {
             *weight = Nanos((weight.get() as f64 * interval).round() as i64);
         }
         Nanos(interval.round() as i64)
@@ -291,15 +286,11 @@ impl PyroscopeCollector {
             return;
         }
         let sample_interval = self.normalize_window(&mut window);
-        let (frames, stacks) = compact_window(&self.interner.frames, window.stacks);
-        self.uploads.enqueue(WindowSnapshot {
-            start: window.start,
-            duration: self.upload_interval,
+        self.uploads.enqueue(window.into_snapshot(
+            &self.interner.frames,
+            self.upload_interval,
             sample_interval,
-            frames,
-            stacks,
-            sample_count: window.sample_count,
-        });
+        ));
     }
 
     fn finish_uploads(mut self) -> io::Result<()> {
@@ -383,6 +374,10 @@ impl Collector for PyroscopeCollector {
         (*self).finish_uploads()
     }
 
+    fn set_trace_context(&mut self, context: Option<TraceContext>) {
+        self.trace_context = context;
+    }
+
     fn set_opcode_labels(&mut self, opcode_labels: Option<OpcodeLabels>) {
         self.opcode_labels = opcode_labels;
     }
@@ -449,6 +444,7 @@ mod tests {
             upload_interval: Micros(upload_interval_us),
             sample_count: 0,
             opcode_labels: None,
+            trace_context: None,
         }
     }
 
@@ -456,7 +452,7 @@ mod tests {
         let open: Nanos = collector
             .windows
             .values()
-            .flat_map(|window| window.stacks.values().copied())
+            .flat_map(|window| window.stacks.weights())
             .sum();
         open.get() + collector.uploads.queued_weight().get()
     }
@@ -502,7 +498,7 @@ mod tests {
         collector.record_interned_stack(1, 2, Micros(950_000), &stack);
         collector.record_interned_stack(1, 1, Micros(1_050_000), &stack);
         collector.record_interned_stack(1, 2, Micros(1_050_000), &stack);
-        let w0: Nanos = collector.windows[&Micros(0)].stacks.values().copied().sum();
+        let w0: Nanos = collector.windows[&Micros(0)].stacks.weights().sum();
         assert_eq!(w0.get(), 2 * 150_000 * 1_000);
     }
 
