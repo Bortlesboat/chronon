@@ -61,6 +61,11 @@ assert_surface dump "
 --version
 --with-gsym"
 
+OTEL_CONTEXT_OPTION=""
+if [[ "$(uname -m)" == "x86_64" ]]; then
+  OTEL_CONTEXT_OPTION="--otel-context"
+fi
+
 assert_surface run "
 --binary-compression
 --blocking
@@ -86,6 +91,7 @@ assert_surface run "
 --no-cache
 --no-gc
 --opcodes
+$OTEL_CONTEXT_OPTION
 --output
 --perf
 --pid
