@@ -22,7 +22,7 @@ pub use native::{
     NativeModule, NativeModuleBase, NativeModuleRef, NativeSymbol, NativeSymbolPath,
     NativeSymbolRef, SourceLocation, UnresolvedFrameIdentity,
 };
-pub use sample::{ActivityRank, CpuState, ProfilingMode, ThreadStatus};
+pub use sample::{ActivityRank, CpuState, ProfilingMode, ThreadStatus, TraceContext};
 pub use stack::{FrameList, FrameListIter, FrameRef, HybridFrame};
 
 /// Index of the basename within a path string, or 0 if no `/` is present.

@@ -94,7 +94,7 @@ pub use chronon_model::{
     FrameList, FrameListIter, FrameRef, HybridFrame, InvalidNativeThreadId, LocationInfo,
     NativeFrame, NativeFrameKind, NativeFrameResolution, NativeModule, NativeModuleBase,
     NativeModuleRef, NativeSymbol, NativeSymbolPath, NativeSymbolRef, NativeThreadId,
-    ProfilingMode, RemoteAddress, SourceLocation, StructOffset, ThreadStatus,
+    ProfilingMode, RemoteAddress, SourceLocation, StructOffset, ThreadStatus, TraceContext,
     UnresolvedFrameIdentity, SYNTHETIC_FILENAME,
 };
 pub use error::{

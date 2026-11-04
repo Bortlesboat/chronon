@@ -120,6 +120,15 @@ pub enum ActivityRank {
     HasGil,
 }
 
+/// OpenTelemetry span that a thread published as active when it was sampled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TraceContext {
+    /// W3C trace ID bytes.
+    pub trace_id: [u8; 16],
+    /// W3C span ID bytes.
+    pub span_id: [u8; 8],
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
