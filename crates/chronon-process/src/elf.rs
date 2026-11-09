@@ -372,7 +372,8 @@ mod tests {
             p_flags: 0x5,
         }];
 
-        let matched = find_load_contribution_for_file_range(&segs, 0x2000, 0x7000).unwrap();
+        let matched =
+            find_load_contribution_for_file_range_pagesz(&segs, 0x2000, 0x7000, 0x1000).unwrap();
         assert_eq!(matched.p_offset, 0);
 
         let bias =
