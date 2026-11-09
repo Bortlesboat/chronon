@@ -375,9 +375,8 @@ mod tests {
         let matched = find_load_contribution_for_file_range(&segs, 0x2000, 0x7000).unwrap();
         assert_eq!(matched.p_offset, 0);
 
-        let bias = compute_vma_bias_for_mapping_strict_pagesz(
-            &segs, 0x2000, 0x402000, 0x7000, 0x1000,
-        );
+        let bias =
+            compute_vma_bias_for_mapping_strict_pagesz(&segs, 0x2000, 0x402000, 0x7000, 0x1000);
         assert_eq!(bias, Some(0));
     }
 
