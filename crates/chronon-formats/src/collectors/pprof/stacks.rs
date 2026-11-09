@@ -16,6 +16,9 @@ pub(in crate::collectors) struct StackId(usize);
 struct StackSlot {
     frames: Box<[FrameId]>,
     count: u64,
+    /// Samples with a process-specific replay interval.
+    timed_count: u64,
+    timed_ns: f64,
     /// Cached hash used when the index grows.
     hash: u64,
 }
@@ -49,6 +52,8 @@ impl StackTable {
         self.slots.push(StackSlot {
             frames: frames.into(),
             count: 0,
+            timed_count: 0,
+            timed_ns: 0.0,
             hash,
         });
         let slots = &self.slots;
@@ -63,9 +68,24 @@ impl StackTable {
         slot.count = slot.count.saturating_add(count);
     }
 
-    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = (&[FrameId], u64)> {
-        self.slots
-            .iter()
-            .map(|slot| (slot.frames.as_ref(), slot.count))
+    pub(super) fn record_timed(&mut self, stack: StackId, count: u64, interval_ns: f64) {
+        self.record(stack, count);
+        let slot = &mut self.slots[stack.0];
+        slot.timed_count = slot.timed_count.saturating_add(count);
+        slot.timed_ns += count as f64 * interval_ns;
+    }
+
+    pub(super) fn iter(
+        &self,
+        interval_ns: i64,
+    ) -> impl ExactSizeIterator<Item = (&[FrameId], u64, i64)> {
+        self.slots.iter().map(move |slot| {
+            let untimed_count =
+                i64::try_from(slot.count.saturating_sub(slot.timed_count)).unwrap_or(i64::MAX);
+            let weight = interval_ns
+                .saturating_mul(untimed_count)
+                .saturating_add(slot.timed_ns.round() as i64);
+            (slot.frames.as_ref(), slot.count, weight)
+        })
     }
 }

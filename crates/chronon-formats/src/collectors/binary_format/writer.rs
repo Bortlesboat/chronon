@@ -243,7 +243,6 @@ impl<W: Write + Seek> ProfileWriter<W> {
 
     /// Attach capture metadata to the finalized file.
     pub fn set_capture_metadata(&mut self, metadata: CaptureMetadata) {
-        self.sample_interval_ns = metadata.sample_interval_ns().or(self.sample_interval_ns);
         self.metadata = metadata;
     }
 

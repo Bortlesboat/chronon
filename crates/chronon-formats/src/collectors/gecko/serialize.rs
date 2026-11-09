@@ -76,6 +76,7 @@ impl GeckoCollector {
             (thread.data.pid, !thread.data.is_main, thread.data.tid)
         });
 
+        let intervals = self.capture_metadata.process_intervals_ns();
         let mut thread_sep = Separator::default();
         for thread in threads {
             thread_sep.next(writer)?;
@@ -84,6 +85,9 @@ impl GeckoCollector {
                 &thread.data,
                 thread.spool.as_ref(),
                 thread.has_non_default_weight,
+                intervals.get(&thread.data.pid).map_or(1.0, |interval| {
+                    interval / (self.sample_interval_ms * 1_000_000.0)
+                }),
             )?;
         }
         write!(writer, r"],")?;
@@ -117,6 +121,7 @@ impl GeckoCollector {
         thread: &InternalThreadData,
         spool: Option<&ThreadSpool<SampleRecord>>,
         has_non_default_weight: bool,
+        weight_scale: f64,
     ) -> std::io::Result<()> {
         let process_name = self.process_names.get(thread.pid).unwrap_or("Process");
         write!(writer, r#"{{"name":""#)?;
@@ -141,7 +146,13 @@ impl GeckoCollector {
         Self::write_process_display_name(writer, process_name, thread.pid)?;
         write!(writer, r#"","#)?;
 
-        Self::write_samples_table(writer, thread.sample_len, spool, has_non_default_weight)?;
+        Self::write_samples_table(
+            writer,
+            thread.sample_len,
+            spool,
+            has_non_default_weight,
+            weight_scale,
+        )?;
         Self::write_stack_table(writer, thread)?;
         Self::write_frame_table(writer, thread)?;
         Self::write_func_table(writer, thread)?;
@@ -163,6 +174,7 @@ impl GeckoCollector {
         sample_len: usize,
         spool: Option<&ThreadSpool<SampleRecord>>,
         has_non_default_weight: bool,
+        weight_scale: f64,
     ) -> std::io::Result<()> {
         // Gecko uses parallel columns. Stream stacks once while staging the
         // time and optional weight columns, then copy those columns in order.
@@ -170,7 +182,7 @@ impl GeckoCollector {
         let mut stack_sep = Separator::default();
         let delta_sidecar = spool.map(|spool| sidecar_path(spool.path(), "time_deltas.json"));
         let weight_sidecar = spool
-            .filter(|_| has_non_default_weight)
+            .filter(|_| has_non_default_weight || weight_scale != 1.0)
             .map(|spool| sidecar_path(spool.path(), "weights.json"));
         let mut delta_writer = match delta_sidecar.as_ref() {
             Some(path) => Some(BufWriter::with_capacity(
@@ -203,7 +215,7 @@ impl GeckoCollector {
 
                 if let Some(weight_writer) = weight_writer.as_mut() {
                     weight_sep.next(weight_writer)?;
-                    write!(weight_writer, "{}", record.weight)?;
+                    write!(weight_writer, "{}", record.weight as f64 * weight_scale)?;
                 }
 
                 Ok(())

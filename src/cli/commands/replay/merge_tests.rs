@@ -712,3 +712,118 @@ fn merged_binary_output_carries_capture_metadata() {
         .collect();
     assert_eq!(ranks, ["0", "1"]);
 }
+
+#[test]
+fn merged_durations_preserve_process_intervals() {
+    use super::super::single::tests::simple_frame_list;
+    use chronon_formats::collectors::{Collector, SampleRun};
+    use perfetto_protos::track_event::track_event::Type;
+
+    let dir = TempDir::new().unwrap();
+    let mut inputs = Vec::new();
+    for (index, interval) in [Some(2_000_000.0), Some(8_000_000.0), None]
+        .into_iter()
+        .enumerate()
+    {
+        let path = dir.path().join(format!("{index}.bin"));
+        // Independent captures reuse a PID and omit the nominal interval.
+        let mut collector = BinaryCollector::new(&path, (3, 14, 0), 0, None, false).unwrap();
+        let mut metadata = metadata_with(101, &[]);
+        if let Some(interval) = interval {
+            metadata.set_sample_interval_ns(interval);
+        }
+        collector.set_capture_metadata(&metadata);
+        let run = SampleRun {
+            first_timestamp_us: 0,
+            last_timestamp_us: interval.unwrap_or(1_000_000.0) as u64 / 1_000 * 3,
+            count: 4,
+            status: ThreadStatus::HAS_GIL,
+        };
+        collector
+            .collect_run(101, 101, run, &simple_frame_list("work"))
+            .unwrap();
+        Box::new(collector).finish().unwrap();
+        inputs.push(path);
+    }
+    let merge = |inputs: &[std::path::PathBuf], format, output: &Path, stride| {
+        let mut sources =
+            discover_merge_sources(MergeSourceInput::Paths(inputs), format, false).unwrap();
+        let options = MergeReplayOptions {
+            downsample_stride: NonZeroUsize::new(stride),
+            ..Default::default()
+        };
+        let replay =
+            merge_replay_core(&mut sources, format, output.to_str().unwrap(), &options).unwrap();
+        finish_replay_output(replay, output.to_str().unwrap(), format);
+    };
+    for stride in [1, 2] {
+        let binary = dir.path().join("merged.bin");
+        merge(&inputs, OutputFormat::Binary, &binary, stride);
+        for (paths, stride) in [(&inputs[..], stride), (std::slice::from_ref(&binary), 1)] {
+            for format in [
+                OutputFormat::Speedscope,
+                OutputFormat::Gecko,
+                OutputFormat::Chrometrace,
+            ] {
+                let output = dir.path().join("output");
+                merge(paths, format, &output, stride);
+                let mut durations: Vec<f64> = if format == OutputFormat::Chrometrace {
+                    let trace = chronon_test_support::read_chrometrace_trace(&output).unwrap();
+                    let events: Vec<_> = trace
+                        .packet
+                        .iter()
+                        .filter(|p| p.has_track_event())
+                        .collect();
+                    assert_eq!(
+                        events.len(),
+                        12,
+                        "one frame and state per process, without gaps"
+                    );
+                    events
+                        .iter()
+                        .filter_map(|p| match p.track_event().type_() {
+                            Type::TYPE_SLICE_END => Some(p.timestamp() as f64 / 1_000.0),
+                            _ => {
+                                assert_eq!(p.timestamp(), 0);
+                                None
+                            }
+                        })
+                        .collect()
+                } else {
+                    let value: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+                    if format == OutputFormat::Speedscope {
+                        value["profiles"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|p| p["endValue"].as_f64().unwrap())
+                            .collect()
+                    } else {
+                        value["threads"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|t| {
+                                let samples = &t["samples"];
+                                let weight = samples["weight"]
+                                    .as_array()
+                                    .map_or(samples["length"].as_f64().unwrap(), |weights| {
+                                        weights.iter().map(|w| w.as_f64().unwrap()).sum()
+                                    });
+                                weight * value["meta"]["interval"].as_f64().unwrap() * 1_000.0
+                            })
+                            .collect()
+                    }
+                };
+                durations.sort_by(f64::total_cmp);
+                let expected = if format == OutputFormat::Chrometrace {
+                    vec![4_000.0, 4_000.0, 8_000.0, 8_000.0, 32_000.0, 32_000.0]
+                } else {
+                    vec![4_000.0, 8_000.0, 32_000.0]
+                };
+                assert_eq!(durations, expected, "{format:?}, stride={stride}");
+            }
+        }
+    }
+}

@@ -5,7 +5,7 @@
 
 //! See <https://github.com/google/perfetto/tree/main/protos/perfetto/trace>.
 use std::fs::File;
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Write};
 use std::num::NonZeroUsize;
 
 use chronon_model::ThreadStatus;
@@ -14,10 +14,10 @@ use lru::LruCache;
 use super::super::capture::write_capture_metadata_json;
 use super::super::capture::CaptureMetadata;
 use super::proto::{
-    AnnotationValue, ChromeEventBundle, ChromeMetadata, DebugAnnotation, DebugAnnotationName,
-    EventCategory, EventName, InternedData, InternedString, PacketData, ProcessDescriptor,
-    ThreadDescriptor, TracePacket, TracePacketDefaults, TrackDescriptor, TrackEvent,
-    BUILTIN_CLOCK_REALTIME, TRACK_EVENT_TYPE_SLICE_BEGIN, TRACK_EVENT_TYPE_SLICE_END,
+    AnnotationValue, ChromeEventBundle, ChromeMetadata, Clock, ClockSnapshot, DebugAnnotation,
+    DebugAnnotationName, EventCategory, EventName, InternedData, InternedString, PacketData,
+    ProcessDescriptor, ThreadDescriptor, TracePacket, TracePacketDefaults, TrackDescriptor,
+    TrackEvent, BUILTIN_CLOCK_REALTIME, TRACK_EVENT_TYPE_SLICE_BEGIN, TRACK_EVENT_TYPE_SLICE_END,
 };
 use super::{FrameKind, FrameMeta};
 
@@ -104,29 +104,29 @@ impl<W: Write> TraceStream<W> {
 pub(super) struct ThreadTrack {
     uuid: u64,
     last_sample_us: u64,
+    sample_interval_us: u64,
     stack: Vec<u32>,
 }
 
 impl ThreadTrack {
-    pub(super) fn last_sample_us(&self) -> u64 {
-        self.last_sample_us
-    }
-
     pub(super) fn has_open_stack(&self) -> bool {
         !self.stack.is_empty()
     }
 
-    pub(super) fn sample_end_timestamp(&self, timestamp_us: u64, sample_interval_us: u64) -> u64 {
+    pub(super) fn sample_end_timestamp(&self, timestamp_us: u64) -> u64 {
         // Do not end an open slice before its last sample or more than one
         // interval after it.
         timestamp_us
             .max(self.last_sample_us)
-            .min(self.last_sample_us.saturating_add(sample_interval_us))
+            .min(self.end_timestamp())
     }
 
-    pub(super) fn advance_samples(&mut self, sample_interval_us: u64, count: u64) {
-        let delta = sample_interval_us.saturating_mul(count);
-        self.last_sample_us = self.last_sample_us.saturating_add(delta);
+    pub(super) fn end_timestamp(&self) -> u64 {
+        self.last_sample_us.saturating_add(self.sample_interval_us)
+    }
+
+    pub(super) fn advance_to(&mut self, timestamp_us: u64) {
+        self.last_sample_us = self.last_sample_us.max(timestamp_us);
     }
 }
 
@@ -138,8 +138,6 @@ pub(super) struct TraceWriter {
     emitted_frames: Vec<bool>,
     described_processes: LruCache<i32, ()>,
     full_filenames: bool,
-    pub(super) average_ns: Option<f64>,
-    pub(super) first_sample_us: Option<u64>,
 }
 
 impl TraceWriter {
@@ -154,14 +152,10 @@ impl TraceWriter {
             emitted_frames: Vec::new(),
             described_processes: LruCache::new(process_capacity),
             full_filenames: false,
-            average_ns: None,
-            first_sample_us: None,
         };
         writer
             .stream
-            .output
-            .write_all(&clock_packet(start_timestamp_us, 1))?;
-        writer.stream.write_packet(&incremental_state_packet())?;
+            .write_packet(&initial_packet(start_timestamp_us))?;
         Ok(writer)
     }
 
@@ -235,6 +229,7 @@ impl TraceWriter {
         let track = ThreadTrack {
             uuid,
             last_sample_us: timestamp_us,
+            sample_interval_us: 0,
             stack: Vec::new(),
         };
         self.write_thread_descriptor(process_id, thread_id, &track, thread_name)?;
@@ -286,30 +281,30 @@ impl TraceWriter {
         stack: &[u32],
         status: ThreadStatus,
     ) -> io::Result<()> {
-        // Clamp regressions to the prior timestamp. A gap longer than one
-        // interval closes the old stack before the new sample begins.
+        // Clamp regressions to the prior timestamp. Allow one interval of
+        // jitter before treating a missing sample as a gap. Explicit empty
+        // stacks still close immediately. Larger gaps end at one interval.
         let timestamp_us = timestamp_us.max(track.last_sample_us);
-        let previous_end_us = track.last_sample_us.saturating_add(sample_interval_us);
-        if previous_end_us < timestamp_us && track.has_open_stack() {
+        let previous_end_us = track.end_timestamp();
+        let gap_limit = track
+            .last_sample_us
+            .saturating_add(track.sample_interval_us.saturating_mul(2));
+        if gap_limit < timestamp_us && track.has_open_stack() {
             self.transition_stack(frames, track, previous_end_us, &[], status)?;
         }
         self.transition_stack(frames, track, timestamp_us, stack, status)?;
         track.last_sample_us = timestamp_us;
+        track.sample_interval_us = sample_interval_us;
         Ok(())
     }
 
-    pub(super) fn close_track(
-        &mut self,
-        track: &ThreadTrack,
-        sample_interval_us: u64,
-    ) -> io::Result<()> {
-        let timestamp_us = track.last_sample_us().saturating_add(sample_interval_us);
+    pub(super) fn close_track(&mut self, track: &ThreadTrack) -> io::Result<()> {
+        let timestamp_us = track.end_timestamp();
         Self::write_track_end(
             self.start_timestamp_us,
             &mut self.stream,
             track,
             timestamp_us,
-            self.average_ns.is_some(),
         )
     }
 
@@ -323,7 +318,6 @@ impl TraceWriter {
             &mut self.stream,
             track,
             timestamp_us,
-            self.average_ns.is_some(),
         )?;
         track.stack.clear();
         track.last_sample_us = timestamp_us;
@@ -345,35 +339,17 @@ impl TraceWriter {
         &self,
         output: W,
         tracks: impl Iterator<Item = &'a ThreadTrack>,
-        sample_interval_us: u64,
     ) -> io::Result<()> {
         let mut stream = TraceStream::with_output_capacity(output, PACKET_BUFFER_SIZE);
         for track in tracks {
-            let timestamp_us = track.last_sample_us().saturating_add(sample_interval_us);
-            Self::write_track_end(
-                self.start_timestamp_us,
-                &mut stream,
-                track,
-                timestamp_us,
-                self.average_ns.is_some(),
-            )?;
+            let timestamp_us = track.end_timestamp();
+            Self::write_track_end(self.start_timestamp_us, &mut stream, track, timestamp_us)?;
         }
         stream.flush()
     }
 
-    pub(super) fn update_clock(&mut self) -> io::Result<()> {
-        self.stream.flush()?;
-        if let Some(average) = self.average_ns {
-            let file = self.stream.output.get_mut();
-            file.rewind()?;
-            let result = file.write_all(&clock_packet(
-                self.first_sample_us.unwrap_or(self.start_timestamp_us),
-                average.round().max(1.0) as u64,
-            ));
-            file.seek(SeekFrom::End(0))?;
-            result?;
-        }
-        Ok(())
+    pub(super) fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
     }
 
     fn write_descriptor(&mut self, descriptor: TrackDescriptor) -> io::Result<()> {
@@ -523,7 +499,6 @@ impl TraceWriter {
             timestamp_us,
             event,
             interned_data,
-            self.average_ns.is_some(),
         ))
     }
 
@@ -532,7 +507,6 @@ impl TraceWriter {
         stream: &mut TraceStream<W>,
         track: &ThreadTrack,
         timestamp_us: u64,
-        count_clock: bool,
     ) -> io::Result<()> {
         for _ in &track.stack {
             stream.write_packet(&event_packet(
@@ -540,7 +514,6 @@ impl TraceWriter {
                 timestamp_us,
                 slice_end_event(track.uuid),
                 None,
-                count_clock,
             ))?;
         }
         Ok(())
@@ -586,13 +559,12 @@ fn event_packet(
     timestamp_us: u64,
     event: TrackEvent,
     interned_data: Option<InternedData>,
-    count_clock: bool,
 ) -> TracePacket {
     TracePacket {
         timestamp: Some(
             timestamp_us
                 .saturating_sub(start_timestamp_us)
-                .saturating_mul(if count_clock { 1 } else { 1_000 }),
+                .saturating_mul(1_000),
         ),
         interned_data,
         sequence_flags: Some(NEEDS_INCREMENTAL_STATE),
@@ -610,26 +582,21 @@ fn slice_end_event(track_uuid: u64) -> TrackEvent {
     }
 }
 
-fn clock_packet(timestamp_us: u64, multiplier_ns: u64) -> [u8; 40] {
-    // Ten-byte uint64 varints keep the clock header fixed-size for in-place updates.
-    let mut packet = [0; 40];
-    // Trace.packet -> clock_snapshot -> clocks[0]: id, timestamp, unit_multiplier_ns.
-    packet[..11].copy_from_slice(&[10, 38, 50, 34, 10, 15, 8, TRACE_CLOCK_ID as u8, 16, 0, 32]);
-    packet[21..26].copy_from_slice(&[10, 13, 8, REALTIME_CLOCK_ID as u8, 16]);
-    packet[36..].copy_from_slice(&[
-        16,
-        BUILTIN_CLOCK_REALTIME as u8,
-        80,
-        PACKET_SEQUENCE_ID as u8,
-    ]);
-    let timestamp_ns = timestamp_us.saturating_mul(1_000);
-    for (offset, mut value) in [(11, multiplier_ns), (26, timestamp_ns)] {
-        for byte in &mut packet[offset..offset + 9] {
-            *byte = (value as u8 & 0x7f) | 0x80;
-            value >>= 7;
-        }
-        packet[offset + 9] = value as u8;
-    }
+fn initial_packet(start_timestamp_us: u64) -> TracePacket {
+    let mut packet = incremental_state_packet();
+    packet.data = Some(PacketData::ClockSnapshot(ClockSnapshot {
+        clocks: vec![
+            Clock {
+                clock_id: Some(TRACE_CLOCK_ID),
+                timestamp: Some(0),
+            },
+            Clock {
+                clock_id: Some(REALTIME_CLOCK_ID),
+                timestamp: Some(start_timestamp_us.saturating_mul(1_000)),
+            },
+        ],
+        primary_trace_clock: Some(BUILTIN_CLOCK_REALTIME),
+    }));
     packet
 }
 
@@ -684,20 +651,6 @@ fn incremental_state_packet() -> TracePacket {
 #[cfg(test)]
 mod tests {
     use super::{TracePacket, TraceStream};
-
-    #[test]
-    fn fixed_clock_header_round_trips_varint_boundaries() {
-        use protobuf::Message;
-        for value in [1, 127, 128, 16_383, 16_384, u64::MAX] {
-            let bytes = super::clock_packet(value, value);
-            let trace = perfetto_protos::trace::Trace::parse_from_bytes(&bytes).unwrap();
-            assert_eq!(trace.packet[0].trusted_packet_sequence_id(), 1);
-            let clock = trace.packet[0].clock_snapshot();
-            assert_eq!(clock.clocks[0].clock_id(), 64);
-            assert_eq!(clock.clocks[0].unit_multiplier_ns(), value);
-            assert_eq!(clock.clocks[1].timestamp(), value.saturating_mul(1_000));
-        }
-    }
 
     #[test]
     fn packet_buffer_is_reused() {

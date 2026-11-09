@@ -575,9 +575,6 @@ impl Collector for GeckoCollector {
     }
 
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
-        if let Some(interval) = metadata.sample_interval_ns() {
-            self.set_sample_interval_ns(interval);
-        }
         self.process_names = metadata.process_names();
         self.capture_metadata = metadata.clone();
     }

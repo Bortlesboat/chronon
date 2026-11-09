@@ -139,24 +139,7 @@ pub fn build_merged_replay<P: MergeReplayProgress>(
 
     let mut identity_namespaces = MergeIdentityNamespaces::new(sources);
     let mut merged_metadata = merge_capture_metadata(sources, &mut identity_namespaces);
-    let mut total_ns = 0.0;
-    let mut has_measured_interval = false;
-    for source in sources.iter() {
-        let average = source
-            .capture_metadata
-            .as_ref()
-            .and_then(CaptureMetadata::sample_interval_ns);
-        has_measured_interval |= average.is_some();
-        let interval = average
-            .unwrap_or(source.sample_interval.map_or(1_000, NonZeroU64::get) as f64 * 1_000.0);
-        total_ns += interval * f64::from(source.sample_count);
-    }
-    if has_measured_interval && summary.total_samples > 0 {
-        merged_metadata.set_sample_interval_ns(
-            total_ns / summary.total_samples as f64
-                * options.downsample_stride.map_or(1, NonZeroUsize::get) as f64,
-        );
-    }
+    merged_metadata.scale_sample_intervals(options.downsample_stride.map_or(1, NonZeroUsize::get));
     if !merged_metadata.is_empty() {
         replay.set_capture_metadata(&merged_metadata);
     }
@@ -210,8 +193,9 @@ pub fn summarize_merged_sources(
 }
 
 /// Scale the retained sample's weight by the downsample stride for formats
-/// that use a fixed interval. Trace events retain their original timestamps.
-/// Missing source intervals remain absent; multiplication saturates at `u64::MAX`.
+/// that use a fixed interval. Trace events retain their original timestamps;
+/// their estimated sample ends and gap threshold use the scaled interval.
+/// Missing source intervals use the collector's 1,000 us fallback.
 fn merged_replay_sample_interval(
     format: OutputFormat,
     sample_interval: Option<NonZeroU64>,
@@ -222,11 +206,14 @@ fn merged_replay_sample_interval(
             OutputFormat::Gecko
             | OutputFormat::Speedscope
             | OutputFormat::Binary
-            | OutputFormat::Pprof,
+            | OutputFormat::Pprof
+            | OutputFormat::Chrometrace,
             Some(stride),
-        ) => sample_interval.and_then(|interval| {
-            NonZeroU64::new(interval.get().saturating_mul(stride.get() as u64))
-        }),
+        ) => NonZeroU64::new(
+            sample_interval
+                .map_or(1_000, NonZeroU64::get)
+                .saturating_mul(stride.get() as u64),
+        ),
         _ => sample_interval,
     }
 }

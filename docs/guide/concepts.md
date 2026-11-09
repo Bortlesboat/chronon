@@ -211,14 +211,21 @@ is spent.
 Chronon produces output in eight formats. Each serves a different analysis
 workflow.
 
-Duration outputs use the average interval between capture rounds. CLI pauses
-and snapshots are excluded. Speedscope and pprof scale sample counts;
-Perfetto uses uniformly spaced estimates, so late thread positions are approximate.
-Gecko retains timestamps and counts and updates its header interval. Binary v5
-stores the average in existing metadata; older readers ignore it. Merged replay
-uses one average weighted by source sample counts. Pyroscope applies the current
-average when each window is uploaded; earlier uploads stay fixed. SVG and
-collapsed output retain sample counts. No empty stacks are added for elapsed time.
+Duration outputs use the average interval between capture rounds. The average
+excludes CLI pauses and snapshots. Speedscope and pprof use the interval to
+calculate sample durations. Merged replay retains each process's interval.
+Gecko retains timestamps and adjusts sample weights relative to its header interval.
+Thus, Gecko weights can be fractional when processes have different intervals.
+
+Perfetto retains the recorded timestamps, including gaps from pauses and sample
+filters. It permits gaps of up to two intervals between adjacent samples.
+Larger gaps end the previous stack one interval after its last sample.
+Downsampling increases the interval estimate and retains the original timestamps.
+Binary v5 stores per-process intervals in existing metadata. Older readers ignore them.
+
+Pyroscope applies the current average to each new upload. Earlier uploads stay
+fixed. SVG and collapsed output retain sample counts. Chronon does not add empty
+stacks for elapsed time.
 
 ### Flamegraph
 

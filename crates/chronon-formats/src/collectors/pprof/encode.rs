@@ -239,12 +239,12 @@ fn build_counted_samples(
     frame_to_location: &[LocationId],
     sample_interval: Nanos,
 ) -> Vec<Sample> {
-    let stacks = stacks.iter();
+    let stacks = stacks.iter(sample_interval.get());
     let mut sample_totals: FxHashMap<Vec<u64>, SampleTotals> =
         FxHashMap::with_capacity_and_hasher(stacks.len(), Default::default());
-    for (frames, count) in stacks {
+    for (frames, count, weight) in stacks {
         let count = i64::try_from(count).unwrap_or(i64::MAX);
-        let weight = Nanos(sample_interval.get().saturating_mul(count));
+        let weight = Nanos(weight);
         if !weight.is_positive() {
             continue;
         }

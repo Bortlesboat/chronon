@@ -50,14 +50,51 @@ impl ProcessNames {
     }
 }
 
+impl ProcessCaptureInfo {
+    fn sample_interval_ns(&self) -> Option<f64> {
+        let interval = self
+            .labels
+            .get("chronon.sample_interval_ns")?
+            .parse::<f64>()
+            .ok()?;
+        (interval > 0.0 && interval <= u64::MAX as f64).then_some(interval)
+    }
+}
+
 impl CaptureMetadata {
+    /// Keep each process's interval separate when captures are merged.
+    pub(crate) fn process_intervals_ns(&self) -> FxHashMap<i32, f64> {
+        self.processes
+            .iter()
+            .filter_map(|process| {
+                Some((
+                    i32::try_from(process.pid).ok()?,
+                    process.sample_interval_ns()?,
+                ))
+            })
+            .collect()
+    }
+
+    /// Scale measured intervals for retained samples during downsampling.
+    pub fn scale_sample_intervals(&mut self, stride: usize) {
+        if stride == 1 {
+            return;
+        }
+        for process in &mut self.processes {
+            if let Some(interval) = process.sample_interval_ns() {
+                process.labels.insert(
+                    "chronon.sample_interval_ns".into(),
+                    (interval * stride as f64).min(u64::MAX as f64).to_string(),
+                );
+            }
+        }
+    }
+
     /// Average capture interval, independent of the requested rate.
     pub fn sample_interval_ns(&self) -> Option<f64> {
-        self.processes.iter().find_map(|process| {
-            let value = process.labels.get("chronon.sample_interval_ns")?;
-            let interval = value.parse::<f64>().ok()?;
-            (interval > 0.0 && interval <= u64::MAX as f64).then_some(interval)
-        })
+        self.processes
+            .iter()
+            .find_map(ProcessCaptureInfo::sample_interval_ns)
     }
 
     /// Store timing in existing process metadata so older readers can ignore it.

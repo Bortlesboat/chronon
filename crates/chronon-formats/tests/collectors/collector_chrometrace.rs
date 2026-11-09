@@ -27,7 +27,8 @@ fn test_chrometrace_identical_samples_do_not_reopen_stack() {
     ]);
 
     // WHEN
-    for timestamp in [1_000_000, 1_001_000, 1_002_000] {
+    collector.set_sample_interval_ns(1_000_400.0);
+    for timestamp in [1_000_000, 1_001_001, 1_002_000] {
         collector
             .collect(0, 10, timestamp, &frame_list, ThreadStatus::empty())
             .unwrap();

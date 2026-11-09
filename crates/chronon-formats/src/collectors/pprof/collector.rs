@@ -59,6 +59,7 @@ pub struct PprofCollector {
     /// Greatest timestamp accepted from a nonempty stack, in epoch microseconds.
     last_timestamp: Micros,
     sample_interval: Nanos,
+    process_intervals_ns: rustc_hash::FxHashMap<i32, f64>,
     /// Exact accepted logical sample count, saturated only at `u64::MAX`.
     sample_count: u64,
     opcode_labels: Option<OpcodeLabels>,
@@ -89,6 +90,7 @@ impl PprofCollector {
             start,
             last_timestamp: start,
             sample_interval: interval,
+            process_intervals_ns: Default::default(),
             sample_count: 0,
             opcode_labels: None,
         }
@@ -131,8 +133,12 @@ impl PprofCollector {
     }
 
     #[inline]
-    fn record_stack(&mut self, timestamp_us: u64, stack: StackId, count: u64) {
-        self.stacks.record(stack, count);
+    fn record_stack(&mut self, process_id: i32, timestamp_us: u64, stack: StackId, count: u64) {
+        if let Some(interval) = self.process_intervals_ns.get(&process_id) {
+            self.stacks.record_timed(stack, count, *interval);
+        } else {
+            self.stacks.record(stack, count);
+        }
         self.last_timestamp = self.last_timestamp.max(Micros(timestamp_us));
         self.sample_count = self.sample_count.saturating_add(count);
     }
@@ -167,20 +173,24 @@ impl PprofCollector {
 }
 
 impl Collector for PprofCollector {
+    fn set_capture_metadata(&mut self, metadata: &crate::collectors::capture::CaptureMetadata) {
+        self.process_intervals_ns = metadata.process_intervals_ns();
+    }
+
     fn set_sample_interval_ns(&mut self, interval: f64) {
         self.sample_interval = Nanos(interval.round() as i64);
     }
 
     fn collect(
         &mut self,
-        _process_id: i32,
+        process_id: i32,
         _thread_id: u64,
         timestamp_us: u64,
         frame_list: &FrameList,
         _status: ThreadStatus,
     ) -> io::Result<()> {
         if let Some(stack) = self.intern_stack(frame_list) {
-            self.record_stack(timestamp_us, stack, 1);
+            self.record_stack(process_id, timestamp_us, stack, 1);
         }
         Ok(())
     }
@@ -191,7 +201,7 @@ impl Collector for PprofCollector {
     /// collection, including backward and single-sample runs.
     fn collect_run(
         &mut self,
-        _process_id: i32,
+        process_id: i32,
         _thread_id: u64,
         run: SampleRun,
         frame_list: &FrameList,
@@ -200,7 +210,12 @@ impl Collector for PprofCollector {
             return Ok(());
         }
         if let Some(stack) = self.intern_stack(frame_list) {
-            self.record_stack(run.timestamp_at(run.count - 1), stack, run.count);
+            self.record_stack(
+                process_id,
+                run.timestamp_at(run.count - 1),
+                stack,
+                run.count,
+            );
         }
         Ok(())
     }
@@ -270,14 +285,19 @@ impl ReplayStrategy for PprofCollector {
     fn collect_stack(
         &mut self,
         _state: &mut Self::State,
-        _process_id: i32,
+        process_id: i32,
         _thread_id: u64,
         _stack_id: PreparedStackId,
         stack: &Self::Stack,
         samples: &Self::Batch,
     ) -> io::Result<()> {
         if samples.count != 0 {
-            self.record_stack(samples.max_timestamp_us, *stack, samples.count as u64);
+            self.record_stack(
+                process_id,
+                samples.max_timestamp_us,
+                *stack,
+                samples.count as u64,
+            );
         }
         Ok(())
     }
@@ -333,13 +353,26 @@ mod tests {
             PprofProfileKind::Cpu,
         );
 
+        let mut metadata = crate::collectors::CaptureMetadata::default();
+        for (pid, interval) in [(1, 2_000_000.5), (2, 8_000_000.5)] {
+            let mut process = crate::collectors::CaptureMetadata::for_process(
+                crate::collectors::ProcessCaptureInfo {
+                    pid,
+                    ..Default::default()
+                },
+            );
+            process.set_sample_interval_ns(interval);
+            metadata.processes.extend(process.processes);
+        }
+        collector.set_capture_metadata(&metadata);
+
         // WHEN
         collector
             .collect(1, 2, 1_001_000, &frames, ThreadStatus::ON_CPU)
             .unwrap();
         collector
             .collect_run(
-                1,
+                2,
                 2,
                 SampleRun {
                     first_timestamp_us: 1_002_000,
@@ -350,13 +383,16 @@ mod tests {
                 &frames,
             )
             .unwrap();
+        collector
+            .collect(3, 2, 1_003_000, &frames, ThreadStatus::ON_CPU)
+            .unwrap();
         Box::new(collector).finish().unwrap();
 
         let profile = read_profile(&output);
 
         // THEN
         assert_eq!(profile.sample.len(), 1);
-        assert_eq!(profile.sample[0].value, vec![3, 3_000_000]);
+        assert_eq!(profile.sample[0].value, vec![4, 19_000_002]);
         assert_eq!(profile.sample[0].location_id, vec![1, 2]);
         assert_eq!(
             profile.string_table[profile.sample_type[0].r#type as usize],

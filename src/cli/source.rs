@@ -102,7 +102,7 @@ impl SourceProvider {
             }
             filled += read;
         }
-        let complete = filled < cap;
+        let mut complete = filled < cap;
         bytes.truncate(filled);
         if !complete {
             // A byte cap must not turn a partial line into apparently complete source.
@@ -113,8 +113,35 @@ impl SourceProvider {
                 .map_or(0, |index| index + 1);
             bytes.truncate(end);
         }
+        let mut text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                let valid_end = error.utf8_error().valid_up_to();
+                let mut bytes = error.into_bytes();
+                let end = bytes[..valid_end].iter().rposition(|byte| *byte == b'\n')? + 1;
+                bytes.truncate(end);
+                complete = false;
+                String::from_utf8(bytes).ok()?
+            }
+        };
+        // Charge the index to the acquisition budget. Rendering then visits
+        // only the requested lines, rather than rescanning the entire file.
+        let line_count = text.lines().count();
+        let indexed_count = line_count.min(self.remaining_bytes / size_of::<u32>());
+        self.remaining_bytes -= indexed_count * size_of::<u32>();
+        let mut line_starts = Vec::with_capacity(indexed_count);
+        let mut end = 0;
+        for line in text.split_inclusive('\n').take(indexed_count) {
+            line_starts.push(u32::try_from(end).ok()?);
+            end += line.len();
+        }
+        if indexed_count < line_count {
+            text.truncate(end);
+            complete = false;
+        }
         Some(SourceFile {
-            text: String::from_utf8(bytes).ok()?,
+            text,
+            line_starts,
             complete,
         })
     }
@@ -122,6 +149,7 @@ impl SourceProvider {
 
 struct SourceFile {
     text: String,
+    line_starts: Vec<u32>,
     complete: bool,
 }
 
@@ -140,6 +168,9 @@ impl SourceSnapshot {
         remaining_bytes: &mut usize,
         color: bool,
     ) -> Option<String> {
+        if *remaining_bytes == 0 {
+            return None;
+        }
         let lineno = location.lineno;
         if lineno <= 0 || file_path == "~" || file_path.starts_with('<') {
             return None;
@@ -147,12 +178,9 @@ impl SourceSnapshot {
 
         let target_idx = (lineno - 1) as usize;
         let source = self.files.get(file_path)?.as_ref()?;
-        // The scan to the requested line also consumes work, even when no line exists.
-        let Some(left) = remaining_bytes.checked_sub(source.text.len()) else {
-            *remaining_bytes = 0;
+        if target_idx >= source.line_starts.len() {
             return None;
-        };
-        *remaining_bytes = left;
+        }
         let start = target_idx.saturating_sub(context_lines);
         let count = target_idx
             .saturating_add(context_lines)
@@ -161,7 +189,10 @@ impl SourceSnapshot {
         // A source line can contain a whole file. Bound both copies and line metadata.
         let mut lines = Vec::new();
         let mut cut = false;
-        for line in source.text.lines().skip(start).take(count) {
+        for line in source.text[source.line_starts[start] as usize..]
+            .lines()
+            .take(count)
+        {
             let cost = line.len().saturating_mul(8).saturating_add(256);
             let Some(left) = remaining_bytes.checked_sub(cost) else {
                 *remaining_bytes = 0;
@@ -274,26 +305,42 @@ mod tests {
     fn captured_source_is_owned_after_the_file_is_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("owned.py");
-        fs::write(&path, "first\nsecond\n").unwrap();
+        let text = format!("{}first\nsecond\r\n", "# padding\n".repeat(20_000));
+        fs::write(&path, &text).unwrap();
         let mut provider = SourceProvider::new();
-        let source = provider.read_file(path.to_str().unwrap(), 1024).unwrap();
+        let source = provider.read_file(path.to_str().unwrap(), 1 << 20).unwrap();
         fs::remove_file(&path).unwrap();
-        assert_eq!(source.text, "first\nsecond\n");
+        assert_eq!(source.text, text);
         assert!(source.complete);
         let snapshot = SourceSnapshot {
             files: [(path.to_string_lossy().into_owned(), Some(source))].into(),
         };
         let location = chronon::LocationInfo {
-            lineno: 2,
+            lineno: 20_002,
             ..Default::default()
         };
         let first = snapshot
             .get_highlighted_context(path.to_str().unwrap(), &location, 0, &mut 10_000, false)
             .unwrap();
-        let second = snapshot
-            .get_highlighted_context(path.to_str().unwrap(), &location, 0, &mut 10_000, false)
-            .unwrap();
-        assert_eq!(first, second);
+        let mut remaining = 8 << 20;
+        for _ in 0..100 {
+            assert_eq!(
+                snapshot
+                    .get_highlighted_context(
+                        path.to_str().unwrap(),
+                        &location,
+                        0,
+                        &mut remaining,
+                        false
+                    )
+                    .unwrap(),
+                first
+            );
+        }
+        assert!(snapshot
+            .get_highlighted_context(path.to_str().unwrap(), &location, 0, &mut 1, false)
+            .is_none());
+        assert!(!first.contains('\r'));
         assert!(!first.contains('\x1b'));
         assert!(first.contains("second"));
         let colored = snapshot
@@ -304,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_source_decoding_still_consumes_the_attempted_buffer() {
+    fn source_decoding_keeps_valid_lines_within_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("invalid.py");
         fs::write(&path, [0xff; 100]).unwrap();
@@ -314,6 +361,11 @@ mod tests {
         assert_eq!(provider.remaining_bytes, 99);
         assert!(provider.read_file(path.to_str().unwrap(), 150).is_none());
         assert_eq!(provider.remaining_bytes, 99);
+
+        fs::write(&path, b"work()\n# caf\xe9\n").unwrap();
+        let source = provider.read_file(path.to_str().unwrap(), 150).unwrap();
+        assert_eq!(source.text, "work()\n");
+        assert!(!source.complete);
     }
 
     #[test]
@@ -321,11 +373,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("partial.py");
         fs::write(&path, "first\nsecond\n").unwrap();
-        let source = SourceProvider::new()
-            .read_file(path.to_str().unwrap(), 9)
-            .unwrap();
-        assert_eq!(source.text, "first\n");
-        assert!(!source.complete);
+        for (limit, budget) in [(9, 8 << 20), (1024, 18)] {
+            let mut provider = SourceProvider::new();
+            provider.remaining_bytes = budget;
+            let source = provider.read_file(path.to_str().unwrap(), limit).unwrap();
+            assert_eq!(source.text, "first\n");
+            assert!(!source.complete);
+        }
     }
 
     #[test]

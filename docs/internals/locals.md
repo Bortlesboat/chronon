@@ -226,8 +226,9 @@ The formatter never changes the capture budget or asks the engine to recapture d
 [SourceProvider](https://github.com/hudson-trading/chronon/blob/main/src/cli/source.rs) obtains requested source text before the frame formatter runs.
 It returns an owned `SourceSnapshot` with no filesystem or process capability.
 Acquisition allows 8 MiB in total, at most 1,024 paths, and 1 MiB per file plus an end probe.
-Path metadata consumes the same source allowance.
+Path metadata and the line index consume the same source allowance.
 
 Incomplete files retain only complete lines.
-Files with invalid UTF-8 remain unavailable.
+Files with invalid UTF-8 retain complete valid lines before the first invalid line.
+The formatter uses the line index to read only the requested context.
 Source display has its own 8 MiB allowance.

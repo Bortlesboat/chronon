@@ -144,8 +144,7 @@ impl StackInterner {
 pub struct ChrometraceCollector {
     sample_interval_us: u64,
     sample_count: u64,
-    start_timestamp_us: u64,
-    ticks: FxHashMap<ThreadKey, u64>,
+    process_intervals_us: FxHashMap<i32, u64>,
     stacks: StackInterner,
     trace: TraceWriter,
     threads: LruCache<ThreadKey, ThreadTrack>,
@@ -180,8 +179,7 @@ impl ChrometraceCollector {
         Ok(Self {
             sample_interval_us: super::effective_sample_interval_us(sample_interval_us),
             sample_count: 0,
-            start_timestamp_us,
-            ticks: FxHashMap::default(),
+            process_intervals_us: FxHashMap::default(),
             stacks: StackInterner::new(),
             trace,
             threads: LruCache::new(thread_capacity),
@@ -217,22 +215,6 @@ impl ChrometraceCollector {
         self
     }
 
-    fn sample_timestamp(&mut self, key: ThreadKey, timestamp: u64, count: u64) -> u64 {
-        let Some(average) = self.trace.average_ns else {
-            return timestamp;
-        };
-        if count != 0 {
-            self.trace.first_sample_us.get_or_insert(timestamp);
-        }
-        let first_sample_us = self.trace.first_sample_us.unwrap_or(timestamp);
-        let next = self.ticks.entry(key).or_insert_with(|| {
-            (timestamp.saturating_sub(first_sample_us) as f64 * 1_000.0 / average).round() as u64
-        });
-        let timestamp = self.start_timestamp_us.saturating_add(*next);
-        *next = next.saturating_add(count);
-        timestamp
-    }
-
     /// Clear interned frames once the table is full.
     ///
     /// Returns whether previously interned frame IDs were invalidated.
@@ -245,14 +227,11 @@ impl ChrometraceCollector {
             return Ok(false);
         }
 
-        let timestamp_us = self.sample_timestamp(incoming, timestamp_us, 0);
         for (key, track) in self.threads.iter_mut() {
             let end_timestamp_us = if *key == incoming {
-                track.sample_end_timestamp(timestamp_us, self.sample_interval_us)
+                track.sample_end_timestamp(timestamp_us)
             } else {
-                track
-                    .last_sample_us()
-                    .saturating_add(self.sample_interval_us)
+                track.end_timestamp()
             };
             self.trace.reset_track(track, end_timestamp_us)?;
         }
@@ -287,8 +266,11 @@ impl ChrometraceCollector {
         }
 
         let key = ThreadKey::new(process_id, thread_id);
-        let timestamp_us =
-            self.sample_timestamp(key, timestamp_us, u64::from(!self.stacks.sample.is_empty()));
+        let sample_interval_us = self
+            .process_intervals_us
+            .get(&process_id)
+            .copied()
+            .unwrap_or(self.sample_interval_us);
         if self.stacks.sample.is_empty() {
             // A filtered sample still ends the visible stack. This keeps the
             // gap from being charged to the previous stack.
@@ -298,7 +280,7 @@ impl ChrometraceCollector {
                         self.stacks.frames.frames(),
                         track,
                         timestamp_us,
-                        self.sample_interval_us,
+                        sample_interval_us,
                         &[],
                         status,
                     )?;
@@ -313,7 +295,7 @@ impl ChrometraceCollector {
                 self.stacks.frames.frames(),
                 track,
                 timestamp_us,
-                self.sample_interval_us,
+                sample_interval_us,
                 &self.stacks.sample,
                 status,
             )?;
@@ -326,7 +308,7 @@ impl ChrometraceCollector {
                 return Err(io::Error::other("full thread cache is empty"));
             };
             // Emit the end events before the LRU track is discarded.
-            self.trace.close_track(&track, self.sample_interval_us)?;
+            self.trace.close_track(&track)?;
         }
         let mut track = self.trace.describe_thread(
             process_id,
@@ -343,7 +325,7 @@ impl ChrometraceCollector {
             self.stacks.frames.frames(),
             &mut track,
             timestamp_us,
-            self.sample_interval_us,
+            sample_interval_us,
             &self.stacks.sample,
             status,
         )?;
@@ -381,9 +363,6 @@ impl ReplayStrategy for ChrometraceCollector {
         state: &mut Self::State,
         frame_list: &FrameList,
     ) -> io::Result<Option<Self::Stack>> {
-        if frame_list.is_empty() {
-            return Ok(None);
-        }
         if self.replay_interns_like_collect {
             return Ok(Some(PreparedChrometraceStack::Frames(frame_list.clone())));
         }
@@ -456,10 +435,6 @@ impl Collector for ChrometraceCollector {
         frame_list: &FrameList,
         status: ThreadStatus,
     ) -> io::Result<()> {
-        if frame_list.is_empty() {
-            return Ok(());
-        }
-
         let key = ThreadKey::new(process_id, thread_id);
         self.reset_interning_if_full(key, timestamp_us)?;
         self.process_frame_list(frame_list)?;
@@ -488,16 +463,32 @@ impl Collector for ChrometraceCollector {
         if run.count == 1 || self.sample_count == previous_count {
             return Ok(());
         }
+        let interval = self
+            .process_intervals_us
+            .get(&process_id)
+            .copied()
+            .unwrap_or(self.sample_interval_us);
+        if run
+            .last_timestamp_us
+            .saturating_sub(run.first_timestamp_us)
+            .div_ceil(run.count - 1)
+            > interval.saturating_mul(2)
+        {
+            for index in 1..run.count {
+                self.record_processed_sample(
+                    process_id,
+                    thread_id,
+                    run.timestamp_at(index),
+                    run.status,
+                )?;
+            }
+            return Ok(());
+        }
         let track = self
             .threads
             .get_mut(&ThreadKey::new(process_id, thread_id))
             .ok_or_else(|| io::Error::other("Chrome Trace run has no thread"))?;
-        // A compact run advances by the configured interval. Its last input
-        // timestamp is not used because TrackEvent stores sample durations.
-        track.advance_samples(self.sample_interval_us, run.count - 1);
-        if let Some(ticks) = self.ticks.get_mut(&ThreadKey::new(process_id, thread_id)) {
-            *ticks = ticks.saturating_add(run.count - 1);
-        }
+        track.advance_to(run.timestamp_at(run.count - 1));
         self.sample_count = self.sample_count.saturating_add(run.count - 1);
         Ok(())
     }
@@ -509,7 +500,7 @@ impl Collector for ChrometraceCollector {
 
         // Add synthetic end events to the copy only. The live track stacks stay
         // open so later samples can continue them.
-        self.trace.update_clock()?;
+        self.trace.flush()?;
         write_atomic(
             Path::new(output),
             "snap.tmp",
@@ -517,11 +508,8 @@ impl Collector for ChrometraceCollector {
             |writer| {
                 let mut input = File::open(self.guard.path())?;
                 io::copy(&mut input, writer)?;
-                self.trace.append_snapshot_end(
-                    writer,
-                    self.threads.iter().map(|(_, track)| track),
-                    self.sample_interval_us,
-                )
+                self.trace
+                    .append_snapshot_end(writer, self.threads.iter().map(|(_, track)| track))
             },
         )
     }
@@ -532,9 +520,9 @@ impl Collector for ChrometraceCollector {
         }
 
         for (_, track) in self.threads.iter() {
-            self.trace.close_track(track, self.sample_interval_us)?;
+            self.trace.close_track(track)?;
         }
-        self.trace.update_clock()?;
+        self.trace.flush()?;
 
         let Self { guard, .. } = *self;
         guard.persist()
@@ -542,15 +530,16 @@ impl Collector for ChrometraceCollector {
 
     fn set_sample_interval_ns(&mut self, interval: f64) {
         if interval.is_finite() && interval > 0.0 {
-            self.trace.average_ns = Some(interval);
-            self.sample_interval_us = 1;
+            self.sample_interval_us = (interval / 1_000.0).round().max(1.0) as u64;
         }
     }
 
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
-        if let Some(interval) = metadata.sample_interval_ns() {
-            self.set_sample_interval_ns(interval);
-        }
+        self.process_intervals_us = metadata
+            .process_intervals_ns()
+            .into_iter()
+            .map(|(pid, interval)| (pid, (interval / 1_000.0).round().max(1.0) as u64))
+            .collect();
         self.capture_metadata = metadata.clone();
         self.capture_metadata_written = false;
         self.process_names.clear();
@@ -622,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn average_clock_scales_snapshots_and_final_output() {
+    fn measured_intervals_preserve_timestamps_in_snapshots_and_final_output() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("final.pftrace");
         let snapshot = dir.path().join("snapshot.pftrace");
@@ -644,11 +633,22 @@ mod tests {
                 .filter(|packet| packet.has_clock_snapshot());
             let clock = clocks.next().unwrap().clock_snapshot();
             assert!(clocks.next().is_none());
-            assert_eq!(clock.clocks[0].unit_multiplier_ns(), interval as u64);
-            assert_eq!(clock.clocks[1].timestamp(), 2_000_000_000);
+            assert_eq!(clock.clocks[0].unit_multiplier_ns(), 0);
+            assert_eq!(clock.clocks[1].timestamp(), 1_000_000_000);
+            let starts: Vec<_> = trace
+                .packet
+                .iter()
+                .filter(|packet| {
+                    packet.has_track_event()
+                        && packet.track_event().type_()
+                            == perfetto_protos::track_event::track_event::Type::TYPE_SLICE_BEGIN
+                })
+                .map(|packet| packet.timestamp())
+                .collect();
+            assert!(starts.contains(&((timestamp - 1_000_000) * 1_000)));
             assert_eq!(
                 trace.packet.iter().map(|packet| packet.timestamp()).max(),
-                Some(index as u64 + 1)
+                Some((timestamp - 1_000_000 + (interval / 1_000.0).round() as u64) * 1_000)
             );
         }
         Box::new(collector).finish().unwrap();
@@ -658,6 +658,40 @@ mod tests {
             std::fs::read(output).unwrap(),
             std::fs::read(snapshot).unwrap()
         );
+    }
+
+    #[test]
+    fn compact_runs_preserve_dense_and_sparse_sample_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let frames = frame_list("test.py", "work");
+        for last_timestamp_us in [120, 301] {
+            let run = SampleRun {
+                first_timestamp_us: 100,
+                last_timestamp_us,
+                count: 3,
+                status: ThreadStatus::HAS_GIL,
+            };
+            let mut outputs = Vec::new();
+            for compact in [false, true] {
+                let output = dir
+                    .path()
+                    .join(format!("{last_timestamp_us}-{compact}.pftrace"));
+                let mut collector = ChrometraceCollector::new(&output, 0, None).unwrap();
+                collector.set_sample_interval_ns(10_000.0);
+                if compact {
+                    collector.collect_run(1, 1, run, &frames).unwrap();
+                } else {
+                    for index in 0..run.count {
+                        collector
+                            .collect(1, 1, run.timestamp_at(index), &frames, run.status)
+                            .unwrap();
+                    }
+                }
+                Box::new(collector).finish().unwrap();
+                outputs.push(std::fs::read(output).unwrap());
+            }
+            assert_eq!(outputs[0], outputs[1]);
+        }
     }
 
     fn native_stack(name: &str, is_python_runtime: bool) -> FrameList {
@@ -676,6 +710,7 @@ mod tests {
         let user_stack = native_stack("work", false)
             .with_leaf_frame(FrameInfo::synthetic("syscall: read(/tmp/input)"));
         let filtered_stack = native_stack("runtime", true);
+        let empty = FrameList::default();
         let samples = [
             (
                 100,
@@ -684,6 +719,8 @@ mod tests {
             ),
             (200, &filtered_stack, ThreadStatus::ON_CPU),
             (300, &user_stack, ThreadStatus::ON_CPU),
+            (400, &empty, ThreadStatus::ON_CPU),
+            (500, &user_stack, ThreadStatus::ON_CPU),
         ];
         let mut collector = ChrometraceCollector::new(path, 0, std::num::NonZeroU64::new(100))
             .unwrap()
@@ -716,6 +753,15 @@ mod tests {
                 .unwrap();
             replay.collect_sample(user, third).unwrap();
             replay.flush().unwrap();
+            let empty = replay.prepare_stack(&empty).unwrap().unwrap();
+            for (timestamp, stack) in [(400, empty), (500, user)] {
+                let sample = replay
+                    .prepare_sample(1, 2, timestamp, ThreadStatus::ON_CPU)
+                    .unwrap()
+                    .unwrap();
+                replay.collect_sample(stack, sample).unwrap();
+                replay.flush().unwrap();
+            }
             replay.finish().unwrap();
         } else {
             for (timestamp, frames, status) in samples {

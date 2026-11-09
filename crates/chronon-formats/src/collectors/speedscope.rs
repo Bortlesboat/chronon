@@ -323,12 +323,19 @@ impl SpeedscopeCollector {
         profiles: &[(&ThreadKey, &ProfileData)],
         metadata: &CaptureMetadata,
         weight_scale: f64,
+        sample_interval_us: u64,
         writer: &mut impl Write,
     ) -> io::Result<()> {
         write!(writer, r#""profiles":["#)?;
 
+        let intervals = metadata.process_intervals_ns();
         let mut profile_sep = Separator::default();
         for (key, profile) in profiles {
+            let weight_scale = intervals
+                .get(&(key.process_id() as i32))
+                .map_or(weight_scale, |interval| {
+                    interval / (sample_interval_us as f64 * 1_000.0)
+                });
             profile_sep.next(writer)?;
 
             write!(writer, r#"{{"type":"sampled","#)?;
@@ -374,6 +381,7 @@ impl SpeedscopeCollector {
         full_filenames: bool,
         capture_metadata: &CaptureMetadata,
         weight_scale: f64,
+        sample_interval_us: u64,
         writer: &mut impl Write,
     ) -> io::Result<()> {
         let mut profiles: Vec<_> = profiles.iter().collect();
@@ -399,7 +407,13 @@ impl SpeedscopeCollector {
         if let Some(active_profile_index) = active_profile_index {
             write!(writer, r#""activeProfileIndex":{active_profile_index},"#)?;
         }
-        Self::write_profiles_json(&profiles, capture_metadata, weight_scale, writer)?;
+        Self::write_profiles_json(
+            &profiles,
+            capture_metadata,
+            weight_scale,
+            sample_interval_us,
+            writer,
+        )?;
         write!(writer, ",")?;
         Self::write_frames_json(frames, full_filenames, writer)?;
         write!(writer, "}}")?;
@@ -482,6 +496,7 @@ impl Collector for SpeedscopeCollector {
                 self.full_filenames,
                 &self.capture_metadata,
                 self.weight_scale,
+                self.sample_interval_us,
                 writer,
             )
         })
@@ -503,6 +518,7 @@ impl Collector for SpeedscopeCollector {
                 this.full_filenames,
                 &this.capture_metadata,
                 this.weight_scale,
+                this.sample_interval_us,
                 writer,
             )
         })?;
@@ -515,9 +531,6 @@ impl Collector for SpeedscopeCollector {
     }
 
     fn set_capture_metadata(&mut self, metadata: &CaptureMetadata) {
-        if let Some(interval) = metadata.sample_interval_ns() {
-            self.set_sample_interval_ns(interval);
-        }
         self.process_names = metadata.process_names();
         self.capture_metadata = metadata.clone();
     }
@@ -592,6 +605,7 @@ mod tests {
             false,
             &CaptureMetadata::default(),
             1.0,
+            1_000,
             &mut output,
         )
         .expect("serialize empty profile set");
@@ -612,6 +626,7 @@ mod tests {
             false,
             &metadata,
             1.0,
+            1_000,
             &mut output,
         )
         .expect("serialize with metadata");
