@@ -135,7 +135,7 @@ impl PyroscopeCollector {
                 .windows
                 .entry(start)
                 .or_insert_with(|| WindowAccumulator::new(start));
-            window.stacks.add(stack, None, Nanos(1));
+            window.stacks.add(stack, self.trace_context, Nanos(1));
             window.sample_count += 1;
             self.sample_count += 1;
             self.max_seen = self.max_seen.max(timestamp);
@@ -459,25 +459,34 @@ mod tests {
 
     #[test]
     fn measured_mean_weights_samples_and_deferred_runs_at_enqueue() {
-        let mut collector = test_collector(PyroscopeProfileKind::Wall, 10, 100);
-        let stack = [FrameId(0)];
-        for (timestamp, interval) in [(10, 1_000.0), (20, 4_000.0)] {
-            collector.set_sample_interval_ns(interval);
-            collector.record_interned_stack(1, 1, Micros(timestamp), &stack);
+        for context in [
+            None,
+            Some(TraceContext {
+                trace_id: [1; 16],
+                span_id: [2; 8],
+            }),
+        ] {
+            let mut collector = test_collector(PyroscopeProfileKind::Wall, 10, 100);
+            collector.set_trace_context(context);
+            let stack = [FrameId(0)];
+            for (timestamp, interval) in [(10, 1_000.0), (20, 4_000.0)] {
+                collector.set_sample_interval_ns(interval);
+                collector.record_interned_stack(1, 1, Micros(timestamp), &stack);
+            }
+            collector.record_late_correction(
+                SampleRun {
+                    first_timestamp_us: 30,
+                    last_timestamp_us: 50,
+                    count: 3,
+                    status: ThreadStatus::empty(),
+                },
+                &stack,
+            );
+            collector.flush_all_windows();
+            collector.flush_late_correction();
+            assert_eq!(recorded_weight_ns(&collector), 5 * 4_000);
+            assert_eq!(collector.sample_count(), 5);
         }
-        collector.record_late_correction(
-            SampleRun {
-                first_timestamp_us: 30,
-                last_timestamp_us: 50,
-                count: 3,
-                status: ThreadStatus::empty(),
-            },
-            &stack,
-        );
-        collector.flush_all_windows();
-        collector.flush_late_correction();
-        assert_eq!(recorded_weight_ns(&collector), 5 * 4_000);
-        assert_eq!(collector.sample_count(), 5);
     }
 
     #[test]
