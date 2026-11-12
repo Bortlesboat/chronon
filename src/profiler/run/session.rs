@@ -41,8 +41,8 @@ impl SessionClock {
             .map_err(SessionClockError::BeforeEpoch)?;
         let start_timestamp_us = u64::try_from(epoch_duration.as_micros())
             .map_err(SessionClockError::TimestampOutOfRange)?;
-        let sample_interval_us = samples_per_second
-            .and_then(|rate| NonZeroU64::new((MICROS_PER_SECOND / rate.get()).max(1)));
+        let sample_interval_us =
+            samples_per_second.and_then(|rate| NonZeroU64::new((MICROS_PER_SECOND / rate).max(1)));
         Ok(Self {
             sample_clock: chronon::timing::SampleClock {
                 started_at,

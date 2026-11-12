@@ -392,13 +392,13 @@ mod tests {
     use super::*;
     use crate::objects::capture::CaptureLimits;
 
-    fn host_python_minor() -> u32 {
+    fn host_python_minor() -> Option<u32> {
         match char::UNICODE_VERSION {
-            (15, 0, 0) => 12,
-            (15, 1, 0) => 13,
-            (16, 0, 0) => 14,
-            (17, 0, 0) => 15,
-            other => panic!("add a target version for Unicode {other:?}"),
+            (15, 0, 0) => Some(12),
+            (15, 1, 0) => Some(13),
+            (16, 0, 0) => Some(14),
+            (17, 0, 0) => Some(15),
+            _ => None,
         }
     }
 
@@ -409,7 +409,7 @@ mod tests {
             occurrences: 32,
         });
         let parts: Vec<_> = parts.iter().map(|part| PythonString::from(*part)).collect();
-        normalize_paths(flavor, &parts, host_python_minor(), &budget)
+        normalize_paths(flavor, &parts, 15, &budget)
             .unwrap()
             .to_utf8()
             .unwrap()
@@ -446,8 +446,6 @@ mod tests {
             (vec!["//server/share", "file"], "\\\\server\\share\\file"),
             (vec!["//?/UNC/server/share"], "\\\\?\\UNC\\server\\share\\"),
             (vec!["C:foo:", "bar"], "C:foo:\\bar"),
-            (vec!["//ΟΣ/share/a", "//Ος/share"], "\\\\Ος\\share\\a"),
-            (vec!["K:/a", "K:b"], "K:\\a\\b"),
             (vec!["//server", "foo"], "\\\\server\\foo\\"),
             (vec!["//./C:", "foo"], "\\\\.\\C:foo"),
             (vec!["C:/foo", "c:"], "c:\\foo"),
@@ -459,6 +457,36 @@ mod tests {
             (vec!["", ""], "."),
         ] {
             assert_eq!(normalized(PathType::Windows, &parts), expected, "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn unicode_drive_normalization_respects_host_table_compatibility() {
+        for (parts, expected) in [
+            (["//ΟΣ/share/a", "//Ος/share"], "\\\\Ος\\share\\a"),
+            (["K:/a", "K:b"], "K:\\a\\b"),
+        ] {
+            let budget = CaptureBudget::new(CaptureLimits {
+                work: 1 << 20,
+                storage: 1 << 20,
+                occurrences: 32,
+            });
+            let parts = parts.map(PythonString::from);
+            let matching_minor = host_python_minor();
+            let result = normalize_paths(
+                PathType::Windows,
+                &parts,
+                matching_minor.unwrap_or(15),
+                &budget,
+            );
+            if matching_minor.is_some() {
+                assert_eq!(result.unwrap().to_utf8().unwrap(), expected);
+            } else {
+                assert!(
+                    result.is_err(),
+                    "the host has no compatible Python case table"
+                );
+            }
         }
     }
 
@@ -500,7 +528,7 @@ mod tests {
         ];
         for minor in [13, 14, 15] {
             let result = normalize_paths(PathType::Windows, &parts, minor, &budget);
-            if minor == host_python_minor() {
+            if Some(minor) == host_python_minor() {
                 assert!(result.is_ok());
             } else {
                 assert!(
