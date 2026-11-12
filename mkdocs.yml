@@ -128,6 +128,7 @@ nav:
     - Native Stack Unwinding: internals/native-unwinding.md
     - Modules and Symbols: internals/modules-and-symbols.md
     - Hybrid Merging: internals/hybrid-merging.md
+    - Sampling with --perf: internals/perf-mode.md
     - Local Variable Inspection: internals/locals.md
     - Locals Renderer Design Note: locals-renderer-design-note.md
     - Profiling Fast: internals/profiling-fast.md

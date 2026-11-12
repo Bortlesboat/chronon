@@ -19,19 +19,29 @@ and the profiler begins with runtime discovery.
 
 ## Startup polling
 
-On Linux and macOS, Chronon launches the command normally and polls for a
-Python runtime. Wrappers may replace their image with `exec`, or load an
-embedded interpreter without any exec. Each attempt discovers the runtime
-in the current image; startup does not need an exec notification.
+Chronon spawns the command and then keeps asking the same question until it
+gets an answer: is this Python yet? There is no ptrace handshake, and nothing
+is watching for `exec`.
 
-Target-independent profiling configuration is prepared before spawning.
-The child runs during discovery and attachment, so startup does not guarantee
-sampling before the first Python application line.
+That sounds cruder than the alternative, and it is the reason it works. A
+wrapper might `exec` its way through three binaries before landing on the
+interpreter. It might also never `exec` at all, and instead load an embedded
+interpreter into the image it already has. Waiting for an `exec` notification
+handles the first shape and misses the second entirely. Asking the current
+image what it contains handles both, because the question does not care how
+that image got there.
 
-`--startup-method` is hidden from help but remains accepted and ignored for
-compatibility, including the former `poll` and `trace-exec` values.
-`--native-only` skips Python discovery and retains its existing direct
-native attachment path.
+Everything that does not depend on the target is built before the spawn: the
+unwinder configuration, the startup context, the deadline. That keeps the gap
+between the child starting and Chronon attaching as small as it can be, but it
+does not close it. The child runs free for the whole of discovery. A script
+that does its interesting work in the first few milliseconds can be finished
+before the first sample lands.
+
+Two flags need a note. `--startup-method` no longer appears in `--help`, but it
+still parses, old `poll` and `trace-exec` values included, so existing command
+lines keep working. It does nothing. `--native-only` skips Python discovery and
+attaches straight through the native path.
 
 ## The startup probe loop
 

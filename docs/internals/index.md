@@ -228,6 +228,7 @@ Each page below dives into one part of the architecture:
 - **[Native Stack Unwinding](native-unwinding.md)** -- Stopping the target, reading registers and stack memory, DWARF and frame pointer unwinding.
 - **[Modules and Symbols](modules-and-symbols.md)** -- Mapping instruction addresses to binaries, SVMA/AVMA translation, symbol resolution.
 - **[Hybrid Merging](hybrid-merging.md)** -- Stitching the Python and native call stacks into a single unified view.
+- **[Sampling with `--perf`](perf-mode.md)** -- The `perf_event_open` capture engine: performance counters, ring buffers, offline unwinding, and Python perf maps.
 - **[Local Variable Inspection](locals.md)** -- Reading `localsplus` from frames, bounded object graph rendering, type-specific value extraction.
 - **[Profiling Fast](profiling-fast.md)** -- Stack chunk bulk reads, frame caching, code object caching, zero-copy frames.
 - **[Binary Profile Format](binary-format.md)** -- The compact binary output format: deduplication, varint encoding, delta compression.
