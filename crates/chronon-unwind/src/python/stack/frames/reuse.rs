@@ -21,12 +21,11 @@
 //! the bookmark protects it.
 
 use super::chain::{FrameWalker, WalkOutcome};
-use super::{invalid_frame_structure, CollectedFrames, FrameStructureError};
+use super::CollectedFrames;
 use crate::cache::{CacheLookup, CachedTailCandidate, FrameBookmark, FrameCache, MissCause};
 use crate::python::stack::bookmark::{
     read_bookmark_and_top, write_bookmark, BookmarkLocation, BookmarkOffsets,
 };
-use crate::stats::SampleErrorKind;
 use crate::{Error, IncompleteFrameWalkReason, ProcessMemory, Result};
 use chronon_process::debug_log;
 use chronon_process::FrameList;
@@ -296,17 +295,19 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         }
     }
 
-    fn snapshot_chunks_if_needed(&mut self) {
-        if self.chunks.is_empty() {
-            match super::chunks::copy_stack_chunks(self.state, self.owner_tstate, &mut self.chunks)
-            {
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::debug!(
-                        error = %error,
-                        "failed to snapshot stack chunks; falling back to live frame reads"
-                    );
-                }
+    // Return the top frame read with the copy, if this call made one.
+    fn snapshot_chunks_if_needed(&mut self) -> Option<FrameAddr> {
+        if !self.chunks.is_empty() {
+            return None;
+        }
+        match super::chunks::copy_stack_chunks(self.state, self.owner_tstate, &mut self.chunks) {
+            Ok(top) => Some(top),
+            Err(error) => {
+                tracing::debug!(
+                    error = %error,
+                    "failed to snapshot stack chunks; falling back to live frame reads"
+                );
+                None
             }
         }
     }
@@ -317,20 +318,37 @@ impl<'a, P: ProcessMemory> FrameWalker<'a, P> {
         expected: FrameBookmark,
     ) -> Result<Option<MissCause>> {
         debug_assert!(self.chunks.is_empty());
-        self.snapshot_chunks_if_needed();
-        match self.validate_bookmark_and_top(expected, site, false) {
-            Ok(()) => Ok(None),
-            Err(MissCause::AnchorRaced) => {
-                // Returned frames can leave an old top pointer in a newer stack copy.
-                self.frame_cache()?.record_miss(MissCause::AnchorRaced);
-                self.state
-                    .record_sample_error(SampleErrorKind::FrameStackChanged);
-                Err(invalid_frame_structure(
-                    FrameStructureError::ChangedDuringRead,
-                ))
-            }
-            Err(cause) => Ok(Some(cause)),
+        let copy_top = self.snapshot_chunks_if_needed();
+        if copy_top.is_some_and(|top| top != expected.frame) {
+            // A may have returned before the bookmark write, which no reread
+            // can see. Walking from NULL makes the sample incomplete.
+            self.ctx.initial_frame = FrameAddr::NULL;
+            return Ok(Some(MissCause::TopMoved));
         }
+        let cause = match self.reread_bookmark_and_top(site) {
+            Some((now, _)) if now != expected => {
+                // Frames returned during the copy and CPython moved the
+                // bookmark to F, so F and its callers did not change. Keep the
+                // sample instead of retrying it: a retry keeps only stacks whose
+                // top lived through the read. Frames above F are consistent only
+                // if one chunk copy holds both A and F; otherwise keep
+                // [F, ..., base].
+                let chunk_end = |frame| {
+                    super::chunks::find_frame_in_chunks(&self.chunks, frame)
+                        .map(|copy| copy.as_ptr_range().end)
+                };
+                let same_chunk = chunk_end(now.frame).is_some()
+                    && chunk_end(now.frame) == chunk_end(expected.frame);
+                if !same_chunk {
+                    self.ctx.initial_frame = now.frame;
+                }
+                MissCause::AnchorRaced
+            }
+            Some((_, top)) if top != expected.frame => MissCause::TopMoved,
+            Some(_) => return Ok(None),
+            None => MissCause::Unproven,
+        };
+        Ok(Some(cause))
     }
 
     #[inline(always)]

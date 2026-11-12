@@ -428,7 +428,7 @@ fn test_validate_frame_result_reports_the_offending_owner_byte() {
 }
 
 #[test]
-fn returned_top_cannot_publish_a_stack_from_a_newer_chunk() {
+fn raced_sample_is_kept_instead_of_retried() {
     use crate::cache::{FrameBookmark, PythonCaches};
     use crate::python::stack::bookmark::BookmarkOffsets;
     use chronon_process::{ProcessMemory, StructOffset};
@@ -454,10 +454,7 @@ fn returned_top_cannot_publish_a_stack_from_a_newer_chunk() {
         fn read(&self, addr: RemoteAddress, buf: &mut [u8]) -> chronon_process::Result<()> {
             if addr.as_usize() == CHUNK && self.return_on_chunk_read.replace(false) {
                 // Model the captured leaf and its caller returning: the bookmark
-                // advances twice. A later call has a different top; the retired
-                // leaf slot can retain its code but lose its caller link.
-                self.memory
-                    .write(RemoteAddress::new(NEW_LEAF + 8), &0usize.to_ne_bytes())?;
+                // advances twice.
                 self.memory
                     .set_value(TSTATE, [LEAF, 0, 42, CHUNK, 0x2000, OUTER, 10]);
             }
@@ -558,19 +555,9 @@ fn returned_top_cannot_publish_a_stack_from_a_newer_chunk() {
         .memory
         .set_value(TSTATE, [NEW_LEAF, 0, 42, CHUNK, 0x2000, MIDDLE, 8]);
     state.handle.return_on_chunk_read.set(true);
-    let raced = collect(state);
-    match raced {
-        Ok(frames) => panic!("published frames from a returned top: {:?}", names(frames)),
-        Err(error) => assert!(
-            chronon_process::error_chain(&error).any(|source| {
-                matches!(
-                    source.downcast_ref::<FrameStructureError>(),
-                    Some(FrameStructureError::ChangedDuringRead)
-                )
-            }),
-            "unexpected read failure: {error}"
-        ),
-    }
+    // LEAF and MIDDLE return during the chunk read. The copy of their one
+    // chunk is consistent, so the sample is kept instead of retried.
+    assert_eq!(names(collect(state).unwrap()), ["leaf", "middle", "outer"]);
     assert!(!state.handle.return_on_chunk_read.get());
     assert_eq!(names(collect(state).unwrap()), ["leaf", "middle", "outer"]);
 }

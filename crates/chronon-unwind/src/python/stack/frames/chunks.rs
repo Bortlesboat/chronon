@@ -6,7 +6,6 @@ use crate::unwinder::RemoteUnwinderState;
 use crate::{Error, ErrorContext, ProcessMemory, Result};
 use chronon_process::{debug_log, RemoteAddress};
 use chronon_python_engine::get_member_usize;
-use chronon_python_engine::objects::read_ptr;
 use chronon_python_engine::offsets::{
     PY_DATA_STACK_CHUNK_SIZE, STACK_CHUNK_DATA_OFFSET, STACK_CHUNK_PREVIOUS_OFFSET,
     STACK_CHUNK_SIZE_OFFSET,
@@ -87,7 +86,7 @@ fn process_single_stack_chunk<P: ProcessMemory>(
     Ok(())
 }
 
-/// Copy stack chunks from remote process memory.
+/// Copy stack chunks from remote process memory and return the top frame.
 ///
 /// # Errors
 /// Returns an error if reading stack chunk data from the remote process fails.
@@ -95,7 +94,7 @@ pub(in crate::python::stack) fn copy_stack_chunks<P: ProcessMemory>(
     state: &mut RemoteUnwinderState<P>,
     tstate_addr: ThreadStateAddr,
     output: &mut StackChunkList,
-) -> Result<()> {
+) -> Result<FrameAddr> {
     // Maximum stack chunks to prevent infinite loops from corrupted chunk list
     // Chunks are copied from current to previous. A direct self-link is reported
     // as a cycle; longer cycles terminate at this corruption bound.
@@ -111,19 +110,29 @@ pub(in crate::python::stack) fn copy_stack_chunks<P: ProcessMemory>(
     debug_assert!(output.is_empty());
     let mut chunks = std::mem::take(&mut state.stack_chunk_scratch);
     let mut chunk_count = 0;
+    let mut top = FrameAddr::NULL;
     let result = (|| {
-        let chunk_pointer_address = tstate_addr
-            .as_remote()
-            .checked_add(state.debug_offsets.thread_state.datastack_chunk.as_usize())
-            .ok_or_else(|| {
-                Error::InvalidData("stack chunk pointer address overflow".to_string())
-            })?;
-        let mut chunk_addr = read_ptr(&state.handle, chunk_pointer_address).with_context(|| {
+        // One read covers the top frame and the current chunk pointer, so the
+        // top is read only one syscall before the copy.
+        let offsets = &state.debug_offsets.thread_state;
+        let top_offset = offsets.current_frame.as_usize();
+        let chunk_offset = offsets.datastack_chunk.as_usize();
+        let start = top_offset.min(chunk_offset);
+        let mut buffer = [0u8; 512];
+        let window = buffer
+            .get_mut(..top_offset.max(chunk_offset) + 8 - start)
+            .ok_or_else(|| Error::InvalidData("thread state fields too far apart".into()))?;
+        let window_address = tstate_addr.as_remote().checked_add(start).ok_or_else(|| {
+            Error::InvalidData("stack chunk pointer address overflow".to_string())
+        })?;
+        state.handle.read(window_address, window).with_context(|| {
             format!(
                 "failed to read initial stack chunk address for thread at 0x{:x}",
                 tstate_addr.as_usize()
             )
         })?;
+        top = FrameAddr::new(get_member_usize(window, top_offset - start)?);
+        let mut chunk_addr = RemoteAddress::new(get_member_usize(window, chunk_offset - start)?);
 
         debug_log!(
             "Initial chunk address",
@@ -186,7 +195,7 @@ pub(in crate::python::stack) fn copy_stack_chunks<P: ProcessMemory>(
         // Failed reads must not expose partially refreshed chunks to the walker.
         state.stack_chunk_scratch = chunks;
     }
-    result
+    result.map(|()| top)
 }
 
 pub(super) fn find_frame_in_chunks(

@@ -73,8 +73,6 @@ use parsing::validate_frame_result;
 
 #[derive(Debug, thiserror::Error)]
 enum FrameStructureError {
-    #[error("Python frames returned during the stack read")]
-    ChangedDuringRead,
     #[error("stack chunk at 0x{address:x} has invalid size {size} (maximum {maximum})")]
     InvalidChunkSize {
         address: usize,
