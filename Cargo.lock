@@ -341,7 +341,6 @@ dependencies = [
  "scopeguard",
  "serde",
  "serde_json",
- "socket2",
  "stackpulse",
  "syslog",
  "tempfile",

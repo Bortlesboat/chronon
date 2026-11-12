@@ -15,15 +15,18 @@
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nix::sys::stat::Mode;
+use nix::fcntl::{fcntl, FcntlArg, FdFlag, AT_FDCWD};
+use nix::sys::socket::{
+    bind, listen, socket, AddressFamily, Backlog, SockFlag, SockType, UnixAddr,
+};
+use nix::sys::stat::{fchmodat, FchmodatFlags, Mode};
 use nix::unistd::mkfifo;
-use socket2::{Domain, SockAddr, Socket, Type};
 
 const CONTROL_LINE_BUF_CAPACITY: usize = 64;
 const CONTROL_RESPONSE_BUF_CAPACITY: usize = 128;
@@ -368,47 +371,57 @@ fn write_response(stream: &mut std::os::unix::net::UnixStream, response: &str) -
 pub(crate) use crate::profiler::run::control::ParseSessionCommandError as ParseControlCommandError;
 
 fn bind_unix_listener(path: &Path, mode: Option<u32>) -> io::Result<UnixListener> {
-    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
-        .map_err(|error| contextual_io_error(error, "failed to create Unix control socket"))?;
-    socket
-        .set_nonblocking(true)
-        .map_err(|error| contextual_io_error(error, "failed to set control socket non-blocking"))?;
-    let address = SockAddr::unix(path).map_err(|error| {
+    let socket = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::empty(),
+        None,
+    )
+    .and_then(|socket| fcntl(&socket, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map(|_| socket))
+    .map_err(|error| contextual_io_error(error.into(), "failed to create Unix control socket"))?;
+    let address = UnixAddr::new(path).map_err(|error| {
         contextual_io_error(
-            error,
+            error.into(),
             format!("invalid Unix socket path {}", path.display()),
         )
     })?;
-    socket.bind(&address).map_err(|error| {
+    bind(socket.as_raw_fd(), &address).map_err(|error| {
         contextual_io_error(
-            error,
+            error.into(),
             format!("failed to bind Unix socket {}", path.display()),
         )
     })?;
 
-    let finish = || -> io::Result<()> {
+    let finish = || -> io::Result<UnixListener> {
         if let Some(mode) = mode {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(
-                |error| {
-                    contextual_io_error(
-                        error,
-                        format!(
-                            "failed to set control socket permissions to {mode:04o} for {}",
-                            path.display()
-                        ),
-                    )
-                },
-            )?;
+            chmod_nofollow(path, Mode::from_bits_truncate(mode as _))?;
         }
-        socket
-            .listen(libc::SOMAXCONN)
-            .map_err(|error| contextual_io_error(error, "failed to listen on Unix control socket"))
+        listen(&socket, Backlog::MAXCONN).map_err(|error| {
+            contextual_io_error(error.into(), "failed to listen on Unix control socket")
+        })?;
+        let listener = UnixListener::from(socket);
+        listener.set_nonblocking(true).map_err(|error| {
+            contextual_io_error(error, "failed to set control socket non-blocking")
+        })?;
+        Ok(listener)
     };
-    if let Err(error) = finish() {
+    finish().inspect_err(|_| {
         let _ = std::fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(UnixListener::from(OwnedFd::from(socket)))
+    })
+}
+
+/// Set the mode of `path` without following a symlink planted there.
+fn chmod_nofollow(path: &Path, mode: Mode) -> io::Result<()> {
+    fchmodat(AT_FDCWD, path, mode, FchmodatFlags::NoFollowSymlink).map_err(|error| {
+        contextual_io_error(
+            error.into(),
+            format!(
+                "failed to set permissions of {} to {:04o}",
+                path.display(),
+                mode.bits()
+            ),
+        )
+    })
 }
 
 /// Create and open a FIFO, removing it if initialization fails.
@@ -436,19 +449,7 @@ fn create_fifo(path: &Path, mode: Option<u32>) -> io::Result<std::fs::File> {
         if mode.is_some() {
             // mkfifo applies umask, which can remove owner access too. Restore
             // it before open; the final mode may deliberately deny owner access.
-            std::fs::set_permissions(
-                path,
-                std::fs::Permissions::from_mode(FIFO_PRIVATE_MODE_BITS as _),
-            )
-            .map_err(|error| {
-                contextual_io_error(
-                    error,
-                    format!(
-                        "failed to set private control FIFO permissions for {}",
-                        path.display()
-                    ),
-                )
-            })?;
+            chmod_nofollow(path, Mode::from_bits_truncate(FIFO_PRIVATE_MODE_BITS))?;
         }
         let file = open_fifo_nonblocking(path)?;
         if let Some(mode) = mode {
@@ -465,13 +466,9 @@ fn create_fifo(path: &Path, mode: Option<u32>) -> io::Result<std::fs::File> {
         }
         Ok(file)
     };
-    match finish() {
-        Ok(file) => Ok(file),
-        Err(error) => {
-            let _ = std::fs::remove_file(path);
-            Err(error)
-        }
-    }
+    finish().inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
 }
 
 /// Open a FIFO for non-blocking reading.
@@ -480,17 +477,31 @@ fn create_fifo(path: &Path, mode: Option<u32>) -> io::Result<std::fs::File> {
 /// 1. The open() call itself doesn't block waiting for a writer.
 /// 2. Reads return `WouldBlock` instead of EOF when no writer is connected.
 ///
+/// `O_NOFOLLOW` and the FIFO check refuse anything swapped in for the FIFO
+/// after `mkfifo`, so a later `fchmod` cannot change another file.
+///
 /// FIFO open semantics are documented in `fifo(7)`:
 /// <https://man7.org/linux/man-pages/man7/fifo.7.html>
 fn open_fifo_nonblocking(path: &Path) -> io::Result<std::fs::File> {
-    std::fs::OpenOptions::new()
+    let context = || format!("failed to open FIFO {}", path.display());
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|error| {
-            contextual_io_error(error, format!("failed to open FIFO {}", path.display()))
-        })
+        .map_err(|error| contextual_io_error(error, context()))?;
+    let is_fifo = file
+        .metadata()
+        .map_err(|error| contextual_io_error(error, context()))?
+        .file_type()
+        .is_fifo();
+    if !is_fifo {
+        return Err(contextual_io_error(
+            io::Error::new(io::ErrorKind::InvalidInput, "not a FIFO"),
+            context(),
+        ));
+    }
+    Ok(file)
 }
 
 fn contextual_io_error(error: io::Error, context: impl fmt::Display) -> io::Error {

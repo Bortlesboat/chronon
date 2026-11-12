@@ -124,7 +124,6 @@ cli = [
     "dep:rustix",
     "dep:serde",
     "dep:serde_json",
-    "dep:socket2",
     "dep:syslog",
     "dep:tracing",
     "dep:tracing-error",
@@ -158,7 +157,6 @@ rustc-hash = { workspace = true, optional = true }
 miette = { version = "7", default-features = false, features = ["fancy-no-backtrace"], optional = true }
 serde = { version = "1.0", features = ["derive"], optional = true }
 serde_json = { version = "1.0", optional = true }
-socket2 = { version = "0.6", optional = true }
 syslog = { version = "7", optional = true }
 thiserror.workspace = true
 
