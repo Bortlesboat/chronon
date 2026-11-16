@@ -1,0 +1,3 @@
+# Preserve upstream license bytes, including whitespace and line endings.
+LICENSES/** -text -whitespace linguist-vendored
+LICENSES/dependencies.txt linguist-generated

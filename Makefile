@@ -58,7 +58,7 @@ install: build-release          ## Install chronon to ~/.cargo/bin
 #  Quality
 # ---------------------------------------------------------------
 
-.PHONY: check fmt fmt-check lint lint-strict doc py py-env py-lint py-typecheck py-format py-fix py-check py-test py-coverage py-coverage-html py-coverage-open test test-nextest test-unit bench
+.PHONY: check fmt fmt-check lint lint-strict doc licenses py py-env py-lint py-typecheck py-format py-fix py-check py-test py-coverage py-coverage-html py-coverage-open test test-nextest test-unit bench
 
 check:                          ## Type-check without codegen
 	$(CARGO) check --all-targets
@@ -78,6 +78,13 @@ lint-strict:                    ## Extra clippy denying unwrap/expect/panic (not
 doc:                            ## Build rustdoc with warnings as errors and run doctests
 	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --locked --workspace --no-deps
 	$(CARGO) test --locked --workspace --doc
+
+licenses:                       ## Generate target/licenses.json for license review
+	$(CARGO) fetch --locked
+	mkdir -p target
+	$(CARGO) about generate --locked --offline --workspace --all-features --fail \
+		--format json -o target/licenses.json
+	@echo "Review target/licenses.json and update LICENSES/dependencies.txt. See RELEASE.md."
 
 py: py-check                    ## Run default Python quality checks
 

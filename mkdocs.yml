@@ -135,3 +135,4 @@ nav:
     - Core Dump Analysis: internals/core-dumps.md
     - Subprocess Tracking: internals/subprocess-tracking.md
   - Changelog: changelog.md
+  - Licenses: licenses.md

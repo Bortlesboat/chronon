@@ -1,6 +1,33 @@
 Third-party notices
 ===================
 
+Chronon's own code uses the MIT license in LICENSE. The MIT license does
+not replace the licenses of dependencies, adapted source, or embedded scripts.
+LICENSES/dependencies.txt contains the locked dependency inventory, source
+downloads, copyright notices, and license texts. It covers a superset of the
+packages in any single binary or wheel.
+
+Source access for CDDL and MPL components
+-----------------------------------------
+
+The CLI includes Inferno 0.12.6 (CDDL-1.0), colored 2.2.0 (MPL-2.0), and
+option-ext 0.2.0 (MPL-2.0). The Python extension includes option-ext.
+Chronon uses these upstream packages without source modifications.
+
+The exact source archives are available without charge at:
+https://static.crates.io/crates/inferno/inferno-0.12.6.crate
+https://static.crates.io/crates/colored/colored-2.2.0.crate
+https://static.crates.io/crates/option-ext/option-ext-0.2.0.crate
+
+Each .crate file is a gzip-compressed tar archive. It contains source code
+and the original license. The covered source retains its CDDL or MPL terms.
+Chronon's MIT terms do not restrict the recipients' rights under those terms.
+The CDDL and MPL license texts are in LICENSES/dependencies.txt.
+
+The seven flamegraph SVG files in docs/images/ contain Inferno JavaScript.
+The source and license information above also applies to those scripts.
+Retain this notice and the CDDL license with redistributed flamegraph SVGs.
+
 CPython
 -------
 The integration code in tests/integration/ includes adaptations of
@@ -15,5 +42,53 @@ The adaptation uses Rust to run Chronon and inspect the results.
 It uses socket synchronization between the parent and child processes.
 It adds cases for Chronon features and supported platforms.
 
-This notice supplements the project license. Each external dependency
-retains its own license and copyright notices.
+Earlier benchmark fixtures also adapted
+Tools/inspection/benchmark_external_inspection.py. The Rust opcode tables
+in crates/chronon-formats/src/opcodes.rs use data from CPython interpreters.
+The layout definitions in crates/chronon-python-engine/src/offsets/ describe
+CPython's internal structures for remote memory access.
+
+Protobuf schemas
+----------------
+The Rust messages in crates/chronon-formats/src/collectors/pprof/proto.rs
+implement a subset of Google's pprof schema.
+Copyright 2016 Google Inc. All Rights Reserved.
+Reference: https://github.com/google/pprof/blob/fac431ef4d268f11b8c69f8d20bfe6416761339d/proto/profile.proto
+
+The messages in crates/chronon-formats/src/collectors/pyroscope/proto.rs
+implement a subset of the Pyroscope push API and its label-pair schema.
+Reference: https://github.com/grafana/pyroscope/tree/10c3d6bce8bae05ff2d80a215937a990b4ddde0f/api
+API license: https://github.com/grafana/pyroscope/blob/10c3d6bce8bae05ff2d80a215937a990b4ddde0f/api/LICENSE
+
+The messages in crates/chronon-formats/src/collectors/chrometrace/proto.rs
+implement a subset of the Perfetto schemas from perfetto_protos 0.51.1.
+Copyright 2017 The Android Open Source Project.
+Copyright 2018 The Android Open Source Project.
+Copyright 2019 The Android Open Source Project.
+Copyright 2020 The Android Open Source Project.
+
+Reference: https://docs.rs/crate/perfetto_protos/0.51.1/source/protos/perfetto/
+
+These schema references use Apache-2.0. The license text is in
+LICENSES/dependencies.txt (Apache-2.0 sections). The local Rust adaptations
+omit unused fields and services, use prost derives, and simplify some oneof
+fields.
+The references identify the schemas used for the notice review. They do not
+assert that each local adaptation originated at that exact upstream commit.
+
+Native code and runtime
+-----------------------
+LICENSES/dependencies.txt also includes the bundled Zstandard, mimalloc,
+and ring notices. These notices supplement the Rust wrapper licenses.
+LICENSES/Rust-stdlib.html contains the standard-library notices from the
+Rust 1.97.0 release toolchain.
+
+Static Linux packages include musl. LICENSES/musl.txt contains its copyright
+and license notices from the musl 1.2.5 source distribution:
+https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?h=v1.2.5
+
+Browser libraries
+-----------------
+Notebook flamegraphs load D3 and d3-flame-graph from external servers.
+Their JavaScript libraries are not bundled in Chronon's Python package.
+Any distribution that bundles those libraries must retain their notices.

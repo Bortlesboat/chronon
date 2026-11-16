@@ -6,6 +6,38 @@ defined in the root `Cargo.toml`; the Python distribution inherits it through
 
 ## Prepare the release
 
+After dependency changes, review the licenses with [cargo-about](https://embarkstudios.github.io/cargo-about/):
+
+```bash
+cargo install cargo-about --version 0.9.3 --locked
+make licenses
+```
+
+Install `cargo-about` once. The target fetches locked dependencies and writes
+the review report to `target/licenses.json`.
+`about.toml` selects the release targets and accepted licenses.
+Use the report to update `LICENSES/dependencies.txt` and its Cargo.lock SHA-256.
+
+Review any warnings. A license with no `source_path` can lack the upstream copyright notice.
+Keep the full upstream notices and exact source links in the committed file.
+Combine identical full texts, but retain each copyright notice and source reference.
+The file also contains native-code notices for ring, Zstandard, and mimalloc.
+Do not replace it with the raw report.
+
+Keep the source versions in `THIRD_PARTY_NOTICES.txt` current.
+Include source-access instructions for any new CDDL or MPL dependency.
+After a release toolchain change, copy its `share/doc/rust/COPYRIGHT-library.html`
+to `LICENSES/Rust-stdlib.html` from the sysroot that `rustc --print sysroot` reports.
+Install the toolchain's `rust-docs` component if that file is absent.
+Update the toolchain version in `THIRD_PARTY_NOTICES.txt`.
+Review `LICENSES/musl.txt` when the static Linux toolchain changes.
+
+For Python releases, inspect the final wheel after any auditwheel or delocate repair.
+Check its `.dist-info/licenses/` files and `License-File` metadata against the committed notices.
+Include notices for any shared library that the repair tool adds.
+Build a wheel from the source archive to check that its license files remain available.
+Use notices from the wheel's Rust toolchain if it differs from the CLI release toolchain.
+
 1. Set `workspace.package.version` in `Cargo.toml` to `X.Y.Z` and update
    `Cargo.lock` if Cargo changes it.
 2. Move the release notes out of `Unreleased` into a section named:

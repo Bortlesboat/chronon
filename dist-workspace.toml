@@ -16,6 +16,7 @@ targets = [
 ]
 unix-archive = ".tar.gz"
 auto-includes = true
+include = ["THIRD_PARTY_NOTICES.txt", "LICENSES"]
 source-tarball = true
 recursive-tarball = false
 cargo-auditable = true

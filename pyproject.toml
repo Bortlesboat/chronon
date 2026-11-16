@@ -1,5 +1,6 @@
 [build-system]
-requires = ["maturin>=1.9.4,<2"]
+# Maturin 1.12 fixes workspace members and license paths in source archives.
+requires = ["maturin>=1.12,<2"]
 build-backend = "maturin"
 
 [project]
@@ -7,11 +8,13 @@ name = "chronon"
 dynamic = ["version"]
 description = "The endgame performance profiler"
 requires-python = ">=3.12"
-license = {text = "MIT"}
+# Wheels and source archives contain different third-party components.
+# Use the license files instead of one static SPDX expression for both.
+# https://packaging.python.org/en/latest/specifications/pyproject-toml/#license
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt", "LICENSES/**/*"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -27,7 +30,7 @@ dependencies = []
 jupyter = ["ipython>=7.0"]
 # To render docs, run: uv sync --all-extras; uv run zensical serve
 docs = ["zensical"]
-dev = ["pytest", "maturin>=1.9.4,<2", "ipython>=7.0", "ruff", "ty"]
+dev = ["pytest", "maturin>=1.12,<2", "ipython>=7.0", "ruff", "ty"]
 
 [tool.ruff]
 target-version = "py312"

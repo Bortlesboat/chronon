@@ -280,3 +280,7 @@ process and [CHANGELOG.md](CHANGELOG.md) for user-visible changes.
 ## License
 
 Chronon is licensed under the [MIT License](LICENSE).
+
+Dependencies and adapted source retain their own licenses. See the
+[third-party notices](THIRD_PARTY_NOTICES.txt) and the
+[Licenses documentation](https://hudson-trading.github.io/chronon/licenses/).
