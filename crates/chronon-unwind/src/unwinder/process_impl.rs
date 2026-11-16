@@ -486,7 +486,6 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 self.state.mac_threads.push(MacThreadSnapshot {
                     port,
                     id: info.thread_id,
-                    libproc_handle: info.thread_handle,
                 });
             }
         }

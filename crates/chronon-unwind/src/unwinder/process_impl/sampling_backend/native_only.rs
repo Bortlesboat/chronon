@@ -6,8 +6,6 @@ use chronon_process::state::CpuState;
 use chronon_process::{NativeThreadId, Process};
 
 use crate::python::stack::threads;
-#[cfg(target_os = "macos")]
-use crate::Error;
 #[cfg(target_os = "linux")]
 use crate::ProcessMemory;
 use crate::{Result, ThreadInfo};
@@ -161,7 +159,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                         }
                         #[cfg(target_os = "macos")]
                         {
-                            threads::get_native_thread_status(&self.state, thread.libproc_handle)
+                            threads::get_native_thread_status(&self.state, thread.id)
                         }
                     };
                     threads::ThreadStatus::from_cpu_state(cpu_state, mode)
@@ -241,31 +239,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Enumerate all OS-level threads for the target process.
     #[cfg(target_os = "macos")]
     fn enumerate_os_threads(&mut self) -> Result<Vec<MacThreadSnapshot>> {
-        let thread_acts = match self.state.process_controller.as_ref() {
-            Some(controller) => controller.enumerate_threads()?,
-            None => {
-                self.state.mac_threads_scratch.clear();
-                return Ok(std::mem::take(&mut self.state.mac_threads_scratch));
-            }
-        };
-
-        self.state.mac_threads_scratch.clear();
-        for thread_act in thread_acts {
-            let info = crate::native::get_thread_identifier(thread_act).map_err(|source| {
-                Error::NativeUnwind {
-                    source: Box::new(source),
-                }
-            })?;
-            self.state.mac_threads_scratch.push(MacThreadSnapshot {
-                port: thread_act,
-                id: info.thread_id,
-                libproc_handle: info.thread_handle,
-            });
-        }
-        std::mem::swap(
-            &mut self.state.mac_threads,
-            &mut self.state.mac_threads_scratch,
-        );
+        // refresh_mach_threads resolved this controller's retained ports for this sample.
         self.state.mac_threads_scratch.clear();
         self.state
             .mac_threads_scratch

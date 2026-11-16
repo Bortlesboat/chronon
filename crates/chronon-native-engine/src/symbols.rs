@@ -1115,9 +1115,7 @@ impl SymbolizerWrapper {
                 .enable_all()
                 .build()?,
         );
-        let mut symbolizer = Self::with_runtime(symbolization_mode, runtime);
-        symbolizer.ensure_symbol_manager();
-        Ok(symbolizer)
+        Ok(Self::with_runtime(symbolization_mode, runtime))
     }
 
     #[cfg(target_os = "macos")]

@@ -3,15 +3,19 @@
 //! Locates the `PyRuntime` section via /proc/PID/maps (Linux), `mach_vm_region` (macOS),
 //! or `link_map` chain (core files).
 
+#[cfg(target_os = "linux")]
 use std::fs::File;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 use crate::{Error, Result};
 #[cfg(target_os = "linux")]
 use chronon_process::proc_maps::{proc_maps_entries, ProcMapEntry};
+#[cfg(target_os = "linux")]
 use chronon_process::ObjectFormat;
 #[cfg(target_os = "macos")]
 use chronon_process::RemoteAddress;
+#[cfg(target_os = "linux")]
 use memmap2::Mmap;
 
 /// A Python runtime candidate and the loaded image that owns it.
@@ -24,6 +28,7 @@ pub struct PyRuntimeLocation {
 const PY_RUNTIME_SECTION: &str = "PyRuntime";
 
 // Candidate ordering only. Runtime state determines image identity.
+#[cfg(target_os = "linux")]
 fn python_runtime_name_hint(name: &str) -> bool {
     name.starts_with("python") || name.starts_with("Python") || name.starts_with("libpython")
 }
@@ -201,6 +206,7 @@ fn dump_elf_diagnostics(path: &Path, expected_secname: &str) -> String {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn map_file_readonly(path: &Path, file_kind: &str) -> Result<Mmap> {
     let file = File::open(path).map_err(|e| {
         Error::from(chronon_process::Error::Io(e))
@@ -745,217 +751,181 @@ fn macos_permission_denied(detail: impl std::fmt::Display) -> Error {
 }
 
 #[cfg(target_os = "macos")]
-/// Test mapped Mach-O images until a live `_PyRuntime` is found.
+/// Inspect dyld images first, then mapped regions if dyld is unavailable.
 fn search_process_maps_macos(
     pid: i32,
     process: &chronon_process::Process,
 ) -> Result<Option<PyRuntimeLocation>> {
     use crate::offsets::{probe_debug_offsets, DebugOffsetsError};
-    use mach2::kern_return::{KERN_INVALID_ADDRESS, KERN_SUCCESS};
-    use mach2::vm::mach_vm_read_overwrite;
-    use mach2::vm_types::mach_vm_size_t;
     use std::ops::ControlFlow;
 
-    let task = process.task_port();
-    let mut candidates = Vec::new();
-    let _ = chronon_process::process::macos::for_each_mapped_region(pid, task, |region| {
-        if region.is_readable() && region.is_executable() {
-            candidates.push((
-                !python_runtime_name_hint(region.filename()),
-                region.address,
-                region.path.to_owned(),
-            ));
-        }
-        ControlFlow::<()>::Continue(())
-    })?;
-    candidates.sort_unstable_by_key(|(fallback, ..)| *fallback);
-
-    let mut header_reads_denied = 0usize;
-    let mut header_reads_succeeded = 0usize;
     let mut unsupported_fallback = None;
-
-    for (_, image_base, path) in candidates {
-        // Validate this region is the actual Mach-O __TEXT base by checking
-        // for the MH_MAGIC_64 header. On macOS arm64, dyld may create small
-        // branch island/stub pages associated with a library that are NOT the
-        // __TEXT segment. Using a stub address as the ASLR base corrupts the
-        // slide computation and produces wrong section addresses.
-
-        let mut magic_bytes = [0u8; 4];
-        let mut read_size: mach_vm_size_t = 0;
-        // SAFETY: `magic_bytes` is writable for four bytes. `read_size` is a
-        // valid output pointer, and `task` came from the inspected process.
-        let kr = unsafe {
-            mach_vm_read_overwrite(
-                task.raw(),
-                image_base,
-                4,
-                magic_bytes.as_mut_ptr() as u64,
-                &raw mut read_size,
-            )
+    let mut inspect = |image_base: u64| -> Result<Option<PyRuntimeLocation>> {
+        let candidate = match search_remote_macho(process, image_base) {
+            Ok(candidate) => candidate,
+            Err(error) if error.is_permission_denied() => return Err(error),
+            Err(_) => return Ok(None), // Images can disappear during discovery.
         };
-        // An image can disappear between enumeration and reading its header.
-        if kr == KERN_INVALID_ADDRESS {
-            continue;
-        }
-        if kr != KERN_SUCCESS {
-            header_reads_denied += 1;
-            continue;
-        }
-        header_reads_succeeded += 1;
-        let magic = u32::from_le_bytes(magic_bytes);
-        let is_macho_header = read_size == 4
-            && (magic == goblin::mach::header::MH_MAGIC_64
-                || magic == goblin::mach::header::MH_MAGIC);
-        if !is_macho_header {
-            continue;
-        }
-
-        match search_macho_file(PY_RUNTIME_SECTION, Path::new(&path), image_base as usize) {
-            Ok(Some(candidate)) => {
-                let location = PyRuntimeLocation {
-                    address: RemoteAddress::new(candidate),
-                    image_base: RemoteAddress::new(image_base as usize),
-                };
-                let offsets = match probe_debug_offsets(process, location.address()) {
-                    Ok((offsets, _variant)) => offsets,
-                    Err(DebugOffsetsError::UnsupportedVersion { .. }) => {
-                        unsupported_fallback.get_or_insert(location);
-                        continue;
-                    }
-                    Err(DebugOffsetsError::Read(error)) if error.is_permission_denied() => {
-                        return Err(error);
-                    }
-                    Err(error) => {
-                        tracing::debug!(
-                            target: "chronon::runtime::search",
-                            pid,
-                            runtime_addr = %location.address(),
-                            path = %path,
-                            "candidate has no usable PyRuntime ({error:?}); continuing scan"
-                        );
-                        continue;
-                    }
-                };
-                match crate::read_interpreters_head(process, location.address(), &offsets) {
-                    Ok(head) if !head.is_null() => return Ok(Some(location)),
-                    Ok(_) => {
-                        tracing::debug!(
-                            target: "chronon::runtime::search",
-                            pid,
-                            runtime_addr = %location.address(),
-                            path = %path,
-                            "candidate has no live interpreter (uninitialised duplicate); continuing scan"
-                        );
-                    }
-                    Err(error) if error.is_permission_denied() => return Err(error),
-                    Err(_) => {}
-                }
+        let Some(candidate) = candidate else {
+            return Ok(None);
+        };
+        let location = PyRuntimeLocation {
+            address: RemoteAddress::new(candidate),
+            image_base: RemoteAddress::new(image_base as usize),
+        };
+        let offsets = match probe_debug_offsets(process, location.address()) {
+            Ok((offsets, _)) => offsets,
+            Err(DebugOffsetsError::UnsupportedVersion { .. }) => {
+                unsupported_fallback.get_or_insert(location);
+                return Ok(None);
             }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::trace!(
-                    target: "chronon::runtime::search",
-                    pid,
-                    path = %path,
-                    %error,
-                    "mapped image could not be inspected; continuing scan"
-                );
+            Err(DebugOffsetsError::Read(error)) if error.is_permission_denied() => {
+                return Err(error);
+            }
+            Err(_) => return Ok(None),
+        };
+        match crate::read_interpreters_head(process, location.address(), &offsets) {
+            Ok(head) if !head.is_null() => Ok(Some(location)),
+            Err(error) if error.is_permission_denied() => Err(error),
+            _ => Ok(None),
+        }
+    };
+
+    if let Some(images) = dyld_image_bases(process) {
+        for image_base in images {
+            if let Some(location) = inspect(image_base)? {
+                return Ok(Some(location));
             }
         }
     }
-
-    if header_reads_denied > 0 && header_reads_succeeded == 0 {
-        return Err(macos_permission_denied(format!(
-            "Cannot read memory from PID {pid} via mach_vm_read_overwrite \
-             ({header_reads_denied} image header read(s) denied by the kernel)"
-        )));
-    }
-    Ok(unsupported_fallback)
-}
-
-#[cfg(target_os = "macos")]
-fn search_macho_file(secname: &str, path: &Path, base: usize) -> Result<Option<usize>> {
-    use goblin::mach::{Mach, MachO};
-    let mmap = map_file_readonly(path, "binary file")?;
-
-    let mach = Mach::parse(&mmap).map_err(|source| {
-        Error::from(chronon_process::Error::BinaryParse {
-            format: ObjectFormat::MachO,
-            path: Some(path.to_path_buf()),
-            source,
-        })
-    })?;
-
-    match mach {
-        Mach::Binary(macho) => Ok(find_section_in_macho(secname, base, &macho)),
-        Mach::Fat(fat) => {
-            // For fat binaries, find the slice matching the current architecture
-            #[cfg(target_arch = "x86_64")]
-            let target_arch = goblin::mach::cputype::CPU_TYPE_X86_64;
-            #[cfg(target_arch = "aarch64")]
-            let target_arch = goblin::mach::cputype::CPU_TYPE_ARM64;
-
-            for arch in fat.iter_arches() {
-                let arch = arch.map_err(|source| {
-                    Error::from(chronon_process::Error::BinaryParse {
-                        format: ObjectFormat::FatMachO,
-                        path: Some(path.to_path_buf()),
-                        source,
-                    })
-                })?;
-
-                if arch.cputype() == target_arch {
-                    let slice_start = arch.offset as usize;
-                    let slice_end = (arch.offset + arch.size) as usize;
-                    if slice_end > mmap.len() {
-                        return Err(Error::InvalidData(format!(
-                            "Fat binary slice out of bounds in '{}'",
-                            path.display()
-                        )));
-                    }
-                    let data = &mmap[slice_start..slice_end];
-                    let macho = MachO::parse(data, 0).map_err(|source| {
-                        Error::from(chronon_process::Error::BinaryParse {
-                            format: ObjectFormat::MachOSlice,
-                            path: Some(path.to_path_buf()),
-                            source,
-                        })
-                    })?;
-                    return Ok(find_section_in_macho(secname, base, &macho));
+    let result = chronon_process::process::macos::for_each_mapped_region(
+        pid,
+        process.task_port(),
+        |region| {
+            if region.is_readable() && region.is_executable() {
+                match inspect(region.address) {
+                    Ok(None) => {}
+                    result => return ControlFlow::Break(result),
                 }
             }
-            Err(Error::InvalidData(format!(
-                "No matching architecture found in fat binary '{}'",
-                path.display()
-            )))
-        }
+            ControlFlow::Continue(())
+        },
+    )?;
+    match result {
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(()) => Ok(unsupported_fallback),
     }
 }
 
 #[cfg(target_os = "macos")]
-// 64-bit platform: Mach-O u64 addresses fit in usize
-fn find_section_in_macho(secname: &str, base: usize, macho: &goblin::mach::MachO) -> Option<usize> {
-    let first_segment_vmaddr = macho
-        .segments
-        .iter()
-        .find(|seg| seg.filesize > 0)
-        .map(|seg| seg.vmaddr as usize)?;
+fn dyld_image_bases(process: &chronon_process::Process) -> Option<Vec<u64>> {
+    use chronon_process::ProcessMemory;
+    use mach2::kern_return::KERN_SUCCESS;
+    use mach2::task::task_info;
+    use mach2::task_info::{task_dyld_info, TASK_DYLD_ALL_IMAGE_INFO_64, TASK_DYLD_INFO};
 
-    for segment in &macho.segments {
-        if let Ok(sections) = segment.sections() {
-            for (section, _data) in sections {
-                if let Ok(name) = section.name() {
-                    if name == secname {
-                        // Compute actual address accounting for ASLR slide
-                        return Some(base + section.addr as usize - first_segment_vmaddr);
-                    }
-                }
-            }
+    let mut info = task_dyld_info::default();
+    let mut count = (std::mem::size_of::<task_dyld_info>() / 4) as u32;
+    // SAFETY: the flavor and word count match the writable SDK structure.
+    let result = unsafe {
+        task_info(
+            process.task_port().raw(),
+            TASK_DYLD_INFO,
+            std::ptr::from_mut(&mut info).cast(),
+            &mut count,
+        )
+    };
+    if result != KERN_SUCCESS
+        || info.all_image_info_format as u32 != TASK_DYLD_ALL_IMAGE_INFO_64
+        || info.all_image_info_size < 16
+    {
+        return None;
+    }
+    let address = RemoteAddress::new(info.all_image_info_addr as usize);
+    let mut before = [0u8; 192];
+    let mut after = [0u8; 192];
+    let size = info.all_image_info_size.min(before.len() as u64) as usize;
+    for _ in 0..3 {
+        process.read(address, &mut before[..size]).ok()?;
+        let version = u32::from_le_bytes(before[..4].try_into().ok()?);
+        let count = u32::from_le_bytes(before[4..8].try_into().ok()?) as usize;
+        let array = u64::from_le_bytes(before[8..16].try_into().ok()?);
+        if array == 0 {
+            continue; // dyld clears the pointer while it updates the array.
+        }
+        if count > 65_536 {
+            return None;
+        }
+        let images = process
+            .read_memory(RemoteAddress::new(array as usize), count * 24)
+            .ok()?;
+        process.read(address, &mut after[..size]).ok()?;
+        // v15 adds the change timestamp at byte 184 of the 64-bit layout.
+        if before[..16] == after[..16]
+            && (version < 15 || size < 192 || before[184..192] == after[184..192])
+        {
+            return Some(
+                images
+                    .as_chunks::<24>()
+                    .0
+                    .iter()
+                    .map(|image| u64::from_le_bytes(image[..8].try_into().unwrap()))
+                    .collect(),
+            );
         }
     }
-
     None
+}
+
+#[cfg(target_os = "macos")]
+fn search_remote_macho(process: &chronon_process::Process, base: u64) -> Result<Option<usize>> {
+    use chronon_process::ProcessMemory;
+    use object::macho::MachHeader64;
+    use object::read::macho::{MachHeader, Section, Segment};
+    use object::LittleEndian as LE;
+
+    let header_bytes = process.read_memory(RemoteAddress::new(base as usize), 32)?;
+    let Ok(header) = MachHeader64::<LE>::parse(header_bytes.as_slice(), 0) else {
+        return Ok(None);
+    };
+    let malformed = |error| Error::InvalidData(format!("Invalid remote Mach-O header: {error}"));
+    let endian = header.endian().map_err(malformed)?;
+    let size = header.sizeofcmds(endian) as usize;
+    if size > 16 * 1024 * 1024 || header.ncmds(endian) as usize > size / 8 {
+        return Ok(None);
+    }
+    if base.checked_add(32 + size as u64).is_none() {
+        return Ok(None);
+    }
+    let mut data = vec![0; 32 + size];
+    data[..32].copy_from_slice(&header_bytes);
+    process.read(RemoteAddress::new((base + 32) as usize), &mut data[32..])?;
+    let mut commands = header
+        .load_commands(endian, data.as_slice(), 0)
+        .map_err(malformed)?;
+    let mut header_vmaddr = None;
+    let mut runtime_vmaddr = None;
+    while let Some(command) = commands.next().map_err(malformed)? {
+        if !command.cmdsize().is_multiple_of(8) {
+            return Ok(None);
+        }
+        let Some((segment, sections)) = command.segment_64().map_err(malformed)? else {
+            continue;
+        };
+        if segment.fileoff.get(endian) == 0 && segment.filesize.get(endian) != 0 {
+            header_vmaddr = Some(segment.vmaddr.get(endian));
+        }
+        for section in segment.sections(endian, sections).map_err(malformed)? {
+            if section.name() == PY_RUNTIME_SECTION.as_bytes() {
+                runtime_vmaddr = Some(section.addr.get(endian));
+            }
+        }
+    }
+    Ok(runtime_vmaddr
+        .zip(header_vmaddr)
+        .and_then(|(runtime, header)| runtime.checked_sub(header))
+        .and_then(|offset| base.checked_add(offset))
+        .map(|address| address as usize))
 }
 
 #[cfg(test)]

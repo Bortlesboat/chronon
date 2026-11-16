@@ -20,8 +20,8 @@ use chronon_process::{NativeThreadId, RemoteAddress, StructOffset};
 use chronon_python_engine::constants::{SIZEOF_INTERP_FRAME, SIZEOF_THREAD_STATE};
 use chronon_python_engine::objects::remote::RemoteThreadState;
 use chronon_python_engine::{
-    read_interpreters_head, FrameAddr, InterpreterStateAddr, PythonThreadId,
-    RemoteInterpreterStateReadSpec, ThreadStateAddr,
+    read_interpreters_head, FrameAddr, InterpreterStateAddr, RemoteInterpreterStateReadSpec,
+    ThreadStateAddr,
 };
 
 /// Context for sampling a thread's stack. All fields public for struct literal construction.
@@ -216,104 +216,20 @@ fn find_python_312_main_thread<P: ProcessMemory>(
     )))
 }
 
-#[cfg(target_os = "linux")]
-/// Read live scheduler state for the Python thread's native TID.
-pub(crate) fn get_thread_status<P: ProcessMemory>(
-    unwinder_state: &RemoteUnwinderState<P>,
-    tid: NativeThreadId,
-    _python_thread_id: PythonThreadId,
-) -> CpuState {
-    get_native_thread_status(unwinder_state, tid)
-}
-
-#[cfg(target_os = "linux")]
 /// Read scheduler state directly for a native TID.
 pub(crate) fn get_native_thread_status<P: ProcessMemory>(
     unwinder_state: &RemoteUnwinderState<P>,
     tid: NativeThreadId,
 ) -> CpuState {
     // Core files don't have live process state - return unknown
+    #[cfg(target_os = "linux")]
     if unwinder_state.handle.pid().as_raw() < 0 {
         tracing::trace!(name: "Core file no state", tid = %tid, "Core file - no live process state");
         return CpuState::Unknown;
     }
 
-    // Chronon supports Python 3.12+, where native_thread_id is the OS TID.
-    // /proc/<pid>/task/<tid>/stat must use that kernel thread id.
     let state = chronon_process::state::thread_cpu_state(unwinder_state.handle.pid(), tid);
     tracing::trace!(name: "Thread CPU state", tid = %tid, ?state, "Thread CPU state");
-    state
-}
-
-#[cfg(target_os = "macos")]
-/// Match the Python thread ID to libproc state from the current task snapshot.
-pub(crate) fn get_thread_status<P: ProcessMemory>(
-    unwinder_state: &mut RemoteUnwinderState<P>,
-    _tid: NativeThreadId,
-    python_thread_id: PythonThreadId,
-) -> CpuState {
-    use chronon_process::LibprocThreadHandle;
-    use libc::proc_pidinfo;
-
-    // These constants are not exported by libc, define them manually
-    const PROC_PIDLISTTHREADS: i32 = 6;
-    const MAX_NATIVE_THREADS: usize = 4096;
-
-    // On macOS, PyThreadState.thread_id differs from the libproc thread handle.
-    // Compute the offset once from PROC_PIDLISTTHREADS, then reuse it for
-    // PROC_PIDTHREADINFO queries.
-    let source_id = python_thread_id.as_u64();
-    if unwinder_state.python_to_libproc_offset.is_none() {
-        let mut tids: Vec<u64> = vec![0; MAX_NATIVE_THREADS];
-
-        // SAFETY: proc_pidinfo is a macOS system call that:
-        // - Takes a valid PID from unwinder_state.handle.pid()
-        // - PROC_PIDLISTTHREADS returns an array of thread IDs
-        // - tids is a valid mutable buffer of MAX_NATIVE_THREADS * 8 bytes
-        // - The size parameter matches the buffer size
-        let n = unsafe {
-            proc_pidinfo(
-                unwinder_state.handle.pid().as_raw(),
-                PROC_PIDLISTTHREADS,
-                0,
-                tids.as_mut_ptr().cast::<libc::c_void>(),
-                // Buffer size fits in i32 as required by proc_pidinfo API
-                (MAX_NATIVE_THREADS * std::mem::size_of::<u64>()) as i32,
-            )
-        } as usize
-            / std::mem::size_of::<u64>();
-
-        if n == 0 {
-            return CpuState::Unknown;
-        }
-
-        let mut min_offset: u64 = u64::MAX;
-
-        for tid in tids.iter().take(n) {
-            let offset = tid.wrapping_sub(source_id);
-            if offset < min_offset {
-                min_offset = offset;
-            }
-        }
-
-        unwinder_state.python_to_libproc_offset = Some(min_offset);
-    }
-
-    let Some(offset) = unwinder_state.python_to_libproc_offset else {
-        return CpuState::Unknown;
-    };
-    let thread_handle = LibprocThreadHandle::new(source_id + offset);
-    get_native_thread_status(unwinder_state, thread_handle)
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn get_native_thread_status<P: ProcessMemory>(
-    unwinder_state: &RemoteUnwinderState<P>,
-    thread_handle: chronon_process::LibprocThreadHandle,
-) -> CpuState {
-    let state =
-        chronon_process::state::thread_cpu_state(unwinder_state.handle.pid(), thread_handle);
-    tracing::trace!(name: "Thread CPU state", %thread_handle, ?state, "Thread CPU state");
     state
 }
 
@@ -401,12 +317,11 @@ fn detect_thread_status<P: ProcessMemory>(
 
     // Check CPU state only for modes that need it (Cpu/All).
     // Reading /proc/PID/task/TID/stat is expensive - don't do it for Wall/Gil/Exception modes.
-    let pthread_id = ts.thread_id()?;
     // thread IDs from kernel APIs use signed types for unsigned values
     let mode = unwinder_state.profiling_config.mode;
     let cpu_state = cpu_state_override.unwrap_or_else(|| {
         if mode.needs_cpu_state() {
-            get_thread_status(unwinder_state, tid, pthread_id)
+            get_native_thread_status(unwinder_state, tid)
         } else {
             CpuState::Unknown
         }

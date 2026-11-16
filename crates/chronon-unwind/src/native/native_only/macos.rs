@@ -12,7 +12,7 @@ use crate::{
 };
 use chronon_native_engine::capture_contract::{CapturedThreadIdentity, ThreadCapture};
 use chronon_process::state::ProcessExitWatcher;
-use chronon_process::{LibprocThreadHandle, Pid};
+use chronon_process::Pid;
 use chronon_suspend::ProcessController;
 use mach2::kern_return::KERN_TERMINATED;
 use mach2::message::MACH_SEND_INVALID_DEST;
@@ -72,14 +72,12 @@ impl NativeOnlyUnwinder {
     }
 
     /// Get thread_act_t values and their corresponding thread identifiers.
-    fn enumerate_threads_with_acts(
-        &self,
-    ) -> Result<Vec<(u32, NativeThreadId, LibprocThreadHandle)>> {
+    fn enumerate_threads_with_acts(&self) -> Result<Vec<(u32, NativeThreadId)>> {
         let thread_acts = self.controller.enumerate_threads()?;
         let mut threads = Vec::with_capacity(thread_acts.len());
         for thread_act in thread_acts {
             match crate::get_thread_identifier(thread_act) {
-                Ok(info) => threads.push((thread_act, info.thread_id, info.thread_handle)),
+                Ok(info) => threads.push((thread_act, info.thread_id)),
                 Err(
                     error @ chronon_native_engine::Error::MachKernel {
                         code: KERN_TERMINATED | MACH_SEND_INVALID_DEST,
@@ -103,9 +101,9 @@ impl NativeOnlyUnwinder {
         Ok(threads)
     }
 
-    fn get_thread_cpu_status(&self, thread_handle: LibprocThreadHandle) -> ThreadStatus {
+    fn get_thread_cpu_status(&self, tid: NativeThreadId) -> ThreadStatus {
         thread_cpu_status(self.mode, || {
-            chronon_process::state::thread_cpu_state(Pid::from_raw(self.pid), thread_handle)
+            chronon_process::state::thread_cpu_state(Pid::from_raw(self.pid), tid)
         })
     }
 
@@ -153,13 +151,11 @@ impl NativeOnlyUnwinder {
 
         // Get threads with their thread_act and thread_id
         let threads = self.enumerate_threads_with_acts()?;
-        let mut active = threads
-            .iter()
-            .map(|&(port, thread_id, _)| (port, thread_id));
+        let mut active = threads.iter().copied();
         self.capture.retain_threads(&mut active);
 
-        for (thread_act, tid, thread_handle) in threads {
-            let cpu_status = self.get_thread_cpu_status(thread_handle);
+        for (thread_act, tid) in threads {
+            let cpu_status = self.get_thread_cpu_status(tid);
             if self.skips_thread(cpu_status) {
                 continue;
             }

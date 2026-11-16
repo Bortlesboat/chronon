@@ -3,12 +3,14 @@
 use std::time::Instant;
 
 use chronon_native_engine::capture_contract::{CapturedThreadIdentity, ThreadCapture};
+#[cfg(target_os = "linux")]
 use chronon_process::state::CpuState;
 #[cfg(target_os = "linux")]
 use chronon_process::ProcessMemory;
 use chronon_process::{NativeThreadId, Process};
 use chronon_python_engine::ThreadStateAddr;
 
+#[cfg(target_os = "linux")]
 use crate::python::stack::threads;
 use crate::stats::SampleErrorKind;
 use crate::time_phase;
@@ -113,11 +115,9 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
                 .mac_threads
                 .iter()
                 .find(|thread| thread.id == tid)
-                .map(|thread| thread.port)
-                .filter(|&port| {
-                    crate::native::get_thread_identifier(port)
-                        .is_ok_and(|info| info.thread_id == tid)
-                });
+                .map(|thread| thread.port);
+            // The controller retains these send rights until the next refresh,
+            // so an exited thread cannot recycle its port name during this sample.
 
             let Some(controller) = self.process_controller_mut() else {
                 if self.native_enabled() || self.state.profiling_config.blocking {
@@ -266,6 +266,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     /// Returns state that must be passed to `finish_thread_unwind` after unwinding.
     /// `observe_stop_state` records scheduler state before the stop request.
     /// Does not wait for a stop event if that state is Linux `D`.
+    #[cfg(target_os = "linux")]
     pub(super) fn prepare_thread_for_unwind(
         &mut self,
         tstate_addr: ThreadStateAddr,
@@ -368,6 +369,7 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
     }
 
     /// Read CPU state before suspension so cpu-mode filtering reflects the live scheduler state.
+    #[cfg(target_os = "linux")]
     pub(super) fn precompute_cpu_state(
         &mut self,
         tstate_addr: ThreadStateAddr,
@@ -383,14 +385,12 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         )
         .ok()?;
         let tid = self.state.native_thread_id(&ts).ok().flatten()?;
-        let pthread_id = ts.thread_id().ok()?;
 
         // Use a single pre-stop scheduler read here. A second immediate read in
         // this hot path does not improve classification and only adds overhead.
         // A second read before suspension would still describe an arbitrary
         // pre-stop instant, so one scheduler read is enough for this sample.
-        // macOS caches the libproc thread-id offset here; Linux only reads.
         let core = &mut self.state;
-        Some(threads::get_thread_status(core, tid, pthread_id))
+        Some(threads::get_native_thread_status(core, tid))
     }
 }

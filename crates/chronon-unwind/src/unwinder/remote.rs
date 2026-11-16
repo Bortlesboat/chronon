@@ -39,7 +39,6 @@ pub enum Initialized {}
 pub(super) struct MacThreadSnapshot {
     pub(super) port: u32,
     pub(super) id: chronon_process::NativeThreadId,
-    pub(super) libproc_handle: chronon_process::LibprocThreadHandle,
 }
 
 /// Shared process state, caches, and scratch buffers for one remote unwinder.
@@ -80,9 +79,6 @@ pub(crate) struct RemoteUnwinderState<P: ProcessMemory> {
     /// attempt's errors reach `stats`. The retry policy also reads them.
     pub(crate) defer_sample_errors: bool,
     pub(crate) deferred_sample_errors: SampleErrorStats,
-
-    #[cfg(target_os = "macos")]
-    pub(crate) python_to_libproc_offset: Option<u64>,
 
     /// Whether the owning unwinder has a native unwinder. Python frame walks
     /// use it to mark entry frames for the hybrid merge.
@@ -342,8 +338,6 @@ impl<P: ProcessMemory> RemoteUnwinderState<P> {
             stats: UnwinderStats::default(),
             defer_sample_errors: false,
             deferred_sample_errors: SampleErrorStats::default(),
-            #[cfg(target_os = "macos")]
-            python_to_libproc_offset: None,
             native_enabled: false,
             interpreter_scratch: Vec::with_capacity(
                 chronon_python_engine::constants::INTERP_STATE_BUFFER_SIZE,

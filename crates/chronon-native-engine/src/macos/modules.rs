@@ -42,7 +42,7 @@ struct TaskDyldInfo {
     format: i32,
 }
 
-/// Prefix of the 64-bit `dyld_all_image_infos` layout through the v14
+/// Prefix of the 64-bit `dyld_all_image_infos` layout through the v15
 /// change timestamp. Its field order must stay in sync with `dyld_images.h`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -72,7 +72,7 @@ struct DyldAllImageInfos {
     shared_cache_slide: u64,
     shared_cache_uuid: [u8; 16],
     shared_cache_base_address: u64,
-    info_array_change_timestamp: u64, // timestamp incremented on library changes (version >= 14)
+    info_array_change_timestamp: u64, // timestamp incremented on library changes (version >= 15)
 }
 
 const _: () = assert!(std::mem::offset_of!(DyldAllImageInfos, info_array_change_timestamp) == 184);
@@ -361,13 +361,13 @@ impl DyldModuleManager {
     }
 
     fn has_pending_timestamp_change(&self, infos: &DyldAllImageInfos) -> bool {
-        infos.version >= 14
+        infos.version >= 15
             && infos.info_array_change_timestamp != 0
             && infos.info_array_change_timestamp != self.last_change_timestamp
     }
 
     fn record_processed_timestamp(&mut self, infos: &DyldAllImageInfos) {
-        if infos.version >= 14 && infos.info_array_change_timestamp != 0 {
+        if infos.version >= 15 && infos.info_array_change_timestamp != 0 {
             self.last_change_timestamp = infos.info_array_change_timestamp;
         }
     }

@@ -138,10 +138,39 @@ impl<C: ThreadCapture> RemoteUnwinder<Process, C, Initialized> {
         let cpu_state = (!self.state.profiling_config.capture_syscalls)
             .then(|| self.precompute_cpu_state(tstate_addr))
             .flatten();
-        #[cfg(target_os = "macos")]
-        let cpu_state = self.precompute_cpu_state(tstate_addr);
+        #[cfg(target_os = "linux")]
         let mut state =
             self.prepare_thread_for_unwind(tstate_addr, options.observe_stop_state, allow_quiet)?;
+        #[cfg(target_os = "macos")]
+        let (cpu_state, mut state) = {
+            // Reuse one pre-stop read for scheduler lookup and suspension identity.
+            let read = self.state.thread_state_read_spec;
+            let thread = read.read(&self.state.handle, tstate_addr)?;
+            self.state.record_memory_reads(1, read.byte_len() as u64);
+            let tid = self.state.native_thread_id(&thread)?;
+            let mode = self.state.profiling_config.mode;
+            let cpu_state = tid
+                .filter(|_| mode.needs_cpu_state())
+                .map(|tid| threads::get_native_thread_status(&self.state, tid));
+            if mode == crate::ProfilingMode::Cpu
+                && self.state.profiling_config.skip_non_matching_threads
+                && cpu_state == Some(CpuState::Idle)
+            {
+                return Ok(ThreadUnwindOutcome {
+                    python: read_python(self, cpu_state, threads::FrameWalk::Skip)?,
+                    stop_state: crate::ThreadStopState::None,
+                    observed_uninterruptible: None,
+                    raw_native: None,
+                });
+            }
+            let state = match tid {
+                Some(tid) => {
+                    self.prepare_native_thread(tid, options.observe_stop_state, allow_quiet)?
+                }
+                None => super::StoppedThreadState::default(),
+            };
+            (cpu_state, state)
+        };
         let stop_state = state.stop.state();
         #[cfg(target_os = "linux")]
         let cpu_state = state

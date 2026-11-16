@@ -2,7 +2,6 @@
 
 use std::fmt;
 
-#[cfg(target_os = "linux")]
 use crate::NativeThreadId;
 use crate::{Error, Result};
 use nix::unistd::Pid;
@@ -335,11 +334,11 @@ pub(crate) fn process_word_size(pid: Pid) -> Option<usize> {
     platform::current_process_auxv_word_size(pid.as_raw())
 }
 
-/// Query the OS scheduler state of a single thread using its libproc handle.
+/// Query the OS scheduler state of a single thread using its native thread ID.
 #[cfg(target_os = "macos")]
 #[must_use]
-pub fn thread_cpu_state(pid: Pid, handle: crate::LibprocThreadHandle) -> CpuState {
-    platform::thread_cpu_state(pid.as_raw(), handle)
+pub fn thread_cpu_state(pid: Pid, tid: NativeThreadId) -> CpuState {
+    platform::thread_cpu_state(pid.as_raw(), tid)
 }
 
 /// Send `SIGINT` to a process.

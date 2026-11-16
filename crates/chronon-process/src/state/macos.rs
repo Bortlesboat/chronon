@@ -1,6 +1,6 @@
 //! macOS process-state inspection via Mach APIs and `proc_pidinfo`.
 
-use crate::LibprocThreadHandle;
+use crate::NativeThreadId;
 use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
 
 use super::{CpuState, ProcessExitState, ProcessImageIdentity, ProcessLiveness};
@@ -131,18 +131,18 @@ pub(super) fn process_image_identity(
     )))
 }
 
-/// Query a thread's scheduler state via `proc_pidinfo(PROC_PIDTHREADINFO)`.
-pub(super) fn thread_cpu_state(pid: i32, handle: LibprocThreadHandle) -> CpuState {
+/// Query a thread's scheduler state via `proc_pidinfo(PROC_PIDTHREADID64INFO)`.
+pub(super) fn thread_cpu_state(pid: i32, tid: NativeThreadId) -> CpuState {
     use libc::proc_pidinfo;
 
-    const PROC_PIDTHREADINFO: i32 = 5;
+    const PROC_PIDTHREADID64INFO: i32 = 15;
     const TH_STATE_RUNNING: i32 = 1;
 
     #[repr(C)]
     // Keep this field-for-field in sync with Darwin's `struct proc_threadinfo`
     // from `<sys/proc_info.h>`. The macOS SDK defines:
-    // `PROC_PIDTHREADINFO_SIZE == sizeof(struct proc_threadinfo)`, so
-    // `proc_pidinfo(PROC_PIDTHREADINFO, ...)` expects the full layout, not
+    // `PROC_PIDTHREADID64INFO_SIZE == sizeof(struct proc_threadinfo)`, so
+    // `proc_pidinfo(PROC_PIDTHREADID64INFO, ...)` expects the full layout, not
     // just the prefix up to `pth_run_state`.
     struct ProcThreadInfo {
         user_time: u64,
@@ -162,12 +162,12 @@ pub(super) fn thread_cpu_state(pid: i32, handle: LibprocThreadHandle) -> CpuStat
     let mut ti: ProcThreadInfo = unsafe { std::mem::zeroed() };
     // SAFETY: proc_pidinfo writes thread info into `ti`, which is a valid
     // mutable buffer with the full `proc_threadinfo` layout expected by
-    // `PROC_PIDTHREADINFO`.
+    // `PROC_PIDTHREADID64INFO`.
     let result = unsafe {
         proc_pidinfo(
             pid,
-            PROC_PIDTHREADINFO,
-            handle.as_u64(),
+            PROC_PIDTHREADID64INFO,
+            tid.as_u64(),
             std::ptr::from_mut(&mut ti).cast::<libc::c_void>(),
             std::mem::size_of::<ProcThreadInfo>() as i32,
         )
