@@ -217,7 +217,7 @@ impl TargetState {
     fn exited(&mut self, pid: i32, tag: &str) -> Result<bool, SamplingError> {
         match self {
             Self::Watch(watch) => {
-                if watch.poll_authoritative_exit() {
+                if watch.poll_authoritative_exit_due() {
                     tracing::debug!(
                         target: "chronon::session",
                         "sample_loop exit [{tag}]: authoritative watcher confirmed process gone (pid={pid})"
