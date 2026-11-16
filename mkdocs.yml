@@ -106,7 +106,6 @@ plugins:
 
 nav:
   - Home: index.md
-  - Why Chronon: why-chronon.md
   - Guide:
     - guide/index.md
     - Tutorial: guide/tutorial.md

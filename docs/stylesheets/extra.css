@@ -298,44 +298,6 @@ html {
   border-color: var(--chr-accent);
 }
 
-.md-typeset .why-chronon {
-  max-width: 64rem;
-  margin: 0 auto;
-}
-
-.md-typeset .why-chronon h2 {
-  text-align: center;
-  margin-bottom: .5rem;
-}
-
-.md-typeset .why-chronon-intro {
-  text-align: center;
-  color: var(--md-default-fg-color--light);
-  margin: 0 auto 1.5rem;
-  max-width: 46rem;
-}
-
-.md-typeset .comparison-stack {
-  display: grid;
-  gap: 1rem;
-  margin-bottom: 1.4rem;
-}
-
-/* Profiler comparison table: make Chronon column checks gold */
-.md-typeset .profiler-comparison td:nth-child(2) .twemoji {
-  color: var(--chr-amber);
-  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--chr-amber) 40%, transparent));
-}
-
-[data-md-color-scheme="slate"] .md-typeset .profiler-comparison td:nth-child(2) .twemoji {
-  color: var(--chr-amber-light);
-  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--chr-amber-light) 55%, transparent));
-}
-
-.md-typeset .profiler-comparison td:nth-child(2) .twemoji svg {
-  fill: currentColor;
-}
-
 .md-typeset .comparison-shell {
   padding: .15rem 0 .4rem;
 }
@@ -1194,47 +1156,6 @@ html {
   display: none;
 }
 
-/* Center the check icons under each profiler column. !important is needed
-   because mkdocs-material's default text-align rule is prefixed with [dir=ltr],
-   bumping its specificity above a plain class selector. */
-.md-typeset .profiler-comparison th:not(:first-child),
-.md-typeset .profiler-comparison td:not(:first-child) {
-  text-align: center !important;
-}
-
-/* Keep profiler names (PY-SPY, etc.) on a single line in the header. */
-.md-typeset .profiler-comparison th {
-  white-space: nowrap;
-}
-
-/* Section sub-header rows (e.g. **Basics**, **Speed & efficiency**). These
-   rows have a bold label in the first cell and empty cells elsewhere; we
-   detect them via :has(td strong). The treatment is a tinted background plus
-   a top border so each section reads as a discrete group. The :hover override
-   suppresses mkdocs-material's default row-hover highlight so the subheaders
-   stay visually static (they aren't real data rows). */
-.md-typeset .profiler-comparison tr:has(td strong),
-.md-typeset .profiler-comparison tr:has(td strong):hover {
-  background: var(--chr-accent-soft);
-  box-shadow: none;
-}
-
-.md-typeset .profiler-comparison tr:has(td strong) td {
-  border-top: 1px solid var(--chr-accent-border);
-  padding-top: .35rem;
-  padding-bottom: .35rem;
-}
-
-/* Restyle the bold label as a small all-caps section title. Use a muted
-   foreground color so it reads as a quiet divider rather than competing
-   with the accent-tinted row background. */
-.md-typeset .profiler-comparison tr:has(td strong) strong {
-  color: var(--md-default-fg-color--light);
-  text-transform: uppercase;
-  letter-spacing: .07em;
-  font-size: .62rem;
-  font-weight: 600;
-}
 
 /* ---------------------------------------------------------------------------
    Inline SVG diagrams (docs/internals).

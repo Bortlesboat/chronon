@@ -18,7 +18,6 @@ hide:
 <div class="hero-actions" markdown>
 
 [Get Started](guide/tutorial.md){ .md-button .md-button--primary }
-[Why Chronon](why-chronon.md){ .md-button }
 
 </div>
 
