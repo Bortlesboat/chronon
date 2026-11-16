@@ -106,27 +106,18 @@ impl StackCountCollector {
             return Ok(());
         }
 
-        let counts = self.stack_counts.to_collapsed_counts();
-
-        let mut lines: Vec<(&str, u64)> = counts
-            .iter()
-            .map(|(stack, &count)| (stack.as_str(), count))
-            .collect();
-        lines.sort_unstable_by_key(|(stack, _)| *stack);
-
         write_atomic(
             Path::new(output),
             "collapse.tmp",
             IO_BUF_CAPACITY,
             |writer| {
                 let mut itoa_buf = itoa::Buffer::new();
-                for (stack, count) in lines {
+                self.stack_counts.for_each_collapsed_sorted(|stack, count| {
                     writer.write_all(stack.as_bytes())?;
                     writer.write_all(b" ")?;
                     writer.write_all(itoa_buf.format(count).as_bytes())?;
-                    writer.write_all(b"\n")?;
-                }
-                Ok(())
+                    writer.write_all(b"\n")
+                })
             },
         )
     }

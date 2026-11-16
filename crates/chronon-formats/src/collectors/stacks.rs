@@ -5,10 +5,13 @@
 //! module provides the common data structures for that.
 
 use std::hash::{BuildHasher, Hasher};
+use std::io;
 use std::rc::Rc;
 
-use hashbrown::HashTable;
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use hashbrown::{hash_table::Entry, HashTable};
+use rustc_hash::FxBuildHasher;
+#[cfg(any(feature = "flamegraph", test))]
+use rustc_hash::FxHashMap;
 
 use chronon_model::{FrameInfo, FrameList, FrameRef};
 use chronon_model::{NativeFrame, UnresolvedFrameIdentity};
@@ -100,7 +103,7 @@ impl FramePreprocessor {
     }
 }
 
-/// One frame as stored in a stack slot. The derived `PartialEq` is the only
+/// One frame as stored in the frame table. The derived `PartialEq` is the only
 /// definition of frame identity, so [`FrameData::hash_into`] must hash exactly
 /// the fields it compares. `Rc<str>` equality short-circuits on `Rc::ptr_eq`
 /// (because `str: Eq`), so frames that share an allocation skip the byte walk.
@@ -168,8 +171,45 @@ impl FrameData {
     }
 }
 
+const FRAME_INDEX_CAPACITY: usize = 128 * 1024;
+
+/// Frames referenced by stacks through 4-byte indices. The lookup index
+/// deduplicates the first `FRAME_INDEX_CAPACITY` distinct frames.
+#[derive(Default)]
+struct FrameTable {
+    index: HashTable<(u64, u32)>,
+    frames: Vec<FrameData>,
+}
+
+impl FrameTable {
+    fn intern(&mut self, frame: FrameData, string_hashes: &mut StringHashCache) -> u32 {
+        let mut hasher = FxBuildHasher.build_hasher();
+        frame.hash_into(&mut hasher, string_hashes);
+        let hash = hasher.finish();
+        // Retain indexed frames at the limit so shared roots stay reusable.
+        let index_frame = self.index.len() < FRAME_INDEX_CAPACITY;
+        let frames = &mut self.frames;
+        match self.index.entry(
+            hash,
+            |&(_, id)| frames[id as usize] == frame,
+            |&(hash, _)| hash,
+        ) {
+            Entry::Occupied(entry) => entry.get().1,
+            Entry::Vacant(entry) => {
+                // 2^32 stored frames would take hundreds of GB of `FrameData` first.
+                let id = frames.len() as u32;
+                frames.push(frame);
+                if index_frame {
+                    entry.insert((hash, id));
+                }
+                id
+            }
+        }
+    }
+}
+
 struct StackSlot {
-    frames: Box<[FrameData]>,
+    frames: Box<[u32]>,
     count: u64,
     hash: u64,
 }
@@ -223,6 +263,7 @@ impl FrameData {
 pub(crate) struct StackCounts {
     stack_index: HashTable<usize>,
     stack_slots: Vec<StackSlot>,
+    frame_table: FrameTable,
     frame_buf: Vec<FrameData>,
     preprocessor: FramePreprocessor,
     string_hashes: StringHashCache,
@@ -235,6 +276,7 @@ impl StackCounts {
         Self {
             stack_index: HashTable::with_capacity(4096),
             stack_slots: Vec::with_capacity(4096),
+            frame_table: FrameTable::default(),
             frame_buf: Vec::with_capacity(FRAME_BUF_CAPACITY),
             preprocessor: FramePreprocessor::default(),
             string_hashes: StringHashCache::default(),
@@ -358,17 +400,25 @@ impl StackCounts {
         let frame_buf = &self.frame_buf;
         let stack_index = &self.stack_index;
         let stack_slots = &self.stack_slots;
+        let table = &self.frame_table.frames;
         if let Some(&slot_index) = stack_index.find(hash, |&slot_index| {
-            stack_slots[slot_index].frames.as_ref() == frame_buf
+            stack_slots[slot_index]
+                .frames
+                .iter()
+                .map(|&id| &table[id as usize])
+                .eq(frame_buf)
         }) {
             return Some(StackCountHandle(slot_index));
         }
 
-        let mut frames = Vec::with_capacity(self.frame_buf.len());
-        frames.append(&mut self.frame_buf);
+        let frames = self
+            .frame_buf
+            .drain(..)
+            .map(|frame| self.frame_table.intern(frame, &mut self.string_hashes))
+            .collect();
         let slot_index = self.stack_slots.len();
         self.stack_slots.push(StackSlot {
-            frames: frames.into_boxed_slice(),
+            frames,
             count: 0,
             hash,
         });
@@ -392,16 +442,17 @@ impl StackCounts {
     }
 
     /// Render interned stacks and merge any labels that become equal as text.
+    #[cfg(any(feature = "flamegraph", test))]
     pub(crate) fn to_collapsed_counts(&self) -> FxHashMap<String, u64> {
         let mut result = FxHashMap::with_capacity_and_hasher(self.stack_slots.len(), FxBuildHasher);
         let mut buf = String::with_capacity(4096);
 
         for slot in self.stack_slots.iter().filter(|slot| slot.count != 0) {
-            for (i, frame) in slot.frames.iter().enumerate() {
+            for (i, &id) in slot.frames.iter().enumerate() {
                 if i > 0 {
                     buf.push(';');
                 }
-                frame.write_collapsed(&mut buf);
+                self.frame_table.frames[id as usize].write_collapsed(&mut buf);
             }
             *result.entry(buf.clone()).or_insert(0) += slot.count;
             buf.clear();
@@ -409,6 +460,73 @@ impl StackCounts {
 
         result
     }
+
+    /// Visit non-empty stacks in byte order of their collapsed text, merging
+    /// stacks whose text is equal, without rendering every stack at once.
+    pub(crate) fn for_each_collapsed_sorted(
+        &self,
+        mut emit: impl FnMut(&str, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let texts: Vec<String> = self
+            .frame_table
+            .frames
+            .iter()
+            .map(|frame| {
+                let mut text = String::new();
+                frame.write_collapsed(&mut text);
+                text
+            })
+            .collect();
+        let mut order: Vec<&StackSlot> = self
+            .stack_slots
+            .iter()
+            .filter(|slot| slot.count != 0)
+            .collect();
+        order.sort_unstable_by(|a, b| {
+            // Equal frame ids render equal text, so only the rest is compared.
+            let common = a
+                .frames
+                .iter()
+                .zip(b.frames.iter())
+                .take_while(|(x, y)| x == y)
+                .count();
+            collapsed_bytes(&texts, &a.frames, common)
+                .cmp(collapsed_bytes(&texts, &b.frames, common))
+        });
+        let (mut prev, mut cur) = (String::new(), String::new());
+        let mut count = 0;
+        for slot in order {
+            cur.clear();
+            for (i, &id) in slot.frames.iter().enumerate() {
+                if i > 0 {
+                    cur.push(';');
+                }
+                cur.push_str(&texts[id as usize]);
+            }
+            if count != 0 && cur != prev {
+                emit(&prev, count)?;
+                count = 0;
+            }
+            std::mem::swap(&mut prev, &mut cur);
+            count += slot.count;
+        }
+        if count != 0 {
+            emit(&prev, count)?;
+        }
+        Ok(())
+    }
+}
+
+/// Bytes of the collapsed text of `frames[from..]`, with the `;` before them.
+fn collapsed_bytes<'a>(
+    texts: &'a [String],
+    frames: &'a [u32],
+    from: usize,
+) -> impl Iterator<Item = u8> + 'a {
+    frames[from..].iter().enumerate().flat_map(move |(i, &id)| {
+        let sep: &[u8] = if from + i > 0 { b";" } else { b"" };
+        sep.iter().chain(texts[id as usize].as_bytes()).copied()
+    })
 }
 
 #[cfg(test)]
@@ -637,6 +755,81 @@ mod tests {
         );
         let &count = collapsed.values().next().unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn frame_index_limit_preserves_reuse_and_stack_counts() {
+        let mut counts = StackCounts::new();
+        let root = make_frame("f", "a.py", 1);
+        let root_stack = make_frame_list(std::slice::from_ref(&root));
+        counts.record_frame_list(&root_stack, FrameFilters::default(), None);
+
+        for line in 2..=FRAME_INDEX_CAPACITY as i32 {
+            let mut frame = root.clone();
+            frame.location.lineno = line;
+            counts
+                .frame_table
+                .intern(counts.python_frame(&frame), &mut counts.string_hashes);
+        }
+        assert_eq!(counts.frame_table.index.len(), FRAME_INDEX_CAPACITY);
+        let capacity = counts.frame_table.index.capacity();
+
+        let leaf = make_frame("f", "a.py", FRAME_INDEX_CAPACITY as i32 + 1);
+        let short = make_frame_list(&[leaf.clone(), root.clone()]);
+        let long = make_frame_list(&[leaf, root.clone(), root.clone()]);
+        for frames in [&short, &long, &short, &root_stack] {
+            counts.record_frame_list(frames, FrameFilters::default(), None);
+        }
+
+        assert_eq!(counts.frame_table.index.len(), FRAME_INDEX_CAPACITY);
+        assert_eq!(counts.frame_table.index.capacity(), capacity);
+        assert_eq!(counts.frame_table.frames.len(), FRAME_INDEX_CAPACITY + 2);
+        assert_eq!(counts.sample_count(), 5);
+        let leaf_text = format!("f (a.py:{})", FRAME_INDEX_CAPACITY + 1);
+        let mut expected = FxHashMap::from_iter([
+            ("f (a.py:1)".to_owned(), 2),
+            (format!("f (a.py:1);{leaf_text}"), 2),
+            (format!("f (a.py:1);f (a.py:1);{leaf_text}"), 1),
+        ]);
+        counts
+            .for_each_collapsed_sorted(|stack, count| {
+                assert_eq!(expected.remove(stack), Some(count));
+                Ok(())
+            })
+            .unwrap();
+        assert!(expected.is_empty());
+    }
+
+    #[test]
+    fn sorted_collapsed_output_matches_rendered_counts() {
+        let mut counts = StackCounts::new();
+        let stacks = [
+            vec![make_frame("f", "/x/a.py", 1)],
+            vec![make_frame("f", "/x/a.py", 1), make_frame("g", "b.py", 2)],
+            vec![make_frame("f", "/y/a.py", 1), make_frame("g", "b.py", 2)],
+            vec![make_frame("f", "a.py", 10)],
+            vec![make_frame("g", "b.py", 2), make_frame("f", "~", 0)],
+        ];
+        for (n, frames) in stacks.iter().enumerate() {
+            counts.record_frame_list_count(
+                &make_frame_list(frames),
+                FrameFilters::default(),
+                None,
+                (n + 1) as u64,
+            );
+        }
+        let mut expected: Vec<_> = counts.to_collapsed_counts().into_iter().collect();
+        expected.sort();
+
+        let mut actual = Vec::new();
+        counts
+            .for_each_collapsed_sorted(|stack, count| {
+                actual.push((stack.to_owned(), count));
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(actual, expected);
     }
 
     #[test]
