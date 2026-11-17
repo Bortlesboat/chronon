@@ -76,8 +76,11 @@ also available. Source installation needs Rust and a C compiler.
 
 ### Cargo package
 
+Install the CLI with Cargo:
+
 ```bash
-cargo install chronon-profiler --locked
+cargo install chronon-profiler
+chronon --version
 ```
 
 ### Prebuilt CLI
