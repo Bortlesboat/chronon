@@ -9,6 +9,8 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+## 0.17.0 - 2026-11-17
+
 ### Added
 
 - Link Pyroscope samples to OpenTelemetry spans with `chronon run --otel-context`.
@@ -16,7 +18,55 @@ page](https://hudson-trading.github.io/chronon/changelog/).
   `trace_id` and `span_id` labels to Pyroscope samples. The application must
   publish the shared context. See the
   [setup guide](https://hudson-trading.github.io/chronon/guide/how-to/#how-to-link-pyroscope-profiles-to-opentelemetry-spans)
-  for Grafana and Tempo configuration.
+  for Grafana and Tempo configuration. The option does not support `--perf`
+  or `--native-only`.
+
+- Set exact permissions for a control FIFO or Unix socket with
+  `chronon run --control-mode`. The octal mode overrides the process umask,
+  so you can grant another user or group access to runtime controls.
+
+### Changed
+
+- `chronon dump --locals` now limits capture work across the whole dump.
+  Large nested values retain omission markers when capture or display limits
+  prevent a complete preview.
+
+### Performance
+
+- Flamegraph and collapsed-stack profiles use less memory when call stacks
+  share frames. Collapsed-stack output also uses less memory when Chronon
+  writes the final profile.
+
+- On macOS, Chronon finds Python runtimes faster and uses less CPU during
+  native and hybrid capture, particularly when threads are idle.
+
+- On Linux, native profiles of applications with large libraries, such as
+  Rust builds, use less profiler CPU and temporary memory.
+
+- High-rate capture uses less CPU to check whether the target process exited.
+
+### Fixed
+
+- Profile durations now reflect the achieved sample rate when Chronon cannot
+  reach the requested rate. Binary replay and merged profiles retain each
+  process's sample interval. Low-rate warnings show the achieved rate and
+  suggest a lower rate.
+
+- Perfetto profiles now retain the original sample timestamps and gaps from
+  pauses or sample filters. Replay with a lower sample rate also retains
+  these timestamps.
+
+- Nonblocking Python profiles count short function calls more accurately
+  when functions return during capture.
+
+- On Linux, target processes and their parents no longer remain stuck at exit
+  when a traced worker exits between Chronon's status checks.
+
+- Python capture fixes a thread-exit race that can corrupt memory in the
+  target process.
+
+- Stack dumps retain source context for repeated frames in large files.
+  Valid source lines before invalid UTF-8 also remain visible.
 
 ## 0.16.0 - 2026-10-14
 

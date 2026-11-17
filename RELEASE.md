@@ -46,6 +46,11 @@ Use notices from the wheel's Rust toolchain if it differs from the CLI release t
    ## X.Y.Z - YYYY-MM-DD
    ```
 
+   Write every changelog entry for users. Describe changes to capabilities,
+   behavior, compatibility, or performance. Include relevant commands and
+   platform limits. Omit internal refactors and development work without a
+   direct user effect.
+
 3. Run the local checks:
 
    ```bash
