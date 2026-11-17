@@ -245,6 +245,9 @@ runtime, `CHRONON_DEFAULT_GSYM_CACHE_DIR` at build time, then the XDG cache.
 Standard builds use XDG. Chronon still checks configured debug roots for GSYM
 sidecars before the managed cache.
 
+Chronon uses the published `wholesym-stackpulse` fork through the Cargo dependency alias `wholesym`.
+The fork preserves upstream source columns, function start positions, and symbol handles.
+
 If no usable GSYM file exists, Chronon uses the **wholesym** crate. wholesym is
 also the symbolization backend on macOS. Its symbol manager handles binary
 parsing, DWARF debug info, debuginfod, and inline frames through one async API.

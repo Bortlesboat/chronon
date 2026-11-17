@@ -8,11 +8,7 @@ venv="$RUNNER_TEMP/chronon-wheel-venv"
 
 mkdir -p "$wheel_dir"
 "$python" --version
-uvx --from 'maturin>=1.9.4,<2' maturin build \
-  --locked \
-  --release \
-  --interpreter "$python" \
-  --out "$wheel_dir"
+uv build --wheel --python "$python" --out-dir "$wheel_dir"
 
 set -- "$wheel_dir"/*.whl
 if [[ $# -ne 1 || ! -f "$1" ]]; then
@@ -39,20 +35,7 @@ uv pip install --python "$venv/bin/python" \
   'ipython==9.16.0'
 
 cd "$RUNNER_TEMP"
-"$venv/bin/python" - <<'PY'
-from importlib import import_module
-from importlib.metadata import version
-from pathlib import Path
-
-import chronon
-
-native = import_module("chronon._native")
-assert version("chronon") == chronon.__version__
-assert "site-packages" in Path(chronon.__file__).parts
-assert "site-packages" in Path(native.__file__).parts
-assert callable(chronon.is_python_process)
-print(f"installed chronon {chronon.__version__} from {chronon.__file__}")
-PY
+PATH="$venv/bin:$PATH" "$venv/bin/python" "$GITHUB_WORKSPACE/scripts/verify_installed_wheel.py"
 
 report="$RUNNER_TEMP/wheel-pytest.xml"
 expected_skips=0

@@ -14,7 +14,7 @@ workspace = true
 
 [dependencies]
 thiserror.workspace = true
-chronon-process = { path = "../chronon-process" }
+chronon-process = { version = "=0.17.1", path = "../chronon-process" }
 libc.workspace = true
 nix = { workspace = true, features = ["process", "ptrace"] }
 tracing.workspace = true

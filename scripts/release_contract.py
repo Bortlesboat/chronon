@@ -106,13 +106,13 @@ def validate_structure() -> str:
             f"Cargo version {cargo_version} does not match Python version {python_version}"
         )
 
-    if cargo["package"]["name"] != "chronon":
-        fail("the root Cargo package must remain named chronon")
+    if cargo["package"]["name"] != "chronon-profiler":
+        fail("the root Cargo package must be named chronon-profiler")
     binaries = {(item["name"], item["path"]) for item in cargo.get("bin", [])}
     if ("chronon", "src/main.rs") not in binaries:
         fail("Cargo must keep the chronon binary at src/main.rs")
-    if python["project"]["name"] != "chronon":
-        fail("the Python distribution must remain named chronon")
+    if python["project"]["name"] != "chronon-profiler":
+        fail("the Python distribution must be named chronon-profiler")
     if python["tool"]["maturin"]["module-name"] != "chronon._native":
         fail("the Python extension must remain chronon._native")
 
@@ -132,22 +132,20 @@ def validate_structure() -> str:
         fail("release targets must remain the reviewed Linux/macOS matrix")
     if dist_config.get("github-attestations") is not False:
         fail("private Team repositories cannot enable GitHub artifact attestations")
-    if dist_config.get("publish-jobs"):
-        fail("registry publishing jobs are not allowed yet")
-
-    release_workflow = (ROOT / ".github/workflows/release.yml").read_text()
-    forbidden = {
-        "cargo publish",
-        "maturin publish",
-        "twine upload",
-        "gh-action-pypi-publish",
-        "repository_dispatch",
-    }
-    present = sorted(command for command in forbidden if command in release_workflow)
-    if present:
-        fail(
-            f"release workflow contains forbidden publishing or dispatch commands: {present}"
-        )
+    for manifest in [ROOT / "Cargo.toml", *ROOT.glob("crates/chronon-*/Cargo.toml")]:
+        package = load_toml(manifest)
+        if package["package"].get("publish") is False:
+            continue
+        tables = [package, *package.get("target", {}).values()]
+        for table in tables:
+            for name, dependency in table.get("dependencies", {}).items():
+                if isinstance(dependency, dict) and "path" in dependency:
+                    if dependency.get("version") != f"={cargo_version}":
+                        fail(
+                            f"{manifest}: {name} must use workspace version ={cargo_version}"
+                        )
+    if python["build-system"]["build-backend"] != "chronon_build":
+        fail("Python builds must include the native CLI through chronon_build")
 
     tracked_lockfile = git("ls-files", "--error-unmatch", "Cargo.lock", check=False)
     if tracked_lockfile.returncode != 0:

@@ -32,7 +32,7 @@ class TestImports:
 
         assert hasattr(chronon, "__version__")
         assert isinstance(chronon.__version__, str)
-        assert chronon.__version__ == pkg_version("chronon")
+        assert chronon.__version__ == pkg_version("chronon-profiler")
 
     def test_public_api(self) -> None:
         """Test that all expected public API symbols are available."""

@@ -16,7 +16,7 @@ workspace = true
 test-support = []
 
 [dependencies]
-chronon-process = { path = "../chronon-process" }
+chronon-process = { version = "=0.17.1", path = "../chronon-process" }
 bytemuck.workspace = true
 libc.workspace = true
 goblin.workspace = true

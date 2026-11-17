@@ -59,6 +59,27 @@ There is no Intel macOS release archive. Linux core-dump analysis and
 
 ## Installation
 
+### Python package
+
+Install the CLI and Python API in one package:
+
+```bash
+pip install chronon-profiler
+chronon --version
+```
+
+For Jupyter support, install `chronon-profiler[jupyter]`.
+The Python import remains `chronon`.
+Wheels support CPython 3.12 through 3.15 on Linux x86-64 and Arm64 with glibc
+2.34 or newer, and Apple Silicon macOS. Free-threaded 3.14 and 3.15 wheels are
+also available. Source installation needs Rust and a C compiler.
+
+### Cargo package
+
+```bash
+cargo install chronon-profiler --locked
+```
+
 ### Prebuilt CLI
 
 Open the [latest release](https://github.com/hudson-trading/chronon/releases/latest)
@@ -68,7 +89,7 @@ an accompanying SHA-256 file.
 For example, on Apple Silicon macOS:
 
 ```bash
-archive=chronon-aarch64-apple-darwin.tar.gz
+archive=chronon-profiler-aarch64-apple-darwin.tar.gz
 sed '/^[[:space:]]*$/d' "$archive.sha256" | shasum -a 256 -c -
 tar -xzf "$archive"
 sudo install -m 0755 "${archive%.tar.gz}/chronon" /usr/local/bin/chronon
@@ -95,8 +116,7 @@ On macOS, a local build can be ad-hoc signed with the debugger entitlement:
 scripts/codesign_macos_debugger.sh target/release/chronon
 ```
 
-The Python distribution is not published to PyPI yet. To build the Python API
-from the repository, install [uv](https://docs.astral.sh/uv/) and run:
+To build the Python package from the repository, install [uv](https://docs.astral.sh/uv/) and run:
 
 ```bash
 uv sync --extra dev

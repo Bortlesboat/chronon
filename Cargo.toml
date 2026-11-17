@@ -30,7 +30,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.17.0"
+version = "0.17.1"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/hudson-trading/chronon"
@@ -61,7 +61,7 @@ tracing = "0.1"
 
 [package]
 autobenches = false
-name = "chronon"
+name = "chronon-profiler"
 description = "High-performance out-of-process sampling profiler for Python (3.12+) and hybrid native stacks"
 version.workspace = true
 edition.workspace = true
@@ -133,12 +133,12 @@ cli = [
 [dependencies]
 mimalloc = { version = "0.1", default-features = false, optional = true }
 # Workspace crates
-chronon-native-engine = { path = "crates/chronon-native-engine", optional = true }
-chronon-process = { path = "crates/chronon-process" }
-chronon-python-engine = { path = "crates/chronon-python-engine" }
-chronon-suspend = { path = "crates/chronon-suspend", optional = true }
-chronon-unwind = { path = "crates/chronon-unwind" }
-chronon-formats = { path = "crates/chronon-formats", default-features = false, optional = true }
+chronon-native-engine = { version = "=0.17.1", path = "crates/chronon-native-engine", optional = true }
+chronon-process = { version = "=0.17.1", path = "crates/chronon-process" }
+chronon-python-engine = { version = "=0.17.1", path = "crates/chronon-python-engine" }
+chronon-suspend = { version = "=0.17.1", path = "crates/chronon-suspend", optional = true }
+chronon-unwind = { version = "=0.17.1", path = "crates/chronon-unwind" }
+chronon-formats = { version = "=0.17.1", path = "crates/chronon-formats", default-features = false, optional = true }
 
 # Core dependencies
 libc = { workspace = true, optional = true }
@@ -161,13 +161,13 @@ syslog = { version = "7", optional = true }
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-chronon-perf = { path = "crates/chronon-perf", optional = true }
+chronon-perf = { version = "=0.17.1", path = "crates/chronon-perf", optional = true }
 gsym-cache = { workspace = true, features = ["manage"], optional = true }
 gsym-rs = { workspace = true, features = ["convert", "debuginfod"], optional = true }
 rustix = { version = "1", features = ["process"], optional = true }
 [dev-dependencies]
-chronon-formats = { path = "crates/chronon-formats" }
-chronon-suspend = { path = "crates/chronon-suspend" }
+chronon-formats = { version = "=0.17.1", path = "crates/chronon-formats" }
+chronon-suspend = { version = "=0.17.1", path = "crates/chronon-suspend" }
 chronon-test-support = { path = "crates/chronon-test-support", features = ["chrometrace"] }
 colored = "2.1"
 divan = "0.1"

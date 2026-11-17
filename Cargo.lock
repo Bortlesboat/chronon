@@ -312,8 +312,115 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
 
 [[package]]
-name = "chronon"
-version = "0.17.0"
+name = "chronon-formats"
+version = "0.17.1"
+dependencies = [
+ "bytes",
+ "chronon-model",
+ "chronon-test-support",
+ "fastrand",
+ "flate2",
+ "hashbrown 0.15.5",
+ "hostname",
+ "httpdate",
+ "inferno",
+ "itoa",
+ "libc",
+ "lru",
+ "perfetto_protos",
+ "prost",
+ "protobuf",
+ "reqwest",
+ "rustc-hash",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
+name = "chronon-model"
+version = "0.17.1"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "chronon-native-engine"
+version = "0.17.1"
+dependencies = [
+ "bytemuck",
+ "chronon-process",
+ "crc32fast",
+ "flate2",
+ "framehop-stackpulse",
+ "gimli 0.34.0",
+ "goblin",
+ "gsym-cache",
+ "gsym-rs",
+ "libc",
+ "mach2",
+ "memmap2",
+ "nix",
+ "object 0.40.0",
+ "rustc-hash",
+ "scroll 0.13.0",
+ "smallvec",
+ "stackpulse-jit",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "wholesym-stackpulse",
+]
+
+[[package]]
+name = "chronon-perf"
+version = "0.17.1"
+dependencies = [
+ "chronon-formats",
+ "chronon-native-engine",
+ "chronon-process",
+ "rustc-hash",
+ "stackpulse",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+]
+
+[[package]]
+name = "chronon-process"
+version = "0.17.1"
+dependencies = [
+ "bytemuck",
+ "chronon-model",
+ "goblin",
+ "libc",
+ "linux-raw-sys 0.12.1",
+ "lru",
+ "mach2",
+ "memchr",
+ "memmap2",
+ "nix",
+ "procfs",
+ "prost",
+ "rustix 1.1.4",
+ "scroll 0.13.0",
+ "smallvec",
+ "syscalls",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+ "tracing-error",
+]
+
+[[package]]
+name = "chronon-profiler"
+version = "0.17.1"
 dependencies = [
  "chronon-formats",
  "chronon-native-engine",
@@ -352,126 +459,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "chronon-formats"
-version = "0.17.0"
-dependencies = [
- "bytes",
- "chronon-model",
- "chronon-test-support",
- "fastrand",
- "flate2",
- "hashbrown 0.15.5",
- "hostname",
- "httpdate",
- "inferno",
- "itoa",
- "libc",
- "lru",
- "perfetto_protos",
- "prost",
- "protobuf",
- "reqwest",
- "rustc-hash",
- "serde_json",
- "tempfile",
- "thiserror 2.0.20",
- "tracing",
- "uuid",
- "zstd",
-]
-
-[[package]]
-name = "chronon-model"
-version = "0.17.0"
-dependencies = [
- "bitflags",
- "memchr",
- "thiserror 2.0.20",
-]
-
-[[package]]
-name = "chronon-native-engine"
-version = "0.17.0"
-dependencies = [
- "bytemuck",
- "chronon-process",
- "crc32fast",
- "flate2",
- "framehop-stackpulse",
- "gimli 0.34.0",
- "goblin",
- "gsym-cache",
- "gsym-rs",
- "libc",
- "mach2",
- "memmap2",
- "nix",
- "object 0.40.0",
- "rustc-hash",
- "scroll 0.13.0",
- "smallvec",
- "stackpulse-jit",
- "tempfile",
- "thiserror 2.0.20",
- "tokio",
- "tracing",
- "wholesym",
-]
-
-[[package]]
-name = "chronon-perf"
-version = "0.17.0"
-dependencies = [
- "chronon-formats",
- "chronon-native-engine",
- "chronon-process",
- "rustc-hash",
- "stackpulse",
- "tempfile",
- "thiserror 2.0.20",
- "tracing",
-]
-
-[[package]]
-name = "chronon-process"
-version = "0.17.0"
-dependencies = [
- "bytemuck",
- "chronon-model",
- "goblin",
- "libc",
- "linux-raw-sys 0.12.1",
- "lru",
- "mach2",
- "memchr",
- "memmap2",
- "nix",
- "procfs",
- "prost",
- "rustix 1.1.4",
- "scroll 0.13.0",
- "smallvec",
- "syscalls",
- "tempfile",
- "thiserror 2.0.20",
- "tracing",
- "tracing-error",
-]
-
-[[package]]
 name = "chronon-py"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
- "chronon",
  "chronon-formats",
  "chronon-process",
+ "chronon-profiler",
  "pyo3",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "chronon-python-engine"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "bytemuck",
  "chronon-process",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "chronon-suspend"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "chronon-process",
  "libc",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "chronon-unwind"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "chronon-native-engine",
  "chronon-process",
@@ -2745,12 +2745,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
-name = "samply-api"
-version = "0.24.0"
-source = "git+https://github.com/mstange/samply?rev=1920bd32c569de5650d1129eb035f43bd28ace27#1920bd32c569de5650d1129eb035f43bd28ace27"
+name = "samply-api-stackpulse"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eba8a90c1ddb5c7f768e7655a3a41fd224f0599932a9d6303ed87678010aa848"
 dependencies = [
- "samply-debugid",
- "samply-symbols",
+ "samply-debugid-stackpulse",
+ "samply-symbols-stackpulse",
  "serde",
  "serde_derive",
  "serde_json",
@@ -2761,29 +2762,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "samply-debugid"
+name = "samply-debugid-stackpulse"
 version = "0.1.0"
-source = "git+https://github.com/mstange/samply?rev=1920bd32c569de5650d1129eb035f43bd28ace27#1920bd32c569de5650d1129eb035f43bd28ace27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "006546c4b8adfb149097043e1c47b96d710e893c4f0fdfe73289e0a1d02b9fde"
 dependencies = [
  "debugid",
  "uuid",
 ]
 
 [[package]]
-name = "samply-object"
+name = "samply-object-stackpulse"
 version = "0.1.0"
-source = "git+https://github.com/mstange/samply?rev=1920bd32c569de5650d1129eb035f43bd28ace27#1920bd32c569de5650d1129eb035f43bd28ace27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09fae814943eaa6d4e9f61ce0b4f92214c6ae22b35fe95ef3fcfd2adbdefba21"
 dependencies = [
  "debugid",
  "object 0.39.1",
- "samply-debugid",
+ "samply-debugid-stackpulse",
  "uuid",
 ]
 
 [[package]]
-name = "samply-symbols"
-version = "0.24.1"
-source = "git+https://github.com/mstange/samply?rev=1920bd32c569de5650d1129eb035f43bd28ace27#1920bd32c569de5650d1129eb035f43bd28ace27"
+name = "samply-symbols-stackpulse"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bb4936c06d131c23917327b073c849a8da5d63f4ce3a462a25fe7485ff7140c4"
 dependencies = [
  "addr2line",
  "bitflags",
@@ -2803,8 +2807,8 @@ dependencies = [
  "pdb-addr2line",
  "rangemap",
  "rustc-demangle",
- "samply-debugid",
- "samply-object",
+ "samply-debugid-stackpulse",
+ "samply-object-stackpulse",
  "scala-native-demangle",
  "srcsrv",
  "thiserror 2.0.20",
@@ -3776,9 +3780,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "wholesym"
-version = "0.8.1"
-source = "git+https://github.com/mstange/samply?rev=1920bd32c569de5650d1129eb035f43bd28ace27#1920bd32c569de5650d1129eb035f43bd28ace27"
+name = "wholesym-stackpulse"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82ebf6f8e3ad01fee74565c1483a9fdbe91b9cb3ac395a7524fe78f69b1989c9"
 dependencies = [
  "bytes",
  "core-foundation",
@@ -3790,9 +3795,9 @@ dependencies = [
  "libc",
  "memmap2",
  "reqwest",
- "samply-api",
- "samply-debugid",
- "samply-symbols",
+ "samply-api-stackpulse",
+ "samply-debugid-stackpulse",
+ "samply-symbols-stackpulse",
  "scopeguard",
  "serde",
  "symsrv",

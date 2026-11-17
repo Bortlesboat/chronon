@@ -15,10 +15,10 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 # Required workspace crates
-chronon-native-engine = { path = "../chronon-native-engine" }
-chronon-process = { path = "../chronon-process" }
-chronon-python-engine = { path = "../chronon-python-engine" }
-chronon-suspend = { path = "../chronon-suspend" }
+chronon-native-engine = { version = "=0.17.1", path = "../chronon-native-engine" }
+chronon-process = { version = "=0.17.1", path = "../chronon-process" }
+chronon-python-engine = { version = "=0.17.1", path = "../chronon-python-engine" }
+chronon-suspend = { version = "=0.17.1", path = "../chronon-suspend" }
 
 # Core dependencies
 libc.workspace = true
@@ -31,7 +31,7 @@ rustc-hash.workspace = true
 mach2 = "0.4"
 
 [dev-dependencies]
-chronon-python-engine = { path = "../chronon-python-engine", features = ["test-support"] }
+chronon-python-engine = { version = "=0.17.1", path = "../chronon-python-engine", features = ["test-support"] }
 chronon-test-support = { path = "../chronon-test-support" }
 
 [lib]

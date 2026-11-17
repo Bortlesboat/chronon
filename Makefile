@@ -20,7 +20,7 @@ PY_COVERAGE_OUTPUT  ?= $(PY_COVERAGE_DIR)/python-tests.lcov
 PY_COVERAGE_HTML_DIR ?= $(PY_COVERAGE_DIR)/python-tests-html
 PY_COVERAGE_REPORT_ARGS ?= \
   -p chronon-py \
-  -p chronon \
+  -p chronon-profiler \
   -p chronon-formats \
   -p chronon-model \
   -p chronon-native-engine \

@@ -13,7 +13,7 @@ keywords = ["profiler", "native", "unwind", "dwarf"]
 workspace = true
 
 [dependencies]
-chronon-process = { path = "../chronon-process" }
+chronon-process = { version = "=0.17.1", path = "../chronon-process" }
 tracing.workspace = true
 goblin.workspace = true
 scroll.workspace = true
@@ -40,7 +40,7 @@ flate2 = { version = "1", features = ["zlib-rs"] }
 framehop = { package = "framehop-stackpulse", version = "0.17.2" }
 object.workspace = true
 tokio = { version = "1.38", features = ["rt", "io-util", "sync", "time", "net"] }
-wholesym = { git = "https://github.com/mstange/samply", rev = "1920bd32c569de5650d1129eb035f43bd28ace27", features = ["api"] }
+wholesym = { package = "wholesym-stackpulse", version = "0.1.0", features = ["api"] }
 
 [dev-dependencies]
 tempfile = "3.10"

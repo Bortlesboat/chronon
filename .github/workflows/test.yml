@@ -113,10 +113,10 @@ jobs:
           test "$(uname -m)" = aarch64
           curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
             sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
-          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] http://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
             sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y python3.13 python3.13-dev
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=5 install -y python3.13 python3.13-dev
 
       - name: Configure Rust caches
         uses: ./.github/actions/rust-cache
@@ -226,10 +226,10 @@ jobs:
         run: |
           curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
             sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
-          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] http://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
             sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y gdb libc6-dbg ${{ matrix.python-version.packages }}
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=5 install -y gdb libc6-dbg ${{ matrix.python-version.packages }}
           sudo sysctl -w kernel.yama.ptrace_scope=0
 
       - name: Verify Python
@@ -304,10 +304,10 @@ jobs:
           test "$(uname -m)" = aarch64
           curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
             sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
-          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] http://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
             sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y gdb libc6-dbg ${{ matrix.python-version.packages }}
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=5 install -y gdb libc6-dbg ${{ matrix.python-version.packages }}
           sudo sysctl -w kernel.yama.ptrace_scope=0
 
       - name: Verify Python interpreters
@@ -385,10 +385,10 @@ jobs:
           test "$(uname -m)" = "${TARGET%%-*}"
           curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
             sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
-          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] http://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
             sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=5 install -y \
             binutils gdb libc6-dbg musl-tools \
             python3.13 python3.13-dev python3.13-dbg
           sudo sysctl -w kernel.yama.ptrace_scope=0
@@ -596,10 +596,10 @@ jobs:
         run: |
           curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
             sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
-          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] http://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
             sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.python-version.packages }}
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=5 install -y ${{ matrix.python-version.packages }}
           sudo sysctl -w kernel.yama.ptrace_scope=0
 
       - name: Configure Rust caches
@@ -650,10 +650,10 @@ jobs:
           test "$(uname -m)" = aarch64
           curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
             sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
-          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] http://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
             sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y ${{ matrix.python-version.packages }}
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=5 install -y ${{ matrix.python-version.packages }}
           sudo sysctl -w kernel.yama.ptrace_scope=0
 
       - name: Configure Rust caches
@@ -740,10 +740,10 @@ jobs:
         run: |
           curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
             sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
-          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] http://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
             sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=5 install -y \
             gdb libc6-dbg \
             python3.13 python3.13-dev python3.13-dbg \
             python3.15 python3.15-dev python3.15-dbg
@@ -799,10 +799,10 @@ jobs:
         run: |
           curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" | \
             sudo gpg --dearmor --yes -o /usr/share/keyrings/deadsnakes.gpg
-          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
+          echo "deb [signed-by=/usr/share/keyrings/deadsnakes.gpg] http://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu noble main" | \
             sudo tee /etc/apt/sources.list.d/deadsnakes.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get -o Acquire::Retries=5 -o Acquire::Languages=none -o APT::Update::Error-Mode=any update
+          sudo apt-get -o Acquire::Retries=5 install -y \
             gdb libc6-dbg \
             python3.13 python3.13-dev python3.13-dbg \
             python3.15 python3.15-dev python3.15-dbg
@@ -843,7 +843,7 @@ jobs:
           # The restrictive-umask control fixture creates a mode-000 profile.
           find target/llvm-cov-target -type f -name '*.profraw' -exec chmod u+r {} +
           packages=(
-            -p chronon
+            -p chronon-profiler
             -p chronon-formats
             -p chronon-model
             -p chronon-native-engine
@@ -872,7 +872,7 @@ jobs:
           PYTHON_SYS_EXECUTABLE: /usr/bin/python3.13
         run: |
           packages=(
-            -p chronon
+            -p chronon-profiler
             -p chronon-formats
             -p chronon-model
             -p chronon-native-engine

@@ -1,4 +1,5 @@
 [package]
+publish = false
 name = "chronon-py"
 description = "Python bindings for chronon profiler"
 version.workspace = true
@@ -21,6 +22,6 @@ crate-type = ["cdylib"]
 thiserror.workspace = true
 pyo3 = "0.29"
 # The extension uses Chronon's library API, not its CLI or perf collector.
-chronon = { path = "../..", default-features = false, features = ["capture"] }
+chronon = { package = "chronon-profiler", path = "../..", default-features = false, features = ["capture"] }
 chronon-formats = { path = "../chronon-formats", default-features = false }
 chronon-process = { path = "../chronon-process" }

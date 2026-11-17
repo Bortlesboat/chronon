@@ -9,6 +9,18 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+## 0.17.1 - 2026-11-17
+
+### Added
+
+- Install the native CLI, Python API, and Jupyter support from one
+  `chronon-profiler` Python wheel. Source builds also include the CLI.
+- Publish the CLI and its library dependencies to crates.io through the release workflow.
+
+### Changed
+
+- Use the published `wholesym-stackpulse` packages for native symbol resolution.
+
 ## 0.17.0 - 2026-11-17
 
 ### Added

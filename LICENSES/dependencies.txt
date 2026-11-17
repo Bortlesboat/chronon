@@ -1,7 +1,7 @@
 Dependency licenses
 ===================
 
-Cargo.lock SHA-256: 1cf608d4baeb72975a4d5f6e75dcf97876892bc4005ecf34c394fb6284e61fd2
+Cargo.lock SHA-256: 766f053d10c332750e565e17f0fbc377303a2369a19a2ced65923538ffe6656c
 Inventory tool: cargo-about 0.9.3. Reviewed license texts supplement its output.
 
 This inventory covers the workspace with all features for the release targets.
@@ -1197,25 +1197,25 @@ Declared license: Apache-2.0 OR BSL-1.0
 Included license terms: Apache-2.0
 Source: https://static.crates.io/crates/ryu/ryu-1.0.23.crate
 
-samply-api 0.24.0
+samply-api-stackpulse 0.1.0
 Declared license: MIT OR Apache-2.0
 Included license terms: MIT
-Source: https://github.com/mstange/samply/archive/1920bd32c569de5650d1129eb035f43bd28ace27.tar.gz
+Source: https://static.crates.io/crates/samply-api-stackpulse/samply-api-stackpulse-0.1.0.crate
 
-samply-debugid 0.1.0
+samply-debugid-stackpulse 0.1.0
 Declared license: MIT OR Apache-2.0
 Included license terms: MIT
-Source: https://github.com/mstange/samply/archive/1920bd32c569de5650d1129eb035f43bd28ace27.tar.gz
+Source: https://static.crates.io/crates/samply-debugid-stackpulse/samply-debugid-stackpulse-0.1.0.crate
 
-samply-object 0.1.0
+samply-object-stackpulse 0.1.0
 Declared license: MIT OR Apache-2.0
 Included license terms: MIT
-Source: https://github.com/mstange/samply/archive/1920bd32c569de5650d1129eb035f43bd28ace27.tar.gz
+Source: https://static.crates.io/crates/samply-object-stackpulse/samply-object-stackpulse-0.1.0.crate
 
-samply-symbols 0.24.1
+samply-symbols-stackpulse 0.1.0
 Declared license: MIT OR Apache-2.0
 Included license terms: MIT
-Source: https://github.com/mstange/samply/archive/1920bd32c569de5650d1129eb035f43bd28ace27.tar.gz
+Source: https://static.crates.io/crates/samply-symbols-stackpulse/samply-symbols-stackpulse-0.1.0.crate
 
 scala-native-demangle 0.0.6
 Declared license: Apache-2.0
@@ -1607,10 +1607,10 @@ Declared license: MIT
 Included license terms: MIT
 Source: https://static.crates.io/crates/which/which-4.4.2.crate
 
-wholesym 0.8.1
+wholesym-stackpulse 0.1.0
 Declared license: MIT OR Apache-2.0
 Included license terms: MIT
-Source: https://github.com/mstange/samply/archive/1920bd32c569de5650d1129eb035f43bd28ace27.tar.gz
+Source: https://static.crates.io/crates/wholesym-stackpulse/wholesym-stackpulse-0.1.0.crate
 
 writeable 0.6.2
 Declared license: Unicode-3.0
@@ -5064,8 +5064,8 @@ DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 MIT
-Packages: samply-api 0.24.0, samply-debugid 0.1.0, samply-object 0.1.0, samply-symbols 0.24.1, stackpulse 0.12.3, stackpulse-jit 0.1.1, symsrv 0.5.6
-License source (samply-api 0.24.0, samply-debugid 0.1.0, samply-object 0.1.0, samply-symbols 0.24.1): https://github.com/mstange/samply/blob/1920bd32c569de5650d1129eb035f43bd28ace27/LICENSE-MIT
+Packages: samply-api-stackpulse 0.1.0, samply-debugid-stackpulse 0.1.0, samply-object-stackpulse 0.1.0, samply-symbols-stackpulse 0.1.0, stackpulse 0.12.3, stackpulse-jit 0.1.1, symsrv 0.5.6
+License source (samply-api-stackpulse 0.1.0, samply-debugid-stackpulse 0.1.0, samply-object-stackpulse 0.1.0, samply-symbols-stackpulse 0.1.0): https://github.com/mstange/samply/blob/1920bd32c569de5650d1129eb035f43bd28ace27/LICENSE-MIT
 License text from the locked source package.
 
 Copyright (c) 2012-2020 Mozilla Foundation
@@ -5096,7 +5096,7 @@ DEALINGS IN THE SOFTWARE.
 
 ========================================================================
 MIT
-Packages: wholesym 0.8.1
+Packages: wholesym-stackpulse 0.1.0
 License text from the locked source package.
 
 Copyright (c) 2012-2022 the samply authors

@@ -201,7 +201,7 @@ __all__ = [
 ]
 
 try:
-    __version__ = version("chronon")
+    __version__ = version("chronon-profiler")
 except PackageNotFoundError:
     __version__ = "0.0.0+local"
 

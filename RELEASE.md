@@ -1,10 +1,38 @@
 # Releasing Chronon
 
-GitHub releases use tags in the exact form `vX.Y.Z`. The project version is
-defined in the root `Cargo.toml`; the Python distribution inherits it through
-`crates/chronon-py/Cargo.toml`.
+One release publishes `chronon-profiler` to PyPI and crates.io, plus the
+standalone archives on GitHub. The command and Python import are `chronon`.
+The wheel contains the native CLI, Python API, and Jupyter support.
 
-## Prepare the release
+## Account setup
+
+Create GitHub environments named `pypi` and `crates-io` with deployment access
+restricted to `main`. Keep the `release` environment for GitHub assets.
+
+On PyPI, add a pending Trusted Publisher with these values:
+
+| Field | Value |
+| --- | --- |
+| Project | `chronon-profiler` |
+| Owner | `hudson-trading` |
+| Repository | `chronon` |
+| Workflow | `release.yml` |
+| Environment | `pypi` |
+
+The first crates.io release needs a token that permits new crate publication.
+Set it as the repository secret `CARGO_REGISTRY_TOKEN`.
+You can also use a secret in the `crates-io` environment.
+After the first release, configure Trusted Publishing for every public crate.
+Use owner `hudson-trading`, repository `chronon`, workflow `release.yml`, and
+environment `crates-io`. Then remove the token secret.
+The workflow uses OIDC when that secret is absent.
+
+The public crates are `chronon-profiler`, `chronon-process`,
+`chronon-native-engine`, `chronon-python-engine`, `chronon-suspend`,
+`chronon-unwind`, `chronon-formats`, `chronon-model`, and `chronon-perf`.
+`chronon-py`, `chronon-test-support`, and the query prototype remain private.
+
+## License inventory
 
 After dependency changes, review the licenses with [cargo-about](https://embarkstudios.github.io/cargo-about/):
 
@@ -38,35 +66,43 @@ Include notices for any shared library that the repair tool adds.
 Build a wheel from the source archive to check that its license files remain available.
 Use notices from the wheel's Rust toolchain if it differs from the CLI release toolchain.
 
-1. Set `workspace.package.version` in `Cargo.toml` to `X.Y.Z` and update
-   `Cargo.lock` if Cargo changes it.
-2. Move the release notes out of `Unreleased` into a section named:
+## Prepare and rehearse
 
-   ```text
-   ## X.Y.Z - YYYY-MM-DD
-   ```
+1. Set `workspace.package.version` and the internal dependency versions in the Cargo manifests to `X.Y.Z`.
+2. Update `Cargo.lock` with Cargo.
+3. Move the release notes to a `## X.Y.Z - YYYY-MM-DD` section in `CHANGELOG.md`.
 
    Write every changelog entry for users. Describe changes to capabilities,
    behavior, compatibility, or performance. Include relevant commands and
    platform limits. Omit internal refactors and development work without a
    direct user effect.
 
-3. Run the local checks:
+4. Run the local checks:
 
-   ```bash
+   ```sh
    python3 scripts/release_contract.py --tag dry-run
-   cargo build --release --locked --bin chronon
+   cargo publish --workspace --dry-run --locked
    CHRONON_TEST_PYTHON="$(command -v python3)" cargo test --workspace --locked
+   uv build
    dist generate --check
-   dist plan --tag=vX.Y.Z --output-format=json --no-local-paths \
-     >/tmp/chronon-dist-plan.json
+   dist plan --output-format=json --no-local-paths
    ```
 
-## Rehearse on GitHub
+`uv build` creates an sdist and builds the complete wheel from that archive.
+For a faster local wheel build, use `uv build --wheel -C 'build-args=--profile dev'`.
+Editable installation also includes the CLI.
+Direct `maturin build` bypasses the combined backend. Use `uv build` or `pip wheel` instead.
 
-Push the candidate commit to a branch beginning with `release-ci-test/`. The
-release workflow will build and verify every platform without creating a tag or
-GitHub release.
+Push a candidate branch with the prefix `release-ci-test/`, or manually run
+**Release** with tag `dry-run`. Neither path publishes packages.
+The workflow checks Cargo packages, a wheel from the sdist, and wheels for
+Linux x86-64, Linux Arm64, and Apple Silicon macOS.
+It also checks all five standalone archive targets.
+Pull requests check the package builds and wheels before merge.
+
+The wheel matrix includes CPython 3.12 through 3.15, plus free-threaded 3.14
+and 3.15. Live capture on 3.12 needs a Chronon-patched interpreter.
+The standalone musl archives remain available. There are no musllinux wheels.
 
 Rehearsals also build a non-PGO baseline with the same release toolchain and
 cargo-dist settings. The performance comparison extracts both binaries from
@@ -82,15 +118,6 @@ and the range across pairs. Review timing changes for noise before treating
 small differences as regressions. Failed commands, empty captures, and unequal
 replay outputs fail the rehearsal. Production release runs skip the baseline
 build and performance comparison.
-
-Inspect the `release-assets` workflow artifact before merging. The rehearsal
-must succeed for all five targets:
-
-- `aarch64-apple-darwin`
-- `aarch64-unknown-linux-gnu`
-- `aarch64-unknown-linux-musl`
-- `x86_64-unknown-linux-gnu`
-- `x86_64-unknown-linux-musl`
 
 ## Profile-guided optimization
 
@@ -128,13 +155,13 @@ builds do not use PGO.
 
 ## Publish
 
-1. Merge the release commit into `main` and wait for normal CI to pass.
-2. Open **Actions**, select **Release**, and click **Run workflow**.
-3. Select the `main` branch and enter the exact tag `vX.Y.Z`.
-4. Run the workflow and wait for every build and validation job to succeed.
+1. Merge the release commit into `main` after CI succeeds.
+2. Open **Actions**, select **Release**, and select **Run workflow**.
+3. Select `main` and enter the exact tag `vX.Y.Z`.
 
-The final job creates the tag and publishes the immutable GitHub release only
-after all assets have been assembled and revalidated.
+The registry jobs run only after all builds and artifact checks succeed.
+The final job creates the tag and immutable GitHub release after both registry jobs succeed.
+No tag push or GitHub release event triggers registry publication.
 
 ## Verify
 
@@ -151,13 +178,22 @@ Confirm that:
 - the release attestation verifies;
 - all five platform archives and their `.sha256` files are present;
 - `sha256.sum`, `source.tar.gz`, `source.tar.gz.sha256`,
-  `dist-manifest.json`, and `chronon.cdx.xml` are present.
+  `dist-manifest.json`, and `chronon-profiler.cdx.xml` are present.
 
-## Publication scope
+## Recover a partial release
 
-The GitHub workflow publishes downloadable release assets only. It does not
-publish to PyPI or crates.io.
+PyPI, crates.io, and GitHub do not share an atomic publication operation.
+Keep the workflow artifacts and use **Re-run failed jobs** for a failed registry job.
+Do not rerun a successful publication job.
 
-If a build or validation job fails, fix the cause and rerun before publication.
-Published immutable releases and their tags or assets cannot be replaced; use a
-new version for any correction after publication.
+The retry checks registry checksums against the original release artifacts.
+It skips identical uploads and stops if published content differs.
+The Cargo job waits for crates.io rate limits and resumes the absent packages.
+Its two-hour timeout permits the initial nine-crate release under the default limit.
+The first release uses the bootstrap token during these waits.
+
+A version with different published content needs a new release version.
+
+GitHub archives use the prefix `chronon-profiler-`.
+Inspect the `release-assets`, `python-sdist`, and `python-wheels-*` artifacts
+before publication. Published immutable GitHub assets cannot change.

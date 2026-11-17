@@ -97,7 +97,9 @@ def main() -> None:
         for name in expected
         if name.endswith(".tar.gz") and name != "source.tar.gz"
     }
-    expected_archives = {f"chronon-{target}.tar.gz" for target in EXPECTED_TARGETS}
+    expected_archives = {
+        f"chronon-profiler-{target}.tar.gz" for target in EXPECTED_TARGETS
+    }
     if archive_names != expected_archives:
         raise SystemExit(
             f"platform archive set mismatch: {sorted(archive_names ^ expected_archives)}"
@@ -129,7 +131,7 @@ def main() -> None:
             f"unified checksum set mismatch: {sorted(unified_names ^ expected_unified_names)}"
         )
 
-    sbom = ET.parse(arguments.output / "chronon.cdx.xml")
+    sbom = ET.parse(arguments.output / "chronon-profiler.cdx.xml")
     namespace = {"cdx": sbom.getroot().tag.removesuffix("bom").strip("{}")}
     if not sbom.findall(".//cdx:component", namespace):
         raise SystemExit("SBOM contains no components")

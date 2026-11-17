@@ -1,12 +1,13 @@
 [build-system]
-# Maturin 1.12 fixes workspace members and license paths in source archives.
-requires = ["maturin>=1.12,<2"]
-build-backend = "maturin"
+requires = ["maturin==1.16.0"]
+build-backend = "chronon_build"
+backend-path = ["."]
 
 [project]
-name = "chronon"
+name = "chronon-profiler"
 dynamic = ["version"]
-description = "The endgame performance profiler"
+description = "Out-of-process profiler for Python and native stacks"
+readme = "README.md"
 requires-python = ">=3.12"
 # Wheels and source archives contain different third-party components.
 # Use the license files instead of one static SPDX expression for both.
@@ -26,11 +27,15 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Repository = "https://github.com/hudson-trading/chronon"
+Documentation = "https://hudson-trading.github.io/chronon/"
+
 [project.optional-dependencies]
 jupyter = ["ipython>=7.0"]
 # To render docs, run: uv sync --all-extras; uv run zensical serve
 docs = ["zensical"]
-dev = ["pytest", "maturin>=1.12,<2", "ipython>=7.0", "ruff", "ty"]
+dev = ["pytest", "maturin==1.16.0", "ipython>=7.0", "ruff", "ty"]
 
 [tool.ruff]
 target-version = "py312"
@@ -40,22 +45,32 @@ src = ["python"]
 select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.uv]
-cache-keys = [{file = "Cargo.lock"}, {file = "**/Cargo.toml"}, {file = "**/*.rs"}]
+cache-keys = [{file = "pyproject.toml"}, {file = "chronon_build.py"}, {file = "Cargo.lock"}, {file = "**/Cargo.toml"}, {file = "**/*.rs"}]
 # Uncomment for debug builds during development (faster compile, slower runtime):
 # config-settings = { build-args = '--profile=dev' }
 
 [tool.maturin]
+sdist-generator = "git"
+locked = true
+data = "build/chronon.data"
+include = [{ path = "chronon_build.py", format = "sdist" }]
+exclude = [{ path = "build/**", format = "sdist" }]
 python-source = "python"
 module-name = "chronon._native"
 manifest-path = "crates/chronon-py/Cargo.toml"
 
 [tool.cibuildwheel]
-build = "cp312-* cp313-* cp314-*"
-skip = "*-win* *-macosx_* *-musllinux_* *_i686"
-test-skip = "cp312-*"
-test-command = "pytest --import-mode=importlib {project}/python/tests -v"
+build = "cp312-* cp313-* cp314-* cp314t-* cp315-* cp315t-*"
+skip = "*-win* *-musllinux_* *_i686 *-macosx_x86_64 *-macosx_universal2"
+archs = ["native"]
+test-command = "python {project}/scripts/verify_installed_wheel.py"
+test-extras = ["jupyter"]
 
 [tool.cibuildwheel.linux]
-before-all = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y"
-environment = { PATH = "$HOME/.cargo/bin:$PATH" }
-test-requires = ["pytest"]
+manylinux-x86_64-image = "quay.io/pypa/manylinux_2_34_x86_64@sha256:ab5d54b9d5d90322eb92bca4db1f62a290bc7d74973fb0d0b0700aba55884134"
+manylinux-aarch64-image = "quay.io/pypa/manylinux_2_34_aarch64@sha256:05ead14083c12e40fb664c8437351b001fe86d2d79efa289b558cc2a06a71c12"
+before-all = "{project}/scripts/install_release_tool.sh rustup && /root/.cargo/bin/rustup toolchain install 1.97.0 --profile minimal && /root/.cargo/bin/rustup default 1.97.0"
+environment = { PATH = "/root/.cargo/bin:$PATH" }
+
+[tool.cibuildwheel.macos]
+before-test = '{project}/scripts/codesign_macos_python.sh "$(command -v python)"'

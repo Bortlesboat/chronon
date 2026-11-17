@@ -1,6 +1,6 @@
 [workspace]
 members = ["cargo:."]
-packages = ["chronon"]
+packages = ["chronon-profiler"]
 
 [dist]
 allow-dirty = ["ci"]

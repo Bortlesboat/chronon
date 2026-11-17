@@ -4,7 +4,7 @@ global-timeout = "45m"
 slow-timeout = { period = "30s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
-filter = "package(chronon) & kind(test) & !test(/^stderr_deadlock::/)"
+filter = "package(chronon-profiler) & kind(test) & !test(/^stderr_deadlock::/)"
 retries = 0
 
 # This timing-sensitive test spawns ten Python worker threads. Letting it
@@ -22,7 +22,7 @@ threads-required = "num-test-threads"
 # native integration tests until they overlap the ptrace-heavy workspace crate
 # tests.
 [[profile.default.overrides]]
-filter = "package(chronon) & (kind(lib) | (binary_id(chronon::integration) & !test(/^(api|thread_events)::/)))"
+filter = "package(chronon-profiler) & (kind(lib) | (binary_id(chronon-profiler::integration) & !test(/^(api|thread_events)::/)))"
 priority = 30
 
 [[profile.default.overrides]]
@@ -30,14 +30,14 @@ filter = "binary_id(chronon-formats::collectors) | binary_id(chronon-python-engi
 priority = 20
 
 [[profile.default.overrides]]
-filter = "binary_id(chronon::integration) & test(/^api::/)"
+filter = "binary_id(chronon-profiler::integration) & test(/^api::/)"
 priority = 10
 
 # These hybrid native tests race the sampler against the target's thread
 # states and syscalls, and fail when other tests compete for the CPU. Run
 # each on its own.
 [[profile.default.overrides]]
-filter = "binary_id(chronon::integration) & test(/^(native::test_native_unwinding_python_rust_mixed_threads|api::native_mode::test_native_mode_sampling)$/)"
+filter = "binary_id(chronon-profiler::integration) & test(/^(native::test_native_unwinding_python_rust_mixed_threads|api::native_mode::test_native_mode_sampling)$/)"
 threads-required = "num-test-threads"
 
 [profile.default.junit]

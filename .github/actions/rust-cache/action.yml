@@ -15,5 +15,15 @@ runs:
 
     - name: Enable shared compiler cache
       uses: mozilla-actions/sccache-action@v0.0.9
+      continue-on-error: true
       with:
         disable_annotations: true
+
+    - name: Check compiler cache availability
+      shell: bash
+      run: |
+        if ! sccache rustc -vV; then
+          echo "::warning::Compiler cache unavailable. Compile directly with rustc."
+          echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+        fi
+        echo "SCCACHE_IGNORE_SERVER_IO_ERROR=1" >> "$GITHUB_ENV"

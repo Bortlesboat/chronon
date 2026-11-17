@@ -13,9 +13,9 @@ keywords = ["profiler", "perf", "stackpulse", "python"]
 workspace = true
 
 [dependencies]
-chronon-formats = { path = "../chronon-formats" }
-chronon-native-engine = { path = "../chronon-native-engine" }
-chronon-process = { path = "../chronon-process" }
+chronon-formats = { version = "=0.17.1", path = "../chronon-formats" }
+chronon-native-engine = { version = "=0.17.1", path = "../chronon-native-engine" }
+chronon-process = { version = "=0.17.1", path = "../chronon-process" }
 rustc-hash.workspace = true
 tempfile.workspace = true
 
