@@ -24,3 +24,6 @@ mach2 = "0.4"
 
 [lib]
 bench = false
+
+[features]
+experimental-event-wait = []

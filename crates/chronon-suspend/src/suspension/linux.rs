@@ -504,7 +504,7 @@ impl ProcessController {
             None => return Err(Error::ThreadNotFound { tid: native_tid }),
         };
 
-        match self.wait_for_owned_stop(tid, generation, STOP_WAIT_TIMEOUT)? {
+        match self.wait_for_owned_stop_configured(tid, generation, STOP_WAIT_TIMEOUT)? {
             DeferredThreadStop::Stopped(stopped) => Ok(stopped),
             DeferredThreadStop::Pending(_) => Err(Error::OperationTimedOut {
                 operation: "wait for PTRACE_INTERRUPT",
@@ -558,7 +558,7 @@ impl ProcessController {
             None => return Err(Error::ThreadNotFound { tid: native_tid }),
         };
 
-        let stop = self.wait_for_owned_stop(tid, generation, timeout)?;
+        let stop = self.wait_for_owned_stop_configured(tid, generation, timeout)?;
         if matches!(stop, DeferredThreadStop::Pending(_)) && !timeout.is_zero() {
             self.log_pending_task_state(tid);
         }
@@ -1086,3 +1086,21 @@ impl Drop for ProcessController {
 #[cfg(test)]
 #[path = "linux_tests.rs"]
 mod tests;
+
+#[cfg(feature = "experimental-event-wait")]
+mod event_wait;
+
+impl ProcessController {
+    fn wait_for_owned_stop_configured(
+        &mut self,
+        target: i32,
+        generation: u64,
+        timeout: Duration,
+    ) -> Result<DeferredThreadStop> {
+        #[cfg(feature = "experimental-event-wait")]
+        if crate::experimental_event_wait::enabled() {
+            return self.wait_for_owned_stop_event(target, generation, timeout);
+        }
+        self.wait_for_owned_stop(target, generation, timeout)
+    }
+}

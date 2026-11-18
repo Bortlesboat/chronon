@@ -147,7 +147,7 @@ impl ProcessController {
                     if per_thread_timeout.is_zero() {
                         continue;
                     }
-                    match self.wait_for_owned_stop(tid, generation, per_thread_timeout) {
+                    match self.wait_for_owned_stop_configured(tid, generation, per_thread_timeout) {
                         Ok(DeferredThreadStop::Stopped(_)) => {
                             made_progress |= self.detach_single_thread(tid);
                         }

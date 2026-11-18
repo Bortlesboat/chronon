@@ -115,3 +115,12 @@ pub use suspension::{ProcessController, StoppedThread, ThreadId, ThreadStopped};
 
 #[cfg(target_os = "linux")]
 pub use suspension::{reap_process, DeferredThreadStop, ReapProcessOutcome};
+
+#[cfg(all(target_os = "linux", feature = "experimental-event-wait"))]
+mod experimental_event_wait;
+#[cfg(all(target_os = "linux", feature = "experimental-event-wait"))]
+pub use experimental_event_wait::{
+    configure_experimental_event_wait_child, enable_experimental_event_wait,
+    experimental_event_wait_stats, restore_experimental_event_wait_mask_in_child,
+    ExperimentalEventWaitStats,
+};
