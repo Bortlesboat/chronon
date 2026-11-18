@@ -124,3 +124,8 @@ pub use experimental_event_wait::{
     experimental_event_wait_stats, restore_experimental_event_wait_mask_in_child,
     ExperimentalEventWaitStats,
 };
+
+#[cfg(all(target_os = "linux", feature = "bench-stop-wait"))]
+pub use experimental_event_wait::{
+    benchmark_drain_notification, benchmark_notification_wait, benchmark_with_notification_lease,
+};

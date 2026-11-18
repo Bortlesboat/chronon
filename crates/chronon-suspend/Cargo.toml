@@ -27,3 +27,15 @@ bench = false
 
 [features]
 experimental-event-wait = []
+bench-stop-wait = ["experimental-event-wait"]
+
+[dev-dependencies]
+serde_json = "1.0"
+
+[[example]]
+name = "stop_wait"
+required-features = ["bench-stop-wait"]
+
+[[example]]
+name = "event_wait_checks"
+required-features = ["bench-stop-wait"]

@@ -1087,6 +1087,8 @@ impl Drop for ProcessController {
 #[path = "linux_tests.rs"]
 mod tests;
 
+#[cfg(all(feature = "bench-stop-wait", not(test)))]
+mod benchmark_wait;
 #[cfg(feature = "experimental-event-wait")]
 mod event_wait;
 

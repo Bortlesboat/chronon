@@ -397,6 +397,32 @@ impl WaitLease {
     }
 }
 
+#[cfg(feature = "bench-stop-wait")]
+pub fn benchmark_drain_notification() -> Result<()> {
+    let lease = try_lease().expect("benchmark owns notifications");
+    lease.drain_one()
+}
+
+#[cfg(feature = "bench-stop-wait")]
+pub fn benchmark_notification_wait(timeout: std::time::Duration) -> Result<()> {
+    let lease = try_lease().expect("benchmark owns notifications");
+    let deadline = Instant::now() + timeout;
+    lease.drain_one()?;
+    loop {
+        let expirations = TIMER_EXPIRATIONS.load(Ordering::Relaxed);
+        lease.wait_until(deadline)?;
+        if Instant::now() >= deadline || TIMER_EXPIRATIONS.load(Ordering::Relaxed) == expirations {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(feature = "bench-stop-wait")]
+pub fn benchmark_with_notification_lease<R>(run: impl FnOnce() -> R) -> R {
+    let _lease = try_lease().expect("benchmark owns notifications");
+    run()
+}
+
 pub(crate) fn long_waits_only() -> bool {
     NOTIFICATIONS
         .get()
