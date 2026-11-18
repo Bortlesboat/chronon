@@ -112,6 +112,7 @@ nav:
     - How-To Guides: guide/how-to.md
     - Concepts: guide/concepts.md
     - CLI Reference: guide/cli-reference.md
+    - LLM Support: guide/llm-support.md
   - Python API:
     - python-api/index.md
     - Tutorial: python-api/tutorial.md
