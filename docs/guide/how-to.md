@@ -13,27 +13,24 @@ For background on the concepts behind these recipes, see
 
 ## How to inspect local variables
 
-You are debugging a live process or core dump and want to see what
-values local variables and arguments hold at the moment of capture.
+You want to inspect local variables and arguments in a live process or core dump.
 
 ```bash
 chronon dump --pid 12345 --locals
 chronon dump --core /tmp/core.12345 --locals
 ```
 
-With `--locals`, each Python frame shows its arguments and local
-variables inline, with values color-coded by type (strings in green,
-numbers in yellow, None/booleans in magenta, containers in blue). User
-objects expand to their attributes (instance dicts, split-key dicts,
-slotted classes walked across the MRO), so a custom class shows as
-`attr=value` pairs rather than an opaque `<ClassName at 0x...>`.
-Dunders and internal slots are hidden by default, and the per-object
-attribute count is capped with an overflow marker so a wide instance
-does not drown the rest of the frame.
+With `--locals`, each Python frame shows arguments and local variables with colors for their types.
+Strings are green, numbers are yellow, None and booleans are magenta, and containers are blue.
+User objects expand to attributes such as `attr=value`.
+This includes instance dictionaries, split-key dictionaries, and slotted classes across the MRO.
 
-When you are debugging the interpreter state itself (slots, dunders,
-internal refs), pass `--locals=verbose` to lift the dunder filter and
-the visible-attribute cap:
+Chronon hides dunders and internal slots by default.
+It limits the number of visible attributes per object.
+An overflow marker identifies objects with more attributes.
+
+To inspect interpreter details such as slots, dunders, or internal references, use `--locals=verbose`.
+This removes the dunder filter and the limit on visible attributes:
 
 ```bash
 chronon dump --pid 12345 --locals=verbose
@@ -42,10 +39,10 @@ chronon dump --pid 12345 --locals=verbose
 The same traversal quotas still apply, so verbose output stays
 bounded.
 
-Values are read directly from remote memory without executing any code
-in the target, so `--locals` is safe for production processes and core
-dumps. Large or deeply nested objects are automatically truncated with
-`...` markers, and circular references are shown as `<recursion>`.
+Chronon reads values from remote memory without code execution in the target.
+Use this with live production processes or core dumps.
+It truncates large or deeply nested objects with `...` markers.
+Circular references appear as `<recursion>`.
 
 For implementation details on how values are extracted and rendered, see
 [Internals: Local Variable Inspection](../internals/locals.md).
@@ -54,8 +51,8 @@ For implementation details on how values are extracted and rendered, see
 
 ## How to profile in CPU mode
 
-You have a program that mixes computation and I/O, and you want to focus
-on the compute hotspots without the I/O noise cluttering the picture.
+Your program mixes computation and I/O.
+Use CPU mode to focus on CPU-active stacks.
 
 The default (`--mode wall`) records every sample regardless of thread
 state, which means `time.sleep()`, network waits, and lock contention all
@@ -66,25 +63,22 @@ chronon run --mode cpu -- python3 pipeline.py
 chronon run --mode cpu --pid 12345 --duration 30
 ```
 
-CPU mode discards samples taken while the thread is sleeping or blocked
-on I/O. The resulting flamegraph shows only the code that was actively
-executing on a CPU core when each sample was taken.
+CPU mode excludes samples from threads that sleep or block on I/O.
+The flamegraph shows stacks with OS state that indicates CPU activity.
+On Linux, this also includes runnable threads that wait on a run queue.
 
-The practical workflow is to run both modes on the same program and
-compare. If a function is prominent in the wall-clock profile but absent
-from the CPU profile, it is I/O-bound: the time is spent waiting, not
-computing. If a function appears in both, it is a genuine compute
-hotspot and worth optimizing algorithmically. The total sample count
-between wall and CPU profiles is itself informative: a large drop tells
-you the program is heavily I/O-bound.
+Capture both wall and CPU profiles of the same workload.
+A function present only in wall mode can account for I/O or lock waits.
+A function present in both can account for CPU work.
+Compare the stacks before you select an optimization.
 
 ---
 
 ## How to identify GIL contention
 
-You have a multithreaded Python program that is not scaling with thread
-count. Adding more threads has not improved throughput, or it has gotten
-worse. You suspect the GIL is the culprit.
+Your multithreaded program does not scale with thread count.
+More threads do not improve throughput, or they reduce it.
+You suspect GIL contention.
 
 GIL mode records samples only when the thread holds Python's global
 interpreter lock:
@@ -93,52 +87,47 @@ interpreter lock:
 chronon run --mode gil --pid 12345 --duration 60
 ```
 
-Functions that dominate a GIL profile monopolize the interpreter
-and prevent other Python threads from running. The key diagnostic
-technique is to compare a CPU profile with a GIL profile of the same
-workload. A function that is prominent in CPU mode but nearly absent in
-GIL mode releases the GIL during its computation (this is typical of
-NumPy, OpenSSL, and other well-written C extensions). A function that
-is prominent in both CPU and GIL mode holds the interpreter lock the
-entire time and blocks all other Python threads for its duration.
+Functions that dominate a GIL profile account for many samples with the lock held.
+Compare CPU and GIL profiles of the same workload.
+A function with many CPU samples but few GIL samples can release the lock during computation.
+NumPy and OpenSSL often do this in C extensions.
+A function that appears in both profiles does CPU work with the lock held.
 
-For a concrete example showing `matrix_multiply` (NumPy, releases
+For an example with `matrix_multiply` (NumPy, releases
 the GIL) versus `python_aggregation` (pure Python, holds the GIL), with
 side-by-side flamegraphs, see
 [Concepts: Profiling modes and thread state](concepts.md#profiling-modes-and-thread-state).
 
-For the richest GIL analysis, combine GIL mode with the Gecko output
-format, which adds timeline markers showing exactly when each thread
-acquires and releases the lock:
+Use Gecko output to inspect GIL state on a timeline.
+The markers show sampled lock state for each thread:
 
 ```bash
-chronon run --mode gil --duration 60 --format gecko -o gil.gecko.json --pid 12345
+chronon run --duration 60 --format gecko -o gil.gecko.json --pid 12345
 ```
+
+Gecko output requires the default wall mode.
+Chronon collects full thread-state data internally for its timeline markers.
 
 !!! warning "Do not read GIL mode as total CPU cost"
 
     GIL mode answers "who holds the interpreter lock," not "who burns
     CPU." A function can use 80% of CPU time yet hold the GIL for only
-    1% of it. Always compare CPU and GIL profiles together before
-    deciding where to spend optimization effort.
+    1% of it. Always compare CPU and GIL profiles together before you select an optimization.
 
 ---
 
 ## How to find slow imports
 
-You are profiling a startup-heavy script. Chronon shows you the slow
-import directly: by default, each importlib region is collapsed into
-a single `<import foo.bar>` synthetic frame naming the module being
-loaded, and the underlying bootstrap tower is hidden.
+You want to find slow imports during startup.
+Chronon combines each importlib region into a synthetic frame such as `<import foo.bar>`.
+The frame names the module and hides the importlib bootstrap frames.
 
 ```bash
 chronon run -- python3 startup.py
 ```
 
-A fat `<import torch>` in the resulting flamegraph immediately tells
-you where startup time went, where the same workload used to show an
-indistinguishable wall of `_find_and_load_unlocked` / `_gcd_import` /
-`_call_with_frames_removed` stacks.
+A wide `<import torch>` frame shows that the import accounts for many samples.
+Without this grouping, the same work appears across importlib functions such as `_find_and_load_unlocked`, `_gcd_import`, and `_call_with_frames_removed`.
 
 If you need the raw bootstrap tower back, for example to debug the
 import machinery itself, pass `--show-importlib`:
@@ -164,37 +153,29 @@ Under the default capture, the bootstrap frames are already gone, so
 
 _(This mode requires **Python 3.15** in order to read the per-thread exception state.)_
 
-You suspect that exception handling is costing more than it should.
-Perhaps your code uses exceptions for control flow (like `StopIteration`
-in iterators, or `KeyError` for dictionary lookups), and you want to
-measure the overhead.
+You suspect that exception handling adds overhead.
+Your code can use exceptions for control flow, such as `StopIteration` in iterators or `KeyError` for dictionary lookups.
+Use exception mode to inspect that work.
 
-Exception mode records samples only when a thread has an active
-exception, either during propagation (after `raise` but before being
-caught) or inside an `except` block where exception information is
-still present in the thread state:
+Exception mode records samples only when a thread has an active exception.
+This includes exception propagation and execution inside an `except` block with exception information in the thread state:
 
 ```bash
 chronon run --mode exception --pid 12345 --duration 30
 ```
 
-Functions that never raise vanish entirely from the profile. What
-remains is a focused picture of where your program spends time handling
-exceptions. This is particularly useful for finding hidden costs in
-try/except patterns that fire frequently, or for understanding which
-exception handlers are the most expensive.
+Exception mode focuses the profile on exception activity.
+Use it to inspect frequently used exception handlers or exceptions for control flow.
 
 ---
 
 ## How to use blocking mode for consistent stacks
 
-You are seeing a high failed sample count in your profiles, or
-`--show-stats` reports significant `Incomplete walk` errors. This
-happens because Chronon's default non-blocking mode reads the target's
-memory while the target is still running, and threads that change their
-stack mid-read produce torn (inconsistent) frame chains that the
-profiler must discard. This may occur during rapid generator switching, or in
-async code.
+Your profile has many failed samples, or `--show-stats` reports many `Incomplete walk` errors.
+Default nonblocking capture reads memory while target threads execute.
+A thread can change its stack between reads and produce an inconsistent frame chain.
+Chronon discards that sample.
+Rapid generator switches and async code can increase this failure rate.
 
 Blocking mode suspends threads briefly for each sample, reads the stack,
 then resumes:
@@ -203,22 +184,20 @@ then resumes:
 chronon run --blocking --rate 1k -- python3 pipeline.py
 ```
 
-This guarantees consistent snapshots at the cost of higher overhead.
-The trade-off is straightforward: non-blocking mode is faster and has
-near-zero impact on the target, but some samples will be discarded.
-Blocking mode keeps every sample but briefly pauses the target on each
-one.
+Blocking mode prevents target stack changes during capture.
+It adds a short pause to each sample and increases overhead.
+Default nonblocking mode avoids that pause, but inconsistent reads can cause failed samples.
+Blocking mode can also fail for reasons unrelated to stack changes.
 
-Start with non-blocking mode (the default) and check `--show-stats`.
-If `Incomplete walk` errors are below a few percent, the statistical
-impact is negligible and you should stay with non-blocking. Switch to
-blocking only when those errors are significant for your workload.
+Start with nonblocking mode (the default).
+Inspect `--show-stats`.
+If `Incomplete walk` errors are below a few percent, keep nonblocking mode.
+Use blocking mode when those errors affect your analysis.
 
 !!! warning
 
     Use moderate sampling rates with blocking mode (`--rate 1k` or
-    lower). At very high rates, the target spends more time stopped than
-    running, causing significant slowdown. Start at `--rate 1k` and
+    lower). High rates can make target suspension a large part of elapsed time. Start at `--rate 1k` and
     increase only if you need finer resolution.
 
 For the full technical details on torn stacks and suspension mechanics,
@@ -228,9 +207,8 @@ see [Internals: Blocking vs Non-blocking](../internals/blocking-mode.md).
 
 ## How to capture hybrid Python + native stacks
 
-A flamegraph shows a Python function consuming most of the profile, but
-you suspect the real work is happening inside a C extension it calls.
-The default Python-only profile stops at the Python wrapper.
+A Python function accounts for most samples, but you suspect a C extension does the work.
+The default Python profile shows the caller without the native frames.
 
 Enable hybrid stacks with `--native`:
 
@@ -239,12 +217,10 @@ chronon run --native -- python3 pipeline.py
 chronon run --native --pid 12345
 ```
 
-With `--native`, each sample captures both the C-level call stack (via
-DWARF unwinding) and the Python frame chain, then merges them into a
-single unified trace. The profiler identifies where Python's bytecode
-evaluation loop appears in the native stack and replaces those frames
-with the corresponding Python frames, preserving native frames from C
-extensions, system libraries, and the Python runtime.
+With `--native`, each sample combines a native stack and a Python frame chain.
+Chronon finds the bytecode evaluation loop in the native stack.
+It replaces those runtime frames with the associated Python frames.
+The result retains native frames from extensions, system libraries, and the Python runtime.
 
 ### Example
 
@@ -274,8 +250,7 @@ if __name__ == "__main__":
 
 Without `--native`, the flamegraph shows Python functions only. You can
 see that `compute_risk` dominates, but the flamegraph stops at NumPy's
-Python wrapper `svd`; you cannot see what the C code inside LAPACK is
-doing.
+Python wrapper `svd`. The profile does not show the C functions inside LAPACK.
 
 ```bash
 chronon run -- python3 native_demo.py
@@ -284,7 +259,7 @@ chronon run -- python3 native_demo.py
 <div class="flamegraph-embed">
   <object class="flamegraph-svg" type="image/svg+xml" data="../../images/native_python_only.svg"
           aria-label="Python-only flamegraph">
-    <img src="../../images/native_python_only.svg" alt="Python-only flamegraph" />
+    <img src="../images/native_python_only.svg" alt="Python-only flamegraph" />
   </object>
   <div class="caption">Python-only - hover to inspect, click to zoom, Ctrl+F to search</div>
 </div>
@@ -303,7 +278,7 @@ chronon run --native -- python3 native_demo.py
 <div class="flamegraph-embed flamegraph-embed--scrollable">
   <object class="flamegraph-svg" type="image/svg+xml" data="../../images/native_hybrid.svg"
           aria-label="Hybrid flamegraph showing Python and native frames">
-    <img src="../../images/native_hybrid.svg" alt="Hybrid flamegraph showing Python and native frames" />
+    <img src="../images/native_hybrid.svg" alt="Hybrid flamegraph showing Python and native frames" />
   </object>
   <div class="caption">Hybrid mode - hover to inspect, click to zoom, Ctrl+F to search</div>
 </div>
@@ -317,27 +292,123 @@ blanket default.
 !!! note
 
     At maximum sample rate, `--native` can cause ~75% slowdown on the
-    profiler (not the target). Chronon warns about this and suggests
-    using `--rate 100k` or lower.
+    profiler (not the target). Chronon warns about this and suggests `--rate 100k` or lower.
+
+---
+
+## How to profile JIT-compiled code
+
+Your Python application calls generated machine code, such as a Numba function.
+A Python-only profile attributes that work to the Python caller.
+On 64-bit Linux, native capture can resolve generated functions when the
+runtime publishes GDB JIT registrations and unwind information.
+
+### Numba example
+
+Install Numba into a supported Python environment:
+
+```bash
+python3 -m pip install numba
+```
+
+Save this program as `jit_demo.py`:
+
+```python
+--8<-- "docs/guide/examples/jit_demo.py"
+```
+
+Enable Numba debug information before compilation.
+Capture hybrid stacks:
+
+```bash
+NUMBA_DEBUGINFO=1 chronon run --native -o jit.svg -- python3 jit_demo.py
+```
+
+Open `jit.svg` and search for `accumulate`.
+The native frames can show the generated function as a callee of its Python caller.
+The initial compilation also appears in the profile.
+
+### LLVM JITs
+
+Chronon can also inspect LLVM JIT code on 64-bit Linux when the runtime
+publishes GDB JIT registrations with generated ELF objects.
+LLVM's [MCJIT debugger support](https://llvm.org/docs/DebuggingJITedCode.html)
+implements this interface.
+ORC applications can publish registrations through facilities such as
+[`ELFDebugObjectPlugin`](https://llvm.org/docs/doxygen/classllvm_1_1orc_1_1ELFDebugObjectPlugin.html).
+The runtime must enable this support before capture.
+
+The executable or a mapped library must expose `__jit_debug_descriptor` for registry discovery.
+The registered objects must describe the runtime code addresses.
+Readable, relocated `.eh_frame` data lets Chronon unwind through the generated code.
+
+For a standalone LLVM JIT application, use native-only capture:
+
+```bash
+chronon run --native-only -o llvm-jit.svg -- ./my-jit-program
+```
+
+Replace `./my-jit-program` with your executable.
+For an LLVM JIT inside a Python application, use `--native` to retain Python callers.
+Open the profile and search for a generated function name.
+
+LLVM use alone does not guarantee that a runtime publishes the required registrations.
+Configure its GDB JIT support before launch.
+`NUMBA_DEBUGINFO=1` applies to Numba, not to every LLVM JIT.
+The source-location limits below also apply to LLVM JIT code.
+
+### Perf capture and attachment
+
+For Numba perf capture on Linux, enable `NUMBA_DEBUGINFO=1`:
+
+```bash
+NUMBA_DEBUGINFO=1 chronon run --perf --format binary -o jit.bin -- python3 jit_demo.py
+chronon replay jit.bin -o jit-perf.svg
+```
+
+For attachment to a Numba application, start the target with `NUMBA_DEBUGINFO=1`.
+An environment variable on Chronon cannot change code that the target already compiled.
+For perf attachment, Python frames resolve only if the target already runs
+with `-X perf` or `PYTHONPERFSUPPORT=1`.
+Without Python perf support, Chronon gives a warning and records the other frames.
+See [CLI Reference: Perf mode](cli-reference.md#stack-options).
+
+### Limits and incomplete stacks
+
+Generated names do not imply generated source locations. Chronon does not
+read JIT source locations. A runtime without GDB JIT registrations can still
+produce unresolved addresses or incomplete stacks.
+
+Chronon checks for registrations at most once every 100 ms, except after mapping changes.
+It can miss registrations that exist for less than that interval.
+Perf copies at most 65,528 bytes of user stack per event.
+For larger generated frames, compare native capture with a larger stack copy:
+
+```bash
+NUMBA_DEBUGINFO=1 chronon run --native --native-stack-size 1048576 \
+  -o jit-large-stack.svg -- python3 jit_demo.py
+```
+
+Core-file dumps also support JIT frames with `--native` or `--native-only`.
+The core must contain the registrations, generated ELF images, and unwind data.
+The original executable and shared libraries must remain available.
+See [Linux JIT code](../internals/native-unwinding.md#linux-jit-code) for the full limits.
 
 ---
 
 ## How to profile a non-Python binary
 
-You want to profile a compiled executable (C, C++, Rust, Go) that is
-not a Python process at all, or you want pure C-level stacks without
-any Python frame merging.
+You want to profile a compiled executable such as a C, C++, Rust, or Go program.
+Use native-only capture to inspect its stacks without Python frame integration.
 
 ```bash
 chronon run --native-only -- /usr/bin/myapp arg1 arg2
 chronon run --native-only --pid 12345
 ```
 
-The `--native-only` flag skips Python runtime detection entirely and
-profiles the target as a plain native binary. It captures C-level stack
-traces using DWARF unwinding, exactly like `--native` does for the
-native portion of hybrid stacks, but without looking for Python frames
-at all. This works on any executable, not just Python processes.
+`--native-only` skips Python runtime detection and captures native stacks with DWARF unwind information.
+It uses the same native stack capture as `--native`, but does not search for Python frames.
+Use it with any native executable.
 
 ---
 
@@ -350,7 +421,7 @@ instead, which are not useful for analysis.
 
 ### Linux: local debug files and debuginfod
 
-Chronon resolves native symbols using multiple sources, checked in
+Chronon resolves native symbols from multiple sources, checked in
 priority order:
 
 **1. GSYM sidecars.** In `full` mode, Chronon memory-maps a prebuilt GSYM file
@@ -366,7 +437,7 @@ gsymtool convert ./app -o ./app.gsym
 When the file is missing, Chronon continues with DWARF. Pass `--with-gsym` (which
 implies `--native-symbols full`) or set `CHRONON_WITH_GSYM=true` to build missing files in the background. A child at
 niceness 19 converts one file at a time, verifies it, and publishes it to the
-per-user cache. Running symbolizers check for new files between batches.
+per-user cache. Active symbolizers check for new files between batches.
 
 `CHRONON_GSYM_CACHE_DIR` selects the cache at runtime. Custom builds can set
 `CHRONON_DEFAULT_GSYM_CACHE_DIR`. Without either override, Chronon uses
@@ -412,6 +483,47 @@ Xcode generates these automatically for debug builds.
 
 ---
 
+## How to profile subinterpreters
+
+Your application creates Python interpreters inside one process.
+By default, `chronon run` captures only the main interpreter, ID 0.
+Use `--subinterpreters` to include the other interpreters.
+This option differs from `--subprocesses`, which follows separate processes.
+
+This example requires CPython 3.14 or newer for
+[`concurrent.interpreters`](https://docs.python.org/3.14/library/concurrent.interpreters.html).
+Save the program as `subinterpreter_demo.py`:
+
+```python
+--8<-- "docs/guide/examples/subinterpreter_demo.py"
+```
+
+Capture the same workload with and without interpreter selection:
+
+```bash
+chronon run -o main-interpreter.svg -- python3.14 subinterpreter_demo.py
+chronon run --subinterpreters -f binary -o interpreters.bin -- python3.14 subinterpreter_demo.py
+chronon replay interpreters.bin -o all-interpreters.svg
+```
+
+The default profile excludes Python work inside `calculate` in the subinterpreter.
+The second profile includes that work.
+Search for `calculate` and `<interpreter` in `all-interpreters.svg`.
+
+When one interpreter calls another on the same OS thread, Chronon combines their frames into one stack.
+The combined stack counts as one sample.
+Frames such as `<interpreter 1>` mark the interpreter segments in that stack.
+Interpreter IDs depend on the target process.
+Threads that sleep remain visible in wall mode even after they release the GIL.
+
+`--subinterpreters` cannot accompany `--native-only` or `--perf`.
+With `--native --native-all-threads`, excluded interpreter threads can still
+appear as native stacks. `--subinterpreters` controls their Python frames.
+The Python API also accepts `subinterpreters=True`.
+See [Python API: Subinterpreters](../python-api/how-to.md#how-to-profile-subinterpreters).
+
+---
+
 ## How to profile subprocesses
 
 Your application spawns child processes through `multiprocessing`,
@@ -432,13 +544,12 @@ have to be Python: a worker started through a shell script or another
 launcher is found too. Each profiler runs until its own process exits,
 even if the parent that started it is already gone.
 
-In `--perf` mode, `--subprocesses` uses perf inheritance instead of spawning
-child Chronon profilers. Child process samples are written into the same output
+In `--perf` mode, `--subprocesses` uses perf inheritance without separate child Chronon profilers. Child process samples are written into the same output
 as the root process.
 
 ### Example
 
-A program that spawns four worker processes, each doing matrix math:
+A program that spawns four worker processes, each with matrix computations:
 
 ```python
 # subprocess_demo.py
@@ -475,9 +586,9 @@ chronon run --subprocesses -o profile.svg -- python3 subprocess_demo.py
 ● Tracking subprocess 97588 -> profile.97588.svg
 ● Tracking subprocess 97589 -> profile.97589.svg
 
-● Collected 182,807 samples in 0.4s
+● Collected 200 sample records in 2.0s
 ● Writing to profile.svg...
-● profile.svg written successfully!
+● Wrote profile to profile.svg
 ● Shutting down 4 subprocess profiler(s)...
 ● Subprocess shutdown complete
 ● Subprocess summary: 4 discovered, 4 attached, 0 exited before attach
@@ -507,7 +618,7 @@ PID inserted before the extension:
 ### Poll interval
 
 The `--poll-interval` flag controls how frequently Chronon checks for
-new children. It accepts unit suffixes (`100ms`, `1s`); a bare number
+new children. It accepts unit suffixes (`100ms`, `1s`). A bare number
 is treated as milliseconds:
 
 ```bash
@@ -515,35 +626,73 @@ chronon run --subprocesses --poll-interval 100ms -- python3 parallel_etl.py
 ```
 
 The default is `500ms`. Lower values detect children faster but consume
-more resources. Higher values reduce overhead but may miss very
+more resources. Higher values reduce overhead but can miss very
 short-lived processes.
 
-When using `--native-only`, subprocess tracking profiles every process
+With `--native-only`, subprocess capture profiles every process
 in the tree regardless of whether it is Python. In the default mode,
 only Python processes are profiled.
 
 ### Processes whose parent has exited
 
 A launcher can start a worker and exit at once
-(`sh -c 'python3 worker.py &'`), leaving the worker with no parent inside
-the tree. Chronon recognises it by the process group it inherited from
+(`sh -c 'python3 worker.py &'`), so the worker no longer has a parent inside the tree. Chronon recognizes it by the process group it inherited from
 the tree. Two limits follow:
 
 - A worker that also leaves the process group (`setsid`,
   `start_new_session=True`) is missed.
 - Where every command shares one process group (a script, a CI job, a
-  container entrypoint), an unrelated process from that group can be
-  picked up.
+  container entrypoint), Chronon can also include unrelated processes from that group.
+
+---
+
+## How to identify threads by name
+
+Your profile has many worker threads, and numeric thread IDs are difficult to compare.
+On Linux, Chronon reads OS thread names from `/proc/<pid>/task/<tid>/comm`.
+Firefox Profiler, Speedscope, and Perfetto display these names.
+Binary capture retains the names through replay and merge.
+
+For a small example, save this program as `named_threads.py`:
+
+```python
+import threading
+import time
+
+worker = threading.Thread(name="io-worker", target=time.sleep, args=(5,))
+worker.start()
+worker.join()
+```
+
+Use CPython 3.14 or newer, which sets the OS name when a thread starts:
+
+```bash
+chronon run -f binary -o threads.bin -- python3.14 named_threads.py
+chronon replay threads.bin -f gecko -o threads.gecko.json
+```
+
+Open `threads.gecko.json` in Firefox Profiler and find `io-worker`.
+Use wall mode for this example because the worker sleeps.
+CPU mode and perf capture exclude idle time.
+
+Chronon reads OS names independently of Python's `Thread.name` attribute.
+Older Python versions do not automatically copy that attribute to the OS.
+Linux limits OS thread names to 15 bytes.
+Chronon refreshes names at most once per second, so it can miss brief name changes.
+If a name is unavailable, the profile retains the thread ID.
+See [Python thread names](https://docs.python.org/3.14/library/threading.html#threading.Thread.start)
+for the Python behavior.
 
 ---
 
 ## How to label profiles and tell captures apart
 
-Use labels to distinguish repeated captures of the same program, including
+Use labels to distinguish repeated captures of the same program, such as
 per-worker captures merged into one profile.
 
-Every profile already records the capture host, user, pid, command line,
-and timestamp automatically. Add your own labels on top with `--label`:
+Binary profiles retain the capture host, user, PID, command line, and timestamp.
+Other output formats retain different subsets of this metadata.
+Add your own capture labels with `--label`:
 
 ```bash
 chronon run --label rank=0 --label job=nightly \
@@ -552,7 +701,7 @@ chronon run --label rank=0 --label job=nightly \
 
 To pull a label from the target process's environment, use `--label-from-env`.
 This is useful for scheduler-provided values such as `SLURM_PROCID`. A
-bare name reuses the variable name as the label; `label=VAR` renames it.
+bare name reuses the variable name as the label. `label=VAR` renames it.
 Variables that are not set on the target are skipped:
 
 ```bash
@@ -560,8 +709,9 @@ chronon run --label-from-env rank=SLURM_PROCID --label-from-env EXPERIMENT \
     -f binary -o worker.chronon -- python train.py
 ```
 
-Repeating a key keeps the last value (`--label rank=0 --label rank=1` records
-`rank=1`), so every output format agrees on what a label means.
+A repeated key keeps the last value.
+For example, `--label rank=0 --label rank=1` records `rank=1`
+in formats that retain capture labels.
 
 Labels are stored per process, so a merge preserves the labels from every rank:
 
@@ -573,13 +723,13 @@ Inspect what a profile recorded with `chronon replay`, which prints the
 metadata in its header:
 
 ```bash
-chronon replay rank0.chronon -f binary -o /dev/null
+chronon replay rank0.chronon -f binary -o rank0-inspected.chronon
 ```
 
 ```
 ● Profile metadata
   ...
-  Profiler: chronon 0.11.0
+  Profiler: chronon 0.17.1
   Process: 40264
     Host: worker-07
     User: alice
@@ -588,10 +738,90 @@ chronon replay rank0.chronon -f binary -o /dev/null
     Label job: nightly
 ```
 
+This command also writes a binary copy to `rank0-inspected.chronon`.
+Use a regular file as the replay destination.
+
 The metadata round-trips through replay and merge, and the Python API
 exposes it via `Profile.host`, `.user`, `.command_line`, `.labels`, and
 `.processes`. See
 [CLI Reference: Capture metadata](cli-reference.md#capture-metadata).
+
+---
+
+## How to send profiles to Pyroscope
+
+You want profiles from several processes in one server, with labels for each service or job.
+Chronon uploads pprof windows during capture. The application does not need
+OpenTelemetry instrumentation for this workflow.
+
+### Start a local server
+
+For a local Docker session, start Pyroscope in a separate terminal:
+
+```bash
+docker run --rm --name chronon-pyroscope -p 127.0.0.1:4040:4040 grafana/pyroscope:latest
+```
+
+Wait for the server's readiness endpoint to return HTTP 200:
+
+```bash
+curl --fail --retry 120 --retry-connrefused --retry-delay 1 http://127.0.0.1:4040/ready
+```
+
+The server can return HTTP 503 during startup.
+This example uses a temporary container without persistent storage.
+For server deployment and Grafana configuration, see
+[Get started with Pyroscope](https://grafana.com/docs/pyroscope/latest/get-started/).
+
+### Capture and view a profile
+
+The commands below use `pipeline.py` as the application entry point.
+Replace it with your own script.
+
+Send CPU samples to the server with an explicit service name:
+
+```bash
+chronon run --mode cpu -d 30s -f pyroscope \
+  --pyroscope-base-url http://127.0.0.1:4040 \
+  --pyroscope-service-name data-pipeline \
+  --pyroscope-label environment=local \
+  -- python3 pipeline.py
+```
+
+Open the server at `http://127.0.0.1:4040`, or select its Pyroscope data source in Grafana.
+Select `service_name=data-pipeline`, the `process_cpu` series, and the capture time range.
+This series contains `cpu` sample values in nanoseconds.
+Wall-mode captures instead use the `wall` series.
+The default upload interval is 10 seconds. Chronon flushes the final window at shutdown.
+
+To retain a local capture too, repeat `--format`:
+
+```bash
+chronon run --mode cpu -d 30s -f binary -f pyroscope -o pipeline.bin \
+  --pyroscope-service-name data-pipeline -- python3 pipeline.py
+chronon replay pipeline.bin -o pipeline.svg
+```
+
+Chronon sends the same samples to both outputs.
+You can select one local format alongside Pyroscope.
+With only `-f pyroscope`, Chronon does not create a local profile file.
+
+### Authentication and upload failures
+
+For a remote server, use its base URL and required credentials.
+Use one of `CHRONON_PYROSCOPE_BASIC_AUTH=USER:PASSWORD` or
+`CHRONON_PYROSCOPE_BEARER_TOKEN=TOKEN` in the profiler's environment.
+`--pyroscope-tenant-id` sets `X-Scope-OrgID` for a multi-tenant server.
+These options describe the upload connection, independently of application labels.
+
+Uploads use a bounded queue. The default queue holds six windows and drops
+the oldest when full. Repeated upload failures can therefore leave gaps in remote data.
+A simultaneous local capture retains its own output.
+Check warnings, server readiness, authentication, and the selected time range
+when profiles are missing.
+See [Pyroscope options](cli-reference.md#output-options) for timeouts, retries, and headers.
+
+To connect profiles to traces, continue with the OpenTelemetry guide below.
 
 ---
 
@@ -703,10 +933,8 @@ Musl-based processes do not produce span labels through this reader.
 
 ## How to analyze a core dump
 
-A Python process crashed and the operating system wrote a core dump. You
-want to extract the Python stack traces to understand what the process
-was doing at the moment of the crash. This is post-mortem debugging: the
-process is gone, but its memory image survives.
+A Python process crashed and the OS wrote a core dump.
+Use the saved memory image to inspect Python stacks at the time of the crash.
 
 This feature is available on **Linux only**.
 
@@ -722,16 +950,13 @@ This feature is available on **Linux only**.
     chronon dump --core /path/to/core --native --lib-method auto
     ```
 
-Chronon reads the core file, locates the Python runtime structures in
-the saved memory image, and walks the frame chains exactly as it would
-for a live process. The output shows full stack traces for every thread,
-with function names, filenames, and line numbers. The same code path is
-used for core dumps and live processes.
+Chronon reads the core file, finds Python runtime structures, and walks the saved frame chains.
+The output shows thread stacks with function names, filenames, and line numbers.
+Core dumps and live processes use the same stack capture code.
 
-Adding `--native` produces hybrid Python + C traces, showing the
-complete call chain from `main()` through C extensions into Python. This
-is particularly useful for crashes in C extensions, where the Python
-backtrace alone may not show the actual crash site.
+Use `--native` for hybrid Python and C stacks.
+They show the call chain through native functions and Python frames.
+This helps with extension crashes whose Python stack does not identify the native crash location.
 
 ### Enabling core dumps on your system
 
@@ -750,16 +975,17 @@ This writes core dumps to `/tmp/core.<PID>`.
 
 ### Capturing a core from a running process
 
-You do not have to wait for a crash. `gcore` captures the memory of a
-running process without killing it:
+You do not have to wait for a crash.
+Use `gcore` to capture process memory without target termination:
 
 ```bash
 gcore -o /tmp/core 12345
 ```
 
-This creates `/tmp/core.12345` while leaving process 12345 running.
-This is useful for capturing the state of a misbehaving but still alive
-process.
+This creates `/tmp/core.12345`.
+The target resumes after `gcore` completes.
+See the [GDB gcore manual](https://sourceware.org/gdb/current/onlinedocs/gdb.html/gcore-man.html).
+Use it to inspect a process with incorrect behavior.
 
 ### Library discovery for symbol resolution
 
@@ -775,7 +1001,7 @@ chronon dump --core /path/to/core --lib-method nt-file
 
 **Rendezvous** uses the dynamic linker's `r_debug` structure to find
 loaded libraries and works in most cases. **NT_FILE** reads the
-`NT_FILE` note from the core file, which lists memory-mapped files; it
+`NT_FILE` note from the core file, which lists memory-mapped files. It
 is a fallback when rendezvous fails. **Auto** tries both.
 
 !!! tip "Method fallback strategy"
@@ -797,7 +1023,7 @@ interpreter's own metadata, so they work even without debug symbols.
 
 Core dumps can be large. A Python process with significant data in
 memory can produce multi-gigabyte core files. Use `gcore` for targeted
-capture rather than enabling system-wide core dumps.
+capture instead of system-wide core dumps.
 
 You can combine core dump analysis with live profiling. If a process
 crashes intermittently, use Chronon's live profiling (`run`) to
@@ -808,31 +1034,27 @@ crash. Same tool, same output format, same mental model.
 
 ## How to output to Firefox Profiler
 
-You need richer analysis than a static flamegraph provides: a timeline
-showing how behavior changes over the profiling session, per-thread
-views, GIL/CPU state markers, or an interactive call tree.
+Use Firefox Profiler for timelines, individual thread views, GIL/CPU markers, and interactive call trees.
 
 ```bash
 chronon run --format gecko -o profile.gecko.json -- python3 pipeline.py
 ```
 
 ```
-● Collected 522,810 samples in 2.0s
+● Collected 200 sample records in 2.0s
 ● Writing to profile.gecko.json...
-Gecko profile written to profile.gecko.json
-Open in Firefox Profiler: https://profiler.firefox.com/
+● Wrote profile to profile.gecko.json
+  Open at: https://profiler.firefox.com/
 ```
 
 To view the output, open
 [profiler.firefox.com](https://profiler.firefox.com/) in your browser and
-load the JSON file. The profiler runs entirely client-side; your data
+load the JSON file. The profiler runs entirely client-side. Your data
 never leaves your machine.
 
-The Firefox Profiler provides a timeline with colored markers showing
-GIL state transitions, CPU activity, and garbage collection. You can
-select a time range to analyze just that portion. It also offers a call
-tree view, a flamegraph view, and a marker chart showing interval
-markers for GIL held/released, CPU on/off, and GC activity.
+Firefox Profiler shows colored timeline markers for GIL state, CPU activity, and garbage collection.
+Select a time range to analyze that part of the capture.
+Call tree, flamegraph, and marker views provide other ways to inspect the same data.
 
 !!! tip
 
@@ -842,17 +1064,15 @@ markers for GIL held/released, CPU on/off, and GC activity.
 
 !!! note
 
-    When using Gecko format, Chronon automatically captures full thread
-    state metadata (GIL, CPU, GC) regardless of the `--mode` setting,
-    because the Firefox Profiler benefits from the complete picture.
+    Gecko output collects thread state metadata (GIL, CPU, GC) regardless of `--mode`.
+    Firefox Profiler uses these flags for its timeline markers.
 
 ---
 
 ## How to output to Speedscope
 
-You want the Sandwich view (callers and callees of a specific function),
-or you prefer Speedscope's interface and its Time Order view for
-understanding execution patterns that flamegraphs collapse.
+Use Speedscope for its Sandwich view of a function's callers and callees.
+Its Time Order view also shows changes during capture.
 
 ```bash
 chronon run --format speedscope -o profile.speedscope.json -- python3 pipeline.py
@@ -862,36 +1082,85 @@ Open the result at [Speedscope](https://www.speedscope.app/) or
 install Speedscope locally. Like the Firefox Profiler, it runs
 client-side.
 
-Speedscope offers three views. **Time Order** shows function calls in
-chronological order, useful for spotting patterns and phases. **Left
-Heavy** groups identical stacks together like a flamegraph, good for
-finding hotspots. **Sandwich** lets you select a function and see both
-its callers and callees, useful for understanding how a function is used
-across different call sites.
+Speedscope offers three views:
+
+- **Time Order** shows stacks over time to identify patterns and phases.
+- **Left Heavy** groups identical stacks to show hotspots.
+- **Sandwich** shows the callers and callees of a selected function.
+
+---
+
+## How to analyze profiles with pprof
+
+You want to inspect hot functions with `go tool pprof`.
+Chronon writes the profile as a gzip-compressed protobuf file.
+The commands below use `pipeline.py` as the application entry point.
+Replace it with your own script:
+
+```bash
+chronon run --mode cpu --format pprof -o profile.pb.gz -- python3 pipeline.py
+```
+
+With Go installed, inspect hot functions in the terminal:
+
+```bash
+go tool pprof -top profile.pb.gz
+```
+
+For the browser interface's graph view, also install Graphviz so `dot` is on `PATH`.
+See the [pprof prerequisites](https://github.com/google/pprof#building-pprof).
+Start a local viewer:
+
+```bash
+go tool pprof -http=127.0.0.1:8080 profile.pb.gz
+```
+
+The profile includes sample counts and estimated time in nanoseconds.
+CPU captures use the `cpu` time type. Wall captures use `wall`.
+Time estimates depend on the achieved sample interval.
+
+To inspect counts instead of time, select the `samples` value:
+
+```bash
+go tool pprof -sample_index=samples -top profile.pb.gz
+```
+
+You can also convert a binary capture or merge several captures:
+
+```bash
+chronon replay profile.bin -f pprof -o replay.pb.gz
+chronon replay rank0.bin rank1.bin --merge -f pprof -o merged.pb.gz
+```
+
+CLI replay currently labels pprof time as `wall`, even for CPU captures.
+Replay retains the captured sample selection, but does not infer the original mode.
+For a pprof file with a `cpu` time label, capture directly with `--mode cpu -f pprof`.
+
+Linux perf capture also supports `-f pprof`.
+Local pprof output aggregates identical stacks across threads and processes.
+It omits process IDs, thread IDs, status flags, and custom capture labels.
+For a timeline or phase analysis, retain a binary capture and use
+[LLM Support](llm-support.md), Firefox Profiler, or Speedscope.
 
 ---
 
 ## How to capture binary profiles for later analysis
 
-You are profiling in production and want to minimize overhead, or you
-want to collect a single profile and then generate multiple output
-formats from it without re-profiling.
+You want low-overhead production capture or several output formats from one session.
+Capture a binary profile and convert it later.
 
 ```bash
 chronon run --format binary -o profile.bin -- python3 pipeline.py
 ```
 
-Binary files cannot be viewed directly. Their purpose is efficient
-capture: the sampling loop runs faster because no visualization data
-structures are built during profiling. Binary format uses delta
-compression for timestamps and string/frame tables, and zstd compression
-is applied by default.
+Use replay or the Python API to read a binary profile.
+The capture loop does not need visualization data structures.
+The format uses delta compression for timestamps and string/frame tables.
+Chronon also applies zstd compression by default.
 
-This makes binary format ideal for production environments where you
-want to minimize profiler overhead, for archiving profiles for later
-analysis, and for workflows where you want to generate both a flamegraph
-and a Gecko profile from the same capture. To disable compression, pass
-`--binary-compression false`.
+Use binary capture to reduce profiler overhead and retain data for later analysis.
+One capture can produce both a flamegraph and a Gecko profile.
+To disable compression, pass `--binary-compression false`.
 
 To turn a captured binary profile into any other format later, use
 `chronon replay`:
@@ -904,11 +1173,93 @@ chronon replay profile.bin --format speedscope  -o profile.speedscope.json
 chronon replay profile.bin --format stackcollapse -o profile.folded
 ```
 
-Replay progress is written to **stderr**, so you can pipe stdout into a
-file or another tool without corrupting the output. Pass
-`--full-filenames` to keep full paths instead of basenames in the
-rendered output, which helps when several modules share the same file
-name across packages.
+Replay sends progress to **stderr** and metadata to **stdout**.
+The output file contains the profile data. Use `-o` to select that file.
+Pass `--full-filenames` to retain full paths in the output.
+This helps when several modules share a filename.
+
+To inspect hot frames and time ranges as JSON, see
+[LLM Support](llm-support.md).
+
+### Binary format compatibility
+
+The current CLI and Python API read only binary format v5.
+They reject older binary formats, such as v3 and v4.
+The format version differs from the Chronon release version and the target Python version.
+
+Keep the Chronon release version with archived captures.
+For an older capture, use the version that created it to export a viewable format:
+
+```bash
+/path/to/original/chronon replay old-profile.bin -f speedscope -o old-profile.speedscope.json
+```
+
+A newer Chronon executable does not automatically convert an older binary format.
+A filename or compression change does not change the format version.
+For the current layout, see [Binary Profile Format](../internals/binary-format.md).
+
+---
+
+## How to profile an application in a container
+
+Your Python application runs in a Linux container with its own PID and mount namespaces.
+Chronon must use a PID visible in its own namespace.
+The PID inside the container can differ from the PID on the host.
+
+### Capture from the Linux host
+
+List the processes in a local Docker container named `my-app`:
+
+```bash
+docker top my-app -eo pid,comm,args
+```
+
+Select the Python application's PID from that list.
+Replace `12345` below with that host PID.
+A container's initial process can be a shell or supervisor instead of Python.
+Use the selected host PID for capture and dumps:
+
+```bash
+sudo chronon run --pid 12345 --duration 30s -f binary -o container.bin
+sudo chronon dump --pid 12345 --locals
+```
+
+These commands must run on the Linux host that runs the container.
+A remote Docker client or a macOS Docker Desktop client does not share that host's PID namespace.
+
+Chronon translates Python thread IDs from the target's namespace to host thread IDs.
+It reads mapped Python executables and libraries through the target's filesystem.
+Stack dumps also read source files from the target's root.
+You do not need to copy container libraries to identical paths on the host.
+Source context still requires the source files to exist inside the target's filesystem.
+
+### Capture inside a container
+
+Prepare an application image that contains the Chronon CLI and your application's dependencies.
+Install a published `chronon-profiler` package, or use the
+[source build instructions](https://github.com/hudson-trading/chronon#build-from-source)
+before you prepare the image.
+The CLI must match the container's architecture and C library.
+For a musl-only image such as Alpine, use a static musl CLI or a source build for that image.
+Use the application's container PID when Chronon runs in that same PID namespace.
+For an image named `my-app-with-chronon`, launch the application under Chronon:
+
+```bash
+docker run --rm --cap-add SYS_PTRACE \
+  -v "$PWD":/work -w /work my-app-with-chronon \
+  chronon run -f binary -o container.bin -- python app.py
+```
+
+The example expects `app.py` in the current directory.
+The bind mount retains `container.bin` after the container exits.
+
+A target that is already active also requires access under the host's ptrace policy.
+User namespaces, procfs restrictions, and seccomp policies can deny that access.
+The profiler's seccomp policy must permit the required memory and ptrace syscalls.
+See [Docker capabilities](https://docs.docker.com/engine/containers/run/#runtime-privilege-and-linux-capabilities)
+and [seccomp profiles](https://docs.docker.com/engine/security/seccomp/).
+Linux perf capture has separate permission and resource requirements.
+See [Platform permissions](#how-to-set-up-platform-permissions).
 
 ---
 
@@ -916,22 +1267,20 @@ name across packages.
 
 Chronon reads the target process's memory to capture stack traces. This
 requires elevated permissions on most operating systems. Attach
-permissions are the single most common setup issue; if Chronon cannot
+permissions are the single most common setup issue. If Chronon cannot
 attach, the OS is almost certainly blocking it.
 
 ### Linux
 
 Chronon uses `process_vm_readv` and `ptrace` to read the target
-process's memory. The default Yama ptrace scope of 1 restricts tracing
-to parent processes only, which means Chronon cannot attach to arbitrary
+process's memory. The default Yama ptrace scope of 1 restricts ptrace access to parent
+processes, which means Chronon cannot attach to arbitrary
 processes by default.
 
-Perf mode (`chronon run --perf`) uses Linux perf events instead of
-ptrace sampling. It usually needs `kernel.perf_event_paranoid=-1`, root,
-or CAP_PERFMON, and can also be limited by the perf ring-buffer
-memory-lock budget (`kernel.perf_event_mlock_kb`) or an oversized
-`--native-stack-size`. If only kernel stacks are denied, pass
-`--kernel false` to collect user-space stacks.
+Perf mode (`chronon run --perf`) uses Linux perf events.
+It usually needs `kernel.perf_event_paranoid=-1`, root, or CAP_PERFMON.
+The perf memory-lock budget (`kernel.perf_event_mlock_kb`) or an oversized `--native-stack-size` can also limit capture.
+If only kernel stacks fail, pass `--kernel false` to collect user-space stacks.
 
 The quickest fix is to relax the ptrace scope for the current boot:
 
@@ -951,10 +1300,9 @@ You can also run Chronon as root, which bypasses all ptrace restrictions.
 
 ### macOS
 
-Chronon uses `task_for_pid()` to access the target process. This
-requires running as root, having the
-`com.apple.security.cs.debugger` entitlement on the binary, or adjusting
-System Integrity Protection (not recommended).
+Chronon uses `task_for_pid()` to access the target process.
+Access can require root, the `com.apple.security.cs.debugger` entitlement, or a change to System Integrity Protection.
+A change to System Integrity Protection reduces system security.
 
 The simplest approach is to run with `sudo`:
 
@@ -962,24 +1310,22 @@ The simplest approach is to run with `sudo`:
 sudo chronon run --pid 12345
 ```
 
-On macOS, stop native profiling with Ctrl-C or SIGTERM. If Chronon is
-SIGKILLed while a target thread is suspended, Mach does not release that
-thread's suspend count when Chronon exits, and the thread can remain stopped.
+On macOS, stop native capture with Ctrl-C or SIGTERM.
+If SIGKILL stops Chronon during a target thread's suspension, Mach does not release that thread's suspend count.
+The target thread can remain stopped.
 
 ---
 
 ## How to use the control channel for runtime commands
 
-You know you will have a long-running profiling session and you want to interact
-with it without stopping collection: take point-in-time snapshots, pause/resume
-sampling, or stop gracefully from another terminal.
+Use the control channel for snapshots, pause and resume commands, or a stop command during a long capture.
 
 The `--control` flag prepares a channel that accepts commands from external
 processes while profiling continues uninterrupted.
 
 ### Fire-and-forget with FIFOs
 
-A named pipe (FIFO) is the simplest option. Write a command; Chronon
+A named pipe (FIFO) is the simplest option. Write a command. Chronon
 reads and executes it. No response is sent back.
 
 ```bash
@@ -1048,13 +1394,15 @@ and overrides the process umask.
 | `snapshot` | Flush current data to disk with a sequenced filename, continue profiling |
 | `stop` | Stop profiling gracefully |
 | `enable` | Resume sample collection (after a previous `disable`) |
-| `disable` | Pause sample collection; samples are discarded until `enable` |
+| `disable` | Pause sample collection. Samples are discarded until `enable` |
 
 When `--subprocesses` is enabled, send commands to the root control channel.
 Snapshots, pause, and resume apply to all attached worker profilers. A worker
 attached during a pause starts paused. With `--merge`, a snapshot combines
-the workers' data into one output file; otherwise each worker writes its own
-snapshot. Replies report how many workers acknowledged the command and
+the workers' data into one output file. Otherwise each worker writes its own
+snapshot.
+
+Replies report how many workers acknowledged the command and
 identify incomplete broadcasts. `stop` shuts down the whole profiling session.
 
 ### Snapshot file naming
@@ -1082,39 +1430,33 @@ progressively more data.
 ## How to troubleshoot profiling failures
 
 Something went wrong: zero samples, permission errors, empty
-flamegraphs, or unexpectedly high failure rates. Start by enabling
-verbose logging, which prints detailed diagnostic information about
-every step of the profiling process:
+flamegraphs, or unexpectedly high failure rates. Enable verbose logging for detailed capture diagnostics:
 
 ```bash
 RUST_LOG=debug chronon run --pid 12345
 ```
 
-**"Permission denied"** means the OS is blocking access. For normal
-sampling this usually means ptrace restrictions; for `--perf` it usually
+**"Permission denied"** means the OS denies access. For normal
+sampling this usually means ptrace restrictions. For `--perf` it usually
 means Linux perf permissions such as `kernel.perf_event_paranoid`,
 CAP_PERFMON, or the perf memory-lock budget. See
 [How to set up platform permissions](#how-to-set-up-platform-permissions)
 above for the one-time fix.
 
-**"Chronon couldn't start `<program>`"** means the target command could
-not be executed. Fix the command path, executable bit, or environment;
-this is not a Linux perf or ptrace permission failure.
+**"Chronon couldn't start `<program>`."** means Chronon cannot execute the target command. Fix the command path, executable bit, or environment.
+This is not a Linux perf or ptrace permission failure.
 
-**"Could not find Python runtime"** means the target is not upstream CPython
-3.13+, is an unpatched CPython 3.12 process, or the runtime has not initialized
-yet. If you are
-profiling a script via `run --`, Chronon waits for initialization
-automatically. If you are attaching by PID, the target may be running
-an older Python version that Chronon does not support.
+**"The target process did not expose a supported Python runtime."** means Chronon cannot find a supported Python runtime.
+The target can use an older Python version or an unpatched CPython 3.12 build.
+The runtime can also lack completed initialization.
+With `run --`, Chronon waits for initialization automatically.
+For PID attachment, check the target's Python version.
 
 **No samples / no output** means Chronon produced no replayable output
-samples. It removes stale output at that path rather than leaving an old
-profile behind. Try a longer duration, a lower rate, or profile while
-the target is active. In `--perf`, this can mean the target was idle,
-sleeping, or blocked for the whole run because perf samples CPU time
+samples. It removes stale output at that path so an old profile cannot appear to be the new result. Try a longer duration, a lower rate, or profile while
+the target is active. In `--perf`, this can mean the target was idle, asleep, or blocked for the whole run because perf samples CPU time
 only. It can also mean perf events were recorded but stacks were filtered
-or truncated; retry with `--show-stats`, check Python perf support for
+or truncated. Retry with `--show-stats`, check Python perf support for
 attach targets, or lower `--native-stack-size`.
 
 **High failed sample count** is normal for programs with deep recursion,

@@ -1,12 +1,12 @@
 # Python API How-To Guides
 
 Practical recipes for common profiling tasks. Each section addresses a
-specific goal; jump to whichever one matches your situation.
+specific goal. Jump to whichever one matches your situation.
 
 Unlike the [Tutorial](tutorial.md), which walks through a single
 end-to-end workflow, these guides are independent. You can read them in
 any order. Each one starts with the problem, shows the code, and
-explains what is happening and why.
+explains the behavior and its cause.
 
 For the full API surface, see the [Reference](reference.md). For
 background on how the API's pieces fit together, see
@@ -16,11 +16,10 @@ background on how the API's pieces fit together, see
 
 ## How to profile a process from a Python script
 
-This is the most fundamental operation: you have a running Python process
-(or you are about to launch one) and you want to collect a profile
-entirely from Python, without touching the CLI.
+You want to capture an active Python process from Python code.
+The API also supports a process that your script starts.
 
-**If you already know the PID**; perhaps you found it with `ps`,
+**If you already know the PID**: perhaps you found it with `ps`,
 `pgrep`, or from your process manager:
 
 ```python
@@ -38,16 +37,18 @@ print(f"Collected {result.sample_count} samples in {result.duration_secs:.1f}s")
 `profile_process()` launches a background sampling thread and returns a
 `ProfileProcessJob` immediately. The `wait()` call blocks until profiling
 finishes and returns a `ProfileRunResult` with the sample count, duration,
-and output path. The target process keeps running normally the whole
-time; it is not paused, restarted, or modified in any way.
+and output path. The default Python capture does not stop the target for
+each sample. Native capture and blocking capture suspend target threads.
 
-The binary file is self-contained: it includes every sample, every
-thread's status flags (GIL, CPU, GC, exception), every frame in every
-stack, and metadata like the target's Python version and the sample
-interval. You can copy it to another machine and analyze it later.
+The binary file includes the collected stacks, selected status flags,
+Python version, and sample interval. The default `SamplingMode.All` does
+not collect CPU state. For CPU percentages, use a CLI `--mode all` capture
+as described [below](#how-to-understand-whether-your-code-is-cpu-bound-or-io-bound).
+You can copy the file to another machine for analysis with a compatible
+Chronon version.
 
-**If you are launching the process yourself**; in a test harness, a
-benchmark runner, or a CI job; start it first, then attach:
+**If you start the target yourself**, launch it before attachment.
+This applies to test harnesses, benchmark runners, and CI jobs:
 
 ```python
 import subprocess, time, chronon
@@ -82,8 +83,7 @@ else:
 ```
 
 **If you need higher resolution**, lower the sample interval. The
-default is 1000 us (1 ms), which gives 1,000 samples per second. Going
-to 100 us captures finer-grained detail at the cost of more data and
+default is 1000 us (1 ms), which gives 1,000 samples per second. An interval of 100 us captures finer-grained detail at the cost of more data and
 slightly more overhead:
 
 ```python
@@ -95,27 +95,87 @@ job = chronon.profile_process(
 )
 ```
 
-Lower intervals produce larger profile files and put more load on the
-profiler process (not the target; the target is read from the outside
-and does not notice). For most workloads, the default 1 kHz is a good
-balance between accuracy and cost. Go higher when you need to
-distinguish events that happen within a few milliseconds of each other.
+Shorter intervals produce larger profiles and increase profiler work.
+Capture overhead also depends on the selected options and target workload.
+For most workloads, start with the default 1 ms interval.
+Use a shorter interval when your analysis needs finer time resolution.
 
 !!! tip
 
-    If `result.sample_count` is zero, check that the target is still
-    alive and that you have ptrace permissions;
-    see [Platform permissions](../guide/how-to.md#how-to-set-up-platform-permissions).
-    On Linux, `ptrace` access may be restricted by the Yama security
-    module. Running `echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope`
-    relaxes this for the current boot.
+    If `result.sample_count` is zero, make sure that the target is active and ptrace permissions permit access.
+    See [Platform permissions](../guide/how-to.md#how-to-set-up-platform-permissions).
+    On Linux, the Yama security module can restrict ptrace access.
+    The command `echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope` relaxes this restriction until the next boot.
+
+---
+
+## How to profile subinterpreters
+
+Your target creates several Python interpreters in one process.
+Capture APIs select only the main interpreter by default.
+Pass `subinterpreters=True` to include the other interpreters.
+
+Save the [subinterpreter example](../guide/how-to.md#how-to-profile-subinterpreters)
+as `subinterpreter_demo.py`. Use CPython 3.14 or newer for that workload.
+Run this script from the same directory.
+It saves a two-second capture, then takes one live sample:
+
+```python
+import subprocess
+import sys
+
+import chronon
+
+proc = subprocess.Popen(
+    [sys.executable, "subinterpreter_demo.py"],
+    stdout=subprocess.PIPE,
+    text=True,
+)
+try:
+    assert proc.stdout is not None
+    if proc.stdout.readline().strip() != "Ready":
+        raise RuntimeError("Target did not become ready")
+
+    job = chronon.profile_process(
+        proc.pid,
+        "interpreters.bin",
+        duration_secs=2.0,
+        subinterpreters=True,
+    )
+    result = job.wait(timeout=10.0)
+    print(f"Collected {result.sample_count} samples")
+
+    profiler = chronon.types.Profiler(proc.pid, subinterpreters=True, blocking=True)
+    for thread in profiler.sample():
+        print(f"Thread {thread.id}, interpreter {thread.interpreter_id}")
+        for frame in thread.frames:
+            print(f"  {frame.function}")
+finally:
+    proc.wait(timeout=15.0)
+    if proc.stdout is not None:
+        proc.stdout.close()
+```
+
+Look for `calculate` and `<interpreter 1>` in the printed frames.
+The interpreter ID can differ in your application.
+`ThreadSnapshot.interpreter_id` identifies the interpreter that owns the innermost Python frames.
+
+The live example uses blocking mode to prevent stack changes during the sample.
+This briefly suspends target threads.
+When one interpreter calls another on the same OS thread, Chronon combines their frames into one stack.
+The combined stack counts as one sample.
+Synthetic `<interpreter N>` frames identify the segments in that stack.
+The saved profile also retains those boundary frames.
+
+The option also applies to `profile_self`, `stream_process`, and `stream_self`.
+For Jupyter, use `%%profile --subinterpreters`.
+See [API Reference](reference.md) for the capture signatures.
 
 ---
 
 ## How to profile the current process
 
-Use `profile_self()` as a context manager to profile the calling process
-itself. This is handy for benchmarks and test harnesses:
+Use `profile_self()` as a context manager to profile the current process. This is handy for benchmarks and test harnesses:
 
 ```python
 import time
@@ -136,6 +196,10 @@ and automatically cancels and waits on exit. You get a
 `ProfileProcessJob` as the context variable, which you can also poll or
 cancel early if needed.
 
+On Linux, self-profiling requires `native=False` and `blocking=False`.
+The kernel does not permit a process to ptrace its own threads.
+Use a separate profiler process for native or blocking capture of this program.
+
 ---
 
 ## How to cancel a running profile early
@@ -155,9 +219,9 @@ print(f"State: {job.poll()}, samples: {result.sample_count}")
 ```
 
 `cancel()` requests early termination. The profiler stops sampling and
-writes whatever it has collected so far. `wait()` returns the final
-result. The output file is complete and loadable; it just contains
-fewer samples than if you had let it run to completion.
+writes the data collected so far. `wait()` returns the final
+result. The output file is complete and loadable. It just contains
+fewer samples than a full capture.
 
 ---
 
@@ -168,12 +232,10 @@ over the profile's samples to build the aggregation you need.
 
 ### Self time: finding the expensive lines
 
-Self time counts only the **leaf frame** (the innermost, currently
-executing function) of each sample. This tells you where the CPU is
-actually spending cycles, excluding time in callees. Self time is
-typically the most actionable metric for optimization: a line with high
-self time is either doing expensive work directly or calling into a
-native extension.
+Self time counts only the **leaf frame** of each sample.
+This estimates direct cost at the active frame, without its callees.
+In a Python-only capture, native extension work appears at the Python caller.
+Inspect lines with high self time for expensive code or extension calls.
 
 ```python
 import chronon
@@ -217,20 +279,17 @@ for line, time_us in cumulative.most_common(10):
 
 !!! note "Cumulative vs self time"
 
-    If a function `foo()` calls `bar()`, and a sample catches the CPU
-    inside `bar`, both `foo` and `bar` get cumulative time credit (they
-    are both on the stack), but only `bar` gets self time credit (it is
-    the leaf frame). Use cumulative time to find the *responsible*
-    functions. Use self time to find the *expensive* lines.
+    If `foo()` calls `bar()`, a sample inside `bar` contributes to both functions' cumulative time.
+    Only `bar` gets self time because it is the leaf frame.
+    Use cumulative time to find expensive call paths.
+    Use self time to find expensive lines.
 
     For a deeper explanation, see [Concepts: Cumulative time vs self
     time](concepts.md#cumulative-time-vs-self-time).
 
 ### Custom aggregations
 
-For more complex analysis; building per-thread timelines, correlating
-state flags with stack content, or implementing your own logic;
-iterate over the profile directly:
+Iterate over the profile for custom thread timelines, comparisons of state flags and stacks, or other aggregations:
 
 ```python
 import chronon
@@ -260,31 +319,33 @@ for (file, func, line), count in func_counter.most_common(10):
 
 ## How to understand whether your code is CPU-bound or I/O-bound
 
-You know your program is slow but you are not sure if it is spending
-time computing or waiting. This distinction matters because the fix is
-completely different: CPU-bound code needs algorithmic improvements or
-offloading to C/Rust, while I/O-bound code needs async patterns, better
-batching, or faster backends.
+Your program is slow, but the cause can be computation, I/O, or lock waits.
+CPU-bound code can need a better algorithm or a faster implementation.
+I/O-bound code can need async operations, larger batches, or faster services.
 
-!!! important "The `on_cpu` flag requires CLI `--mode all`"
-    The `on_cpu` flag is only populated when the profile is captured with
-    the CLI's `--mode all` (e.g.
-    `chronon run --mode all --format binary -o profile.bin -- python app.py`).
-    The Python API's `SamplingMode.All` populates `has_gil` but does
-    **not** query per-thread CPU state, so `on_cpu` will always be `False`.
-    If you need CPU detection from the Python API, use
-    `SamplingMode.CpuOnly` to filter for on-CPU samples at capture time.
+!!! important "CPU percentages require an unfiltered capture with CPU state"
 
-Capture a profile with state flags using the CLI, then iterate over
-samples and count the flags:
+    Use CLI `--mode all` to retain both on-CPU and off-CPU samples with CPU state.
+    The Python API's default `SamplingMode.All` maps to CLI wall mode and
+    leaves `on_cpu` as `False`.
+    `SamplingMode.CpuOnly` collects CPU state but retains only on-CPU samples.
+    That filtered profile cannot show the fraction of time off CPU.
+
+```bash
+chronon run --mode all --format binary -o profile.bin -- python app.py
+```
+
+Read that capture from Python and count the flags:
 
 ```python
 import chronon
 
 profile = chronon.read_profile("profile.bin")  # captured with --mode all
-total = profile.sample_count or 1
+total = profile.sample_count
+if total == 0:
+    raise ValueError("The profile contains no samples")
 
-on_cpu = sum(1 for s in profile if s.on_cpu)
+on_cpu = sum(s.on_cpu for s in profile)
 gil_held = sum(1 for s in profile if s.has_gil)
 in_gc = sum(1 for s in profile if s.in_gc)
 
@@ -296,27 +357,32 @@ print(f"Total samples: {total}")
 print(f"On CPU:        {cpu_pct:.1f}%")
 print(f"Holding GIL:   {gil_pct:.1f}%")
 print(f"In GC:         {gc_pct:.1f}%")
-print(f"Idle/IO:       {100 - cpu_pct:.1f}%")
+print(f"Without CPU flag: {100 - cpu_pct:.1f}%")
 ```
 
-Here is how to interpret the numbers:
+For example, 600 on-CPU samples out of 1,000 thread samples gives 60%.
+This percentage estimates the fraction of thread samples with CPU activity.
+It does not measure the process's share of total machine CPU capacity.
+On Linux, `on_cpu` includes runnable threads that wait on a run queue.
+In CLI all-mode capture, an unreadable state leaves `on_cpu=False` without a separate `cpu_unknown` flag.
+Failed state reads can therefore reduce this estimate.
 
-- **High `on_cpu` (>80%)**: The program is compute-bound. Look for hot
-  loops, expensive expressions, or functions that could be rewritten
-  in C/Rust or replaced with a faster library.
-- **Low `on_cpu` (<20%)**: The program is I/O-bound or lock-bound.
-  Profiling in wall-clock mode (`SamplingMode.All`) will show you where
-  threads are blocked. Common culprits: network calls, disk I/O, database
-  queries, `time.sleep()`, and lock acquisition.
-- **High `gil_held` with low `on_cpu`**: Classic GIL contention pattern.
-  Threads hold the GIL but aren't doing useful work; they're waiting
-  for I/O to complete while preventing other threads from running.
-- **Non-trivial `in_gc`**: Garbage collection is taking measurable
-  time. Consider tuning the GC thresholds or reducing object allocation
-  rates.
+Use the percentages to guide the next step:
 
-To get a profile that *only* contains CPU samples; filtering out all
-the I/O noise; use `SamplingMode.CpuOnly`:
+- **High `on_cpu` (>80%)**: Most samples indicate CPU activity.
+  Inspect hot loops and expensive calls in the CPU profile.
+
+- **Low `on_cpu` (<20%)**: Most samples lack the CPU flag.
+  Inspect wall stacks for I/O and lock waits, with the CPU-state limits above in mind.
+
+- **High `gil_held` with low `on_cpu`**: This can indicate a GIL owner off CPU.
+  Inspect its stacks and the `gil_requested` flags before you conclude that
+  other threads wait for the GIL.
+
+- **Non-trivial `in_gc`**: This percentage describes samples during garbage collection.
+  Compare the GC activity and object allocation rate with a baseline.
+
+To focus on code with CPU activity, use `SamplingMode.CpuOnly`:
 
 ```python
 from collections import Counter
@@ -354,14 +420,13 @@ on when to use each mode.
 
 ## How to diagnose GIL contention in multithreaded code
 
-Your multithreaded Python program is not scaling with thread count. You
-added more threads, but throughput did not improve; or got worse. You
-suspect the GIL.
+Your multithreaded program does not scale with thread count.
+More threads did not improve throughput, or they reduced it.
+You suspect GIL contention.
 
 ### Collect a GIL-focused profile
 
-Profile in `GilOnly` mode to collect only the samples where threads are
-holding the GIL:
+Use `GilOnly` mode to collect samples from threads that hold the GIL:
 
 ```python
 import chronon
@@ -375,16 +440,14 @@ job = chronon.profile_process(
 result = job.wait(timeout=30.0)
 ```
 
-In this mode, Chronon only records a sample when a thread is holding the
-GIL at the moment of sampling. Threads that are blocked on I/O,
-sleeping, or running GIL-released C code are excluded. The resulting
-profile shows you exactly what code is running under the GIL.
+Chronon records a sample only when the thread holds the GIL.
+It excludes threads that sleep, block on I/O, or execute C code without the GIL.
+The profile shows code with the interpreter lock held.
 
 ### Analyze the contention picture
 
-For the deepest contention analysis, capture with the CLI's `--mode all`
-to get full state flags (`on_cpu`, `has_gil`, `gil_requested`) alongside
-the GIL filter:
+To compare CPU and GIL activity, capture with the CLI's `--mode all`.
+This records CPU and GIL state (`on_cpu`, `has_gil`, `gil_requested`) without a GIL filter:
 
 ```bash
 chronon run --mode all --format binary -o profile_all.bin -p $PID
@@ -396,26 +459,28 @@ Then analyze the profile:
 profile = chronon.read_profile("profile_all.bin")  # captured with CLI --mode all
 total = profile.sample_count or 1
 
-on_cpu = sum(1 for s in profile if s.on_cpu)
+on_cpu_with_gil = sum(s.on_cpu and s.has_gil for s in profile)
 has_gil = sum(1 for s in profile if s.has_gil)
+gil_requested = sum(s.gil_requested for s in profile)
 
 print(f"Total samples:            {total}")
 print(f"Holding GIL:              {has_gil / total * 100:.1f}%")
-print(f"On CPU while holding GIL: {on_cpu / total * 100:.1f}%")
+print(f"On CPU while holding GIL: {on_cpu_with_gil / total * 100:.1f}%")
+print(f"GIL requested:           {gil_requested / total * 100:.1f}%")
 ```
 
-The combination of these numbers tells a story:
+Use the flag counts to choose which stacks to inspect:
 
-- **High `has_gil` + high `on_cpu`**: Threads are actively
-  computing and fighting over the GIL. This is the textbook contention
-  scenario. Consider moving hot code to C extensions that release the
-  GIL, or using `multiprocessing` instead of `threading`.
-- **High `has_gil` + low `on_cpu`**: Threads hold the GIL but
-  are not doing useful work with it; they are blocked on I/O or
-  sleeping while preventing other threads from running. This often
-  happens with blocking network calls that do not release the GIL.
-- **Low `has_gil`**: GIL contention is not your bottleneck.
-  Look elsewhere.
+- **High `on_cpu_with_gil`**: The capture contains CPU work with the GIL held.
+  A high `gil_requested` percentage also indicates threads that wait for the GIL.
+  Use the GIL profile to find the code that holds the lock.
+
+- **High `has_gil` with low `on_cpu_with_gil`**: This can indicate a GIL owner off CPU.
+  Inspect its stacks for waits or code that blocks without release of the GIL.
+
+- **Low `has_gil`**: This percentage alone cannot exclude GIL contention.
+  Many idle threads or threads that wait can reduce the aggregate percentage.
+  Compare `gil_requested` and inspect individual threads.
 
 ### Find which lines hold the GIL the longest
 
@@ -439,20 +504,16 @@ for line, time_us in line_times.most_common(5):
     print(f"  line {line}: {time_us / 1000:.0f}ms under GIL")
 ```
 
-Because the profile was collected in `GilOnly` mode, every sample
-represents time spent holding the GIL. The line times directly show
-you which code is the biggest GIL consumer. These are your
-optimization targets; either make them faster, or restructure them to
-release the GIL (e.g., by offloading work to a C extension or using
-`concurrent.futures.ProcessPoolExecutor`).
+Every sample in a `GilOnly` profile represents a thread with the GIL held.
+Use line times to find the code that accounts for most of those samples.
+Then optimize that code or move work to an implementation that releases the GIL.
+A C extension or `concurrent.futures.ProcessPoolExecutor` can supply alternatives.
 
 !!! tip
 
-    If you just want a quick GIL check without switching modes, capture
-    with the CLI's `--mode all` and count the `has_gil` flags across
-    samples (see [CPU-bound vs I/O-bound](#how-to-understand-whether-your-code-is-cpu-bound-or-io-bound)
-    for the pattern). The `GilOnly` mode is for when you want to focus
-    your entire analysis on GIL behavior.
+    For a quick GIL check, capture with CLI `--mode all` and count the `has_gil` flags.
+    See [CPU-bound vs I/O-bound](#how-to-understand-whether-your-code-is-cpu-bound-or-io-bound) for the pattern.
+    Use `GilOnly` to focus the analysis on GIL behavior.
 
 ---
 
@@ -460,7 +521,7 @@ release the GIL (e.g., by offloading work to a C extension or using
 
 When time disappears into NumPy, OpenSSL, lxml, or any other compiled
 extension, a Python-only profile shows a single opaque frame at the
-call site; you see that your code called `np.dot()`, but not what
+call site. You see that your code called `np.dot()`, but not what
 happens inside it. Enable native unwinding to see the C stack frames
 underneath:
 
@@ -476,11 +537,8 @@ job = chronon.profile_process(
 result = job.wait(timeout=30.0)
 ```
 
-With `native=True`, Chronon unwinds both the Python stack and the native
-(C/C++/Rust) stack for each sample, then merges them into a single
-unified call tree. The result is a profile where you can trace execution
-from your Python code, through the CPython interpreter, into the
-compiled extension, and down to individual C functions.
+With `native=True`, Chronon combines Python and native stacks into one call tree.
+You can trace calls from Python through the interpreter and compiled extension to individual C functions.
 
 ### Reading the results
 
@@ -496,7 +554,7 @@ for sample in profile:
     break  # just show the first sample
 ```
 
-Native frames typically have file paths pointing to shared libraries
+Native frames typically have file paths for shared libraries
 (like `/usr/lib/libpython3.12.so` or `/usr/lib/libblas.so`) while Python
 frames point to `.py` files. You will see function names like
 `ZSTD_compressBlock_fast`, `cblas_dgemm`, or `SSL_do_handshake`
@@ -509,8 +567,8 @@ Use native unwinding when:
 - **Time vanishes into C extensions**: If self-time analysis shows little
   self time at a call site that you know is expensive, the time is inside
   a compiled extension.
-- **You are debugging a C extension you wrote**: See exactly which C
-  functions are hot without switching to a separate C profiler.
+- **You need to inspect your C extension**: See exactly which C
+  functions are hot in the same profiler.
 - **You want a complete picture**: Sometimes it helps to see the
   CPython interpreter overhead (bytecode dispatch, attribute lookup,
   method resolution) alongside your Python code.
@@ -531,14 +589,12 @@ Use native unwinding when:
 
 ## How to compare two profiles for regression detection
 
-You have a "before" profile and an "after" profile; maybe you
-refactored a function, upgraded a dependency, or changed a configuration;
-and you want to know if things got faster, slower, or stayed the
-same.
+You want to compare profiles from before and after a code, dependency, or configuration change.
+Use the results to identify faster or slower code paths.
 
-State flags (`on_cpu`, `has_gil`, `in_gc`) are only available in profiles
-captured with the CLI's `--mode all`. If you captured with `--mode all`,
-you can compare runtime characteristics:
+Python status flags such as `has_gil` and `in_gc` are also available in wall mode.
+For a comparison with CPU percentages, capture both profiles with CLI `--mode all`.
+This example compares the recorded flag counts:
 
 ```python
 import chronon
@@ -618,17 +674,18 @@ for ln, b, a, delta in changes[:10]:
 ```
 
 The key insight is **normalization**: profiles collected over different
-durations have different absolute time values, so you must convert to
-percentages before comparing. A function that took 200 ms in a 2-second
-profile and 400 ms in a 4-second profile is not a regression; it is
+durations have different absolute time values, so compare their percentages instead of absolute values. A function that took 200 ms in a 2-second
+profile and 400 ms in a 4-second profile is not a regression. It is
 10% of total time in both cases.
 
 !!! tip "CI integration"
 
     You can use this comparison pattern in CI to catch performance
-    regressions automatically. Profile your benchmark suite before and
-    after the change, compare the results, and fail the build if any
-    line exceeds a threshold. See [How to integrate profiling into
+    regressions automatically.
+    Profile the benchmark suite before and after the change.
+    Compare the results.
+    Fail the build if a line exceeds its permitted threshold.
+    See [How to integrate profiling into
     CI](#how-to-integrate-profiling-into-a-ci-pipeline) below.
 
 ---
@@ -657,8 +714,7 @@ job = chronon.profile_process(
 result = job.wait(timeout=30.0)
 ```
 
-The `opcodes=True` flag tells Chronon to record the bytecode opcode
-being executed in each frame at the time of sampling. This adds a small
+The `opcodes=True` flag tells Chronon to record the bytecode opcode active in each frame at the time of sampling. This adds a small
 amount of overhead and makes the profile file slightly larger.
 
 ### Analyzing opcode data
@@ -689,19 +745,16 @@ you pinpoint exactly which expression on a line is hot.
 
 ## How to reduce failed samples with blocking mode
 
-If your profile has many failed or inconsistent samples; common with
-deep recursion, rapid coroutine switching, or heavy asyncio code;
-switch to blocking mode.
+Use blocking mode when failed or inconsistent samples affect your analysis.
+Deep recursion, frequent coroutine switches, or heavy asyncio use can increase these failures.
 
 ### Why samples fail
 
-In non-blocking mode (the default), Chronon reads the target's memory
-while the target is still running. This means the target can change its
-stack between the time Chronon reads the frame pointer and the time it
-follows that pointer to read the frame data. When this happens, Chronon
-detects the inconsistency and discards the sample.
+In nonblocking mode (the default), Chronon reads memory while the target executes.
+The target can change its stack between the frame pointer read and the frame data read.
+Chronon discards a sample if it finds this inconsistency.
 
-For most workloads this is fine; the vast majority of samples succeed,
+For most workloads this is fine. The vast majority of samples succeed,
 and a few dropped samples have negligible statistical impact. But in
 certain scenarios the failure rate climbs:
 
@@ -740,7 +793,7 @@ gaps.
 
     Blocking mode introduces a small pause per sample in the target
     process. At the default 1 kHz sample rate, each thread is paused for
-    a few microseconds every millisecond; this is usually
+    a few microseconds every millisecond. This is usually
     imperceptible. But at very high rates (10 kHz+) or with many
     threads, the cumulative effect can perturb timing-sensitive code.
     Use blocking mode when non-blocking results are unreliable, not as
@@ -809,8 +862,7 @@ Or drag the `.folded` file into
 
 ### Custom analysis on collapsed stacks
 
-The collapsed stacks built above are also a convenient starting point
-for custom analysis:
+The collapsed stacks built above are also useful input for custom analysis:
 
 ```python
 total_samples = sum(stacks.values())
@@ -849,11 +901,9 @@ supported formats and their trade-offs.
 
 ## How to take snapshots during profiling
 
-You have a long-running profiling session and you want to capture
-periodic checkpoints without stopping collection. Maybe you are
-profiling a training loop and want to compare early iterations against
-later ones, or you want to grab the current state on demand while the
-session continues.
+You want periodic snapshots during a long capture.
+For example, compare early and late iterations of a training loop.
+A snapshot saves the current data while capture continues.
 
 ### Taking snapshots
 
@@ -940,26 +990,23 @@ for func, count in top_functions(p2):
 
 !!! warning
 
-    Calling `snapshot()` after the profiling job has finished raises
-    `RuntimeError`. Check `job.done` before snapshotting if the job
-    might have completed.
+    `snapshot()` raises `RuntimeError` after the job completes.
+    Inspect `job.done` before you request a snapshot.
+    The job can still complete between that check and the snapshot call.
 
 The CLI provides the same capability through the `--control` channel's
-`snapshot` command; see
+`snapshot` command. See
 [How-To: Use the control channel](../guide/how-to.md#how-to-use-the-control-channel-for-runtime-commands).
 
 ---
 
 ## How to stream live data without saving to disk
 
-Sometimes you do not want a file on disk. You want to observe a process
-in real time; for monitoring, for a watchdog, or for a custom analysis
-loop.
+Use a live stream for a monitoring dashboard, watchdog, or custom analysis loop.
 
 ### Basic streaming
 
-`stream_process()` returns an iterator of `SampleRecord` objects, each
-containing one tick's worth of thread snapshots:
+`stream_process()` returns an iterator of `SampleRecord` objects, each with thread snapshots from one tick:
 
 ```python
 import chronon
@@ -972,10 +1019,9 @@ with chronon.stream_process(
     for record in records:
         for thread in record.threads:
             top = thread.frames[0].function if thread.frames else "(idle)"
-            cpu = "CPU" if thread.on_cpu else "---"
             gil = "GIL" if thread.has_gil else "---"
             print(f"  t={record.timestamp_us}  thread={thread.id}  "
-                  f"{cpu}  {gil}  {top}")
+                  f"{gil}  {top}")
 ```
 
 Each `SampleRecord` has:
@@ -987,7 +1033,7 @@ Each `SampleRecord` has:
 
 ### Building a watchdog
 
-A common use case is detecting threads that are stuck:
+Use repeated samples to find threads that remain in the same function:
 
 ```python
 import chronon
@@ -1034,9 +1080,8 @@ for _ in range(10):
     threads = profiler.sample()
     for t in threads:
         top = t.frames[0].function if t.frames else "(idle)"
-        cpu = "CPU" if t.on_cpu else "---"
         gil = "GIL" if t.has_gil else "---"
-        print(f"  thread {t.id:6d}  {cpu}  {gil}  {top}")
+        print(f"  thread {t.id:6d}  {gil}  {top}")
     print()
     time.sleep(1.0)
 ```
@@ -1048,8 +1093,7 @@ structured per-tick records with automatic lifecycle management. Use
 
 !!! tip
 
-    You can query the target's Python version without taking a full
-    sample:
+    You can query the target's Python version without a full sample:
 
     ```python
     major, minor, micro = profiler.python_version()
@@ -1064,9 +1108,8 @@ schema.
 
 ## How to check whether a process can be profiled
 
-If your workflow discovers PIDs dynamically; from a process manager, a
-container orchestrator, or a monitoring system; you should verify the
-target is a supported Python process before attempting to profile it.
+A process manager, container orchestrator, or monitoring system can supply PIDs to your workflow.
+Before capture, make sure that the target is a supported Python process.
 
 ```python
 import chronon
@@ -1087,7 +1130,7 @@ that Chronon can attach to. Specifically, it checks that the process:
 2. Has a `_PyRuntime` symbol (which all CPython 3.12+ builds do).
 3. Has valid debug offsets at the `_PyRuntime` address.
 
-The check is lightweight; no profiling happens, no threads are
+The check is lightweight. No profiling happens, no threads are
 suspended, no data is collected. It reads a small number of bytes from
 the target's memory and returns immediately.
 
@@ -1105,7 +1148,7 @@ for p in psutil.process_iter(["pid", "name"]):
     try:
         if chronon.is_python_process(p.pid):
             python_pids.append((p.pid, p.name()))
-    except (psutil.NoSuchProcess, psutil.AccessDenied):
+    except (PermissionError, psutil.NoSuchProcess, psutil.AccessDenied):
         continue
 
 print(f"Found {len(python_pids)} profilable Python processes:")
@@ -1117,8 +1160,8 @@ for pid, name in python_pids:
 
     `is_python_process()` returns `False` for Python processes older
     than 3.12, because they lack the debug offsets struct that Chronon
-    depends on. It also returns `False` for processes you don't have
-    permission to ptrace.
+    depends on. Explicit permission-denied results raise `PermissionError`.
+    The example above skips those targets.
 
 ---
 
@@ -1206,12 +1249,12 @@ else:
 
 Useful things to assert on in CI:
 
-- **Line time thresholds**: A critical code path should not exceed
+- **Line time thresholds**: Set a maximum permitted percentage for a critical code path, such as
   X% of total time.
-- **Runtime stats ratios**: CPU utilization should stay above a minimum
-  (e.g., >70% for a compute-bound benchmark).
+- **Runtime stats ratios**: Use a CLI `--mode all` capture for CPU percentages.
+  A `CpuOnly` profile excludes off-CPU samples and cannot measure CPU utilization.
 - **Sample count**: If the sample count drops unexpectedly, the target
-  may have crashed or become unprofilable.
+  can be unavailable or no longer support capture.
 - **Regression vs baseline**: Compare against a saved baseline profile
   from the last known-good commit (see [How to compare two
   profiles](#how-to-compare-two-profiles-for-regression-detection)).
@@ -1220,16 +1263,14 @@ Useful things to assert on in CI:
 
     Save the binary profile as a CI artifact so you can download and
     inspect it locally if a check fails. The binary format is compact
-    and contains all the raw data; you can load it with
+    and contains all the raw data. You can load it with
     `read_profile()` on your laptop and do deeper analysis.
 
 ---
 
 ## How to iterate over individual samples and frames
 
-Sometimes you need to look at individual samples; maybe to build a
-timeline, to correlate thread state with stack content, or to implement
-custom aggregation logic.
+Use individual samples for a timeline, a comparison of state flags and stacks, or custom aggregation logic.
 
 ### Walking samples
 
@@ -1252,7 +1293,7 @@ for sample in profile:
     print()
 ```
 
-Iterating over a `Profile` yields `Sample` objects ordered by timestamp.
+Iteration over a `Profile` yields `Sample` objects ordered by timestamp.
 Each `Sample` has:
 
 - **State flags**: `has_gil`, `on_cpu`, `cpu_unknown`, `gil_requested`,
@@ -1327,5 +1368,4 @@ print(render_text_heatmap(source, profile, "target.py", use_self=False))
 ```
 
 This renders an ANSI-colored heatmap to stdout, suitable for terminal
-workflows where you want a quick visual overview without starting a
-notebook or browser.
+workflows where you want a quick visual overview without a notebook or browser.
