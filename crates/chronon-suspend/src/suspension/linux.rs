@@ -128,6 +128,7 @@ enum ResumeAfterEsrch {
 pub struct ProcessController {
     controller_id: u64,
     next_stop_generation: u64,
+    exec_generation: u64,
     pid: i32,
     threads: BTreeMap<i32, ThreadState>,
     poll_tids: Vec<i32>,
@@ -154,6 +155,7 @@ impl ProcessController {
         Self {
             controller_id: next_controller_id(),
             next_stop_generation: 1,
+            exec_generation: 0,
             pid,
             threads: BTreeMap::new(),
             poll_tids: Vec::new(),
@@ -823,6 +825,11 @@ impl ProcessController {
         }
     }
 
+    /// Return the number of observed process image transitions.
+    pub fn exec_generation(&self) -> u64 {
+        self.exec_generation
+    }
+
     fn observe_exec_event(&mut self, waited_tid: i32, status: WaitStatus) -> Result<()> {
         let WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_EXEC) = status else {
             return Ok(());
@@ -834,6 +841,10 @@ impl ProcessController {
             .map_err(|error| ptrace_error(format!("read exec event for thread {pid}"), error))?;
         let old_tid =
             i32::try_from(old_tid).map_err(|_| Error::IntegerOverflow("exec thread ID"))?;
+        self.exec_generation = self
+            .exec_generation
+            .checked_add(1)
+            .ok_or(Error::IntegerOverflow("exec generation"))?;
         if old_tid != pid.as_raw() {
             self.threads.remove(&old_tid);
         }

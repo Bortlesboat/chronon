@@ -109,6 +109,7 @@ pub struct NativeOnlyUnwinder {
     skip_non_matching_threads: bool,
     capture: LinuxLiveCapture,
     controller: ProcessController,
+    exec_generation: u64,
     exit_watcher: Option<chronon_process::state::ProcessExitWatcher>,
     collect_stats: bool,
     process: chronon_process::LinuxProcess,
@@ -116,6 +117,8 @@ pub struct NativeOnlyUnwinder {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     r_debug_reader: Option<crate::RDebugReader<chronon_process::process::linux::LinuxProcess>>,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    r_debug_retry_deadline: Option<Instant>,
 }
 
 #[cfg(target_os = "linux")]
@@ -172,6 +175,10 @@ impl NativeOnlyUnwinder {
     ///
     /// Per-thread capture failures are skipped. A callback error stops the
     /// sample and is returned.
+    ///
+    /// # Errors
+    /// After [`crate::Error::ExecTransition`], call [`Self::handle_exec_transition`]
+    /// before the next capture attempt.
     pub fn sample_all_threads<F>(&mut self, mut callback: F) -> Result<()>
     where
         F: FnMut(ThreadSample<'_>) -> Result<()>,
@@ -259,7 +266,12 @@ impl NativeOnlyUnwinder {
         {
             self.process.invalidate_memory_handles();
             self.native_unwinder.reset_after_exec()?;
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            {
+                self.r_debug_retry_deadline = None;
+            }
             self.setup_r_debug_reader();
+            self.exec_generation = self.controller.exec_generation();
         }
         #[cfg(target_os = "macos")]
         {

@@ -43,6 +43,9 @@ pub enum Error {
     NativeCaptureDisabled,
     #[error("native unwinder is unavailable")]
     NativeUnwinderUnavailable,
+    /// Capture must wait for a reset of process image state.
+    #[error("the process executed a new image")]
+    ExecTransition,
     #[error("statistics collection is disabled")]
     StatisticsCollectionDisabled,
     #[error("operation requires a core file process")]

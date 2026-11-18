@@ -94,6 +94,15 @@ impl<P: ProcessMemory> RDebugReader<P> {
     /// # Errors
     /// Returns an error when the linker rendezvous cannot be located or read.
     pub fn new(pid: i32, process: P) -> Result<Self> {
+        Self::try_new(pid, process)?
+            .ok_or_else(|| Error::InvalidData("r_debug address is null".to_string()))
+    }
+
+    /// Return `None` if the dynamic loader has not set `DT_DEBUG` yet.
+    ///
+    /// # Errors
+    /// Returns an error if the image has no rendezvous or a memory read fails.
+    pub fn try_new(pid: i32, process: P) -> Result<Option<Self>> {
         let mut reader = Self {
             pid,
             process,
@@ -102,9 +111,9 @@ impl<P: ProcessMemory> RDebugReader<P> {
 
         reader.find_rendezvous()?;
         if reader.rendezvous_addr == 0 {
-            return Err(Error::InvalidData("r_debug address is null".to_string()));
+            return Ok(None);
         }
-        Ok(reader)
+        Ok(Some(reader))
     }
 
     /// Read current linker state.

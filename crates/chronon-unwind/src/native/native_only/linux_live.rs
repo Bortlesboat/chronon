@@ -47,12 +47,15 @@ impl NativeOnlyUnwinder {
             skip_non_matching_threads: profiling.skip_non_matching_threads,
             capture,
             controller: ProcessController::new(pid),
+            exec_generation: 0,
             exit_watcher: ProcessExitWatcher::try_new_or_log(Pid::from_raw(pid)),
             collect_stats,
             process,
             syscall_sampler,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             r_debug_reader: None,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            r_debug_retry_deadline: None,
         })
     }
 
@@ -65,9 +68,19 @@ impl NativeOnlyUnwinder {
     pub(super) fn setup_r_debug_reader(&mut self) {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            self.r_debug_reader = match crate::RDebugReader::new(self.pid, self.process.clone()) {
-                Ok(reader) => Some(reader),
+            self.r_debug_reader = match crate::RDebugReader::try_new(self.pid, self.process.clone())
+            {
+                Ok(Some(reader)) => {
+                    self.r_debug_retry_deadline = None;
+                    Some(reader)
+                }
+                Ok(None) => {
+                    self.r_debug_retry_deadline
+                        .get_or_insert_with(|| Instant::now() + std::time::Duration::from_secs(1));
+                    None
+                }
                 Err(error) => {
+                    self.r_debug_retry_deadline = None;
                     tracing::debug!(
                         target: "chronon::unwinder::native",
                         pid = self.pid,
@@ -82,6 +95,13 @@ impl NativeOnlyUnwinder {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn maybe_refresh_modules(&mut self) -> Result<()> {
+        if let Some(deadline) = self.r_debug_retry_deadline {
+            if Instant::now() < deadline {
+                self.setup_r_debug_reader();
+            } else {
+                self.r_debug_retry_deadline = None;
+            }
+        }
         self.native_unwinder
             .check_and_refresh_modules(self.r_debug_reader.as_ref())?;
         Ok(())
@@ -110,6 +130,14 @@ impl NativeOnlyUnwinder {
         self.controller.release_outstanding_stops_after_error();
     }
 
+    fn check_exec_transition(&mut self) -> Result<()> {
+        if self.controller.exec_generation() != self.exec_generation {
+            self.controller.release_outstanding_stops()?;
+            return Err(crate::Error::ExecTransition);
+        }
+        Ok(())
+    }
+
     /// Refresh process state, stop selected threads, and emit each usable sample.
     pub(super) fn sample_all_threads_impl<F>(&mut self, callback: &mut F) -> Result<()>
     where
@@ -119,6 +147,7 @@ impl NativeOnlyUnwinder {
         if self.drain_events() {
             return Err(chronon_process::Error::ProcessNotFound { pid: self.pid }.into());
         }
+        self.check_exec_transition()?;
         if let Err(error) = self.maybe_refresh_modules() {
             self.release_outstanding_stops_after_error();
             return Err(error);
@@ -178,6 +207,9 @@ impl NativeOnlyUnwinder {
                     }
                 }
             );
+            // Exec can arrive during the stop wait or an ESRCH recovery drain.
+            // Release the stop and discard unprocessed captures before any new capture.
+            self.check_exec_transition()?;
             let stopped = match stop {
                 Ok(chronon_suspend::DeferredThreadStop::Stopped(stopped)) => stopped,
                 Ok(chronon_suspend::DeferredThreadStop::Pending(stop_id)) => {
@@ -273,6 +305,8 @@ impl NativeOnlyUnwinder {
                 }
             }
         }
+
+        self.check_exec_transition()?;
 
         // Phase 2: Unwind + symbolize (all threads running)
         for CapturedNativeSample {

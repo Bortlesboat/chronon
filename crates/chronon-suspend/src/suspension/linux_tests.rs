@@ -197,6 +197,71 @@ fn can_ptrace() -> bool {
     true
 }
 
+fn check_exec_generation(drain: bool) {
+    if !can_ptrace() {
+        return;
+    }
+    let _serial = test_serial_guard();
+    let mut fixture = ChildGuard {
+        child: Command::new("/bin/sh")
+            .args(["-c", "printf 'ready\\n'; read token; exec /bin/sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    };
+    let mut ready = String::new();
+    std::io::BufReader::new(fixture.child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready, "ready\n");
+    let pid = fixture.pid();
+    let mut controller = ProcessController::new(pid);
+    controller.seize_all_threads().unwrap();
+    assert_eq!(controller.exec_generation(), 0);
+    fixture
+        .child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"exec\n")
+        .unwrap();
+    // The executable changes while the exec event holds the child stopped.
+    // No controller drain runs before the selected path consumes that event.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .is_none_or(|path| path.file_name() != Some(std::ffi::OsStr::new("sleep")))
+    {
+        assert!(Instant::now() < deadline, "child did not execute sleep");
+        std::thread::yield_now();
+    }
+    if drain {
+        while controller.exec_generation() == 0 {
+            controller.drain_events().unwrap();
+            assert!(Instant::now() < deadline, "exec event did not arrive");
+            std::thread::yield_now();
+        }
+    } else {
+        let stopped = controller.stop_thread(native_tid(pid)).unwrap();
+        controller.continue_thread(stopped, None).unwrap();
+    }
+    assert_eq!(controller.exec_generation(), 1);
+    controller.drain_events().unwrap();
+    assert_eq!(controller.exec_generation(), 1);
+    controller.detach().unwrap();
+}
+
+#[test]
+fn exec_generation_survives_event_drain() {
+    check_exec_generation(true);
+}
+
+#[test]
+fn exec_generation_survives_thread_stop_wait() {
+    check_exec_generation(false);
+}
+
 struct ChildGuard {
     child: Child,
 }

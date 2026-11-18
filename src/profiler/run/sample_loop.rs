@@ -116,8 +116,11 @@ pub trait CaptureSink {
 
     fn handle_exec_transition(
         &mut self,
-        _unwinder: &mut InitializedAnyUnwinder,
+        unwinder: &mut InitializedAnyUnwinder,
     ) -> Result<(), Self::Error> {
+        unwinder
+            .handle_exec_transition()
+            .map_err(SamplingError::ExecReset)?;
         Ok(())
     }
 
@@ -437,6 +440,16 @@ fn run<S: CaptureSink>(
                 break;
             }
         };
+        if matches!(&sample_result, Err(chronon::Error::ExecTransition)) {
+            collector.handle_exec_transition(unwinder)?;
+            tracing::debug!(target: "chronon::session", pid = unwinder.pid(),
+                "continuing after exec transition observed by ptrace");
+            if let TargetState::Watch(watch) = &mut target {
+                watch.acknowledge_exec_transition();
+            }
+            previous_capture = None;
+            continue;
+        }
         if target
             .stop_after_attempt(sample_result, watch_thread_count, &mut result.error_count)
             .map_err(SamplingError::from)?

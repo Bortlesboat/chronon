@@ -9,6 +9,18 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Linux native-only profiles reset memory handles and native metadata immediately
+  after an observed ptrace exec event.
+- Linux native-only module discovery retries while the dynamic loader initializes
+  `DT_DEBUG`.
+
+### Changed
+
+- `NativeOnlyUnwinder::sample_all_threads` returns `Error::ExecTransition` after
+  exec. Call `handle_exec_transition` before the next capture attempt.
+
 ## 0.17.1 - 2026-11-17
 
 ### Added

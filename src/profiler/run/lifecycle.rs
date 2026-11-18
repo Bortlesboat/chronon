@@ -109,6 +109,16 @@ impl ProcessWatch {
         }
     }
 
+    /// Record the image after a reset from a ptrace exec event.
+    pub fn acknowledge_exec_transition(&mut self) {
+        if let Ok(Some(identity)) =
+            process_image_identity_with_options(Pid::from_raw(self.pid), self.attach)
+        {
+            self.initial_process_image = Some(identity);
+        }
+        self.last_exec_probe = Some(Instant::now());
+    }
+
     /// Check for an executable image change at the configured probe cadence.
     ///
     /// Returns `true` after an allowed transition so the caller can reset
@@ -713,5 +723,25 @@ pub fn reap_child(child: &mut Child) {
     #[cfg(target_os = "macos")]
     if let Err(error) = child.wait() {
         tracing::warn!(target: "chronon::session", pid = child.id(), %error, "failed to reap profiled child");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_exec_acknowledgement_preserves_probe_baseline() {
+        let pid = i32::try_from(std::process::id()).unwrap();
+        let mut watch = ProcessWatch::new(pid, true);
+        let baseline = watch.initial_process_image.as_ref().unwrap().to_string();
+
+        watch.pid = -1;
+        watch.acknowledge_exec_transition();
+
+        assert_eq!(
+            watch.initial_process_image.as_ref().unwrap().to_string(),
+            baseline
+        );
     }
 }
