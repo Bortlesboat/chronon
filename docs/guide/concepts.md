@@ -1,8 +1,8 @@
 # Concepts
 
-Background reading that makes the rest click. This page explains the ideas
-behind Chronon's features. It is not a tutorial (see [Tutorial](tutorial.md))
-and not a reference (see [CLI Reference](cli-reference.md)).
+This page explains the concepts behind Chronon's features.
+For a guided introduction, see [Tutorial](tutorial.md).
+For options and defaults, see [CLI Reference](cli-reference.md).
 
 
 ---
@@ -10,22 +10,17 @@ and not a reference (see [CLI Reference](cli-reference.md)).
 
 ## Sampling profiling
 
-Sampling profiling builds a picture of program behavior by periodically
-capturing snapshots of the call stack. Rather than instrumenting every function
-call and return, the profiler reads the call stack at regular intervals to
-record what code is currently running.
+A sampling profiler reads call stacks at intervals.
+Each snapshot records the code active at that instant.
+Chronon reads those stacks from process memory.
 
-This approach rests on a simple principle: functions that consume significant
-time will appear frequently in the collected samples. By gathering thousands
-of samples over a profiling session, Chronon constructs an accurate statistical
-estimate of where time is spent. The more samples collected, the more precise
-this estimate becomes.
+Code that takes more time normally appears in more samples.
+Across many samples, their distribution estimates where the program spends time.
+More samples can improve that estimate.
 
-The main advantage of sampling is that it requires no cooperation from the
-target process. There are no decorators to add, no imports to include, no
-configuration files to write. You point Chronon at a process and get results.
-This makes it practical for production systems where modifying the application
-is impractical or risky.
+The target does not need decorators, imports, or a profiler configuration file.
+Chronon can attach to an active process.
+This permits capture when application changes are impractical.
 
 
 ## Profiling modes and thread state
@@ -36,15 +31,14 @@ behavior by filtering samples based on thread state at the moment they
 are captured.
 
 The default mode is `wall`, which is the right choice for most situations.
-The other modes are specialized tools; use them when you have a specific
+The other modes are specialized tools. Use them when you have a specific
 hypothesis to test.
 
 ### Wall-clock mode
 
-Wall-clock mode (`--mode wall`) records every sample regardless of thread
-state. Samples are recorded whether the thread is executing Python code,
-blocked on I/O, waiting for a lock, or sleeping. The resulting profile
-shows where wall-clock time is spent, including time spent waiting.
+Wall-clock mode (`--mode wall`) records samples regardless of thread state.
+It includes Python execution, I/O waits, lock waits, and sleep.
+The profile estimates where the program spends wall-clock time.
 
 Consider a program that fetches data (blocking I/O), then transforms it
 (CPU work). In wall mode, `fetch_data` with its 2-second sleep dominates
@@ -55,51 +49,46 @@ really does account for most of it.
 <div class="flamegraph-embed">
   <object class="flamegraph-svg" type="image/svg+xml" data="../../images/modes_wall.svg"
           aria-label="Wall mode flamegraph">
-    <img src="../../images/modes_wall.svg" alt="Wall mode flamegraph" />
+    <img src="../images/modes_wall.svg" alt="Wall mode flamegraph" />
   </object>
   <div class="caption">Wall mode - hover to inspect, click to zoom, Ctrl+F to search</div>
 </div>
 
 ### CPU mode
 
-CPU mode (`--mode cpu`) records samples only when the thread is executing
-on a CPU core. Samples taken while the thread is sleeping, blocked on I/O,
-or waiting are discarded.
+CPU mode (`--mode cpu`) retains samples with OS state that indicates CPU activity.
+It excludes samples from threads that sleep or block on I/O.
+On Linux, runnable threads that wait on a run queue also count as CPU activity.
 
-With the same fetch-then-transform program, CPU mode flips the picture:
-`fetch_data` vanishes entirely (sleep puts the thread off-CPU) and
-`transform` takes 100% of CPU samples. The total sample count drops
-dramatically, reflecting that the thread was on CPU for only a small
-fraction of the run.
+In the same fetch-then-transform program, CPU mode excludes `fetch_data` because its thread sleeps.
+`transform` accounts for all CPU samples.
+The smaller total sample count reflects the short CPU-active part of the run.
 
 <div class="flamegraph-embed">
   <object class="flamegraph-svg" type="image/svg+xml" data="../../images/modes_cpu.svg"
           aria-label="CPU mode flamegraph">
-    <img src="../../images/modes_cpu.svg" alt="CPU mode flamegraph" />
+    <img src="../images/modes_cpu.svg" alt="CPU mode flamegraph" />
   </object>
   <div class="caption">CPU mode - hover to inspect, click to zoom, Ctrl+F to search</div>
 </div>
 
 ### Comparing wall and CPU profiles
 
-If a function is prominent in **both** wall and CPU profiles, it's a true
+If a function is prominent in **both** wall and CPU profiles, it is a true
 computational hotspot. Optimize the algorithm or the code.
 
-If a function is prominent in **wall but absent from CPU**, it's I/O-bound.
-It spends most of its time waiting. CPU optimization won't help; consider
-async I/O, connection pooling, caching, or reducing wait time instead.
+If a function dominates wall mode but is absent from CPU mode, inspect its stack for I/O or lock waits.
+Possible improvements include async I/O, connection pools, caches, or shorter waits.
 
 ### GIL mode
 
-GIL mode (`--mode gil`) records samples only when the thread holds
-Python's global interpreter lock. The GIL is held while executing Python
-bytecode. When Python calls into C extensions, the GIL is typically
-released during the C computation.
+GIL mode (`--mode gil`) records samples only while the thread holds Python's global interpreter lock.
+A GIL-enabled interpreter needs that lock for Python bytecode execution.
+C extensions can release it during native computation.
 
-In multi-threaded programs, GIL mode reveals which code is preventing
-other threads from running Python bytecode. Since only one thread can hold
-the GIL at a time, functions that dominate GIL mode profiles are
-monopolizing the interpreter.
+In multithreaded programs, GIL mode identifies code that holds the interpreter lock.
+In a GIL-enabled interpreter, only one thread can hold that lock at a time.
+Code that dominates this profile can prevent Python bytecode execution on other threads.
 
 Consider a program that does NumPy linear algebra (releases the GIL
 during BLAS calls) and a pure-Python aggregation loop (holds the GIL):
@@ -117,7 +106,7 @@ blocking all other Python threads.
 <div class="flamegraph-embed">
   <object class="flamegraph-svg" type="image/svg+xml" data="../../images/gil_cpu.svg"
           aria-label="CPU mode flamegraph for GIL demo">
-    <img src="../../images/gil_cpu.svg" alt="CPU mode flamegraph for GIL demo" />
+    <img src="../images/gil_cpu.svg" alt="CPU mode flamegraph for GIL demo" />
   </object>
   <div class="caption">CPU mode - hover to inspect, click to zoom, Ctrl+F to search</div>
 </div>
@@ -125,7 +114,7 @@ blocking all other Python threads.
 <div class="flamegraph-embed">
   <object class="flamegraph-svg" type="image/svg+xml" data="../../images/gil_gil.svg"
           aria-label="GIL mode flamegraph">
-    <img src="../../images/gil_gil.svg" alt="GIL mode flamegraph" />
+    <img src="../images/gil_gil.svg" alt="GIL mode flamegraph" />
   </object>
   <div class="caption">GIL mode - hover to inspect, click to zoom, Ctrl+F to search</div>
 </div>
@@ -143,8 +132,7 @@ displays state transitions as timeline markers.
     `--format gecko` requires the default `--mode wall` (or no `--mode`
     flag at all). Internally, Chronon captures with full `all`-mode thread
     state so the Firefox Profiler can render GIL/CPU/idle transitions.
-    Passing an explicit non-wall `--mode` together with `--format gecko`
-    is rejected with a diagnostic; if you need CPU/GIL/exception
+    Chronon rejects an explicit non-wall `--mode` with `--format gecko`. If you need CPU/GIL/exception
     filtering, choose a different format.
 
 ### Exception mode
@@ -152,20 +140,19 @@ displays state transitions as timeline markers.
 Exception mode (`--mode exception`) records samples only when a thread has
 an active exception. This mode requires **Python 3.15**.
 
-Samples are recorded when an exception is being propagated up the call
-stack (after `raise` but before being caught), or when code is executing
-inside an `except` block. `finally` blocks are only captured when an
-exception is actively propagating through them.
+Chronon records samples during exception propagation or execution inside an `except` block.
+It includes `finally` blocks only when an exception propagates through them.
+
 ### Choosing a mode
 
-| Question you're asking | Mode |
+| Question | Mode |
 |------------------------|------|
 | Where is my program spending time? | `wall` (default) |
-| What's actually using the CPU? | `cpu` |
-| What's holding the GIL and blocking other threads? | `gil` |
+| What is actually using the CPU? | `cpu` |
+| Which code holds the GIL? | `gil` |
 | I need the complete picture with full thread metadata | `all` |
 | Where do exceptions cost the most? | `exception` |
-| I'm seeing torn stacks in my profile | add `--blocking` |
+| The profile contains inconsistent stacks | add `--blocking` |
 
 Start with `wall`. It answers the broadest question and works in every
 situation. Switch to a specialized mode when you have a specific hypothesis
@@ -177,21 +164,16 @@ or "is this C extension releasing the GIL?" (compare cpu vs gil).
 
 A flamegraph is a visualization of sampled call stacks. Each rectangle
 represents a function. The **width** is proportional to the number of
-samples where that function appeared on the stack; wider means more time.
+samples where that function appeared on the stack. Wider means more time.
 
-Rectangles are stacked vertically to show the call chain: the bottom
-rectangle is the entry point (`<module>`), and each rectangle above it is
-a function called by the one below. The **top edge** of the graph shows
-the functions that were directly executing when each sample was taken;
-these are your hotspots.
+Vertical rectangles show the call chain.
+The bottom rectangle is the entry point, such as `<module>`.
+Each rectangle above it is a callee of the frame below.
+The **top edge** shows leaf functions active at capture time.
 
-- **Wide rectangles at the top:** Functions consuming significant CPU
-  time directly. These are the first candidates for optimization.
-- **Wide rectangles lower down:** Functions that may not be expensive
-  themselves, but call expensive code. Follow the stack upward to find
-  the actual hotspot.
-- **Narrow "towers":** Deep call chains that don't consume much total
-  time. Usually not worth investigating.
+- **Wide rectangles at the top:** Leaf functions with many samples. Inspect these for direct cost.
+- **Wide rectangles lower down:** Callers whose callees account for many samples. Follow the stack upward to inspect those callees.
+- **Narrow towers:** Deep call chains with few samples. Their overall cost is usually small.
 
 The flamegraph is interactive:
 
@@ -200,10 +182,8 @@ The flamegraph is interactive:
 - **Click** to zoom into a subtree (click the bottom bar to zoom out).
 - **Search** by function name to filter matching frames.
 
-Flamegraphs are the best starting point for most performance investigations.
-They require no additional tools, produce a self-contained file you can
-share with teammates, and give an intuitive visual overview of where time
-is spent.
+Start with a flamegraph for an overview of hot call paths.
+The SVG is self-contained and opens in a browser.
 
 
 ## Output formats
@@ -217,8 +197,7 @@ calculate sample durations. Merged replay retains each process's interval.
 Gecko retains timestamps and adjusts sample weights relative to its header interval.
 Thus, Gecko weights can be fractional when processes have different intervals.
 
-Perfetto retains the recorded timestamps, including gaps from pauses and sample
-filters. It permits gaps of up to two intervals between adjacent samples.
+Perfetto retains the recorded timestamps and preserves gaps from pauses and sample filters. It permits gaps of up to two intervals between adjacent samples.
 Larger gaps end the previous stack one interval after its last sample.
 Downsampling increases the interval estimate and retains the original timestamps.
 Binary v5 stores per-process intervals in existing metadata. Older readers ignore them.
@@ -230,16 +209,13 @@ stacks for elapsed time.
 ### Flamegraph
 
 The default format. A self-contained, interactive SVG that opens in any
-web browser. Best for first-pass hotspot discovery and sharing results.
+web browser. Use it for initial hotspot analysis and reports.
 
 ### Gecko (Firefox Profiler)
 
-JSON output for the [Firefox Profiler](https://profiler.firefox.com/).
-Provides timeline views showing how behavior changes over time, call
-trees with per-function statistics, flamegraphs with filtering tools,
-and marker charts for GIL/CPU/GC state transitions. Best for
-understanding behavior over time and GIL contention in multi-threaded
-code.
+JSON output for [Firefox Profiler](https://profiler.firefox.com/).
+It provides timelines, call trees, flamegraphs, and GIL/CPU/GC markers.
+Use it to inspect changes over time and GIL contention in multithreaded code.
 
 ### Speedscope
 
@@ -251,10 +227,12 @@ view or prefer Speedscope's interface.
 ### Binary
 
 Compact binary format with optional zstd compression. Cannot be viewed
-directly; designed for efficient capture with minimal profiler overhead.
-Best for production environments and archiving profiles for later
-analysis. Replay later with `chronon replay` to convert into any of the
+directly. Designed for efficient capture with minimal profiler overhead.
+Use it for production capture and saved profiles for later analysis. Replay later with `chronon replay` to convert into any of the
 viewable formats.
+
+The current reader accepts only format v5. For archived captures, see
+[Binary format compatibility](how-to.md#binary-format-compatibility).
 
 ### Perfetto trace
 
@@ -268,8 +246,7 @@ samples with other data in Perfetto.
 Plain-text "collapsed stacks" format consumed by Brendan Gregg's
 [FlameGraph toolchain](https://github.com/brendangregg/FlameGraph) and
 similar tools. Each line is a semicolon-separated stack with a sample
-count. Useful for piping into custom analysis scripts or for tools that
-expect this de facto interchange format.
+count. Use it with custom analysis scripts or tools that accept collapsed stacks.
 
 ### pprof
 
@@ -279,12 +256,18 @@ samples, so memory use depends on unique frames and stacks rather than sample
 count. The profile records both exact sample counts and sampled time in
 nanoseconds, and includes the source file and line for each symbolized frame.
 
+See [Analyze profiles with pprof](how-to.md#how-to-analyze-profiles-with-pprof)
+for capture, replay, and viewer commands.
+
 ### Pyroscope
 
 Streams bounded pprof windows to a Grafana Pyroscope server during capture.
 Best for continuous or centralized profiling where a local file is not the
 primary artifact. Repeat `--format` to pair it with one local output, such as
 `-f flamegraph -f pyroscope`, without sampling the target twice.
+
+See [Send profiles to Pyroscope](how-to.md#how-to-send-profiles-to-pyroscope)
+for a local server and upload example.
 
 With `--otel-context`, Pyroscope samples can include the active Python thread's
 `trace_id` and `span_id`. The application must publish shared OpenTelemetry
@@ -314,21 +297,17 @@ requires no additional tools.
 ## Native stack unwinding
 
 By default, Chronon captures Python frames only. When a Python function
-calls into a C extension, the time spent in C code is attributed to the
-calling Python function. This is usually sufficient.
+calls into a C extension, the time spent in C code is attributed to its Python caller. This is usually sufficient.
 
-When you need to see *inside* C extensions, Chronon can capture **hybrid
-stacks** that interleave Python frames with native (C/C++/Rust) frames in
-a single unified trace. With `--native`, each sample captures both the
-C-level call stack (using DWARF unwinding) and the Python frame chain,
-then merges them. The profiler identifies where Python's bytecode
-evaluation loop appears in the native stack and replaces those frames with
-the corresponding Python frames.
+Use **hybrid stacks** to inspect C extensions and their Python callers.
+Each sample combines a native stack (C/C++/Rust) with the Python frame chain.
+Chronon finds CPython's bytecode evaluation loop in the native stack.
+It replaces those runtime frames with the associated Python frames.
 
 <div class="flamegraph-embed">
   <object class="flamegraph-svg" type="image/svg+xml" data="../../images/native_python_only.svg"
           aria-label="Python-only flamegraph">
-    <img src="../../images/native_python_only.svg" alt="Python-only flamegraph" />
+    <img src="../images/native_python_only.svg" alt="Python-only flamegraph" />
   </object>
   <div class="caption">Python-only - hover to inspect, click to zoom, Ctrl+F to search</div>
 </div>
@@ -336,16 +315,14 @@ the corresponding Python frames.
 <div class="flamegraph-embed flamegraph-embed--scrollable">
   <object class="flamegraph-svg" type="image/svg+xml" data="../../images/native_hybrid.svg"
           aria-label="Hybrid flamegraph showing Python and native frames">
-    <img src="../../images/native_hybrid.svg" alt="Hybrid flamegraph showing Python and native frames" />
+    <img src="../images/native_hybrid.svg" alt="Hybrid flamegraph showing Python and native frames" />
   </object>
   <div class="caption">Hybrid mode - hover to inspect, click to zoom, Ctrl+F to search</div>
 </div>
 
-Hybrid stacks are valuable when a flamegraph shows a Python function
-consuming significant time but you suspect the real work is in a C
-extension it calls, when you want to understand the performance
-characteristics of a specific C extension, or when you're investigating
-overhead in the Python interpreter itself.
+Use hybrid stacks when a Python function spends time inside a C extension.
+They show which native functions account for that work.
+They also help with analysis of a specific extension or Python interpreter overhead.
 
 The trade-off is that native unwinding adds overhead to each sample
 (register capture, DWARF parsing, symbol resolution). For pure Python
@@ -359,10 +336,10 @@ For implementation details, see
 
 ## Local variable inspection
 
-The `chronon dump --locals` flag extends the stack dump with the values
-of local variables and function arguments for each Python frame. Values
-are read directly from remote memory without executing any code in the
-target, making it safe for production processes and core dumps.
+`chronon dump --locals` adds local variables and function arguments to each Python frame.
+Chronon reads values from remote memory.
+It does not execute code in the target.
+The same read-only inspection works for live processes and core dumps.
 
 Large or deeply nested objects are automatically truncated, and circular
 references are detected and annotated. This works on both live processes
@@ -406,8 +383,7 @@ children. The default is 500 ms. Lower values detect children faster but
 consume more resources.
 
 When profiling completes, Chronon sends `SIGINT` to all child profiler
-instances and waits up to 30 seconds for them to finish writing their
-output.
+instances and waits up to 30 seconds for their output to complete.
 
 For the full implementation details, see
 [Internals: Subprocess Tracking](../internals/subprocess-tracking.md).
@@ -417,12 +393,11 @@ For the full implementation details, see
 
 When a Python process crashes, the operating system can write a **core
 dump**: a snapshot of the process's memory at the moment of the crash.
-Chronon can read core dumps and extract full Python stack traces, enabling
-post-mortem debugging without a running process. This feature is available
+Chronon can read core dumps and extract full Python stack traces, for post-mortem analysis without an active process. This feature is available
 on **Linux only**.
 
 The same code path is used for core dumps and live processes. If Chronon
-can profile a running process, it can analyze a core dump from the same
+can profile an active process, it can analyze a core dump from the same
 Python version.
 
 To resolve symbols in core dumps, Chronon must find the shared libraries
@@ -450,25 +425,22 @@ symbol discovery, see [Internals: Core Dumps](../internals/core-dumps.md).
 
 Chronon relies on CPython's runtime debug-offset table. Upstream CPython 3.12
 does not publish the complete table Chronon needs, so only Chronon-patched 3.12
-builds work. Upstream CPython 3.13 and newer are supported; earlier versions
+builds work. Upstream CPython 3.13 and newer are supported. Earlier versions
 are not.
 
 Python 3.15 introduced a canonical debug-offset format. Chronon still validates
-and enables each new Python minor version explicitly before claiming support.
+and enables each new Python minor version explicitly before it declares support.
 
 
 ## Runtime control channel
 
-The `--control` flag opens a side channel that lets external processes
-send commands to a running profiling session without interrupting
-collection. This is designed for long-running or indefinite profiling
-sessions where you want to take snapshots on demand, pause and resume
-sampling, or stop profiling gracefully from another process.
+The `--control` flag lets another process send commands during capture.
+Use it for long or indefinite sessions that need snapshots, pause and resume commands, or remote stop commands.
 
 Two transport types are supported:
 
 - **FIFO** (`fifo:<path>`): A named pipe for fire-and-forget commands.
-  You write a command to the pipe; Chronon reads and executes it. No
+  You write a command to the pipe. Chronon reads and executes it. No
   response is sent back. FIFOs are simple and work with basic shell
   tools (`echo snapshot > /tmp/ctl`).
 
@@ -476,19 +448,18 @@ Two transport types are supported:
   request/response interaction. The sender writes a command and reads a
   one-line reply: `ok <command> [detail]` on success, `err <command>
   <message>` on failure. This is useful when you need confirmation that
-  a snapshot was written or when building tooling that reacts to command
-  results.
+  a snapshot was written or when tools must act on command results.
 
 The channel supports four commands: `snapshot` (flush current data to
 disk and continue profiling), `stop` (stop gracefully), `enable`
-(resume collection), and `disable` (pause collection; samples are
-discarded until re-enabled).
+(resume collection), and `disable` (pause collection).
+Chronon discards samples until collection resumes.
 
 The `snapshot` command is particularly useful for continuous monitoring.
 Each snapshot captures all data collected so far and writes it to a
 sequenced file (e.g., `profile.001.svg`, `profile.002.svg`). Profiling
 continues uninterrupted after each snapshot, so you get periodic
-checkpoints without restarting the session.
+checkpoints within one session.
 
 For practical examples, see
 [How-To: Use the control channel](how-to.md#how-to-use-the-control-channel-for-runtime-commands).
@@ -506,19 +477,14 @@ Two options control how much data Chronon collects, regardless of format.
 
 ### Sampling rate
 
-`--rate` sets how frequently each captured thread is sampled. The value
-is specified in samples per second per thread and accepts shorthand
-suffixes (`1k` for 1,000, `10k` for 10,000, and so on), including
-decimals like `12.3k`. The default is `100` (100 samples/sec/thread),
-which provides good statistical resolution with low overhead for most
-workloads. Set to `0` (or `max`) for maximum rate: Chronon collects as
-fast as it can with no sleeping between sampling passes.
+`--rate` sets samples per second for each captured thread.
+It accepts shorthand values such as `1k`, `10k`, and decimal values such as `12.3k`.
+The default is `100` samples per second per thread.
+Set `0` or `max` for the highest rate, without sleep between capture passes.
 
-Higher sample counts provide finer-grained statistical resolution, which
-matters when you need to distinguish events that happen within a few
-milliseconds of each other. Lower rates reduce the profiler's own CPU
-usage, which matters when profiling on the same machine as the target
-and you do not want the profiler competing for cores.
+Higher sample rates help distinguish events that occur within milliseconds of each other.
+Lower rates reduce the profiler's CPU use.
+This matters when the profiler and target share the same machine.
 
 ### Duration
 
@@ -526,9 +492,9 @@ and you do not want the profiler competing for cores.
 `30`, `30s`, `1.5m`, `250ms`, `2h` — and bare numbers are treated as
 seconds. The default is `0`, which means:
 
-- **When launching a command** (`run -- python3 pipeline.py`): profile until
+- **Command launch** (`run -- python3 pipeline.py`): profile until
   the process exits.
-- **When attaching by PID** (`run --pid`): profile until you press Ctrl+C.
+- **PID attachment** (`run --pid`): profile until you press Ctrl+C.
 
 For most performance analysis, even a few seconds at the default rate
 provides more than enough samples to identify bottlenecks.

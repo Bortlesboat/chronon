@@ -1,24 +1,43 @@
 # Tutorial
 
-A hands-on, start-to-finish walkthrough. You will install Chronon,
-profile a real program, read the flamegraph, try CPU mode, attach to
-a running process, take a stack dump, and choose an output format.
-Start here if you have never used Chronon before.
+A practical introduction to Chronon.
+Install Chronon and capture your first profile.
+Then read the flamegraph, try CPU mode, attach to a process, and inspect a stack dump.
+Start here if you are new to Chronon.
 
 !!! info "Prerequisites"
 
     A terminal and upstream CPython 3.13+, or a Chronon-patched CPython 3.12
-    build. On Linux, ensure you have ptrace permissions; see
+    build. On Linux, ensure you have ptrace permissions. See
     [How to set up platform permissions](how-to.md#how-to-set-up-platform-permissions).
 
 
 ## Installation
 
-Download a prebuilt archive from [GitHub Releases](https://github.com/hudson-trading/chronon/releases)
-or build Chronon from the [GitHub repository](https://github.com/hudson-trading/chronon)
-as described in the project README. Release archives are available for x86-64
-and Arm64 Linux and Apple Silicon macOS. Make sure the resulting `chronon`
-binary is on your `PATH`.
+Install the CLI and Python API into your Python environment:
+
+```bash
+python3 -m pip install chronon-profiler
+```
+
+For Jupyter support, install `chronon-profiler[jupyter]` instead.
+The Python import name is `chronon`.
+
+Package installation requires a published release in your package index.
+For an unreleased checkout, follow the
+[source build instructions](https://github.com/hudson-trading/chronon#build-from-source).
+
+If you only need the CLI, you can install it with Cargo:
+
+```bash
+cargo install chronon-profiler
+```
+
+You can also download a prebuilt archive from
+[GitHub Releases](https://github.com/hudson-trading/chronon/releases).
+Release archives support x86-64 and Arm64 Linux and Apple Silicon macOS.
+For source builds and platform requirements, see the
+[project README](https://github.com/hudson-trading/chronon#installation).
 
 Verify the installation:
 
@@ -26,10 +45,16 @@ Verify the installation:
 chronon --help
 ```
 
-If this command prints help text, you've already outperformed half of debugging.
+The help text confirms that the CLI is available.
 
 
 ## Your first profile
+
+Install NumPy into the Python environment that will run the example:
+
+```bash
+python3 -m pip install numpy
+```
 
 Create a signal processing pipeline that generates, smooths, and analyzes
 data:
@@ -79,7 +104,7 @@ Profile it:
     chronon run --pid 12345 --duration 30
     ```
 
-No code changes, no decorators, no ritual sacrifices.
+This capture does not need code changes or decorators.
 
 Chronon launches the script, attaches to it, and begins sampling:
 
@@ -88,36 +113,37 @@ Chronon launches the script, attaches to it, and begins sampling:
 ● Attaching to process 97543...
 ● Profiling (Ctrl-C to stop)...
 
-● Collected 7,010 samples in 1.5s
-● Writing to profile.97543.svg...
-● profile.97543.svg written successfully!
+● Collected 150 sample records in 1.5s
+● Writing to profile.svg...
+● Wrote profile to profile.svg
 ```
 
 The output tells you:
 
-- **7,010 samples** were captured: snapshots of the call stack.
+- **150 sample records** describe snapshots of the call stack.
 - The result is an SVG flamegraph.
 
-Pass `--show-stats` for a richer end-of-run line that also reports total
-sample attempts, the failed-sample count, and the failure percentage,
-plus a per-error-kind breakdown.
+Sample counts and duration depend on your machine and workload.
+
+Pass `--show-stats` for detailed capture statistics.
+The output reports sample attempts, failures, failure percentage, and error categories.
 
 !!! tip "Fast sanity check"
 
-    A healthy first run should show: attach/start messages, a non-zero
+    A successful first run shows attach/start messages, a non-zero
     sample count, and a written output file.
     If sample count is near zero, increase runtime or profile during active work.
 
 
 ## Reading the flamegraph
 
-Open the SVG in your browser. You'll see nested rectangles representing
+Open the SVG in your browser. You will see nested rectangles that represent
 the call stack, with width proportional to the number of samples:
 
 <div class="flamegraph-embed">
   <object class="flamegraph-svg" type="image/svg+xml" data="../../images/getting_started.svg"
           aria-label="Getting started flamegraph">
-    <img src="../../images/getting_started.svg" alt="Getting started flamegraph" />
+    <img src="../images/getting_started.svg" alt="Getting started flamegraph" />
   </object>
   <div class="caption">Getting started - hover to inspect, click to zoom, Ctrl+F to search</div>
 </div>
@@ -147,38 +173,36 @@ regardless of thread state. To focus on CPU hotspots only, use CPU mode:
 chronon run --mode cpu -- python3 first_profile.py
 ```
 
-Wall mode shows where elapsed time goes (including I/O waits and sleeps).
+Wall mode shows where elapsed time goes (such as I/O waits and sleeps).
 CPU mode shows where CPU cycles are actually consumed, with all idle time
 filtered out.
 
-If a function is prominent in both wall and CPU profiles, it's a true
-computational hotspot. If it's prominent in wall but absent from CPU, it's
+If a function is prominent in both wall and CPU profiles, it is a true
+computational hotspot. If it is prominent in wall but absent from CPU, it is
 I/O-bound. See [Concepts: Profiling modes and thread state](concepts.md#profiling-modes-and-thread-state)
 for the full picture.
 
 
 ## Attaching to a running process
 
-If you have a Python process already running (a long-running ETL job,
-a Jupyter kernel, a training loop), you can attach to it by PID without
-restarting:
+Attach by PID to a Python process that is already active.
+Examples include an ETL job, a Jupyter kernel, or a training loop:
 
 ```bash
 chronon run --pid 12345 --duration 30
 ```
 
-This collects samples for 30 seconds, then writes a flamegraph. The target
-process is unaware it is being profiled and continues running at full speed.
+Chronon collects samples for 30 seconds, then writes a flamegraph.
+The default Python capture does not suspend target threads.
+Native capture and `--blocking` suspend target threads during capture.
+Profiler overhead depends on the capture options and sample rate.
 
-Press Ctrl+C at any time to stop early; Chronon will finalize the output
-with whatever samples it has collected.
-
-Your process survives. Your mystery may not.
-
+Press Ctrl+C at any time to stop early. Chronon will finalize the output
+with the samples collected so far.
 
 ## Stack dumps
 
-For a quick snapshot of what a process is doing *right now*, use `dump`:
+For a quick snapshot of a process's current activity, use `dump`:
 
 !!! info "When to use `run` vs `dump`"
 
@@ -202,18 +226,17 @@ source context:
       ╰   1 <module> → first_profile.py:65
 ```
 
-The status badges tell you what each thread is doing:
+The status badges show each thread's current activity:
 
 | Badge | Meaning |
 |-------|---------|
 | **GIL** | Thread holds the global interpreter lock |
-| **CPU** | Thread is executing on a CPU core |
-| **WAIT** | Thread is waiting to acquire the GIL |
+| **CPU** | OS state indicates CPU activity |
+| **WAIT** | Thread waits to acquire the GIL |
 | **ERR** | Thread has an active exception |
 | **IDLE** | None of the above (sleeping, waiting on I/O, etc.) |
 
-`dump` is the fastest way to diagnose a stuck or slow process. No output
-files, no waiting, just an instant backtrace.
+`dump` is the fastest way to diagnose a stuck or slow process. The dump prints the current stacks in the terminal.
 
 !!! tip "Use `--locals` to see local variables in dumps"
 
@@ -248,10 +271,10 @@ each one.
 
 ## Next steps
 
-- **[How-To Guides](how-to.md)**; task-oriented recipes for specific goals,
-  including runtime control channels for long-running sessions.
-- **[Concepts](concepts.md)**; background reading on profiling modes,
+- **[How-To Guides](how-to.md)**: task-oriented recipes for specific goals,
+  such as runtime control channels for long-running sessions.
+- **[Concepts](concepts.md)**: explanations of profiling modes,
   flamegraphs, native stacks, control channels, and more.
-- **[CLI Reference](cli-reference.md)**; complete command and option reference.
-- **[Python API](../python-api/index.md)**; programmatic profiling and
+- **[CLI Reference](cli-reference.md)**: complete command and option reference.
+- **[Python API](../python-api/index.md)**: programmatic profiling and
   analysis from Python code.
