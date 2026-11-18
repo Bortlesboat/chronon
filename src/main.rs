@@ -40,6 +40,42 @@ fn main() -> ExitCode {
     if let Some(exit_code) = profiler::gsym_cache::dispatch_hidden_worker() {
         return exit_code;
     }
+    #[cfg(all(target_os = "linux", feature = "experimental-event-wait"))]
+    if std::env::var_os("CHRONON_EXPERIMENT_EVENT_WAIT").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        if let Err(error) = chronon_suspend::enable_experimental_event_wait() {
+            eprintln!("Cannot initialize the event-wait experiment: {error}");
+            return ExitCode::from(2);
+        }
+    }
+    let exit_code = run_cli();
+    #[cfg(all(target_os = "linux", feature = "experimental-event-wait"))]
+    {
+        let stats = chronon_suspend::experimental_event_wait_stats();
+        if stats.enabled {
+            eprintln!(
+                "CHRONON_EVENT_WAIT_STATS {}",
+                serde_json::json!({
+                    "pid": std::process::id(),
+                    "enabled": stats.enabled,
+                    "ppoll_calls": stats.ppoll_calls,
+                    "ppoll_timeouts": stats.ppoll_timeouts,
+                    "notifications_read": stats.notifications_read,
+                    "lease_fallbacks": stats.lease_fallbacks,
+                    "timer_arms": stats.timer_arms,
+                    "timer_expirations": stats.timer_expirations,
+                    "timer_disarms": stats.timer_disarms,
+                    "timer_cleanup_errors": stats.timer_cleanup_errors,
+                    "timer_service_healthy": stats.timer_service_healthy,
+                })
+            );
+        }
+    }
+    exit_code
+}
+
+fn run_cli() -> ExitCode {
     let cli = Cli::parse();
     cli::telemetry::emit_invocation(&cli);
     if let Err(err) = cli::logging::init() {

@@ -152,6 +152,8 @@ fn run_conversion_child(
 ) -> Option<u64> {
     let started = Instant::now();
     let mut command = Command::new("/proc/self/exe");
+    #[cfg(feature = "experimental-event-wait")]
+    chronon_suspend::configure_experimental_event_wait_child(&mut command);
     command
         .arg(HIDDEN_WORKER_COMMAND)
         .arg(cache.root())

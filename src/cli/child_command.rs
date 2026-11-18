@@ -122,6 +122,8 @@ pub(crate) fn build_profiler_command(
     config: &SubprocessConfig,
 ) -> Command {
     let mut cmd = Command::new(chronon_exe);
+    #[cfg(all(target_os = "linux", feature = "experimental-event-wait"))]
+    chronon_suspend::configure_experimental_event_wait_child(&mut cmd);
     let bundle_dir = config.bundle_dir.as_ref();
     let (child_formats, child_capture): (&[OutputFormat], _) = match bundle_dir {
         Some(_) if config.formats.contains(&OutputFormat::Gecko) => {

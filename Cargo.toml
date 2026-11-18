@@ -91,6 +91,7 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
+experimental-event-wait = ["chronon-suspend/experimental-event-wait"]
 # Instrument only the benchmark allocator; production binaries keep mimalloc.
 bench-alloc = []
 capture = ["dep:chronon-formats", "dep:chronon-native-engine", "dep:chronon-suspend", "dep:crossbeam-channel", "dep:libc", "dep:nix", "dep:rustc-hash", "dep:serde", "dep:serde_json", "dep:tracing"]

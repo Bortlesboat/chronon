@@ -68,6 +68,8 @@ impl<'a> SpawnRequest<'a> {
 
     pub fn spawn(&self) -> std::io::Result<Child> {
         let mut command = Command::new(self.executable);
+        #[cfg(all(target_os = "linux", feature = "experimental-event-wait"))]
+        chronon_suspend::configure_experimental_event_wait_child(&mut command);
         command
             .args(self.args)
             .stdin(Stdio::null())
