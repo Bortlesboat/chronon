@@ -59,7 +59,6 @@ fn start_inner(generate: bool) {
             if generate {
                 tracing::warn!(target: "chronon::gsym_cache", %error, "GSYM cache is unavailable");
             } else {
-                // Cached symbols are optional unless generation was requested.
                 tracing::debug!(target: "chronon::gsym_cache", %error, "GSYM cache is unavailable");
             }
             return;
