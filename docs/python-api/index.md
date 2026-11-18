@@ -1,36 +1,34 @@
 # Python API
 
-Chronon ships a Python package that gives you full programmatic control
-over profiling and analysis. Instead of running `chronon run` from the
-shell and manually inspecting output files, you write Python code that
-attaches to processes, collects samples, loads profiles, and queries
-timing data; all inside ordinary scripts, test harnesses, CI jobs, or
-Jupyter notebooks.
+Chronon's Python package lets you capture and analyze profiles from Python code.
+Your scripts can attach to processes, collect samples, load profiles, and query time estimates.
+Use the API in scripts, test harnesses, CI jobs, or Jupyter notebooks.
 
 ```python
 import chronon
 ```
 
-Everything is available from the top-level `chronon` package. There is
-nothing to configure and no subpackages to discover.
+Capture functions are available through `chronon`.
+Classes and enumerations are available through `chronon.types`.
+For example, use `chronon.types.Profiler` for live samples.
 
 
 ## Why use the Python API instead of the CLI?
 
-The CLI is the fastest path from "I wonder what's slow" to a flamegraph.
+The CLI is the fastest path from "I wonder what is slow" to a flamegraph.
 The Python API is for situations where you need more control:
 
-- **Automated workflows**; profiling a subprocess in a test suite,
+- **Automated workflows**: profiling a subprocess in a test suite,
   CI pipeline, or benchmark harness where you want to collect, analyze,
-  and assert on results without shelling out.
-- **Custom analysis**; the CLI produces flamegraphs and exports; the
+  and assert on results without shell commands.
+- **Custom analysis**: the CLI produces flamegraphs and exports. The
   Python API gives you raw per-sample, per-line, and per-opcode timing
   data so you can build your own reports, comparisons, or regressions.
-- **Live monitoring**; `stream_process()` and `Profiler` let you
+- **Live monitoring**: `stream_process()` and `Profiler` let you
   observe thread state in real time, build watchdogs, or integrate
   profiling into custom dashboards.
-- **Notebook integration**; profile a cell and see an inline heatmap
-  without leaving Jupyter.
+- **Notebook integration**: profile a cell and see an inline heatmap
+  inside Jupyter.
 
 
 ## The three layers of the API
@@ -74,7 +72,7 @@ for line, time_us in line_times.most_common(5):
 finishes. `read_profile()` loads the binary file into a `Profile` object
 that you can iterate over to build custom aggregations. For long-running
 sessions, call `job.snapshot()` to capture point-in-time checkpoints
-without stopping collection.
+while capture continues.
 
 This is the workflow for performance investigations: collect a complete
 profile, then slice it any way you want.
@@ -92,8 +90,9 @@ with chronon.stream_process(pid=12345, duration_secs=5.0) as records:
 ```
 
 `stream_process()` yields `SampleRecord` objects as they are collected.
-Each record contains one tick's worth of thread snapshots with full state
-flags and call stacks. Use this for monitoring dashboards, watchdogs,
+Each record contains one tick's worth of thread snapshots with status
+flags and call stacks. The selected mode determines which flags Chronon collects.
+Use this for monitoring dashboards, watchdogs,
 and real-time diagnostics.
 
 ### Live: single-shot sampling
@@ -111,7 +110,7 @@ for thread in threads:
 
 `Profiler` attaches once and stays attached. Each call to `sample()`
 takes a single snapshot and returns a list of `ThreadSnapshot` objects.
-There is no file, no loop, no duration; you control the sampling
+There is no file, no loop, no duration. You control the sampling
 cadence and do whatever you want with each snapshot.
 
 For a deeper discussion of how these layers relate and when to choose
@@ -123,30 +122,25 @@ each one, see [Concepts](concepts.md).
 This section follows the [Diataxis](https://diataxis.fr/) framework.
 Each page has a different purpose:
 
-- **[Tutorial](tutorial.md)**; A hands-on, start-to-finish walkthrough.
+- **[Tutorial](tutorial.md)**: A hands-on, start-to-finish walkthrough.
   You will profile a real program, load the results, drill into samples
   and frames, find where time goes, check runtime statistics, and stream
-  live data. Start here if you have never used the Python API before.
+  live data. Start here if you are new to the Python API.
 
-- **[How-To Guides](how-to.md)**; Task-oriented recipes. Each one
-  addresses a specific goal: profile a subprocess, take mid-session
-  snapshots, find the slowest lines, diagnose GIL contention, compare
-  two profiles, export collapsed stacks, stream live data, set up CI
-  integration, and more. Jump to whichever recipe matches your
-  situation.
+- **[How-To Guides](how-to.md)**: Task-oriented recipes. Each one
+  addresses a specific goal, such as subprocess capture, session snapshots, slow lines, or GIL contention.
+  Other recipes cover profile comparisons, stack export, live data, and CI integration.
+  Select the recipe that matches your task.
 
-- **[Concepts](concepts.md)**; Background reading that makes the rest
-  click. Covers the three-layer API design, the sample/frame data model,
-  cumulative vs self time, how sampling modes work internally, the binary
-  format, native unwinding, and the relationship between the Python API
-  and the CLI.
+- **[Concepts](concepts.md)**: Explanations of the API layers, samples, frames, and cumulative and self time.
+  This page also explains capture modes, the binary format, native stacks, and the relationship between the API and CLI.
 
-- **[API Reference](reference.md)**; Complete reference for every public
+- **[API Reference](reference.md)**: Complete reference for every public
   class, function, enum, and type in `chronon`. Includes signatures,
   parameter tables, return types, and descriptions. Covers
   `profile_process`, `stream_process`, `Profiler`, `Profile`, and all
   data types.
 
-- **[Jupyter Integration](jupyter.md)**; How to use the `%%profile`
+- **[Jupyter Integration](jupyter.md)**: How to use the `%%profile`
   cell magic to profile notebook cells and view interactive heatmap
   visualizations inline.

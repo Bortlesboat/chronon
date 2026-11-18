@@ -37,12 +37,12 @@ print(
 
 # 3. Runtime stats
 total = profile.sample_count or 1
-on_cpu = sum(1 for s in profile if s.on_cpu)
+# SamplingMode.All does not collect CPU state. Use a CLI --mode all capture
+# to measure the fraction of samples on CPU.
 gil_held = sum(1 for s in profile if s.has_gil)
 in_gc = sum(1 for s in profile if s.in_gc)
 print(
     f"\nGIL held: {gil_held / total * 100:.0f}%  "
-    f"On CPU: {on_cpu / total * 100:.0f}%  "
     f"GC: {in_gc / total * 100:.0f}%"
 )
 

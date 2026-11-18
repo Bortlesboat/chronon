@@ -30,8 +30,6 @@ for i in range(10):
         flags = []
         if t.has_gil:
             flags.append("GIL")
-        if t.on_cpu:
-            flags.append("CPU")
         if t.has_exception:
             flags.append("EXC")
         if t.in_gc:
