@@ -1,52 +1,39 @@
 # Sampling with `--perf`
 
-Chronon by default will try to gather native information from the application
-by stopping it and reading its memory. This works quite well but unfortunately
-it has a bit of overhead especially at high frequencies.
+Chronon's native engine suspends target threads and reads their memory for stack capture.
+Perf mode uses a different engine.
 
-That's where the `--perf` option comes around. In this mode it is the kernel that
-takes the samples from the process instead of Chronon reading directly from the
-process memory.
+In perf mode, the kernel captures samples from the target process.
 
-This may seem like a small detail but the consequences of this are much much bigger
-than they sound at face value. One of the consequences for example is that since it is
-the kernel the one taking the samples, Chronon can only measure CPU time because the
-kernel only takes samples when the CPU is running the target program. On the other hand
-Chronon can now access kernel stacks as well as userspace stacks. There is of course a
-nontrivial complexity that comes into place since reading kernel information
-is normally behind a bunch of permissions, performance budgets and other controls.
+Kernel capture changes which data Chronon can collect.
+Perf mode measures CPU time because the kernel captures samples only while the target executes on a CPU.
+It can also include kernel stacks alongside user-space stacks.
+Access depends on kernel permissions, memory budgets, and other system limits.
 
-This page explains everything required to understand how Chronon `--perf` works, from
-`perf_event_open(2)` and all the data structures associated with that syscall to the
-shared ring buffer and how the Python integration works.
+This page explains Chronon's `--perf` implementation.
+It covers `perf_event_open(2)`, shared ring buffers, native stack capture, and Python integration.
 
 !!! note "Scope"
     Perf mode is Linux only, and `chronon run --perf` selects a whole
-    different capture engine rather than tuning the ordinary sampler. The
+    different capture engine instead of a different configuration for the ordinary sampler. The
     options that shape Chronon's own sampler (`--mode`, `--blocking`,
-    `--native`, and the rest) are rejected in perf mode; see
+    `--native`, and the rest) are rejected in perf mode. See
     [CLI Reference](../guide/cli-reference.md#stack-options) for the full list.
 
 ---
 
 ### How perf mode works
 
-Perf mode is fundamentally based on the `perf_event_open(2)` system call. Using
-this syscall, Chronon asks the kernel for a set of *performance events* that are
-taken from the target. All these events are delivered by the kernel so Chronon
-doesn't need to get most of them by hand. It's essentially a push model.
-Essentially the kernel counts how many CPU cycles the application under
-profiling runs and every time they reach a given high watermark the kernel
-records some information from the application (essentially the registers and a
-bit of the stack) and appends a record to a ring buffer that Chronon has mapped
-in its own address space. The profiling loop that Chronon runs then just waits
-for the buffer to fill past a given marker, drains whatever is there and
-processes it.
+Perf mode uses the `perf_event_open(2)` system call. Chronon requests
+software `cpu-clock` events for the target. This clock advances while the
+target thread executes on a CPU. Kernel execution also counts when enabled.
+At each sample event, the kernel records the registers and part of the stack
+in a shared ring buffer. Chronon drains that buffer and processes the records.
 
 <figure class="chr-fig">
 <svg viewBox="0 0 760 300" role="img" aria-labelledby="f1-title f1-desc">
   <title id="f1-title">Pull sampling compared with push sampling</title>
-  <desc id="f1-desc">In the default engine Chronon reads the target's memory on its own schedule. In perf mode a CPU counter overflow makes the kernel write a record into a shared ring buffer, which Chronon later drains.</desc>
+  <desc id="f1-desc">Chronon's default engine reads target memory on its own schedule. In perf mode, CPU-clock events deliver samples through a shared ring buffer.</desc>
   <defs>
     <marker id="f1-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path class="fig-head" d="M0 0 L10 5 L0 10 Z"/>
@@ -60,7 +47,7 @@ processes it.
   <text class="t-sm" x="119" y="98" text-anchor="middle">its own timer</text>
   <rect class="fig-box" x="556" y="56" width="170" height="54" rx="6"/>
   <text x="641" y="80" text-anchor="middle">target process</text>
-  <text class="t-sm" x="641" y="98" text-anchor="middle">never stopped, never told</text>
+  <text class="t-sm" x="641" y="98" text-anchor="middle">Python-only, non-blocking</text>
   <line class="fig-line" x1="214" y1="83" x2="546" y2="83" marker-end="url(#f1-arrow)"/>
   <text class="t-mono" x="380" y="72" text-anchor="middle">process_vm_readv(2)</text>
   <text class="t-sm" x="380" y="102" text-anchor="middle">the profiler decides when a sample happens</text>
@@ -75,7 +62,7 @@ processes it.
   <text class="t-sm" x="294" y="234" text-anchor="middle">shared mapping</text>
   <rect class="fig-box" x="402" y="192" width="152" height="56" rx="6"/>
   <text x="478" y="216" text-anchor="middle">kernel</text>
-  <text class="t-sm" x="478" y="234" text-anchor="middle">overflow handler</text>
+  <text class="t-sm" x="478" y="234" text-anchor="middle">sample handler</text>
   <rect class="fig-box" x="586" y="192" width="152" height="56" rx="6"/>
   <text x="662" y="216" text-anchor="middle">CPU core</text>
   <text class="t-sm" x="662" y="234" text-anchor="middle">running your thread</text>
@@ -84,26 +71,22 @@ processes it.
   <line class="fig-line" x1="582" y1="220" x2="558" y2="220" marker-end="url(#f1-arrow)"/>
   <text class="t-sm" x="200" y="270" text-anchor="middle">poll, drain</text>
   <text class="t-sm" x="386" y="270" text-anchor="middle">one record per sample</text>
-  <text class="t-sm" x="570" y="270" text-anchor="middle">counter overflow</text>
+  <text class="t-sm" x="570" y="270" text-anchor="middle">CPU-clock event</text>
 </svg>
-<figcaption>In the default engine Chronon reaches into the target; in perf mode the kernel hands work to Chronon.</figcaption>
+<figcaption>In the default engine Chronon reaches into the target. In perf mode the kernel hands work to Chronon.</figcaption>
 </figure>
 
-This model also implies that, because the samples are taken from the CPU cores
-themselves so to speak, **a thread that is not running cannot
-produce samples.** The performance counters in the PMU only advance while the
-thread is executing code on a core so if the thread is waiting for I/O (for
-example under some blocking system call) and burns no cycles it means that the
-kernel will write no records for it.
+**Threads produce samples only during CPU execution.**
+The CPU clock does not advance while the thread sleeps or waits for I/O.
+Perf mode therefore excludes that idle time.
+A mostly blocked program can produce an almost empty profile.
 
-This makes `--perf` mode essentially a CPU-time profiler at its very core (as
-opposed to Chronon's own `--mode cpu` where Chronon essentially filters out
-sleeping threads out of all the samples). If your program spends a lot of its
-time blocked and you use `--perf` you will essentially get an empty profile.
+CLI `--mode cpu` also selects CPU activity, but it uses Chronon's own sampler and OS state filters.
+Perf mode uses CPU-clock events from the kernel.
 
 | | Default engine | `--perf` |
 |---|---|---|
-| Who schedules a sample | Chronon's timer | A CPU counter overflow |
+| Who schedules a sample | Chronon's timer | A CPU-clock event |
 | Time base | Wall clock | CPU time |
 | Idle threads appear | Yes | No |
 | Target is stopped | Only with `--blocking` or `--native` | Once, briefly, at attach |
@@ -113,77 +96,52 @@ time blocked and you use `--perf` you will essentially get an empty profile.
 
 ---
 
-## Performance counters
+## Performance events
 
-All modern CPUs have a small module in the hardware called the **Performance
-Monitoring Unit** (PMU). This piece of hardware exists for profilers and
-debuggers to answer questions about what's going on on the CPU like "how many
-instructions have been retired" or "how many branches have been mispredicted" or
-"how many cache lines were missed"... The PMU keeps a bunch of registers that
-count these events directly in hardware which makes it really efficient and low
-overhead.
+Linux perf supports hardware events, such as CPU cycles, and software events,
+such as CPU time. Hardware events use the CPU's Performance Monitoring Unit
+(PMU). Software `cpu-clock` events use kernel timers and do not require a PMU.
+Both use the `perf_event_open(2)` interface.
 
-Linux exposes the PMU information through `perf_event_open(2)`. The call is all
-there is, which makes it a very complicated system call. `perf`, `bpftrace`,
-Java's async-profiler, and Chronon's perf mode all use this system call to do
-their job.
+Chronon selects `PERF_TYPE_SOFTWARE` with `PERF_COUNT_SW_CPU_CLOCK`.
+It does not attempt hardware-cycle events first.
+Hardware-cycle samples from kernel execution can contain inconsistent saved
+user registers and stacks. CPU-clock events avoid this source of incorrect
+callers in generated code. See [Linux JIT code](native-unwinding.md#linux-jit-code).
 
 ### Counting versus sampling
 
-A counter on its own only counts. You need some extra technology to make a profiler
-out of it. To use counters to profile we need to periodically stop and record what
-the program we are analyzing is doing and the state it is in. To decide when to stop
-we give a set of counters a threshold and every time the counter crosses the threshold
-it activates (or *overflows* in the kernel lingo) and this raises an interrupt. The kernel's
-interrupt handler runs on the core that was executing the thread that caused the counter
-to overflow while the thread is still running and writes down a record describing what
-was going on at that time.
+A counter records an event total. A sample also records the thread's state
+at an event. The perf interface supports two sample schedules:
 
-There are two ways to set the threshold:
+- **By period.** Request one sample after a fixed event count.
+  For a CPU-clock event, the period measures CPU time in nanoseconds.
+- **By frequency.** Request a target number of samples per second of CPU time.
+  The kernel adjusts the period to approach that frequency.
 
-- **By period.** "Interrupt every 1,000,000 cycles." This is the simpler way
-  and is easy to understand but the meaning of the resulting sample rate depends
-  on the clock speed, which may not be what you want. For instance, a core running
-  at 800 MHz and one running at 4.8 GHz produce samples at rates six times apart.
-- **By frequency.** "Interrupt about 100 times per second." In this mode the kernel
-  automatically figures out the period by watching how fast the counter is actually
-  advancing and adjusts the period as it goes to hold the rate near the target.
+Chronon uses frequency mode. `--rate 100` requests approximately 100 samples
+per second for each thread that continuously executes on a CPU.
+Two busy threads can produce approximately 200 samples per second together.
+A thread that executes half the time produces approximately 50.
 
-Chronon uses the latter because `--rate` is essentially expressed in samples per second
-and this must mean the same thing on every machine. The rate only applies to each event
-and since every event is assigned to every single thread that means that `--rate 100` roughly
-means 100 samples per second *for every thread that is running on a CPU core*. If your
-application has two busy threads, these will produce approximately 200 samples per second
-together but if a thread is on a core half of the time then it will produce only 50.
+!!! info "Kernel sample rate limits"
+    `/proc/sys/kernel/perf_event_max_sample_rate` limits the rate for unprivileged events.
+    The kernel can lower this limit if capture uses too much CPU time.
+    Chronon reads the limit before it opens events and reduces `--rate` if necessary.
+    A warning reports the selected rate.
+    `--rate 0` and `--rate max` select the current limit.
 
-!!! info "The kernel has an opinion about your rate"
-    `/proc/sys/kernel/perf_event_max_sample_rate` caps the frequency any
-    unprivileged event may request, and the kernel lowers this value on its own
-    if it decides that sampling is eating too much CPU. Chronon reads the cap
-    before opening anything, clamps `--rate` to it, and prints a warning telling
-    you what it actually used. `--rate 0` and `--rate max` mean "whatever the
-    cap currently is".
-
-There are many counters to choose from but Chronon mostly uses the `cpu-cycles` event
-as cycles are the closest proxy for what we want (the thread is burning CPU time
-on a given core) and this event is available on every CPU that has a PMU and
-they are extremely cheap. This doesn't mean the request cannot fail as there
-are many reasons this event is not available (VMs that don't expose the PMU,
-permissions, containers, seccomp...). If this event is not available Chronon
-falls back to the software version of the event (`cpu-clock`) which provides a
-high resolution timer that the kernel schedules for every process that only
-advances while the task is running on a core. It measures essentially the same
-thing but with worse resolution and costs a bit more.
+Software events still require Linux perf permissions. Container policies,
+seccomp filters, and kernel resource limits can prevent capture even when
+the machine supports CPU-clock events.
 
 ---
 
 ## Opening the events
 
-The `perf_event_open(2)` syscall takes a big struct as an argument that describes
-what you want to count and how, a target to profile and a bunch of flags and gives
-you back a file descriptor. This file descriptor then acts as a handle that you
-can configure and control with `ioctl` and that you can then use to read counts from.
-If you want to sample you need to map its buffer with `mmap(2)`.
+`perf_event_open(2)` accepts an event configuration, a target, and flags.
+It returns a file descriptor for event control through `ioctl` and for count reads.
+For sample capture, `mmap(2)` maps the event buffer into the profiler.
 
 The target is identified as a PID-CPU pair:
 
@@ -203,12 +161,9 @@ There are a bunch of special values you can set. For example you can set `cpu =
 -1` to reach all CPUs. This option makes sense if you only want to get the raw
 values of the counters and not to do any sampling.
 
-To do sampling we need one buffer per CPU since different threads can be
-executed on different cores and we need to treat them and sample them
-individually. If we do the naive thing we would be naming all pairs of
-thread-cpu by hand. This means that on a 16-core machine profiling a process
-with three threads, that is 48 file descriptors before anything has been
-sampled.
+Perf events track thread and CPU pairs.
+A thread can execute on different cores, so capture needs events for those combinations.
+On a 16-core machine, three target threads need 48 file descriptors before the first sample.
 
 <figure class="chr-fig">
 <svg viewBox="0 0 760 360" role="img" aria-labelledby="f2-title f2-desc">
@@ -302,18 +257,14 @@ sampled.
 <figcaption>Events multiply with threads, but buffers do not. Memory is pinned per ring, so Chronon keeps exactly one ring per CPU no matter how many threads the target has.</figcaption>
 </figure>
 
-Having 48 events does not mean that we need 48 buffers. A buffer consumes memory
-and having that many buffers would be crazy for a profiler so Chronon follows
-the same architecture as many other profilers which implies that the first
-sampling event that it opens on a given CPU allocates that CPU's ring buffer and
-all the subsequent events Chronon sees on the same CPU are redirected into it
-with the `PERF_EVENT_IOC_SET_OUTPUT` ioctl. With this, sixteen cores means
-sixteen rings, whether the target has three threads or three hundred.
+The 48 events do not need 48 buffers.
+The first event on each CPU allocates that CPU's ring buffer.
+Chronon redirects later events on the same CPU to that buffer with `PERF_EVENT_IOC_SET_OUTPUT`.
+Sixteen cores therefore use sixteen rings, regardless of the target's thread count.
 
-There is also another problem: how do we 'register' future threads? The way the
-kernel solves this problem is by allowing us to set a special `inherit` flag. When
-an event has this flag any task (thread) cloned from a task the event is attached to
-automatically gets its own copy of the event, wired to the same buffer.
+The `inherit` flag covers future threads.
+When a task with an event creates another task, the new task inherits a copy of that event.
+The inherited event uses the same buffer.
 
 Chronon sets `inherit` in one of two ways:
 
@@ -323,30 +274,26 @@ Chronon sets `inherit` in one of two ways:
   how a whole process tree lands in one recording instead of one output file
   per child.
 
-Of course things are not that easy and some kernels refuse to allow inheritance only
-for threads. When Chronon fails to configure this (when the configuration call
-fails with `EINVAL`, `ENOSYS`, or `EOPNOTSUPP`) it retries without it and falls
-back to noticing new threads from the lifecycle records described further down.
+Some kernels reject thread-only inheritance.
+If this configuration fails with `EINVAL`, `ENOSYS`, or `EOPNOTSUPP`, Chronon retries without it.
+It then discovers new threads through lifecycle records.
 
 ### First things first
 
-Before the first sample arrives, Chronon needs to do a bunch of bureaucracy and prepare
-a snapshot of what's mapped in the target's memory space so we can symbolize later. Chronon
-essentially records what file is mapped where so that an instruction pointer
-can later be turned into "offset 0x1a40 in `libssl.so.3`".
+Before capture, Chronon records the target's memory mappings.
+These identify which files occupy each address range.
+Later, symbolization can convert an instruction pointer to a file offset such as an address inside `libssl.so.3`.
 
-Depending on how you run Chronon we solve this differently:
+Initial setup differs between command launch and PID attachment:
 
-**`chronon run --perf -- <command>`.** Chronon forks a child that blocks on a
-pipe before calling `execve`. That gives Chronon a real pid for a process that
-has not run any instruction yet. It opens every event with `enable_on_exec` set
-so counting begins when the program finishes the `execve` and then it releases the
-pipe. Nothing is missed and nothing needs to be stopped, because there was nothing
-to stop.
+**`chronon run --perf -- <command>`.** Chronon forks a child that waits on a pipe before `execve`.
+It opens events for the child's PID with `enable_on_exec`.
+Then it releases the pipe.
+Events start when the child executes the target program.
+The target program does not need a separate suspension.
 
-**`chronon run --perf --pid <pid>`.** Since here the process is already running and
-there is no equivalent trick Chronon can do, we need to stop the process to do our
-accounting. The summary of the sequence is:
+**`chronon run --perf --pid <pid>`.** An existing target needs a suspension during initial setup.
+Chronon uses this sequence:
 
 1. Send `SIGSTOP` (through the target's pidfd when one is available, otherwise
    `kill(2)`), and skip this entirely if the process is already fully stopped.
@@ -358,23 +305,21 @@ accounting. The summary of the sequence is:
 4. Read `/proc/<pid>/maps` and record the initial module set.
 5. Enable every counter, then send `SIGCONT`.
 
-The application is stopped from steps 2 to 4 since that makes the snapshot
-consistent, as no `mmap`, `munmap`, `dlopen`, or `execve` can land between the
-read of `/proc/<pid>/maps` and the first sample that needs it. It is not
-instantaneous, and it grows with thread count and core count because step 3
-opens one file descriptor per pair. It is also the only moment in a perf-mode
-recording where the target is deliberately paused.
+The target remains stopped from steps 2 through 4 to keep the initial snapshot consistent.
+No mapping change can occur between the maps read and event setup.
+Setup time increases with thread and core counts because it opens one descriptor per pair.
+This is the only suspension that Chronon requests during a perf capture.
 
-### Other counters Chronon uses
+### Event attributes Chronon uses
 
 | Attribute | Value | Why |
 |---|---|---|
-| `type` / `config` | `cpu-cycles`, else `cpu-clock` | CPU-time semantics, hardware first |
+| `type` / `config` | `PERF_TYPE_SOFTWARE` / `PERF_COUNT_SW_CPU_CLOCK` | CPU time with consistent user-stack capture |
 | `freq` | `--rate`, clamped to the kernel cap | Same sample rate on every machine |
 | `sample_type` | `IP`, `TID`, `TIME`, `CALLCHAIN`, `REGS_USER`, `STACK_USER` | Everything needed to unwind offline |
 | `exclude_kernel` | `!--kernel` | Kernel frames are opt-out, permission permitting |
 | `exclude_callchain_user` | always set | User frames come from DWARF, not from the kernel's walk |
-| `clockid` | `CLOCK_MONOTONIC` | One clock so per-CPU streams can be merged |
+| `clockid` | `CLOCK_MONOTONIC` | One clock for the merge of per-CPU streams |
 | `sample_id_all` | set | Non-sample records also carry a tid and a timestamp |
 | `inherit` | threads, or children with `--subprocesses` | Follow tasks created after attach |
 | `mmap` / `comm` / `task` | set | Learn about `mmap`, `execve`, `fork`, and `exit` |
@@ -385,15 +330,11 @@ recording where the target is deliberately paused.
 
 ## The ring buffer
 
-The samples that the kernel makes are produced inside an interrupt handler on
-the CPU that took the interrupt because one of the counters overflowed. The
-kernel is very restricted about what it can and cannot do at that time and it
-cannot write to a file, allocate or block. What it can do is append bytes to a
-buffer that the kernel has preallocated and shared with the profiler. This is
-why the profiler needs to call `mmap(2)` on a perf event file descriptor to get
-a buffer. This is the buffer that the kernel will send data to. The mapping has
-a very specific shape: **one metadata page, followed by a power-of-two number of
-data pages**.
+A CPU-clock timer handler captures samples on the CPU that executes the target thread.
+The handler cannot write files, allocate memory, or block.
+It appends data to a preallocated buffer shared with the profiler.
+Chronon obtains that buffer with `mmap(2)` on a perf event descriptor.
+The mapping contains **one metadata page and a power-of-two number of data pages**.
 
 <figure class="chr-fig">
 <svg viewBox="0 0 760 480" role="img" aria-labelledby="f3-title f3-desc">
@@ -464,7 +405,7 @@ data pages**.
   <text class="t-sm" x="330" y="446">Everything between the tail and the head is unread. When the two</text>
   <text class="t-sm" x="330" y="462">meet, the ring is full and the kernel starts dropping samples.</text>
 </svg>
-<figcaption>The metadata page is the whole protocol: one cursor the kernel owns, one cursor the reader owns, and a data area sized so that wrapping costs a mask.</figcaption>
+<figcaption>The metadata page is the whole protocol: one kernel cursor, one reader cursor, and a power-of-two data area for masked offsets.</figcaption>
 </figure>
 
 ### The two cursors
@@ -472,62 +413,51 @@ data pages**.
 The metadata page holds a struct called `perf_event_mmap_page`. Two fields in it
 carry the entire producer/consumer protocol:
 
-- **`data_head`** is written by the kernel and read by Chronon. It is a
-  monotonically increasing byte count. It basically means "this much data has ever
-  been produced".
-- **`data_tail`** is written by Chronon and read by the kernel. It is the
-  matching "this much data has ever been consumed".
+- **`data_head`** counts bytes produced by the kernel. The kernel writes it and Chronon reads it.
 
-It's important to notice that neither of these is an index into the buffer. They are absolute
-positions that never wrap, which is why you can compare them without ambiguity (remember
-this is a ring buffer). The actual byte offset is recovered by masking, and
-masking is correct only because the data area is a power of two in size:
+- **`data_tail`** counts bytes consumed by Chronon. Chronon writes it and the kernel reads it.
+
+These counters are absolute positions, not buffer indexes.
+They increase as bytes pass through the ring.
+A mask converts each position to a byte offset within the data area.
+This works because the data area's size is a power of two:
 
 ```
 offset = position & (data_size - 1)
 ```
 
-The difference `head - tail` is how many unread bytes are sitting in the ring.
-If that difference ever reaches the buffer size, the ring is full and the kernel
-starts discarding.
+`head - tail` is the unread byte count.
+When it reaches the data area's size, the ring is full and the kernel drops new events.
 
 ### Memory barriers
 
-Of course dragons start to appear since now we are dealing with ring buffers.
-The kernel writes record bytes and then advances `data_head`. Chronon reads
-`data_head` and then reads the record bytes. But these are two different
-uncoordinated actors in this game. This means that if we are on a CPU with weak
-memory ordering, these two things can be observed out of order: a reader could see a
-new head before it sees the actual data behind it and therefore will parse
-garbage. To avoid this we need to use memory barriers to make all this dance safe:
+The kernel writes record bytes before it updates `data_head`.
+Chronon must read that updated head before it reads the associated bytes.
+On a CPU with weak memory ordering, a reader can otherwise see the head update before the data.
+Memory barriers enforce the required order:
 
-1. After reading `data_head`, Chronon issues an **acquire** fence before
-   touching any record bytes. This pairs with the kernel's release of those
-   bytes, so everything the head promises is really there.
-2. Before writing `data_tail`, Chronon issues a full fence. Publishing the tail
-   is what gives the kernel permission to overwrite that space, so every read of
-   those bytes has to be complete before the permission is granted.
+1. Read `data_head` and issue an **acquire** fence before record access.
+   This pairs with the kernel's release and makes the associated bytes visible.
+2. Issue a full fence before the `data_tail` update.
+   The update permits the kernel to overwrite that space, so all reads from it must be complete.
 
-Chronon hands out records as borrowed slices into the live mapping wherever it
-can, which means a record's bytes must stay valid for as long as anything holds
-it. The tail is therefore not advanced when a record is *parsed*, but when it is
-*dropped*. Because records can be released out of order, completed ranges are
-coalesced and the tail is only pushed forward across a contiguous prefix. A
-record still in flight holds the tail behind it, exactly as it should.
+Chronon returns borrowed slices into the live mapping when possible.
+A record's bytes must remain valid until every consumer releases it.
+Chronon advances the tail after record release, not after parsing.
+Consumers can release records out of order.
+Chronon combines completed ranges and advances the tail only across a contiguous completed prefix.
+A record still in use prevents further tail advancement.
 
 ### Wrapping the ring
 
-The kernel appends records back to back with no padding so at some point one of
-these records will land across the end of the data area. In this situation we
-will have some of the bytes of the event at the start of the buffer and the rest
-will be at the end. There is no sane way to hand out a contiguous slice for this
-record so we need to essentially copy the data into an aligned scratch space and
-parse the copy. This is the only case where data is actually copied and not just
-borrowed.
+The kernel appends records without padding.
+A record can cross the end of the data area and continue at its start.
+That record cannot use one contiguous borrowed slice.
+Chronon copies it to aligned temporary memory and parses the copy.
+Other records use borrowed memory without this copy.
 
-Readers may know that there is a cute trick using mmap to avoid this but unfortunately
-the kernel makes the trick impossible to do because it keeps the internal buffer
-mapping private.
+Some ring buffers avoid wraparound copies with a second mapping of the same pages.
+The kernel keeps its internal buffer mapping private, so this reader cannot use that method.
 
 ### Sizing the ring
 
@@ -540,34 +470,27 @@ capacity = max(stack_size, page_size) × 32,   rounded up to a power of two,
                                               floored at 64 KiB
 ```
 
-This is because the samples contain part of the application stack (for DWARF unwinding) and
-we ask for as much of the stack as the kernel can provide, which currently is 64 KiB
-on a 4 KiB-page host. This is why unprivileged perf mode so often fails for
-reasons that have nothing to do with `perf_event_paranoid`. The per-user budget
-starts from `/proc/sys/kernel/perf_event_mlock_kb`, which defaults to 516, and
-the kernel scales it linearly with the number of online CPUs. That works out to
-roughly 516 KiB per CPU against a request of 2 MiB per CPU, about four times
-over.
+Each sample includes user stack bytes for the native unwind.
+Chronon requests the maximum supported stack window, close to 64 KiB.
+These large records need large rings.
+The default per-user budget starts at 516 KiB in `/proc/sys/kernel/perf_event_mlock_kb`.
+The kernel scales that budget with the online CPU count.
+A request for 2 MiB per CPU is approximately four times that default.
 
-To avoid failing because we are too ambitious, when `mmap` fails because of this
-Chronon halves the page count and tries again, repeating down to the smallest ring
-that can still hold one complete record. Recording continues with a smaller buffer and a higher
-chance of dropping events, which the statistics will tell you about afterwards.
-Rings are also capped at 256 MiB per CPU and share a 1 GiB budget across the
-whole recording.
+If `mmap` fails, Chronon halves the page count and retries.
+It continues down to the smallest ring that can hold one complete record.
+A smaller ring increases the risk of lost events, which capture statistics report.
+Rings have a 256 MiB per-CPU limit and a shared 1 GiB limit for the capture.
 
-Lowering `--native-stack-size` shrinks the ring proportionally and is usually
-the fastest way out of a memory-lock failure.
+A smaller `--native-stack-size` reduces ring memory proportionally and can resolve a memory-lock failure.
 
 ### Waking up
 
-Chronon does not spin on `data_head`. Each ring's file descriptor is registered
-with an event loop and the event is configured with a **wakeup watermark** of
-one eighth of the ring's capacity. The descriptor becomes readable once that
-many unread bytes have accumulated, so a 2 MiB ring wakes its reader every
-256 KiB rather than on every sample. Chronon polls those descriptors with a
-100 ms timeout, which also gives the loop a regular tick for checking whether
-the target is still alive and whether the requested duration has elapsed.
+Chronon registers each ring's file descriptor with an event loop.
+The wakeup watermark is one eighth of ring capacity.
+A 2 MiB ring therefore becomes readable after 256 KiB of unread data, rather than after every sample.
+Chronon polls the descriptors with a 100 ms timeout.
+That timeout also permits checks for target exit and the requested capture duration.
 
 ### When the ring fills up
 
@@ -581,17 +504,16 @@ busiest CPUs are the ones that fill their rings first. Chronon warns when loss
 exceeds one percent of all events and tells you what to do about it: lower
 `--rate`, profile fewer processes, or leave the machine some spare capacity.
 
-Loss has one effect beyond thinning. The same ring carries the lifecycle records
-that describe new mappings, new threads, and `execve` calls, so a batch of
-dropped events can also mean a missed `mmap`. Chronon counts those batches
-separately as *lifecycle gaps* and schedules a reconciliation sweep against
-`/proc` to repair what it can.
+The ring also contains lifecycle records for mappings, threads, and `execve` calls.
+Lost events can therefore include a mapping change.
+Chronon counts these batches as *lifecycle gaps*.
+It schedules a reconciliation pass against `/proc` to repair the missing state where possible.
 
 ---
 
 ## What one sample record contains
 
-A `PERF_RECORD_SAMPLE` is a flat, self-describing blob. Its exact contents
+A `PERF_RECORD_SAMPLE` is a flat record whose configured fields define its layout. Its exact contents
 depend on the `sample_type` bitmask requested at open time, and the fields
 appear in a fixed order.
 
@@ -609,7 +531,7 @@ appear in a fixed order.
 
   <rect class="fig-box" x="30" y="86" width="330" height="34" rx="4"/>
   <text class="t-mono" x="46" y="108">ip</text>
-  <text class="t-sm" x="386" y="107">Where the thread was when the counter overflowed.</text>
+  <text class="t-sm" x="386" y="107">Where the thread was at the CPU-clock event.</text>
 
   <rect class="fig-box" x="30" y="130" width="330" height="34" rx="4"/>
   <text class="t-mono" x="46" y="152">pid, tid</text>
@@ -641,7 +563,7 @@ appear in a fixed order.
 
   <text class="t-sm" x="30" y="400">The two highlighted fields are everything the unwinder needs. Nothing else in the record is used to reconstruct the call chain.</text>
 </svg>
-<figcaption>The kernel does not walk user stacks. It photographs them, and the walking happens later, in Chronon's process, where DWARF tables can be consulted.</figcaption>
+<figcaption>The kernel copies user stack memory. Chronon later uses DWARF tables to unwind that copy in the profiler process.</figcaption>
 </figure>
 
 The last two fields deserve an explanation, because they are the reason perf
@@ -649,47 +571,40 @@ mode produces usable native stacks at all.
 
 ### Why the kernel copies raw stack bytes
 
-When the kernel triggers the interrupt handler, it essentially runs in a context
-where almost nothing is allowed. It cannot take page faults, cannot sleep,
-cannot allocate, and certainly cannot parse the `.eh_frame` section of a shared
-library to work out where a return address lives. So it cannot unwind a modern
-user-space stack, which on x86-64 usually has no frame pointers at all.
+The interrupt handler cannot take page faults, sleep, or allocate memory.
+It cannot parse a library's `.eh_frame` section to locate return addresses.
+It therefore cannot do the DWARF unwind that modern user-space stacks need.
 
-What it *can* do is copy bytes. `PERF_SAMPLE_STACK_USER` asks the kernel to
-memcpy a window of the user stack, starting at the stack pointer and running
-toward higher addresses, straight into the record. Combined with
-`PERF_SAMPLE_REGS_USER`, which captures the registers at the moment of the
-interrupt, that gives a complete frozen snapshot of the thread. The hard work of
-turning it into frames is deferred to a context where the hard work is allowed.
+`PERF_SAMPLE_STACK_USER` asks the kernel to copy user stack bytes into the record.
+The copy starts at the stack pointer and extends toward higher addresses.
+`PERF_SAMPLE_REGS_USER` supplies registers from the same interrupt.
+Together, they provide the consistent snapshot for a later unwind in the profiler process.
 
-This is the same stop-read-resume idea that
-[Native Stack Unwinding](native-unwinding.md#why-we-must-stop-the-target)
-describes for `--native`, with the roles rearranged. There, Chronon stops the
-thread with `ptrace` and does the copying itself. Here the thread is already
-stopped, by an interrupt, and the kernel does the copying. Neither can unwind
-while the thread is running, and both defer the unwind.
+[Native Stack Unwinding](native-unwinding.md#why-we-must-stop-the-target) describes the associated snapshot in `--native` mode.
+There, Chronon uses ptrace to stop the thread and copy its state.
+In perf mode, the interrupt stops target execution and the kernel copies the state.
+Both paths defer the unwind until after target execution resumes.
 
-A perf record's `size` field is 16 bits, so no record can exceed 65,535 bytes,
-and the stack copy has to fit inside one alongside everything else. The kernel
-also requires the requested size to be a multiple of 8. The largest request that
-respects both is **65,528 bytes**, and that is what Chronon uses by default in
-perf mode; it rounds a smaller `--native-stack-size` up to the next multiple of
-8 and rejects a larger one with a message naming the ceiling. When the rest of
-the record leaves less room than that, the kernel copies less and says how much
-it managed in `dyn_size`.
+A perf record has a 16-bit `size` field and cannot exceed 65,535 bytes.
+The user stack must fit alongside the other record fields.
+The requested stack size must also be a multiple of eight.
+Chronon's default request is **65,528 bytes**.
 
-64 KiB covers a deep stack comfortably; a typical frame is tens to hundreds of
-bytes. But the ceiling is fixed by the record format, which is why perf mode
-truncates very deep recursion more often than `--native` does. When
-the unwinder runs off the end of the copied window, the stack ends there and a
-`<stack truncated>` marker is appended so the truncation is visible in the
-output rather than silently mistaken for a shallow stack.
+Chronon rounds a smaller `--native-stack-size` up to the next multiple of eight.
+It rejects values above 65,528 bytes.
+Other record fields can reduce the available space further.
+The kernel reports the actual copied stack size in `dyn_size`.
+
+A typical frame occupies tens to hundreds of bytes.
+The fixed stack window can truncate deep recursion more often than `--native` capture.
+When the unwinder reaches the end of copied memory, Chronon adds a `<stack truncated>` marker.
+This identifies the incomplete stack in the output.
 
 ---
 
 ## Draining the rings in time order
 
-Chronon now has *N* rings, one per CPU, each filling independently. Records
+Chronon has *N* rings, one per CPU. Each ring receives records independently. Records
 within one ring are in order. Records across rings are not, and a profile
 assembled out of order is wrong in ways that are hard to see: a thread appears
 to exit before its last sample, an `mmap` lands after the samples that needed it.
@@ -749,28 +664,23 @@ that `perf` and samply both use.
   <text class="t-sm" x="24" y="262">A record is released only once every ring has been read past it. Timestamp 9 cannot be emitted while CPU 0 is unread,</text>
   <text class="t-sm" x="24" y="278">because CPU 0 might still be holding a record from timestamp 5.</text>
 </svg>
-<figcaption>Ordering comes from a hold-back rule. Nothing leaves the merge until no unread ring could still contribute something earlier.</figcaption>
+<figcaption>Ordering comes from a hold-back rule. The merge retains records until no unread ring can supply an earlier record.</figcaption>
 </figure>
 
-Chronon reads the rings round-robin in a fixed order, pushing every record it
-finds into a min-heap keyed by timestamp. The heap alone is not enough: popping
-the smallest timestamp is only safe if no ring could still yield something
-smaller. So a record is held until **every** ring has been visited in a round
-after it was inserted. Once that condition holds, the record at the top of the
-heap is provably the earliest record that will ever exist, and it can be
-released.
+Chronon visits rings in a fixed round-robin order and inserts records into a min-heap ordered by timestamp.
+It retains each record until every ring completes a visit after that record's insertion.
+This prevents release before another ring supplies an earlier record.
+The eligible record at the top of the heap is then the earliest record available for release.
 
-Records inserted with identical timestamps keep their insertion order, so the
-merge is stable. If a ring fails to decode partway through a round, the round is
-aborted rather than completed, which keeps the partial results from becoming
-eligible for release before the round is retried.
+Records with equal timestamps retain their insertion order.
+If a ring fails to decode during a round, Chronon aborts the round.
+It retries before any partial results from that round become eligible for release.
 
 ---
 
 ## Unwinding in Chronon's process
 
-Each released sample arrives as a register set and a blob of stack bytes. Turning
-that into a call chain is where perf mode rejoins the pipeline documented in
+Each released sample arrives as a register set and a blob of stack bytes. The call-chain unwind uses the pipeline documented in
 [Native Stack Unwinding](native-unwinding.md#unwinding-reconstructing-the-call-chain).
 
 <figure class="chr-fig">
@@ -845,25 +755,23 @@ the sampled stack pointer:
 index = (address - sample_rsp) / 8
 ```
 
-An address outside that window fails the read, framehop reports it, and the walk
-stops with a truncation marker. Unwind steps that had to fall back from DWARF to
-frame pointers are counted by reason, and so are the failures, which is what the
-fallback and error tables in `--show-stats` are showing you.
+A read outside the copied window fails and ends the unwind with a truncation marker.
+Chronon counts DWARF-to-frame-pointer fallback steps by reason.
+It also counts unwind failures.
+The fallback and error tables in `--show-stats` report these counts.
 
 ### Kernel frames and user frames
 
 Kernel frames and user frames come from different places in the same record, on
 purpose.
 
-For **kernel** frames, the kernel's own callchain is authoritative and cheap.
-Kernel code is compiled with frame pointers, the kernel knows its own text
-layout, and the walk happens in the interrupt handler at essentially no cost.
-Chronon takes the kernel prefix of `PERF_SAMPLE_CALLCHAIN` as-is.
+For **kernel** frames, Chronon uses the kernel prefix of `PERF_SAMPLE_CALLCHAIN` directly.
+The kernel knows its code layout and uses frame pointers for its callchain walk.
+That walk occurs in the interrupt handler.
 
 For **user** frames, the kernel's callchain is close to useless, because in the
 handler it can only follow frame pointers, which most release builds omit.
-Chronon sets `exclude_callchain_user` so the kernel does not bother producing
-that half, and unwinds from the registers and the stack copy instead. Any user
+Chronon sets `exclude_callchain_user` to omit that part of the kernel callchain, and unwinds from the registers and the stack copy instead. Any user
 callchain frames that arrive anyway are dropped and counted as
 `ignored_user_callchain_frames`.
 
@@ -875,24 +783,22 @@ them.
 
 ## Where the Python frames come from
 
-Everything so far produces machine addresses. In the default engine, Python
-function names come from reading CPython's frame objects out of the target's
-memory. Perf mode never reads the target's memory, so that route is closed.
+Perf samples contain machine addresses.
+The default engine reads CPython frame objects to identify Python functions.
+The perf engine obtains those names from perf maps.
+Separate JIT registry discovery can read target memory for generated symbols and unwind data.
 
-The route it uses instead has existed in CPython since 3.12, and it works
-because of a trick borrowed from JIT compilers.
+CPython supplies an alternative through perf support, available since Python 3.12.
+It uses generated trampolines to identify Python functions in native stacks.
 
 ### The trampoline
 
-When perf support is enabled, CPython stops calling its evaluation loop
-directly. For each code object it executes, it allocates a tiny stub of machine
-code, a **trampoline**, into an anonymous executable mapping, and calls the
-evaluation loop through that stub. The stub does nothing interesting; its entire
-purpose is to occupy a distinct range of addresses so that a stack containing it
-can be attributed to one specific Python function.
+With perf support, CPython allocates a small machine-code **trampoline** for each code object it executes.
+The trampoline occupies a distinct range in an anonymous executable mapping.
+CPython calls its evaluation loop through that trampoline.
+The trampoline's address lets the profiler associate a native stack with one Python function.
 
-Then CPython writes a line to a file at `/tmp/perf-<pid>.map` describing the
-range:
+CPython writes the range to `/tmp/perf-<pid>.map`:
 
 ```
 7f2a1c3b0000 40 py::process_data:/app/worker.py
@@ -951,21 +857,20 @@ addition.
   <text class="t-sm" x="300" y="264">so the frame is that Python function rather than an unnamed</text>
   <text class="t-sm" x="300" y="280">offset into an anonymous mapping.</text>
 </svg>
-<figcaption>The perf map is the only channel between the interpreter and the profiler in perf mode, and it is a plain text file the interpreter appends to as it runs.</figcaption>
+<figcaption>CPython appends function names and address ranges to a plain-text perf map as it executes code.</figcaption>
 </figure>
 
 ### Reading it back
 
-When Chronon symbolizes a frame whose address falls in an anonymous mapping
-(`//anon`, `[anon:…]`, `[heap]`, and the handful of other names the kernel uses
-for memory with no backing file), it consults that process's perf map. Entries
-are sorted once by start address and looked up by binary search. A name starting
-with `py::` becomes a Python frame carrying a function name and a file; anything
-else becomes an ordinary native frame from a JIT.
+For an address in an anonymous mapping, Chronon consults that process's perf map.
+Anonymous names include `//anon`, `[anon:…]`, and `[heap]`.
+Chronon sorts entries by start address and uses a binary search for the sampled address.
+A `py::` prefix identifies a Python frame with a function name and file.
+Other names produce native frames.
 
-The interpreter appends to the file as new code objects are executed, so Chronon
-re-reads it when its size or timestamp changes, and applies the new entries to
-later samples.
+The interpreter appends entries when it executes new code objects.
+Chronon rereads the file when its size or timestamp changes.
+New entries apply to later samples.
 
 ### Turning it on
 
@@ -976,8 +881,8 @@ points differ:
 - **Spawning** (`chronon run --perf -- python app.py`) sets
   `PYTHONPERFSUPPORT=1` in the child's environment. Nothing else is needed.
 - **Attaching** (`chronon run --perf --pid 1234`) cannot change the environment
-  of a process that is already running. If the target was not started with perf
-  support, the perf map does not exist, and no Python frames can be recovered.
+  of an active process. If the target was not started with perf
+  support, the perf map does not exist, and Chronon cannot recover Python frames.
 
 Chronon checks for `/tmp/perf-<pid>.map` at attach time when the target looks
 like Python, and warns if it is missing. Recording still proceeds: the native
@@ -985,74 +890,61 @@ and kernel frames are perfectly good, you just get `_PyEval_EvalFrameDefault`
 where you wanted `process_data`.
 
 !!! warning "Trampolines are installed lazily"
-    A code object gets a trampoline the first time it is executed with perf
-    support enabled. Functions that ran before support was turned on keep
-    calling the evaluation loop the old way and never appear by name. This is
-    why enabling perf support in the middle of a run is not equivalent to
-    starting with it.
+    A code object receives a trampoline on its first execution with perf support.
+    Functions that execute before that point can retain direct evaluation-loop calls and lack named trampoline frames.
+    Enable perf support before the target program starts.
 
-Chronon also drops samples whose entire stack is three frames or fewer and
-contains the interpreter's trampoline entry symbol. Those are samples caught
-inside the trampoline itself, before it has established a frame, and they
-attribute time to a stub that is not where the program is. They are counted as
-`filtered_stack_samples` rather than silently discarded.
+Chronon filters samples with at most three frames when the stack includes the interpreter's trampoline entry symbol.
+These samples occur inside the trampoline before frame setup completes.
+They attribute cost to the stub instead of the target function.
+The `filtered_stack_samples` counter reports them.
 
 ### Cleaning up
 
-Perf maps are files in `/tmp` that the interpreter never removes. When Chronon
-spawned the target, it takes responsibility for them: it records each map's
-device, inode, size, and timestamps while the process is alive, and after the
-process is gone deletes only the files still matching that exact identity. A map
-replaced by a different process that reused the pid is left alone.
+The interpreter does not remove its perf maps from `/tmp`.
+For targets it starts, Chronon records each map's device, inode, size, and timestamps.
+After target exit, it removes only files that retain that identity.
+It leaves a replaced file intact if another process reused the PID.
 
 ---
 
 ## Tracking a changing process
 
-Sample records are not the only thing in the ring. Chronon also asks for the
-lifecycle records, and they are what let a recording stay correct while the
-target loads libraries, spawns threads, and replaces itself with `execve`.
+Chronon also requests lifecycle records.
+They track library loads, new threads, and address-space replacement through `execve`.
 
 | Record | What it means | What Chronon does |
 |---|---|---|
 | `PERF_RECORD_MMAP2` | A file was mapped into a process | Add it to that process's module table so later addresses resolve |
 | `PERF_RECORD_COMM` | A task was renamed, usually by `execve` | Treat a confirmed exec as an epoch boundary and retire every module |
 | `PERF_RECORD_FORK` | A thread or process was created | Track the new thread, or clone the parent's module table for a new child |
-| `PERF_RECORD_EXIT` | A task exited | Retire the thread; retire the process only once `/proc` or a pidfd confirms the group is gone |
+| `PERF_RECORD_EXIT` | A task exited | Retire the thread. Retire the process only once `/proc` or a pidfd confirms the group is gone |
 | `PERF_RECORD_LOST` | The kernel dropped events | Count the loss and schedule a reconciliation sweep |
 
 Two of these are subtler than they look.
 
-**Exec is a hard reset.** After `execve` the process keeps its pid but has an
-entirely new address space. Every module recorded before that point is
-meaningless, so Chronon retires all of them and lets the `MMAP2` records that
-follow rebuild the table. It deliberately does not read `/proc/<pid>/maps` at
-that moment, because doing so would race ahead of records still in the ring and
-put mappings in the stream before the exec that created them. Chronon also
-double-checks: a `COMM` record not flagged as an exec is only treated as one if
-the executable's device and inode actually changed.
+**Exec replaces the address space.** The process keeps its PID after `execve`, but previous module mappings no longer apply.
+Chronon retires those modules and uses later `MMAP2` records to rebuild the mapping table.
+It avoids a `/proc/<pid>/maps` read at that point, which can introduce mappings before their exec record in the stream.
+A `COMM` record without an exec flag counts as exec only if the executable's device and inode changed.
 
-**An exiting thread group leader is not an exiting process.** A leader that
-calls `pthread_exit` produces an `EXIT` record with `pid == tid` while its
-siblings keep running. Chronon retires the thread and waits for a pidfd or
-`/proc` to confirm group death before tearing down the process.
+**Leader exit does not imply process exit.** A leader can call `pthread_exit` while sibling threads continue.
+Its `EXIT` record has `pid == tid`.
+Chronon retires that thread but waits for a pidfd or `/proc` confirmation before it removes the process.
 
-Records can also be lost, which means a mapping can be missed. There is a
-backstop for that: if a sample's instruction pointer falls outside every known
-mapping for its process, Chronon re-reads `/proc/<pid>/maps` once for that page
-and registers what it finds. The "once per page" throttle keeps a genuinely
-unmappable address (a JIT region, a deleted file) from turning every sample into
-a procfs read.
+A lost record can leave a mapping absent from Chronon's table.
+If an instruction pointer falls outside all known process mappings, Chronon rereads `/proc/<pid>/maps` for that page.
+It registers any new mappings it finds.
+A once-per-page limit prevents repeated reads for addresses that remain unresolved, such as JIT regions or deleted files.
 
 ---
 
 ## The spool file
 
-Symbolization is expensive. Resolving one address can mean opening an ELF file,
-parsing DWARF, and reading a debug file from disk or from a debuginfod server.
-Doing that on the thread that drains the rings would be a mistake: while it is
-parsing, nobody is draining, and while nobody is draining, the kernel is
-dropping samples.
+Symbol resolution can require ELF files, DWARF data, local debug files, or debuginfod downloads.
+If the ring reader does this work, it cannot drain records during that time.
+The kernel can then lose samples.
+Chronon moves symbol resolution to a separate output thread.
 
 So perf mode splits the work across two threads with a file between them.
 
@@ -1089,46 +981,38 @@ So perf mode splits the work across two threads with a file between them.
 
   <text class="t-sm" x="14" y="240">Consumed bytes are punched out of the file with FALLOC_FL_PUNCH_HOLE, so a long recording does not grow on disk.</text>
 </svg>
-<figcaption>The file is a pressure valve. The recorder can run ahead when symbolization is slow, and the reader can catch up later without any of the samples in between being lost.</figcaption>
+<figcaption>The spool buffers records while symbol resolution is slow. The output thread processes those records later.</figcaption>
 </figure>
 
-The **recorder thread** drains the rings, merges them into time order, unwinds
-each sample, and appends the result to a spool file in a compact binary format.
-Frames, stacks, threads, and modules are interned as they are written, so a stack
-that has been seen before costs a couple of integers rather than a list of
-addresses. Nothing on this path touches a symbol file.
+The **recorder thread** drains rings, orders records by time, unwinds samples, and writes a compact binary spool.
+It interns frames, stacks, threads, and modules.
+A repeated stack therefore needs only integer references instead of another address list.
+This path does not read symbol files.
 
-The **output thread** memory-maps that file and tails it, decoding records as
-they appear. A record that is cut off at the current end of the file is simply
-retried after the writer appends the rest. This thread does the symbolization,
-converts each stack into Chronon's own frame representation, and hands it to the
-collectors that write your `.svg`, `.chronon`, or Pyroscope stream. It keeps its
-own caches, one mapping resolved stacks to already-prepared collector stack ids
-and one mapping frames to converted frames, both bounded and cleared when they
-hit their limits.
+The **output thread** memory-maps the spool and decodes new records.
+It retries an incomplete final record after the writer appends more data.
+It resolves symbols, converts frames, and supplies collectors for SVG, binary, or Pyroscope output.
+Two bounded caches map resolved stacks to collector stack IDs and frames to converted frames.
+Each cache clears when it reaches its limit.
 
-The spool is a temporary file marked disposable, which lets the reader release
-space as it goes: after a batch is consumed, the
-range behind it is removed with `fallocate(FALLOC_FL_PUNCH_HOLE)`. The file keeps
-its logical length but stops occupying blocks, so an hour-long recording does not
-leave a multi-gigabyte file behind. The trade is that a disposable spool cannot
-be replayed from the beginning, which is fine here because Chronon is consuming
-it live.
+The spool is a disposable temporary file.
+After each consumed batch, the reader releases its storage with `fallocate(FALLOC_FL_PUNCH_HOLE)`.
+The file retains its logical length but no longer occupies those disk blocks.
+This limits storage use during long captures.
+A disposable spool cannot replay data from the start after those blocks are released.
 
 ### Interrupting a recording
 
 The split makes Ctrl-C mean two things, and both are useful:
 
-- The **first** interrupt stops capture. The recorder stops draining and closes
-  its events, but the output thread keeps going until it has consumed everything
-  already in the spool, so you get a complete profile of the time you recorded.
-- A **second** interrupt cancels the drain as well. Nothing is written, and any
-  pre-existing file at the output path is left untouched.
+- The **first** interrupt stops capture and closes the recorder's events.
+  The output thread consumes the remaining spool data to complete the profile.
 
-Chronon also refuses to publish a profile it does not believe in. If the capture
-fails, or if the run produced zero samples that reached the output, no file is
-written and any stale file from a previous run is removed rather than left to
-look like a fresh result.
+- A **second** interrupt also cancels that drain.
+  Chronon writes no output and leaves any existing destination file intact.
+
+Chronon writes no profile if capture fails or no samples reach the output.
+It removes stale output from a previous run so that it cannot appear to be the new result.
 
 ---
 
@@ -1137,16 +1021,14 @@ look like a fresh result.
 `--kernel` is on by default. When it is set, `exclude_kernel` is cleared and the
 kernel prefix of each callchain arrives with the sample.
 
-Resolving those addresses is a different problem from user-space symbolization.
-There is no per-process ELF mapping to hand a symbolizer; there is one running
-kernel, its address layout is randomized at boot by KASLR, and the symbol table
-is behind a permission check. Chronon reads `/proc/kallsyms`, which is the live
-kernel's own table and already reflects the current KASLR slide, and keeps the
-symbols nearest the sampled addresses. When kallsyms is unreadable or has been
-zeroed by `kptr_restrict`, it falls back to a `System.map` file and rebases it
-against known kernel text addresses to recover the slide. A kernel frame that
-still cannot be named appears as `[kernel]` with its raw address, so kernel time
-is visible in the profile even when it cannot be attributed.
+Kernel symbol resolution uses one kernel address space rather than per-process ELF mappings.
+KASLR randomizes that address space at boot.
+Chronon first reads `/proc/kallsyms`, whose addresses already reflect the current KASLR offset.
+
+If permissions or `kptr_restrict` prevent useful kallsyms reads, Chronon tries `System.map`.
+It adjusts those symbols against known kernel code addresses.
+Unresolved frames appear as `[kernel]` with the raw address.
+The profile still shows their CPU cost.
 
 Permission failures here are common and are handled separately from a total
 failure to profile. If the kernel refuses to open events with kernel frames
@@ -1162,14 +1044,13 @@ no profile.
 | `0` | Also raw tracepoint access |
 | `-1` | No restrictions |
 
-The `CAP_PERFMON` capability grants the same access without changing the sysctl
-globally, and is the better choice on a shared machine.
+The `CAP_PERFMON` capability grants the same access without a global sysctl change, and is the better choice on a shared machine.
 
 !!! tip "Permission errors are not always about paranoia"
     A denial at the `mmap` step rather than the open step is a memory-lock
     problem, not a paranoia problem. Chronon says so in the error, because the
     fix is different: raise `kernel.perf_event_mlock_kb` or lower
-    `--native-stack-size` instead of lowering `perf_event_paranoid`.
+    `--native-stack-size` instead of a lower `perf_event_paranoid` value.
 
 ---
 
@@ -1182,49 +1063,44 @@ to tell a thin profile from a broken one.
 |---|---|---|
 | `Perf events` | Sample records the recorder saw | The raw supply from the kernel |
 | `Decoded samples` | Records that became a stack in the spool | The gap from the line above is per-sample failure |
-| `Output samples` | Samples that reached a collector | The gap from the line above is filtering |
-| `Kernel lost events` | Samples the kernel dropped | Draining is too slow; lower `--rate` |
-| `Missing PID/TID samples` | Records with no owner | Rare; usually a very short-lived task |
+| `Output samples` | Samples that reached a collector | The gap from the line above indicates filtered samples |
+| `Kernel lost events` | Samples the kernel dropped | Draining is too slow. Lower `--rate` |
+| `Missing PID/TID samples` | Records with no owner | Rare. Usually a very short-lived task |
 | `Idle TID samples` | Samples attributed to the idle task | Normal in small numbers with kernel frames on |
 | `Empty stack samples` | Stacks that unwound to nothing | Registers or stack bytes were unusable |
-| `Truncated stack markers` | Stacks that ran off the copied window | Deep stacks; the 64 KiB ceiling was reached |
-| `Ignored user callchain frames` | Kernel-walked user frames, discarded | Expected; Chronon unwinds these itself |
+| `Truncated stack markers` | Stacks that ran off the copied window | Deep stacks exceed the copied window, at most 65,528 bytes |
+| `Ignored user callchain frames` | Kernel-walked user frames, discarded | Expected. Chronon unwinds these itself |
 | `Chronon filtered bad stacks` | Trampoline-only stacks removed | Expected in small numbers with Python perf support |
 | `Successful frame-pointer fallback steps` | Unwind steps DWARF could not do | Modules without usable `.eh_frame` |
 
-Sample errors are broken out by kind underneath, with a bar chart. The kinds map
-to specific failures: registers missing from the record, the stack copy being
-empty, the copy being too small to finish the walk, and the individual framehop
-errors (the walk not advancing, a null return address, a frame pointer moving
-backwards, an arithmetic overflow). A profile with a high truncation count and a
-high "stack copy too small" count is telling you the same thing twice.
+A bar chart groups sample errors by kind.
+These include missing registers, empty or insufficient stack copies, and framehop unwind failures.
+Unwind failures include no progress, null return addresses, backward frame pointers, and arithmetic overflow.
+A high truncation count together with many insufficient stack copies points to the same window limit.
 
 ---
 
 ## Differences from the default engine
 
-Several things the default engine does have no equivalent through this
-interface, and some of them are the reason you would keep using the default
-engine.
+Perf mode cannot supply every feature of the default engine.
+Use the default engine when you need those features.
 
 | Capability | Default engine | `--perf` |
 |---|---|---|
 | Wall-clock, CPU, GIL, and exception modes | Yes | CPU time only |
 | Idle and blocked threads | Visible | Invisible |
 | Per-thread GIL, GC, and CPU status flags | Yes | Every sample is on-CPU by construction |
-| Local variable inspection (`--locals`) | Yes | No; there is no read of target memory to inspect |
-| `--blocking` consistency control | Yes | Not applicable; samples are already atomic |
+| Local variable inspection (`--locals`) | Yes | No. There is no read of target memory to inspect |
+| `--blocking` consistency control | Yes | Not applicable. Samples are already atomic |
 | Python frames without cooperation | Yes | Requires `-X perf` in the target |
 | Kernel frames | No | Yes, with permission |
 | Whole process trees in one file | One file per child | One recording |
 | Works on macOS | Yes | Linux only |
 
-There is one property perf mode gets for free that is hard to get any other way.
-A sample is taken inside an interrupt on the thread being sampled, so it is
-atomic by construction: there is no window during which the thread can push or
-pop a frame between two reads. The torn stacks that
-[Blocking vs Non-blocking](blocking-mode.md) exists to discuss cannot happen
-here, and there is no `--blocking` flag because there is nothing for it to fix.
+A perf sample captures the interrupted thread's state before that thread resumes.
+The thread cannot change its stack between the register and stack copies.
+This avoids the inconsistent reads described in [Blocking vs Non-blocking](blocking-mode.md).
+Perf mode therefore does not need `--blocking`.
 
 ---
 
@@ -1288,13 +1164,12 @@ a stack copy anywhere.
   <line class="fig-line fig-line--faint fig-line--dash" x1="196" y1="44" x2="196" y2="290"/>
   <text class="t-sm" x="196" y="310" text-anchor="middle">identical up to here</text>
 </svg>
-<figcaption>The split is about when the unwind happens. Deferring it keeps recording cheap and the raw data reusable; doing it during capture keeps the stack bytes off the disk entirely.</figcaption>
+<figcaption>The split is about when the unwind happens. A deferred unwind reduces capture work and retains raw data for later analysis. An unwind during capture avoids stored stack copies.</figcaption>
 </figure>
 
-Deferring the unwind keeps recording cheap and leaves a capture you can
-re-analyze later. It is paid for in bytes. Profiling a CPython 3.14 process with
-roughly 50-frame stacks, 10 seconds at 4,999 Hz, both tools collecting about
-50,000 samples with 64 KiB stack windows on a 32-core x86-64 box:
+A deferred unwind reduces work during capture and permits later analysis, but stores more data.
+This comparison uses CPython 3.14 with approximately 50-frame stacks on a 32-core x86-64 machine.
+Both tools collect approximately 50,000 samples over 10 seconds at 4,999 Hz, with 64 KiB stack windows:
 
 | | `perf record` | `chronon run --perf` |
 |---|---|---|
@@ -1302,33 +1177,26 @@ roughly 50-frame stacks, 10 seconds at 4,999 Hz, both tools collecting about
 | Bytes written | 3.3 GB of `perf.data` | 620 KB of output, and a spool reclaimed as it is read |
 | Peak memory | 3.3 GB | 231 MB |
 
-The per-sample unwinding cost is close to a wash: `perf script` resolved those
-50,000 samples at roughly 26,000 a second, and Chronon sustains roughly 23,000 a
-second while also capturing. What differs is that Chronon spends it during the
-recording rather than after, and never puts a stack copy on disk.
+In this comparison, `perf script` resolved approximately 26,000 samples per second.
+Chronon captured and resolved approximately 23,000 samples per second.
+Chronon pays that unwind cost during capture and does not store a raw stack copy on disk.
 
 !!! tip "Match the ring size when you compare"
-    `perf record` defaults to a 512 KiB ring per CPU, against Chronon's 2 MiB.
-    At 4,999 Hz with DWARF stacks that default lost enough records that the
-    `MMAP2` for the main executable never arrived, and every frame in the
-    interpreter came back as `[unknown]`. `perf record -m 512` fixes it. This is
-    the failure the [lifecycle gap](#when-the-ring-fills-up) counters exist to
-    make visible.
+    `perf record` defaults to a 512 KiB ring per CPU. Chronon uses 2 MiB.
+    At 4,999 Hz with DWARF stacks, that smaller ring lost the main executable's `MMAP2` record in this comparison.
+    The interpreter frames then appeared as `[unknown]`.
+    `perf record -m 512` supplied sufficient ring space.
+    The [lifecycle gap](#when-the-ring-fills-up) counters identify this class of loss.
 
 ### When to reach for `perf` instead
 
-Perf mode answers one question: where is this Python process spending CPU time,
-down through the C extensions and into the kernel. `perf` is a general
-instrument. Use it to profile the whole machine rather than one process tree,
-for events other than cycles (cache misses, page faults, scheduler tracepoints,
-branch records), for `perf annotate` and instruction-level attribution, or when
-you want a `perf.data` to keep, re-analyze, or hand to someone else.
+Chronon's perf mode shows CPU time across Python functions, C extensions, and kernel code.
+The system `perf` tool supports broader analysis.
+Use it for machine-wide capture, other event types, instruction analysis with `perf annotate`, or retained `perf.data` files.
+Other event types include cycles, cache misses, page faults, scheduler tracepoints, and branch records.
 
-Reach for perf mode when the target is Python and you want Python frames
-stitched into the native ones instead of a flat symbol list, when you want
-output a profiling UI opens directly, when the profile should stream somewhere
-while the process is still running, or when the recording is long enough that
-`perf.data` becomes the problem you spend the afternoon on.
+Use Chronon's perf mode for integrated Python and native stacks, direct output to profile viewers, or live uploads.
+It also reduces stored data for long captures compared with deferred stack snapshots in `perf.data`.
 
 ---
 
@@ -1336,8 +1204,8 @@ while the process is still running, or when the recording is long enough that
 
 ```mermaid
 flowchart TD
-    A["Open perf events<br/>(one per thread × CPU)"] --> B["Kernel counts CPU cycles"]
-    B --> C{"Counter overflows"}
+    A["Open CPU-clock events<br/>(one per thread × CPU)"] --> B["Thread executes on a CPU"]
+    B --> C{"CPU-clock sample event"}
     C --> D["Interrupt: capture ip, tid, time,<br/>kernel callchain, user registers,<br/>and a 64 KiB stack copy"]
     D --> E["Append to that CPU's ring buffer"]
     E --> F["Chronon polls the rings<br/>and drains past the watermark"]
@@ -1355,7 +1223,7 @@ flowchart TD
 | Frame kind | Source | Requirement |
 |---|---|---|
 | Python | `/tmp/perf-<pid>.map`, written by the interpreter | `-X perf` or `PYTHONPERFSUPPORT=1` in the target |
-| Native user | DWARF unwind of the copied stack, symbolized from ELF and debug files | Nothing; `.eh_frame` is almost always present |
-| JIT | The same perf map, for entries without a `py::` prefix | The JIT writes a perf map |
+| Native user | DWARF unwind of the copied stack, symbolized from ELF and debug files | Nothing. `.eh_frame` is almost always present |
+| JIT | GDB JIT registrations and generated ELF symbols, or non-`py::` perf-map entries | The runtime publishes supported JIT metadata |
 | Kernel | The kernel's own callchain, symbolized from kallsyms | `--kernel` and enough permission |
-| `<stack truncated>` | The unwinder ran off the copied window | Raise `--native-stack-size`, up to the 64 KiB ceiling |
+| `<stack truncated>` | The unwinder ran off the copied window | Raise `--native-stack-size`, up to 65,528 bytes |
