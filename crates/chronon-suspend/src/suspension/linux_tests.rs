@@ -1184,3 +1184,54 @@ fn detach_all_removes_threads_reaped_during_initial_drain() {
         .expect("initial drain should reap the exiting tracee");
     assert_eq!(controller.threads.len(), 0);
 }
+
+#[test]
+fn thread_discovery_retries_a_transient_attach_failure_at_the_next_scan() {
+    let _serial = test_serial_guard();
+    if !can_ptrace() {
+        return;
+    }
+    let (fixture, worker) = spawn_thread_exit_fixture();
+    let mut controller = ProcessController::new(fixture.pid());
+    controller.seize_one_thread(fixture.pid()).unwrap();
+    controller.next_thread_discovery = Some(Instant::now());
+    controller
+        .test_seize_errno
+        .insert(worker, nix::errno::Errno::EPERM);
+
+    // Partial discovery must not interrupt samples of the attached leader.
+    controller.drain_events().unwrap();
+    assert!(controller.threads.contains_key(&fixture.pid()));
+    assert!(!controller.threads.contains_key(&worker));
+    controller.next_thread_discovery = Some(Instant::now());
+    controller.drain_events().unwrap();
+    assert!(controller.threads.contains_key(&worker));
+    controller.detach().unwrap();
+}
+
+#[test]
+fn task_scan_reports_directory_errors_and_refresh_continues_to_later_tasks() {
+    let _serial = test_serial_guard();
+    if !can_ptrace() {
+        return;
+    }
+    for scan in [ThreadScan::Initial, ThreadScan::Refresh] {
+        let (fixture, worker) = spawn_thread_exit_fixture();
+        let mut controller = ProcessController::new(fixture.pid());
+        controller.seize_one_thread(fixture.pid()).unwrap();
+        // Inject the error before the real entries. A refresh must still try
+        // later tasks, while the initial attach must report an incomplete scan.
+        controller.test_task_read_errno = Some(libc::EIO);
+        let continues_after_error = matches!(scan, ThreadScan::Refresh);
+        assert!(controller.seize_untracked_threads(scan).is_err());
+        assert_eq!(
+            controller.threads.contains_key(&worker),
+            continues_after_error
+        );
+        controller
+            .seize_untracked_threads(ThreadScan::Refresh)
+            .unwrap();
+        assert!(controller.threads.contains_key(&worker));
+        controller.detach().unwrap();
+    }
+}
