@@ -42,8 +42,8 @@ categories = ["development-tools::profiling"]
 bytemuck = { version = "1.14", features = ["derive"] }
 crossbeam-channel = "0.5"
 goblin = "0.10"
-gsym-cache = { version = "0.1.1", default-features = false }
-gsym-rs = { version = "0.2.1", default-features = false, features = ["mmap"] }
+gsym-cache = { version = "0.1.2", git = "https://github.com/pablogsal/gsym-rs", rev = "b25d97307cf8e67cbde2ae0c0cfcce284d5bfbc2", default-features = false }
+gsym-rs = { version = "0.2.1", git = "https://github.com/pablogsal/gsym-rs", rev = "b25d97307cf8e67cbde2ae0c0cfcce284d5bfbc2", default-features = false, features = ["mmap"] }
 libc = "0.2"
 linux-raw-sys = { version = "0.12", default-features = false }
 memchr = "2.7"

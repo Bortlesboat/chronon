@@ -1116,9 +1116,8 @@ dependencies = [
 
 [[package]]
 name = "gsym-cache"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1089ab440b95df752a3a2c0ff2f935bc52c41d2b43fc4d45794ffeda7c53ae1"
+version = "0.1.2"
+source = "git+https://github.com/pablogsal/gsym-rs?rev=b25d97307cf8e67cbde2ae0c0cfcce284d5bfbc2#b25d97307cf8e67cbde2ae0c0cfcce284d5bfbc2"
 dependencies = [
  "gsym-rs",
  "rustix 1.1.4",
@@ -1129,8 +1128,7 @@ dependencies = [
 [[package]]
 name = "gsym-rs"
 version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a9564c8266c7238f590964ea02b14237b809bd9d202572fd540bcf3cd3063bd"
+source = "git+https://github.com/pablogsal/gsym-rs?rev=b25d97307cf8e67cbde2ae0c0cfcce284d5bfbc2#b25d97307cf8e67cbde2ae0c0cfcce284d5bfbc2"
 dependencies = [
  "crc32fast",
  "debuginfod",

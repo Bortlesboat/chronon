@@ -56,11 +56,7 @@ fn start_inner(generate: bool) {
     let cache = match cache_from_environment() {
         Ok(cache) => cache,
         Err(error) => {
-            if generate {
-                tracing::warn!(target: "chronon::gsym_cache", %error, "GSYM cache is unavailable");
-            } else {
-                tracing::debug!(target: "chronon::gsym_cache", %error, "GSYM cache is unavailable");
-            }
+            tracing::warn!(target: "chronon::gsym_cache", %error, "GSYM cache is unavailable");
             return;
         }
     };
