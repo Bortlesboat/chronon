@@ -18,6 +18,7 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ### Changed
 
+- Syslog usage telemetry is off by default. Set `CHRONON_TELEMETRY=1` to enable it.
 - `NativeOnlyUnwinder::sample_all_threads` returns `Error::ExecTransition` after
   exec. Call `handle_exec_transition` before the next capture attempt.
 

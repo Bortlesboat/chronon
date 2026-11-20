@@ -1,4 +1,5 @@
-//! Best-effort syslog telemetry for chronon CLI invocations.
+//! Best-effort syslog telemetry for chronon CLI invocations, off unless
+//! `CHRONON_TELEMETRY=1`.
 //!
 //! Worker profilers started by the root under `--subprocesses` are
 //! suppressed so each top-level chronon run produces exactly one invocation +
@@ -28,7 +29,9 @@ pub(crate) struct RunEfficiency {
 }
 
 pub(crate) fn emit_invocation(cli: &Cli) {
-    if internal_subprocess_profiler_active() {
+    if internal_subprocess_profiler_active()
+        || std::env::var("CHRONON_TELEMETRY").as_deref() != Ok("1")
+    {
         return;
     }
     let fields = command_fields(&cli.command);

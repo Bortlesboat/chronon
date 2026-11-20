@@ -621,6 +621,7 @@ chronon replay profile.bin --format stackcollapse --opcodes -o profile.folded
 | `CHRONON_MEMORY_READER` | Linux process-memory reader: `process-vm-readv` (default) or `proc-mem`. See [below](#memory-reader) |
 | `CHRONON_PYROSCOPE_BASIC_AUTH` | Pyroscope credentials as `USER:PASSWORD` |
 | `CHRONON_PYROSCOPE_BEARER_TOKEN` | Pyroscope bearer token |
+| `CHRONON_TELEMETRY` | Set to `1` to log each invocation to the local syslog: command, user, options, and the start of the target command line. Off by default |
 
 ### Memory reader
 
