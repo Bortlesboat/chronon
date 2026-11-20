@@ -68,6 +68,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 readme.workspace = true
+exclude = ["/docs"]
 categories.workspace = true
 keywords = ["profiler", "python", "sampling", "performance"]
 
