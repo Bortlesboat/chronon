@@ -17,7 +17,7 @@ bytes = { version = "1", optional = true }
 chronon-model = { version = "=0.17.1", path = "../chronon-model" }
 fastrand = { version = "2", optional = true }
 flate2 = { version = "1", optional = true }
-hashbrown = "0.15"
+hashbrown = "0.17"
 hostname = "0.4"
 httpdate = { version = "1", optional = true }
 # Chronon uses Inferno as a library; its defaults add CLI and parallel-collapse dependencies.

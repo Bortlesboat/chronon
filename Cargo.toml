@@ -50,7 +50,7 @@ memchr = "2.7"
 memmap2 = "0.9"
 # nix and tracing feature sets differ per crate, so only the version is shared.
 nix = "0.31.2"
-object = { version = "0.40", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
+object = { version = "0.41", default-features = false, features = ["std", "read_core", "elf", "macho", "unaligned"] }
 perfetto_protos = "0.51.1"
 protobuf = "3.7.2"
 rustc-hash = "2.1"
