@@ -48,6 +48,18 @@ in crates/chronon-formats/src/opcodes.rs use data from CPython interpreters.
 The layout definitions in crates/chronon-python-engine/src/offsets/ describe
 CPython's internal structures for remote memory access.
 
+samply
+------
+The macOS remote memory reader in
+crates/chronon-native-engine/src/macos/remote_memory.rs adapts code from
+samply's samply/src/mac/proc_maps.rs, by Markus Stange.
+
+Source: https://github.com/mstange/samply/blob/1920bd32c569de5650d1129eb035f43bd28ace27/samply/src/mac/proc_maps.rs
+
+samply uses MIT OR Apache-2.0, and Chronon uses this code under MIT. The
+license text is in LICENSES/dependencies.txt (the MIT section for the samply
+packages).
+
 Protobuf schemas
 ----------------
 The Rust messages in crates/chronon-formats/src/collectors/pprof/proto.rs
