@@ -308,8 +308,9 @@ make test
 ```
 
 Some integration tests require the same ptrace or macOS task-port permissions
-as normal profiling. See [RELEASE.md](RELEASE.md) for the maintainer release
-process and [CHANGELOG.md](CHANGELOG.md) for user-visible changes.
+as normal profiling. See [CONTRIBUTING.md](CONTRIBUTING.md) for the development
+setup, [RELEASE.md](RELEASE.md) for the maintainer release process and
+[CHANGELOG.md](CHANGELOG.md) for user-visible changes.
 
 ## License
 
