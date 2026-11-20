@@ -60,7 +60,6 @@ extra_css:
   - stylesheets/extra.css
 
 extra_javascript:
-  - javascripts/profiler-comparison-plots.js
   - javascripts/flamegraph-embed.js
 
 markdown_extensions:

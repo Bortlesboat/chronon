@@ -1,7 +1,7 @@
 [
   {
     "function_name": "simple_function",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 64,
     "linetable": [
       128,
@@ -139,7 +139,7 @@
   },
   {
     "function_name": "multiline_expression",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 71,
     "linetable": [
       128,
@@ -221,7 +221,7 @@
   },
   {
     "function_name": "function_with_loop",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 81,
     "linetable": [
       128,
@@ -507,7 +507,7 @@
   },
   {
     "function_name": "function_with_while",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 89,
     "linetable": [
       128,
@@ -728,7 +728,7 @@
   },
   {
     "function_name": "function_with_conditionals",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 97,
     "linetable": [
       128,
@@ -959,7 +959,7 @@
   },
   {
     "function_name": "function_with_nested_calls",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 108,
     "linetable": [
       128,
@@ -1074,7 +1074,7 @@
   },
   {
     "function_name": "function_with_exception",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 115,
     "linetable": [
       128,
@@ -1401,7 +1401,7 @@
   },
   {
     "function_name": "function_with_multiple_except",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 126,
     "linetable": [
       128,
@@ -2026,7 +2026,7 @@
   },
   {
     "function_name": "generator_function",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 139,
     "linetable": [
       233,
@@ -2285,7 +2285,7 @@
   },
   {
     "function_name": "generator_with_yield_from",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 145,
     "linetable": [
       233,
@@ -2712,7 +2712,7 @@
   },
   {
     "function_name": "function_with_list_comprehension",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 151,
     "linetable": [
       128,
@@ -3047,7 +3047,7 @@
   },
   {
     "function_name": "function_with_dict_comprehension",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 156,
     "linetable": [
       128,
@@ -3391,7 +3391,7 @@
   },
   {
     "function_name": "function_with_set_comprehension",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 161,
     "linetable": [
       128,
@@ -3726,7 +3726,7 @@
   },
   {
     "function_name": "function_with_generator_expr",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 166,
     "linetable": [
       128,
@@ -3958,7 +3958,7 @@
   },
   {
     "function_name": "function_with_nested_comprehension",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 171,
     "linetable": [
       128,
@@ -4501,7 +4501,7 @@
   },
   {
     "function_name": "function_with_lambda",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 176,
     "linetable": [
       128,
@@ -4625,7 +4625,7 @@
   },
   {
     "function_name": "function_with_closure",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 182,
     "linetable": [
       248,
@@ -4796,7 +4796,7 @@
   },
   {
     "function_name": "function_with_walrus",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 190,
     "linetable": [
       128,
@@ -4996,7 +4996,7 @@
   },
   {
     "function_name": "long_function",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 197,
     "linetable": [
       128,
@@ -6521,7 +6521,7 @@
   },
   {
     "function_name": "function_with_assert",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 222,
     "linetable": [
       128,
@@ -6790,7 +6790,7 @@
   },
   {
     "function_name": "function_with_with",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 230,
     "linetable": [
       128,
@@ -7270,7 +7270,7 @@
   },
   {
     "function_name": "function_with_raise",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 242,
     "linetable": [
       128,
@@ -7470,7 +7470,7 @@
   },
   {
     "function_name": "function_with_del",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 250,
     "linetable": [
       128,
@@ -7587,7 +7587,7 @@
   },
   {
     "function_name": "decorated_function",
-    "filename": "/home/pablogsal/github/python/chronon/scripts/capture_linetable_data.py",
+    "filename": "scripts/capture_linetable_data.py",
     "firstlineno": 257,
     "linetable": [
       128,
