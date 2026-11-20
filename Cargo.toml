@@ -150,7 +150,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], option
 tracing-error = { version = "0.2", optional = true }
 colored = { version = "2.1", optional = true }
 unicode-width = { version = "0.2.2", optional = true }
-indicatif = { version = "0.17", optional = true }
+indicatif = { version = "0.18", optional = true }
 clap = { version = "4", features = ["derive", "wrap_help", "suggestions", "error-context"], optional = true }
 ctrlc = { version = "3.4", features = ["termination"], optional = true }
 crossbeam-channel = { workspace = true, optional = true }

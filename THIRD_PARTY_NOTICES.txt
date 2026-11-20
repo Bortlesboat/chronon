@@ -10,12 +10,12 @@ packages in any single binary or wheel.
 Source access for CDDL and MPL components
 -----------------------------------------
 
-The CLI includes Inferno 0.12.6 (CDDL-1.0), colored 2.2.0 (MPL-2.0), and
+The CLI includes Inferno 0.12.8 (CDDL-1.0), colored 2.2.0 (MPL-2.0), and
 option-ext 0.2.0 (MPL-2.0). The Python extension includes option-ext.
 Chronon uses these upstream packages without source modifications.
 
 The exact source archives are available without charge at:
-https://static.crates.io/crates/inferno/inferno-0.12.6.crate
+https://static.crates.io/crates/inferno/inferno-0.12.8.crate
 https://static.crates.io/crates/colored/colored-2.2.0.crate
 https://static.crates.io/crates/option-ext/option-ext-0.2.0.crate
 

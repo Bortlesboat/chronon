@@ -23,7 +23,7 @@ httpdate = { version = "1", optional = true }
 # Chronon uses Inferno as a library; its defaults add CLI and parallel-collapse dependencies.
 inferno = { version = "0.12", default-features = false, optional = true }
 itoa = "1.0"
-lru = "0.12"
+lru = "0.19"
 prost = { version = "0.14", optional = true }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls-native-roots", "blocking"] }
 rustc-hash.workspace = true

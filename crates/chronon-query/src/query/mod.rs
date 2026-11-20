@@ -402,7 +402,6 @@ pub fn sql_query(
     let mut stmt = conn.prepare(trimmed)?;
     let column_names: Vec<String> = stmt
         .column_names()
-        .iter()
         .map(|name| (*name).to_string())
         .collect();
     let mut rows_cursor = stmt.query([])?;

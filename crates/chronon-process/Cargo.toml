@@ -23,7 +23,7 @@ bytemuck.workspace = true
 tracing.workspace = true
 tracing-error = "0.2"
 memchr.workspace = true
-lru = "0.12"
+lru = "0.19"
 smallvec = { version = "1.13", features = ["const_generics"] }
 thiserror.workspace = true
 
