@@ -20,7 +20,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 thiserror.workspace = true
-pyo3 = "0.29"
+pyo3 = "0.30"
 # The extension uses Chronon's library API, not its CLI or perf collector.
 chronon = { package = "chronon-profiler", path = "../..", default-features = false, features = ["capture"] }
 chronon-formats = { path = "../chronon-formats", default-features = false }

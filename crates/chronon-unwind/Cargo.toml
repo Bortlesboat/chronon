@@ -28,7 +28,7 @@ tracing-error = "0.2"
 rustc-hash.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mach2 = "0.4"
+mach2 = "0.7"
 
 [dev-dependencies]
 chronon-python-engine = { version = "=0.17.1", path = "../chronon-python-engine", features = ["test-support"] }

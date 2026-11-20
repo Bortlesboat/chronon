@@ -31,7 +31,7 @@ thiserror.workspace = true
 tempfile.workspace = true
 tracing = { workspace = true, optional = true, features = ["release_max_level_debug"] }
 uuid = { version = "1", optional = true, features = ["v4"] }
-zstd = "0.13"
+zstd = "0.14"
 
 [features]
 default = ["chrometrace", "flamegraph", "pprof"]
