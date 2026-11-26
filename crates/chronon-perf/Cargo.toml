@@ -12,15 +12,13 @@ keywords = ["profiler", "perf", "stackpulse", "python"]
 [lints]
 workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 chronon-formats = { version = "=0.17.1", path = "../chronon-formats" }
 chronon-native-engine = { version = "=0.17.1", path = "../chronon-native-engine" }
 chronon-process = { version = "=0.17.1", path = "../chronon-process" }
 rustc-hash.workspace = true
-tempfile.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
 stackpulse = { version = "0.12.3", default-features = false }
+tempfile.workspace = true
 thiserror.workspace = true
 tracing = { workspace = true, features = ["release_max_level_debug"] }
 
