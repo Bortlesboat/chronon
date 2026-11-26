@@ -9,20 +9,7 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ## [Unreleased]
 
-### Fixed
-
-- Linux native-only profiles reset memory handles and native metadata immediately
-  after an observed ptrace exec event.
-- Linux native-only module discovery retries while the dynamic loader initializes
-  `DT_DEBUG`.
-
-### Changed
-
-- Syslog usage telemetry is off by default. Set `CHRONON_TELEMETRY=1` to enable it.
-- `NativeOnlyUnwinder::sample_all_threads` returns `Error::ExecTransition` after
-  exec. Call `handle_exec_transition` before the next capture attempt.
-
-## 0.17.1 - 2026-11-17
+## 0.17.1 - 2026-11-26
 
 ### Added
 
@@ -32,7 +19,19 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ### Changed
 
+- Syslog usage telemetry is off by default. Set `CHRONON_TELEMETRY=1` to enable it.
 - Use the published `wholesym-stackpulse` packages for native symbol resolution.
+- `NativeOnlyUnwinder::sample_all_threads` returns `Error::ExecTransition` after
+  exec. Call `handle_exec_transition` before the next capture attempt.
+
+### Fixed
+
+- On Linux, native-only profiles reset memory handles and native metadata after
+  `exec`. This prevents empty stacks and stale function names.
+- Linux native-only module discovery retries while the dynamic loader initializes
+  `DT_DEBUG`. Chronon also reports incomplete native thread scans.
+- Chronon reports GSYM cache errors only when you enable GSYM generation.
+- macOS source builds omit unused Linux dependencies.
 
 ## 0.17.0 - 2026-11-17
 
