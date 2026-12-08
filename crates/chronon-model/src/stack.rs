@@ -219,6 +219,18 @@ impl FrameList {
         Self { inner }
     }
 
+    /// Shared Python caller frames and start index, if this walk reused a validated tail.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn shared_callers(&self) -> Option<(&Rc<Vec<FrameInfo>>, usize)> {
+        match &self.inner {
+            FrameListInner::Cached {
+                tail, start_idx, ..
+            } => Some((tail, *start_idx)),
+            _ => None,
+        }
+    }
+
     /// Get the number of frames in the list.
     #[inline]
     #[must_use]
@@ -444,6 +456,18 @@ impl<'a> DoubleEndedIterator for FrameListAllStackIter<'a> {
                 HybridFrame::Native(frame) => FrameRef::Native(frame),
             }),
             FrameListAllStackIter::Native(iter) => iter.next_back().map(FrameRef::Native),
+        }
+    }
+
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        match self {
+            FrameListAllStackIter::Owned(iter) => iter.nth_back(n).map(FrameRef::Python),
+            FrameListAllStackIter::Cached(iter) => iter.nth_back(n).map(FrameRef::Python),
+            FrameListAllStackIter::Hybrid(iter) => iter.nth_back(n).map(|frame| match frame {
+                HybridFrame::Python(frame) => FrameRef::Python(frame),
+                HybridFrame::Native(frame) => FrameRef::Native(frame),
+            }),
+            FrameListAllStackIter::Native(iter) => iter.nth_back(n).map(FrameRef::Native),
         }
     }
 }

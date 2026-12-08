@@ -8,7 +8,7 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::num::NonZeroUsize;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use chronon_model::{FrameList, FrameRef, NativeFrameKind, UnresolvedFrameIdentity};
 use lru::LruCache;
@@ -44,7 +44,6 @@ impl StackEncoder {
         writer: &mut ProfileWriter<BufWriter<File>>,
         filters: FrameFilters,
     ) -> BinaryResult<&[u32]> {
-        self.frame_indices.clear();
         let Self {
             frame_indices,
             preprocessor,
@@ -163,9 +162,39 @@ impl CachedFrame {
     }
 }
 
+/// Caller IDs are worth copying only after the same immutable slice appears twice.
 #[derive(Default)]
+struct CallerPrefix {
+    // Keep the allocation address unique without retaining the caller frames.
+    source: Weak<Vec<chronon_model::FrameInfo>>,
+    start: usize,
+    visible: usize,
+    ids: Box<[u32]>,
+}
+
+impl CallerPrefix {
+    fn matches(&self, tail: &Rc<Vec<chronon_model::FrameInfo>>, start: usize) -> bool {
+        self.source.as_ptr() == Rc::as_ptr(tail) && self.start == start
+    }
+
+    fn append_indices(&mut self, frames: &[CachedFrame], output: &mut Vec<u32>) {
+        let indices = frames[..self.visible].iter().map(|frame| frame.index);
+        // Short caller lists cost less to gather than to allocate and keep.
+        if self.visible <= 8 {
+            output.extend(indices);
+            return;
+        }
+        if self.ids.is_empty() {
+            self.ids = indices.collect();
+        }
+        output.extend_from_slice(&self.ids);
+    }
+}
+
 /// Previous visible stack and filters for one thread.
+#[derive(Default)]
 struct CachedStack {
+    callers: CallerPrefix,
     filters: FrameFilters,
     frames: Vec<CachedFrame>,
 }
@@ -279,6 +308,7 @@ fn update_cached_stack(
     cached_stack: &mut CachedStack,
     frame_list: &FrameList,
 ) -> BinaryResult<()> {
+    frame_indices.clear();
     // A filter change changes stack identity, so no cached prefix is valid.
     let mut rebuilding = cached_stack.filters.python_runtime != filters.python_runtime
         || cached_stack.filters.importlib != filters.importlib;
@@ -286,17 +316,36 @@ fn update_cached_stack(
         cached_stack.frames.clear();
     }
 
-    let mut frame_index = 0;
-    for frame in frame_list.iter_all_flamegraph_order() {
+    let callers = frame_list.shared_callers();
+    let callers_len = callers.map_or(0, |(tail, start)| tail.len() - start);
+    let reuse = !rebuilding
+        && callers.is_some_and(|(tail, start)| cached_stack.callers.matches(tail, start));
+    let skip = if reuse {
+        cached_stack
+            .callers
+            .append_indices(&cached_stack.frames, frame_indices);
+        callers_len
+    } else {
+        0
+    };
+    let mut visible_callers = callers_len;
+    for (raw_index, frame) in frame_list
+        .iter_all_flamegraph_order()
+        .enumerate()
+        .skip(skip)
+    {
         if preprocessor.skip_frame(filters, &frame) {
+            if raw_index < callers_len {
+                visible_callers -= 1;
+            }
             continue;
         }
 
         if !rebuilding {
+            let frame_index = frame_indices.len();
             if let Some(cached) = cached_stack.frames.get(frame_index) {
                 if cached.matches(&frame)? {
                     frame_indices.push(cached.index);
-                    frame_index += 1;
                     continue;
                 }
             }
@@ -313,10 +362,18 @@ fn update_cached_stack(
             index,
         });
         frame_indices.push(index);
-        frame_index += 1;
     }
 
-    cached_stack.frames.truncate(frame_index);
+    cached_stack.frames.truncate(frame_indices.len());
+    if !reuse {
+        cached_stack.callers =
+            callers.map_or_else(CallerPrefix::default, |(tail, start)| CallerPrefix {
+                source: Rc::downgrade(tail),
+                start,
+                visible: visible_callers,
+                ids: Box::default(),
+            });
+    }
     cached_stack.filters = filters;
     Ok(())
 }

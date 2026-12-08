@@ -79,6 +79,47 @@ mod binary_collector {
     }
 
     #[test]
+    fn shared_caller_ids_match_materialized_stacks() {
+        use std::rc::Rc;
+        let mut frames = importlib_mixed_frames();
+        frames.resize(16, make_frame("caller", "app.py", 4));
+        let callers = Rc::new(frames);
+        let replacement = Rc::new(importlib_only_frames());
+        let encode = |materialize| {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let mut collector = new_binary_collector(file.path().to_str().unwrap());
+            for (tick, (tail, start, importlib)) in [
+                (&callers, 0, true),
+                (&callers, 0, true),
+                (&callers, 0, true),
+                (&callers, 1, true),
+                (&callers, 1, false),
+                (&replacement, 1, false),
+                (&replacement, 1, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let leaf = make_frame("leaf", "app.py", tick as i32 + 1);
+                let mut stack = FrameList::chain(vec![leaf], Rc::clone(tail), start);
+                if materialize {
+                    stack = FrameList::owned(stack.into_vec());
+                }
+                collector = collector.with_filters(FrameFilters {
+                    importlib,
+                    ..FrameFilters::default()
+                });
+                collector
+                    .collect(1, 42, tick as u64, &stack, ThreadStatus::empty())
+                    .unwrap();
+            }
+            Box::new(collector).finish().unwrap();
+            std::fs::read(file.path()).unwrap()
+        };
+        assert!(encode(false) == encode(true));
+    }
+
+    #[test]
     fn average_survives_binary_snapshots_and_selected_replay() {
         use chronon_formats::collectors::SpeedscopeCollector;
         let dir = tempfile::tempdir().unwrap();
