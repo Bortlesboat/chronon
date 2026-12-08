@@ -121,6 +121,56 @@ fn read_byte_as_i32(ptr: &mut &[u8]) -> i32 {
     }
 }
 
+/// Line-table entries between two recorded decoder positions.
+const CHECKPOINT_STRIDE: usize = 32;
+
+/// Decoder state at a line-table entry boundary.
+#[derive(Debug, Clone, Copy)]
+struct LineCursor {
+    /// Instruction offset of the next entry.
+    addr: usize,
+    /// Byte offset of the next entry in the table.
+    offset: usize,
+    /// Line number accumulated by the entries before it.
+    line: i32,
+}
+
+/// Resumable [`parse_linetable`] positions for one code object.
+///
+/// Save a cursor after each full stride. Later lookups in that prefix
+/// start at most one stride before the requested instruction.
+#[derive(Debug, Default)]
+pub(crate) struct LineTableCheckpoints(Vec<LineCursor>);
+
+impl LineTableCheckpoints {
+    pub(crate) fn can_index(addrq: usize, linetable: &[u8]) -> bool {
+        addrq >= CHECKPOINT_STRIDE && linetable.len() >= CHECKPOINT_STRIDE
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Return exactly what [`parse_linetable`] returns for the same arguments.
+    ///
+    /// Every call on one value must pass the same `linetable` and
+    /// `firstlineno`.
+    pub(crate) fn locate(
+        &mut self,
+        addrq: usize,
+        linetable: &[u8],
+        firstlineno: i32,
+    ) -> Option<LocationInfo> {
+        // A lookup before the next checkpoint cannot complete another full stride.
+        let end = self.0.partition_point(|cursor| cursor.addr <= addrq);
+        let start = self.0[..end].last().copied();
+        scan_linetable(addrq, linetable, firstlineno, start, |cursor| {
+            self.0.push(cursor)
+        })
+    }
+}
+
 /// Find the source location for an instruction in a CPython 3.11+ table.
 ///
 /// `addrq` is an instruction offset, not a byte offset. Entries cover
@@ -128,6 +178,16 @@ fn read_byte_as_i32(ptr: &mut &[u8]) -> i32 {
 /// Truncated varints keep completed chunks, and missing one-line columns
 /// become `-1`.
 pub fn parse_linetable(addrq: usize, linetable: &[u8], firstlineno: i32) -> Option<LocationInfo> {
+    scan_linetable(addrq, linetable, firstlineno, None, |_| {})
+}
+
+fn scan_linetable(
+    addrq: usize,
+    linetable: &[u8],
+    firstlineno: i32,
+    start: Option<LineCursor>,
+    mut save_checkpoint: impl FnMut(LineCursor),
+) -> Option<LocationInfo> {
     chronon_process::debug_log!(
         "Line table parse start",
         "parse_linetable: addrq={}, firstlineno={}, linetable_len={}",
@@ -137,9 +197,11 @@ pub fn parse_linetable(addrq: usize, linetable: &[u8], firstlineno: i32) -> Opti
     );
 
     let mut info = LocationInfo::default();
-    let mut ptr: &[u8] = linetable;
-    let mut addr: usize = 0;
-    let mut computed_line = firstlineno;
+    let (mut ptr, mut addr, mut computed_line) = match start {
+        Some(cursor) => (linetable.get(cursor.offset..)?, cursor.addr, cursor.line),
+        None => (linetable, 0, firstlineno),
+    };
+    let mut entries: usize = 0;
 
     while !ptr.is_empty() && ptr[0] != 0 {
         let first_byte = ptr[0];
@@ -229,6 +291,14 @@ pub fn parse_linetable(addrq: usize, linetable: &[u8], firstlineno: i32) -> Opti
             return Some(info);
         }
         addr = end_addr;
+        entries += 1;
+        if entries.is_multiple_of(CHECKPOINT_STRIDE) {
+            save_checkpoint(LineCursor {
+                addr,
+                offset: linetable.len() - ptr.len(),
+                line: computed_line,
+            });
+        }
     }
     None
 }
@@ -249,6 +319,21 @@ mod tests {
 
     /// No-location constant for readability.
     const NO_LOCATION: LocationInfo = loc(-1, -1, -1, -1);
+
+    #[test]
+    fn checkpoints_resume_at_decoded_instruction_boundaries() {
+        // Each two-byte entry covers three instructions and advances one line.
+        let mut table = [0xea, 2].repeat(100);
+        table.extend([0x80, 0xff]); // Invalid short-form column at instruction 300.
+        let mut points = LineTableCheckpoints::default();
+        for offset in [96, 299, 95, 192, 191, 0, 300, 301] {
+            assert_eq!(
+                points.locate(offset, &table, 10),
+                parse_linetable(offset, &table, 10)
+            );
+        }
+        assert_eq!(points.0.len(), 3);
+    }
 
     #[test]
     fn test_scan_varint_single_byte() {

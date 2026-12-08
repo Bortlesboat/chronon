@@ -4,10 +4,12 @@
 //! CPython's generation counter changes, when code metadata and cached locations
 //! are cleared because code-object addresses can be reused.
 
+use std::collections::hash_map::Entry;
 use std::num::{NonZeroU128, NonZeroU32, NonZeroU64};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::objects::code::{parse_linetable, LineTableCheckpoints};
 use crate::{Error, Result};
 use chronon_process::RemoteAddress;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -211,6 +213,7 @@ pub struct CodeTable {
     metas: Vec<CodeMeta>,
     by_addr: FxHashMap<CodeObjectAddr, CodeId>,
     location_cache: FxHashMap<(CodeId, usize), LocationInfo>,
+    line_checkpoints: FxHashMap<CodeId, LineTableCheckpoints>,
     generation: u64,
     stats: CodeTableStats,
 }
@@ -229,6 +232,7 @@ impl CodeTable {
             metas: Vec::with_capacity(1024),
             by_addr: FxHashMap::with_capacity_and_hasher(1024, FxBuildHasher),
             location_cache: FxHashMap::with_capacity_and_hasher(1024, FxBuildHasher),
+            line_checkpoints: FxHashMap::default(),
             generation: 0,
             stats: CodeTableStats::default(),
         }
@@ -291,8 +295,45 @@ impl CodeTable {
         self.owner = CodeOwnerId::default();
         self.by_addr.clear();
         self.location_cache.clear();
+        self.line_checkpoints.clear();
         self.metas.clear();
         self.stats.invalidations += 1;
+    }
+
+    /// Parse an instruction offset with the same semantics as [`parse_linetable`].
+    /// Repeated lookups deep in a table save checkpoints for this code object.
+    ///
+    /// # Errors
+    /// Returns an error when the code ID belongs to another table or generation.
+    pub fn parse_location(
+        &mut self,
+        code_id: CodeId,
+        offset: usize,
+    ) -> Result<Option<LocationInfo>> {
+        if !self.owns(code_id) {
+            return Err(Error::InvalidData(
+                "code metadata handle is no longer valid".into(),
+            ));
+        }
+        let meta = &self.metas[code_id.index()];
+        // Each line-table byte can cover at most eight instructions.
+        if offset / 8 >= meta.linetable.len() {
+            return Ok(None);
+        }
+        if LineTableCheckpoints::can_index(offset, &meta.linetable) {
+            match self.line_checkpoints.entry(code_id) {
+                Entry::Occupied(mut slot) => {
+                    return Ok(slot
+                        .get_mut()
+                        .locate(offset, &meta.linetable, meta.first_lineno));
+                }
+                Entry::Vacant(slot) => {
+                    // The first lookup has no checkpoints to reuse.
+                    slot.insert(LineTableCheckpoints::default());
+                }
+            }
+        }
+        Ok(parse_linetable(offset, &meta.linetable, meta.first_lineno))
     }
 
     #[inline]
@@ -413,9 +454,15 @@ mod tests {
         let addr = CodeObjectAddr::new(0x1000);
 
         assert_eq!(table.lookup(addr), None);
-        let id = table
-            .insert(addr, meta(&mut interner, "func", "file.py"))
-            .unwrap();
+        let mut code = meta(&mut interner, "func", "file.py");
+        code.linetable = Rc::from([0xff; 100]);
+        let id = table.insert(addr, code).unwrap();
+        assert_eq!(table.parse_location(id, usize::MAX).unwrap(), None);
+        assert!(table.line_checkpoints.is_empty());
+        assert!(table.parse_location(id, 799).unwrap().is_some());
+        assert!(table.line_checkpoints[&id].is_empty());
+        assert!(table.parse_location(id, 798).unwrap().is_some());
+        assert!(!table.line_checkpoints[&id].is_empty());
         assert_eq!(table.lookup(addr), Some(id));
         assert_eq!(
             table.meta(id).map(|meta| meta.func_name),
@@ -424,6 +471,7 @@ mod tests {
 
         table.check_generation(1);
         assert_eq!(table.meta(id), None);
+        assert!(table.line_checkpoints.is_empty());
         assert_eq!(table.lookup(addr), None);
         let invalidations = table.stats().invalidations;
         table.check_generation(1);
@@ -433,6 +481,7 @@ mod tests {
             .insert(addr, meta(&mut interner, "func", "file.py"))
             .unwrap();
         assert_ne!(id2, id);
+        assert!(table.parse_location(id, 0).is_err());
         assert_eq!(
             table.meta(id2).map(|meta| meta.func_name),
             Some(interner.intern("func").unwrap())

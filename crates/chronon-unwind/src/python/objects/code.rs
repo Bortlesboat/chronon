@@ -10,7 +10,6 @@ use crate::{Error, ErrorContext, Result};
 use chronon_process::debug_log;
 use chronon_process::RemoteAddress;
 use chronon_python_engine::intern::{CodeId, CodeMeta, CodeTable};
-use chronon_python_engine::objects::code::parse_linetable;
 use chronon_python_engine::objects::remote::{RemoteCodeObject, TlbcArrayError};
 use chronon_python_engine::objects::{read_py_bytes_raw, read_py_unicode_raw};
 use chronon_python_engine::{CodeObjectAddr, FrameInfo, LocationInfo, TLBCIndex};
@@ -237,10 +236,7 @@ fn code_location(
         return Ok(*cached_info);
     }
 
-    let meta = code_table
-        .meta(code_id)
-        .ok_or_else(|| Error::InvalidData("code metadata handle is no longer valid".into()))?;
-    let parsed = parse_linetable(bytecode_offset, &meta.linetable, meta.first_lineno);
+    let parsed = code_table.parse_location(code_id, bytecode_offset)?;
     debug_log!(
         "Line table parse result",
         "parse_code_object: parse_linetable {}",
