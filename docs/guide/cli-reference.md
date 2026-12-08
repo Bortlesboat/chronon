@@ -181,7 +181,7 @@ for server setup, authentication, and a capture example.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--otel-context` | off | Add `trace_id` and `span_id` sample labels from published Python thread context. Requires `-f pyroscope` and Linux x86-64 with glibc. |
+| `--otel-context` | off | Add `trace_id` and `span_id` sample labels from published Python thread context. Requires `-f pyroscope` and Linux on x86-64 or ARM64 with glibc or musl. |
 | `--pyroscope-base-url <URL>` | `http://127.0.0.1:4040` | Server base URL. Chronon appends the push path |
 | `--pyroscope-service-name <NAME>` | generated | Set the `service_name` label |
 | `--pyroscope-label <KEY=VALUE>` | none | Add a static label. Repeat for several |

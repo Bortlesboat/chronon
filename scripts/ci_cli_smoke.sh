@@ -62,7 +62,7 @@ assert_surface dump "
 --with-gsym"
 
 OTEL_CONTEXT_OPTION=""
-if [[ "$(uname -m)" == "x86_64" ]]; then
+if [[ "$(uname -m)" =~ ^(x86_64|aarch64)$ ]]; then
   OTEL_CONTEXT_OPTION="--otel-context"
 fi
 

@@ -829,7 +829,7 @@ To connect profiles to traces, continue with the OpenTelemetry guide below.
 
 `--otel-context` adds `trace_id` and `span_id` labels to Pyroscope samples.
 Grafana can use these labels to show a profile for a span in Tempo.
-The feature requires Linux x86-64 with glibc and a supported Python runtime.
+The feature requires Linux on x86-64 or ARM64 with glibc or musl and a supported Python runtime.
 
 ### Prepare the application
 
@@ -927,7 +927,7 @@ the shared context publisher, service name, profile type, and time range.
 A short span can finish between samples and have no profile.
 
 The option cannot be combined with `--perf` or `--native-only`.
-Musl-based processes do not produce span labels through this reader.
+On ARM64, Chronon reads the thread layout from the target libc. If it cannot identify the layout, it omits the span labels.
 
 ---
 

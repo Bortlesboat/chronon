@@ -571,13 +571,11 @@ pub(crate) fn unwind_stack_for_thread<P: ProcessMemory>(
     }
 
     // Read the span before the frames, close to the thread state the walk
-    // starts from. On x86-64 glibc a pthread handle is the address of the
-    // thread's TCB, which is also its thread pointer.
+    // starts from. CPython's thread_id holds pthread_self() on Linux.
     #[cfg(target_os = "linux")]
-    let trace_context = unwinder_state
-        .otel_context
-        .as_ref()
-        .and_then(|reader| reader.read(&unwinder_state.handle, ts.thread_id().ok()?.as_u64()));
+    let trace_context = unwinder_state.otel_context.as_ref().and_then(|reader| {
+        reader.read_pthread(&unwinder_state.handle, ts.thread_id().ok()?.as_u64())
+    });
     #[cfg(not(target_os = "linux"))]
     let trace_context = None;
 

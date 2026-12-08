@@ -1,9 +1,10 @@
 //! Published process schema and thread record layout.
 
+use bytemuck::{bytes_of_mut, Zeroable};
 use prost::Message as _;
 
 use super::read;
-use crate::{ProcessMemory, RemoteAddress, TraceContext};
+use crate::{ProcessMemory, RemoteAddress, RemoteRead, TraceContext};
 
 const SIGNATURE: [u8; 8] = *b"OTEL_CTX";
 const VERSION: u32 = 2;
@@ -93,14 +94,27 @@ impl ProcessContext {
 }
 
 pub(super) fn read_record<P: ProcessMemory>(memory: &P, variable: u64) -> Option<TraceContext> {
-    let read_once = || {
-        let address = read::<u64>(memory, variable).filter(|&address| address != 0)?;
-        Some((address, read::<Record>(memory, address)?))
-    };
-    // A running thread can rewrite or swap its record during the copy, so
-    // only two identical copies are trusted.
-    let (address, record) = read_once()?;
-    if record.valid != 1 || read_once()? != (address, record) {
+    let address = read::<u64>(memory, variable)?;
+    if address == 0 {
+        return None;
+    }
+    // A running thread can rewrite or replace its record. Read it twice,
+    // with the pointer check between copies, in one remote call.
+    let record_address = RemoteAddress::new(address as usize);
+    let mut record = Record::zeroed();
+    let mut current_address = 0_u64;
+    let mut confirm = Record::zeroed();
+    memory
+        .read_vectored(&mut [
+            RemoteRead::new(record_address, bytes_of_mut(&mut record)),
+            RemoteRead::new(
+                RemoteAddress::new(variable as usize),
+                bytes_of_mut(&mut current_address),
+            ),
+            RemoteRead::new(record_address, bytes_of_mut(&mut confirm)),
+        ])
+        .ok()?;
+    if record.valid != 1 || address != current_address || record != confirm {
         return None;
     }
     let Record {

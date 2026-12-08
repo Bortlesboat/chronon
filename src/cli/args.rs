@@ -243,10 +243,16 @@ pub(crate) struct RunCaptureArgs {
 
     /// Label Pyroscope samples with the OpenTelemetry span each Python thread publishes
     #[cfg_attr(
-        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
         arg(long, conflicts_with_all = ["perf", "native_only"], help_heading = "Pyroscope")
     )]
-    #[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), arg(skip))]
+    #[cfg_attr(
+        not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )),
+        arg(skip)
+    )]
     pub otel_context: bool,
 }
 

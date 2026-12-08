@@ -88,6 +88,15 @@ fields.
 The references identify the schemas used for the notice review. They do not
 assert that each local adaptation originated at that exact upstream commit.
 
+OpenTelemetry eBPF Profiler
+---------------------------
+The TLS reader in crates/chronon-process/src/otel_context uses the OpenTelemetry
+eBPF Profiler as a reference for the ARM64 static resolver and musl DTV layout.
+Copyright The OpenTelemetry Authors.
+Source: https://github.com/open-telemetry/opentelemetry-ebpf-profiler/blob/36fadc8872035d277e9858eeaffa92864ab7522a/tls/tlsdesc_aarch64.go
+Source: https://github.com/open-telemetry/opentelemetry-ebpf-profiler/blob/36fadc8872035d277e9858eeaffa92864ab7522a/libc/libc.go
+License: Apache-2.0. The license text is in LICENSES/dependencies.txt.
+
 Native code and runtime
 -----------------------
 LICENSES/dependencies.txt also includes the bundled Zstandard, mimalloc,
