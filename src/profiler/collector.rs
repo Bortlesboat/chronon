@@ -270,11 +270,11 @@ pub fn plan_opcode_labels(
 /// Concrete file collector before it is erased behind a collector trait object.
 pub(super) enum FileCollector {
     StackCount(StackCountCollector),
-    Binary(BinaryCollector),
+    Binary(Box<BinaryCollector>),
     Gecko(GeckoCollector),
     Speedscope(SpeedscopeCollector),
     #[cfg(feature = "chrometrace")]
-    Chrometrace(ChrometraceCollector),
+    Chrometrace(Box<ChrometraceCollector>),
     #[cfg(feature = "pprof")]
     Pprof(PprofCollector),
 }
@@ -283,11 +283,11 @@ impl FileCollector {
     fn into_collector(self) -> Box<dyn Collector> {
         match self {
             Self::StackCount(collector) => Box::new(collector),
-            Self::Binary(collector) => Box::new(collector),
+            Self::Binary(collector) => collector,
             Self::Gecko(collector) => Box::new(collector),
             Self::Speedscope(collector) => Box::new(collector),
             #[cfg(feature = "chrometrace")]
-            Self::Chrometrace(collector) => Box::new(collector),
+            Self::Chrometrace(collector) => collector,
             #[cfg(feature = "pprof")]
             Self::Pprof(collector) => Box::new(collector),
         }
@@ -296,11 +296,11 @@ impl FileCollector {
     pub(super) fn into_prepared_replay(self) -> PreparedReplay {
         match self {
             Self::StackCount(collector) => PreparedReplay::from(collector),
-            Self::Binary(collector) => PreparedReplay::from(collector),
+            Self::Binary(collector) => PreparedReplay::from(*collector),
             Self::Gecko(collector) => PreparedReplay::from(collector),
             Self::Speedscope(collector) => PreparedReplay::from(collector),
             #[cfg(feature = "chrometrace")]
-            Self::Chrometrace(collector) => PreparedReplay::from(collector),
+            Self::Chrometrace(collector) => PreparedReplay::from(*collector),
             #[cfg(feature = "pprof")]
             Self::Pprof(collector) => PreparedReplay::from(collector),
         }
@@ -323,7 +323,7 @@ pub(super) fn build_file_collector(
                 .with_opcode_labels(labels)
                 .with_full_filenames(options.full_filenames),
         )),
-        OutputFormat::Binary => Ok(FileCollector::Binary(
+        OutputFormat::Binary => Ok(FileCollector::Binary(Box::new(
             BinaryCollector::new(
                 ctx.output,
                 ctx.python_version.unwrap_or_default().as_tuple(),
@@ -332,7 +332,7 @@ pub(super) fn build_file_collector(
                 options.binary_compression,
             )?
             .with_filters(options.filters),
-        )),
+        ))),
         OutputFormat::Gecko => Ok(FileCollector::Gecko(
             GeckoCollector::with_options(
                 ctx.output,
@@ -353,12 +353,12 @@ pub(super) fn build_file_collector(
                 .with_full_filenames(options.full_filenames),
         )),
         #[cfg(feature = "chrometrace")]
-        OutputFormat::Chrometrace => Ok(FileCollector::Chrometrace(
+        OutputFormat::Chrometrace => Ok(FileCollector::Chrometrace(Box::new(
             ChrometraceCollector::new(ctx.output, ctx.start_timestamp_us, ctx.sample_interval_us)?
                 .with_filters(options.filters)
                 .with_opcode_labels(labels)
                 .with_full_filenames(options.full_filenames),
-        )),
+        ))),
         OutputFormat::Stackcollapse => Ok(FileCollector::StackCount(
             StackCountCollector::collapsed(ctx.output)
                 .with_filters(options.filters)
