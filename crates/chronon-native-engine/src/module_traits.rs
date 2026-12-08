@@ -60,11 +60,14 @@ impl<T: ModuleInfoRecord> SortedModules<T> {
     }
 
     pub(crate) fn find(&self, addr: u64) -> Option<&T> {
-        // Select the last range that starts at or before the address. The
-        // containment check excludes its half-open end boundary.
-        let idx = self.partition_point(|module| module.avma_range().start <= addr);
-        let module = self.get(idx.checked_sub(1)?)?;
-        module.avma_range().contains(&addr).then_some(module)
+        self.find_index(addr).map(|index| &self[index])
+    }
+
+    /// Return the index of the half-open mapping containing the address.
+    pub(crate) fn find_index(&self, addr: u64) -> Option<usize> {
+        let next = self.partition_point(|module| module.avma_range().start <= addr);
+        let index = next.checked_sub(1)?;
+        self[index].avma_range().contains(&addr).then_some(index)
     }
 }
 

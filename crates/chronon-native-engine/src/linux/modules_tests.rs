@@ -440,33 +440,45 @@ fn test_lazy_framehop_load_failure_leaves_metadata_unset_and_memoizes_path() {
         .iter()
         .all(|module| { module.image_base.is_none() && module.section_info.is_none() }));
 
+    mgr.elf_cache.insert(path, fake_exec_section_info());
     let second = mgr.ensure_unwind_modules_for_address(0x3800);
 
     assert!(second.path_modules.is_none());
     assert!(second.metadata_path.is_none());
     assert_eq!(
-        mgr.framehop_attempted_ranges.as_slice(),
+        mgr.attempted_mappings.recent.as_slice(),
         &[0x1000..0x2000, 0x3000..0x4000]
     );
 }
 
 #[test]
-fn test_framehop_attempted_ranges_evict_oldest_without_spilling() {
-    let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(-1), None);
-    let capacity = FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP as u64;
-    for start in 0..capacity {
-        mgr.remember_framehop_attempted_range(start..start + 1);
+fn cold_mapping_indices_expire_with_the_module_table() {
+    fn mappings(path: &str) -> SortedModules<ModuleInfo> {
+        let modules = (0..74)
+            .map(|start| {
+                let end = start + 1;
+                ModuleManager::parse_maps_line(&format!("{start:x}-{end:x} r-xp 0 08:01 1 {path}"))
+                    .unwrap()
+            })
+            .collect();
+        SortedModules::new(modules).unwrap()
     }
-    mgr.remember_framehop_attempted_range(0..1);
-    mgr.remember_framehop_attempted_range(capacity..capacity + 1);
 
-    assert_eq!(
-        mgr.framehop_attempted_ranges.as_slice(),
-        (1..=capacity)
-            .map(|start| start..start + 1)
-            .collect::<Vec<_>>()
-    );
-    assert!(!mgr.framehop_attempted_ranges.spilled());
+    let mut mgr = ModuleManager::new(LinuxProcess::without_liveness_check(-1), None);
+    mgr.replace_modules(mappings("/old.so"));
+    for addr in 0..74 {
+        assert!(mgr.attempted_mappings.visit(&mgr.modules, addr).is_some());
+    }
+    // Both entries have left the hot ring and lie in different bitmap words.
+    for addr in [63, 64] {
+        assert!(mgr.attempted_mappings.visit(&mgr.modules, addr).is_none());
+    }
+    assert!(!mgr.attempted_mappings.recent.spilled());
+
+    mgr.replace_modules(mappings("/new.so"));
+    // The old hot ranges still belong to framehop until the refresh succeeds.
+    assert!(mgr.attempted_mappings.visit(&mgr.modules, 8).is_some());
+    assert!(mgr.attempted_mappings.visit(&mgr.modules, 64).is_none());
 }
 
 #[test]
@@ -868,10 +880,10 @@ fn periodic_maps_refresh_detects_replacement_despite_an_unchanged_link_map_tail(
     let old =
         ModuleManager::parse_maps_line("1000-2000 r-xp 00000000 08:01 12345 /removed-library.so")
             .unwrap();
-    mgr.modules = SortedModules::new(vec![old]).unwrap();
+    mgr.replace_modules(SortedModules::new(vec![old]).unwrap());
     mgr.framehop_attempted_paths
         .insert(PathBuf::from("/removed-library.so"));
-    mgr.remember_framehop_attempted_range(0x1000..0x2000);
+    mgr.attempted_mappings.recent.push(0x1000..0x2000);
     mgr.last_maps_refresh = Instant::now() - MAPS_REVALIDATION_INTERVAL;
 
     assert!(mgr.check_for_changes_with(&reader));
@@ -883,7 +895,7 @@ fn periodic_maps_refresh_detects_replacement_despite_an_unchanged_link_map_tail(
     assert!(!mgr
         .framehop_attempted_paths
         .contains(Path::new("/removed-library.so")));
-    assert!(mgr.framehop_attempted_ranges.is_empty());
+    assert!(mgr.attempted_mappings.recent.is_empty());
     assert_eq!(mgr.generation(), 1);
     assert!(!mgr.check_for_changes_with(&reader));
     let accepted_fingerprint = mgr.last_maps_fingerprint;

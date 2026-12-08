@@ -26,16 +26,53 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Capacity of the recently-attempted framehop range ring. Native stacks bounce
-/// among a few modules, so a handful of remembered ranges absorbs the repeated
-/// lookups; the oldest is dropped on overflow.
-const FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP: usize = 8;
 const MAPS_REVALIDATION_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ElfSectionSource {
     File { header_avma: Option<u64> },
     MappedMemory { header_avma: u64 },
+}
+
+/// Hot address ranges and cold lookups for the installed module table.
+/// Keep the ranges through a failed refresh, as framehop still holds its modules.
+#[derive(Default)]
+struct AttemptedMappings {
+    recent: SmallVec<[std::ops::Range<u64>; 8]>,
+    next_victim: usize,
+    visited: Vec<u64>,
+}
+
+impl AttemptedMappings {
+    /// Return an executable mapping when it still needs a path lookup.
+    fn visit<'a>(
+        &mut self,
+        modules: &'a SortedModules<ModuleInfo>,
+        addr: u64,
+    ) -> Option<&'a ModuleInfo> {
+        if self.recent.iter().any(|range| range.contains(&addr)) {
+            return None;
+        }
+        let index = modules.find_index(addr)?;
+        let module = &modules[index];
+        if !module.is_executable {
+            return None;
+        }
+        if self.recent.len() < self.recent.inline_size() {
+            self.recent.push(module.avma_range.clone());
+            return Some(module);
+        }
+        self.recent[self.next_victim] = module.avma_range.clone();
+        self.next_victim = (self.next_victim + 1) % self.recent.inline_size();
+        if self.visited.is_empty() {
+            self.visited.resize(modules.len().div_ceil(64), 0);
+        }
+        let word = &mut self.visited[index / 64];
+        let bit = 1 << (index % 64);
+        let first = *word & bit == 0;
+        *word |= bit;
+        first.then_some(module)
+    }
 }
 
 /// Manages loaded modules for a target process.
@@ -55,7 +92,7 @@ pub struct ModuleManager {
     generation: u64,
     elf_cache: HashMap<PathBuf, Arc<ElfSectionInfo>>,
     framehop_attempted_paths: HashSet<PathBuf>,
-    framehop_attempted_ranges: SmallVec<[std::ops::Range<u64>; FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP]>,
+    attempted_mappings: AttemptedMappings,
     #[cfg(target_pointer_width = "64")]
     /// GDB JIT state sharing this process's configured memory reader.
     jit_reader: JitDebugReader,
@@ -192,7 +229,7 @@ impl ModuleManager {
             generation: 0,
             elf_cache: HashMap::default(),
             framehop_attempted_paths: HashSet::default(),
-            framehop_attempted_ranges: SmallVec::new(),
+            attempted_mappings: AttemptedMappings::default(),
             #[cfg(target_pointer_width = "64")]
             jit_reader,
             last_link_map_tail: 0,
@@ -212,18 +249,23 @@ impl ModuleManager {
             chronon_process::LinuxProcess::without_liveness_check(-1),
             None,
         );
-        manager.modules = SortedModules::new(modules)?;
+        manager.replace_modules(SortedModules::new(modules)?);
         manager.generation = 1;
         Ok(manager)
     }
 
+    fn replace_modules(&mut self, modules: SortedModules<ModuleInfo>) {
+        self.modules = modules;
+        self.attempted_mappings.visited.clear();
+    }
+
     /// Clear all state tied to the current process image before an exec refresh.
     pub fn reset_after_exec(&mut self) {
-        self.modules = SortedModules::default();
+        self.replace_modules(SortedModules::default());
         self.generation = self.generation.saturating_add(1);
         self.elf_cache.clear();
         self.framehop_attempted_paths.clear();
-        self.framehop_attempted_ranges.clear();
+        self.attempted_mappings = AttemptedMappings::default();
         #[cfg(target_pointer_width = "64")]
         {
             self.jit_reader = JitDebugReader::new(self.process.clone());
@@ -436,14 +478,14 @@ impl ModuleManager {
             self.apply_cached_section_info(&mut new_modules);
             let new_modules = SortedModules::new(new_modules)?;
             self.retain_elf_cache_for_modules(&new_modules);
-            self.modules = new_modules;
+            self.replace_modules(new_modules);
             self.identify_python_runtime()?;
             self.generation += 1;
             self.last_link_map_tail = 0;
             self.last_link_map_image = None;
             self.framehop_attempted_paths
                 .retain(|path| !stale_paths.contains(path));
-            self.framehop_attempted_ranges.clear();
+            self.attempted_mappings = AttemptedMappings::default();
         }
 
         self.refresh_failed = false;
@@ -758,22 +800,6 @@ impl ModuleManager {
         self.modules.find(addr)
     }
 
-    fn has_attempted_framehop_for_address(&self, addr: u64) -> bool {
-        self.framehop_attempted_ranges
-            .iter()
-            .any(|range| range.contains(&addr))
-    }
-
-    fn remember_framehop_attempted_range(&mut self, range: std::ops::Range<u64>) {
-        if self.framehop_attempted_ranges.contains(&range) {
-            return;
-        }
-        if self.framehop_attempted_ranges.len() == FRAMEHOP_ATTEMPTED_RANGE_CACHE_CAP {
-            self.framehop_attempted_ranges.remove(0);
-        }
-        self.framehop_attempted_ranges.push(range);
-    }
-
     /// Lazily build framehop modules for the executable mapping containing `addr`.
     /// `metadata_path` is `Some` only when ELF metadata was newly attached
     /// (caller must refresh symbol modules for that path before symbolization).
@@ -782,30 +808,16 @@ impl ModuleManager {
     /// `metadata_path` must be applied to the symbolizer before it handles the
     /// current address.
     pub fn ensure_unwind_modules_for_address(&mut self, addr: u64) -> EnsureUnwindModulesResult {
-        if self.has_attempted_framehop_for_address(addr) {
+        let Some(module) = self.attempted_mappings.visit(&self.modules, addr) else {
+            return EnsureUnwindModulesResult::default();
+        };
+        if self
+            .framehop_attempted_paths
+            .contains(module.path.as_path())
+        {
             return EnsureUnwindModulesResult::default();
         }
-
-        let (path, range) = {
-            let Some(module) = self
-                .modules
-                .find(addr)
-                .filter(|module| module.is_executable)
-            else {
-                return EnsureUnwindModulesResult::default();
-            };
-
-            if self
-                .framehop_attempted_paths
-                .contains(module.path.as_path())
-            {
-                let range = module.avma_range.clone();
-                self.remember_framehop_attempted_range(range);
-                return EnsureUnwindModulesResult::default();
-            }
-
-            (module.path.clone(), module.avma_range.clone())
-        };
+        let path = module.path.clone();
 
         let section_info = match self.load_elf_sections(&path) {
             Ok(section_info) => section_info,
@@ -817,7 +829,6 @@ impl ModuleManager {
                     "failed to lazily load ELF unwind sections"
                 );
                 self.framehop_attempted_paths.insert(path);
-                self.remember_framehop_attempted_range(range);
                 return EnsureUnwindModulesResult::default();
             }
         };
@@ -835,7 +846,6 @@ impl ModuleManager {
         let metadata_path = metadata_changed.then(|| path.clone());
         let path_modules = (!modules.is_empty()).then(|| (path.clone(), modules));
         self.framehop_attempted_paths.insert(path);
-        self.remember_framehop_attempted_range(range);
 
         EnsureUnwindModulesResult {
             path_modules,
