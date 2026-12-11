@@ -47,6 +47,7 @@ fn unresolved_module_offsets_fall_back_to_mapping_start() -> crate::Result<()> {
         is_python_runtime: false,
         kind: crate::NativeFrameKind::Native,
     };
+    assert_eq!(frame.offset_with_origin(), None);
     let expected_module: Rc<str> = Rc::from("/tmp/libpending.so");
     assert_eq!(
         frame.unresolved_identity(),
@@ -365,6 +366,10 @@ fn jit_symbol_lookup_honors_ranges_and_offsets() -> crate::Result<()> {
     assert_eq!(symbols.len(), 1);
     assert_eq!(&*symbols[0].name, "inner");
     assert_eq!(symbols[0].offset, 0x20);
+    assert_eq!(
+        symbols[0].offset_origin,
+        Some(chronon_process::NativeOffsetOrigin::Function)
+    );
     assert_eq!(&*outer[0].name, "outer");
     assert!(outer.ptr_eq(&symbolizer.find_jit_symbol(0x1150).expect("cached hit")));
     assert!(symbolizer.find_jit_symbol(0x0fff).is_none());
@@ -605,6 +610,11 @@ fn shared_batch_driver_caches_results_in_image_state() -> crate::Result<()> {
 
     assert_eq!(results.len(), 2);
     assert!(results[0].ptr_eq(&results[1]));
+    assert_eq!(results[0][0].offset, 0x234);
+    assert_eq!(
+        results[0][0].offset_origin,
+        Some(chronon_process::NativeOffsetOrigin::Module)
+    );
     assert_eq!(symbolizer.image_states[&path].cached_addresses, [0x1234]);
     Ok(())
 }

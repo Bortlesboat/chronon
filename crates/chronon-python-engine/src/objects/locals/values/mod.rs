@@ -692,20 +692,13 @@ impl<'a, P: ProcessMemory> ObjectReader<P> for PythonObjectReader<'a> {
                         return Ok(value);
                     }
                 }
-                if !self
-                    .budget
-                    .reserve_storage(info.type_name.value.len().max(6))
-                {
+                if !self.budget.reserve_storage(info.type_name.value.len()) {
                     return Err(crate::Error::InvalidData(
                         "type label exceeds capture storage".into(),
                     ));
                 }
                 Ok(SimpleValue::Addr {
-                    type_name: if info.type_name.value.is_empty() {
-                        CapturedPart::complete(b"object".to_vec())
-                    } else {
-                        info.type_name.clone()
-                    },
+                    type_name: info.type_name.clone(),
                     addr: addr.as_usize(),
                 })
             }

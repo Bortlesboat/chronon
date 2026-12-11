@@ -121,6 +121,10 @@ macro_rules! canonical_from_wire {
         absent { $($absent:ident),* $(,)? }
     ) => {{
         let src = $src;
+        // Every PyTypeObject starts with a PyObject header.
+        if src.pyobject.size > src.type_object.size {
+            return None;
+        }
         Some($crate::offsets::PyDebugOffsets {
             cookie: $cookie,
             version: $crate::offsets::PyVersion::from_hex(src.version),

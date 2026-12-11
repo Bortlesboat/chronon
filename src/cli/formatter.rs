@@ -244,6 +244,7 @@ impl<'a> FrameFormatter<'a> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn format_frame_ref(&mut self, index: usize, frame: &FrameRef<'_>) -> String {
         self.format_frame_ref_detailed(index, frame).into_text()
     }

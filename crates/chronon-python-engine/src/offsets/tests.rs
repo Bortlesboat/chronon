@@ -108,6 +108,13 @@ fn canonical_conversion_rejects_zero_required_size() {
 }
 
 #[test]
+fn canonical_conversion_rejects_a_header_larger_than_its_type_object() {
+    let mut wire = wire_offsets_313();
+    wire.pyobject.size = wire.type_object.size + 1;
+    assert!(wire.to_canonical().is_none());
+}
+
+#[test]
 fn canonical_conversion_rejects_zero_validate_only_size() {
     let mut wire = test_wire_offsets();
     wire.heap_type_object.size = 0;

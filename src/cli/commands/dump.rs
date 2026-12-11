@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use crate::cli::output::with_buffered_stdout;
 use crate::cli::CoreLibMethod;
 
+mod json;
 mod live;
 mod model;
 mod render;
@@ -26,6 +27,13 @@ use model::{
 #[cfg(test)]
 use render::{display_filters, dump_thread_sort_key};
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum DumpFormat {
+    #[default]
+    Text,
+    Json,
+}
+
 /// Display settings for dump command.
 #[derive(Default)]
 pub(crate) struct DumpDisplayOptions {
@@ -35,6 +43,7 @@ pub(crate) struct DumpDisplayOptions {
     pub(crate) source_context: usize,
     /// Show the syscall each live Linux thread is blocked in.
     pub syscalls: bool,
+    pub(crate) format: DumpFormat,
 }
 
 /// Capture and display settings for one dump command.

@@ -759,7 +759,10 @@ fn build_native_symbol(
     offset: u64,
     is_python_runtime: bool,
 ) -> NativeSymbol {
-    NativeSymbol::with_shared_paths(name, source, Rc::clone(module), offset, is_python_runtime)
+    let mut symbol =
+        NativeSymbol::with_shared_paths(name, source, Rc::clone(module), offset, is_python_runtime);
+    symbol.offset_origin = Some(chronon_process::NativeOffsetOrigin::Module);
+    symbol
 }
 
 /// Convert one wholesym result, including inline frames, to Chronon symbols.
@@ -1280,6 +1283,7 @@ impl SymbolizerWrapper {
         let symbols = if let Some((range, symbol)) = self.jit_symbols.find(address, |_| true) {
             let mut native = symbol.clone();
             native.offset = address.saturating_sub(range.start);
+            native.offset_origin = Some(chronon_process::NativeOffsetOrigin::Function);
             SymbolsRc::from(native)
         } else {
             // Known generated code must never inherit an ordinary binary's name.

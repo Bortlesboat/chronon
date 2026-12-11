@@ -358,6 +358,15 @@ fn is_native_bootstrap(_func_name: &str, _module: &str) -> bool {
     false
 }
 
+/// Reference point for the byte offset of a native instruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeOffsetOrigin {
+    /// Start of the module image.
+    Module,
+    /// Start of the function's address range.
+    Function,
+}
+
 #[derive(Clone, PartialEq)]
 /// A resolved native symbol with compact source and path storage.
 pub struct NativeSymbol {
@@ -365,8 +374,11 @@ pub struct NativeSymbol {
     pub name: Rc<str>,
     file: Option<Rc<NativeSymbolPath>>,
     module: Rc<NativeSymbolPath>,
-    /// Byte offset of the sampled address from the module image base.
+    /// Byte offset supplied by the symbol producer.
     pub offset: u64,
+    /// Reference point for `offset`. Constructors leave this `None` until the
+    /// symbol producer identifies the origin.
+    pub offset_origin: Option<NativeOffsetOrigin>,
     source: PackedSourceLocation,
     /// Whether the containing image is the Python runtime.
     pub is_python_runtime: bool,
@@ -390,6 +402,7 @@ impl std::fmt::Debug for NativeSymbol {
             .field("module_basename_start", &self.module_basename_start())
             .field("file_basename_start", &self.file_basename_start())
             .field("offset", &self.offset)
+            .field("offset_origin", &self.offset_origin)
             .field("is_python_runtime", &self.is_python_runtime)
             .field("hidden_by_default", &self.hidden_by_default)
             .field("is_native_bootstrap", &self.is_native_bootstrap)
@@ -464,6 +477,7 @@ impl NativeSymbol {
             file: source.file,
             module,
             offset,
+            offset_origin: None,
             source: packed_source,
             is_python_runtime,
             hidden_by_default: is_python_runtime,
@@ -600,11 +614,25 @@ impl NativeFrame {
 
     #[must_use]
     #[inline]
-    /// Return the module-relative byte offset, when the image base is known.
+    /// Return the offset supplied by the symbol or computed from the module image base.
+    /// A JIT symbol can use a function-relative offset. Use [`Self::offset_with_origin`]
+    /// when the caller needs the reference point.
     pub fn module_offset(&self) -> Option<u64> {
         self.symbol()
             .map(|symbol| symbol.offset)
             .or_else(|| self.module()?.offset(self.pc))
+    }
+
+    /// Return the byte offset and its reference point when both are known.
+    #[must_use]
+    pub fn offset_with_origin(&self) -> Option<(u64, NativeOffsetOrigin)> {
+        match &self.resolution {
+            NativeFrameResolution::Symbol(symbol) => Some((symbol.offset, symbol.offset_origin?)),
+            NativeFrameResolution::Module(module) => {
+                Some((module.offset(self.pc)?, NativeOffsetOrigin::Module))
+            }
+            NativeFrameResolution::Unknown => None,
+        }
     }
 
     /// Stable identity for an unresolved frame. Mapped frames use their module
@@ -686,6 +714,10 @@ mod tests {
         let first = frame(0x1000, 0x1234);
         let second = frame(0x5000, 0x5234);
 
+        assert_eq!(
+            first.offset_with_origin(),
+            Some((0x234, NativeOffsetOrigin::Module))
+        );
         assert_eq!(first.unresolved_identity(), second.unresolved_identity());
         assert_eq!(
             first.unresolved_identity(),

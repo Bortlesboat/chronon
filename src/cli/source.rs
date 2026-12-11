@@ -172,7 +172,7 @@ impl SourceSnapshot {
             return None;
         }
         let lineno = location.lineno;
-        if lineno <= 0 || file_path == "~" || file_path.starts_with('<') {
+        if lineno <= 0 || file_path.starts_with('<') {
             return None;
         }
 

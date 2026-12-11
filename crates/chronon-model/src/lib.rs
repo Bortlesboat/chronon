@@ -19,8 +19,8 @@ pub use address::{InvalidNativeThreadId, NativeThreadId, RemoteAddress, StructOf
 pub use frame::{EntryFrameState, FrameInfo, LocationInfo, SYNTHETIC_FILENAME};
 pub use native::{
     unresolved_module_display_name, NativeFrame, NativeFrameKind, NativeFrameResolution,
-    NativeModule, NativeModuleBase, NativeModuleRef, NativeSymbol, NativeSymbolPath,
-    NativeSymbolRef, SourceLocation, UnresolvedFrameIdentity,
+    NativeModule, NativeModuleBase, NativeModuleRef, NativeOffsetOrigin, NativeSymbol,
+    NativeSymbolPath, NativeSymbolRef, SourceLocation, UnresolvedFrameIdentity,
 };
 pub use sample::{ActivityRank, CpuState, ProfilingMode, ThreadStatus, TraceContext};
 pub use stack::{FrameList, FrameListIter, FrameRef, HybridFrame};

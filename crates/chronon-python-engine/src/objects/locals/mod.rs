@@ -27,11 +27,20 @@ const CO_FAST_CELL: u8 = 0x40;
 const CO_FAST_FREE: u8 = 0x80;
 const CO_FAST_HIDDEN: u8 = 0x10;
 
+/// Namespace that capture identified for a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameScope {
+    Locals,
+    Globals,
+    /// Capture stopped before it could report the namespace.
+    Unknown,
+}
+
 /// Captured frame data with read-only access to its variables.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct FrameVariables {
-    is_globals_namespace: bool,
+    scope: FrameScope,
     coverage: MissingData,
     variables: Vec<Variable>,
 }
@@ -39,7 +48,7 @@ pub struct FrameVariables {
 impl Default for FrameVariables {
     fn default() -> Self {
         Self {
-            is_globals_namespace: false,
+            scope: FrameScope::Locals,
             coverage: MissingData::None,
             variables: Vec::new(),
         }
@@ -52,9 +61,15 @@ impl FrameVariables {
         &self.variables
     }
 
+    /// Return true only for a known global namespace. Use [`Self::scope`] to
+    /// distinguish function locals from an unknown namespace.
     #[must_use]
     pub const fn is_globals_namespace(&self) -> bool {
-        self.is_globals_namespace
+        matches!(self.scope, FrameScope::Globals)
+    }
+    #[must_use]
+    pub const fn scope(&self) -> FrameScope {
+        self.scope
     }
     #[must_use]
     pub const fn truncated(&self) -> bool {
@@ -65,10 +80,11 @@ impl FrameVariables {
         self.coverage
     }
     #[must_use]
-    pub fn unavailable(reason: StopReason) -> Self {
+    pub const fn unavailable(reason: StopReason) -> Self {
         Self {
             coverage: MissingData::Unverified(reason),
-            ..Self::default()
+            scope: FrameScope::Unknown,
+            variables: Vec::new(),
         }
     }
 
@@ -79,7 +95,11 @@ impl FrameVariables {
         variables: Vec<Variable>,
     ) -> Self {
         Self {
-            is_globals_namespace,
+            scope: if is_globals_namespace {
+                FrameScope::Globals
+            } else {
+                FrameScope::Locals
+            },
             coverage,
             variables,
         }
@@ -578,6 +598,7 @@ mod tests {
                 LocalRenderMode::Normal,
                 &CaptureBudget::new(CaptureLimits::NORMAL_DUMP),
             );
+            assert_eq!(result.scope(), FrameScope::Locals);
             assert_eq!(result.variables.len(), 1);
             let value = result.variables()[0].value();
             match value.entry(value.root()).unwrap() {
@@ -608,6 +629,7 @@ mod tests {
             LocalRenderMode::Normal,
             &CaptureBudget::new(CaptureLimits::NORMAL_DUMP),
         );
+        assert_eq!(result.scope(), FrameScope::Unknown);
         assert!(result.variables.is_empty());
         assert_eq!(
             result.coverage(),

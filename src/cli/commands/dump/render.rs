@@ -2,9 +2,8 @@
 
 use std::io::{self, Write};
 
-use chronon::FrameList;
-use chronon::{NativeThreadId, ThreadStatus};
-use chronon_unwind::ActivityRank;
+use chronon::{FrameList, FrameRef, HybridFrame, NativeThreadId, ThreadStatus};
+use chronon_unwind::{ActivityRank, FrameLocals};
 use colored::Colorize;
 
 use crate::cli::formatter::{DisplayFilters, FrameFormatter};
@@ -15,7 +14,7 @@ use crate::cli::PythonVersion;
 use crate::profiler::unwinder::InitUnwinder;
 
 use super::model::{
-    print_dump_header, DumpHeader, RenderedDump, RenderedInterpreter, RenderedThread,
+    print_dump_header, DumpHeader, NativeThreads, RenderedDump, RenderedInterpreter, RenderedThread,
 };
 use super::DumpOptions;
 
@@ -45,77 +44,65 @@ fn build_frame_formatter<'a>(
     }
 }
 
-/// Native dump collector that renders frames as they are collected.
-pub(super) struct RenderNativeDump<'a> {
+/// Copy visible native frames and synthetic markers before the sample borrow ends.
+pub(super) struct CollectNativeDump<'a> {
     pub(super) opts: &'a DumpOptions,
 }
 
-impl crate::profiler::dump::NativeDumpCollector for RenderNativeDump<'_> {
-    type Output = RenderedDump;
+impl crate::profiler::dump::NativeDumpCollector for CollectNativeDump<'_> {
+    type Output = NativeThreads;
 
     fn collect<U: InitUnwinder>(&mut self, unwinder: &mut U) -> chronon::Result<Self::Output> {
-        collect_native_only_threads(unwinder, self.opts)
+        let filters = display_filters(self.opts).for_native_only();
+        let mut threads = Vec::new();
+        unwinder.for_each_thread_sample(|sample| {
+            threads.push(chronon_unwind::DumpThreadResult {
+                thread_info: chronon_unwind::ThreadInfo {
+                    thread_id: sample.thread_id,
+                    status: sample.status,
+                    stack: native_dump_stack(sample.frames, filters),
+                    incomplete_reason: sample.incomplete_reason.copied(),
+                    python_frame_locals: None,
+                    trace_context: sample.trace_context,
+                    #[cfg(target_os = "linux")]
+                    syscall: None,
+                },
+                stop_issue: None,
+            });
+            Ok(())
+        })?;
+        Ok(NativeThreads(threads))
     }
 }
 
-fn collect_native_only_threads<U: InitUnwinder>(
-    unwinder: &mut U,
-    opts: &DumpOptions,
-) -> chronon::Result<RenderedDump> {
-    let source = SourceSnapshot::default();
-    let filters = display_filters(opts).for_native_only();
-    let mut formatter = build_frame_formatter(
-        opts,
-        &source,
-        None,
-        colored::control::SHOULD_COLORIZE.should_colorize(),
-    );
-    let mut threads = Vec::new();
-    unwinder.for_each_thread_sample(|sample| {
-        threads.push(RenderedThread {
-            thread_id: sample.thread_id,
-            status: sample.status,
-            syscall: None,
-            frames: render_native_only_stack(&mut formatter, sample.frames, filters),
-            incomplete_reason: sample.incomplete_reason.copied(),
-            native_stack_omission: None,
-        });
-        Ok(())
-    })?;
-
-    Ok(RenderedDump {
-        interpreters: vec![RenderedInterpreter {
-            interpreter_id: None,
-            threads,
-        }],
-    })
-}
-
-fn render_native_only_stack(
-    formatter: &mut FrameFormatter<'_>,
-    stack: &FrameList,
-    filters: DisplayFilters,
-) -> Vec<String> {
-    let mut rendered = Vec::with_capacity(stack.len());
-    for frame in stack
+/// A Python-aware core unwinder can return real Python frames in native-only mode.
+fn native_dump_stack(stack: &FrameList, filters: DisplayFilters) -> FrameList {
+    // The Python iterator is empty for compact native stacks. Keep their representation.
+    if !filters.runtime && stack.iter().all(|frame| frame.is_synthetic()) {
+        return stack.clone();
+    }
+    let frames = stack
         .iter_all()
-        .filter(|frame| {
-            frame.is_native() || frame.as_python().is_some_and(|frame| frame.is_synthetic())
-        })
         .filter(|frame| !FrameFormatter::should_skip_frame_ref_with_filter(frame, filters))
-    {
-        rendered.push(formatter.format_frame_ref(rendered.len(), &frame));
-    }
-    rendered
+        .filter_map(|frame| match frame {
+            FrameRef::Native(frame) => Some(HybridFrame::Native(frame.clone())),
+            FrameRef::Python(frame) if frame.is_synthetic() => {
+                Some(HybridFrame::Python(frame.clone()))
+            }
+            FrameRef::Python(_) => None,
+        })
+        .collect();
+    FrameList::from_hybrid(frames)
 }
 
-/// Format Python-aware stacks. Show native stop issues only in hybrid mode.
+/// Format captured stacks. Show native stop issues only in hybrid mode.
 pub(super) fn render_python_results(
     result: &[chronon_unwind::DumpInterpreterResult],
     opts: &DumpOptions,
     python_version: Option<PythonVersion>,
     source: &SourceSnapshot,
     format: FormatOptions,
+    show_interpreter_ids: bool,
 ) -> RenderedDump {
     let filters = display_filters(opts);
     let mut formatter = build_frame_formatter(opts, source, python_version, format.color);
@@ -138,7 +125,7 @@ pub(super) fn render_python_results(
     let interpreters = result
         .iter()
         .map(|interpreter| RenderedInterpreter {
-            interpreter_id: Some(interpreter.interpreter_id),
+            interpreter_id: show_interpreter_ids.then_some(interpreter.interpreter_id),
             threads: interpreter
                 .threads
                 .iter()
@@ -181,6 +168,27 @@ struct LocalOutput {
     notice: bool,
 }
 
+/// Advance the locals iterator for every real Python frame, including hidden frames.
+pub(super) fn visible_frames<'a>(
+    stack: &'a FrameList,
+    all_python_locals: Option<&'a [FrameLocals]>,
+    filters: DisplayFilters,
+) -> impl Iterator<Item = (FrameRef<'a>, Option<&'a FrameLocals>)> {
+    static MISSING_LOCALS: FrameLocals =
+        FrameLocals::unavailable(chronon_python_engine::preview::StopReason::StorageLimit);
+    let mut locals = all_python_locals.map(|frames| frames.iter());
+    stack.iter_all().filter_map(move |frame| {
+        let frame_locals = match &frame {
+            FrameRef::Python(python) if !python.is_synthetic() => locals
+                .as_mut()
+                .map(|locals| locals.next().unwrap_or(&MISSING_LOCALS)),
+            _ => None,
+        };
+        (!FrameFormatter::should_skip_frame_ref_with_filter(&frame, filters))
+            .then_some((frame, frame_locals))
+    })
+}
+
 fn render_python_stack(
     formatter: &mut FrameFormatter<'_>,
     stack: &FrameList,
@@ -190,28 +198,7 @@ fn render_python_stack(
     locals: &mut LocalOutput,
 ) -> Vec<String> {
     let mut rendered = Vec::with_capacity(stack.len());
-    let mut python_locals_index = 0usize;
-    let unavailable = chronon_unwind::FrameLocals::unavailable(
-        chronon_python_engine::preview::StopReason::StorageLimit,
-    );
-
-    // python_locals_index advances for every non-synthetic Python frame even
-    // when --hide-importlib is about to skip it, because locals are paired 1:1
-    // with non-synthetic Python frames regardless of display filters.
-    for frame in stack.iter_all() {
-        let mut locals_for_frame = None;
-        if let Some(py_frame) = frame.as_python() {
-            if !py_frame.is_synthetic() {
-                locals_for_frame = all_python_locals
-                    .map(|locals| locals.get(python_locals_index).unwrap_or(&unavailable));
-                python_locals_index += 1;
-            }
-        }
-
-        if FrameFormatter::should_skip_frame_ref_with_filter(&frame, filters) {
-            continue;
-        }
-
+    for (frame, locals_for_frame) in visible_frames(stack, all_python_locals, filters) {
         let rendered_frame = formatter.format_frame_ref_detailed(rendered.len(), &frame);
         let has_source = rendered_frame.has_source();
         let mut block = rendered_frame.into_text();

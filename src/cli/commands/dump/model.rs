@@ -33,30 +33,20 @@ pub(super) struct RenderedDump {
     pub(super) interpreters: Vec<RenderedInterpreter>,
 }
 
-impl CollectedDump for RenderedDump {
+/// Native-only retries accept any visible frame, including a synthetic marker.
+pub(super) struct NativeThreads(pub(super) Vec<chronon_unwind::DumpThreadResult>);
+
+impl CollectedDump for NativeThreads {
     fn has_usable_frames(&self) -> bool {
-        self.interpreters
+        self.0
             .iter()
-            .flat_map(|interpreter| &interpreter.threads)
-            .any(|thread| !thread.frames.is_empty())
+            .any(|thread| !thread.thread_info.stack.is_empty())
     }
 
     fn thread_states(&self) -> impl Iterator<Item = (NativeThreadId, ThreadStatus)> + '_ {
-        self.interpreters
+        self.0
             .iter()
-            .flat_map(|interpreter| &interpreter.threads)
-            .map(|thread| (thread.thread_id, thread.status))
-    }
-}
-
-impl RenderedDump {
-    pub(super) fn counts(&self) -> (usize, usize) {
-        self.interpreters
-            .iter()
-            .flat_map(|interpreter| &interpreter.threads)
-            .fold((0, 0), |(threads, frames), thread| {
-                (threads + 1, frames + thread.frames.len())
-            })
+            .map(|thread| (thread.thread_info.thread_id, thread.thread_info.status))
     }
 }
 

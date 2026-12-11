@@ -135,14 +135,7 @@ struct DictEntryUnicode {
 // field payloads work with the larger free-threaded object header.
 
 #[repr(C)]
-struct PyObjectPrefixFallback {
-    ob_refcnt: usize,
-    ob_type: usize,
-}
-
-#[repr(C)]
-struct SetObjectFallback {
-    ob_base: PyObjectPrefixFallback,
+struct SetObjectPayload {
     fill: isize,
     used: isize,
     mask: isize,
@@ -381,13 +374,11 @@ pub(super) fn set_object_layout(offsets: &PyDebugOffsets) -> SetObjectLayout {
             table: set_object.table.as_usize(),
         }
     } else {
-        // Fallback for runtimes where set debug offsets are unavailable. This
-        // keeps set rendering functional on newer/variant builds while still
-        // preferring runtime-provided offsets when present.
+        let payload = pyobject_payload_offset(offsets);
         SetObjectLayout {
-            used: std::mem::offset_of!(SetObjectFallback, used),
-            mask: std::mem::offset_of!(SetObjectFallback, mask),
-            table: std::mem::offset_of!(SetObjectFallback, table),
+            used: payload + std::mem::offset_of!(SetObjectPayload, used),
+            mask: payload + std::mem::offset_of!(SetObjectPayload, mask),
+            table: payload + std::mem::offset_of!(SetObjectPayload, table),
         }
     }
 }
@@ -503,6 +494,19 @@ mod tests {
         ob_ref_local: u32,
         ob_ref_shared: isize,
         ob_type: usize,
+    }
+
+    #[test]
+    fn set_fallback_starts_after_the_target_object_header() {
+        let mut offsets = crate::offsets::test_offsets();
+        offsets.set_object = None;
+        for header in [16, 32] {
+            offsets.pyobject.size = crate::offsets::RemoteStructSize::try_new(header).unwrap();
+            let layout = set_object_layout(&offsets);
+            assert_eq!(layout.used, header + ISIZE_BYTES);
+            assert_eq!(layout.mask, header + 2 * ISIZE_BYTES);
+            assert_eq!(layout.table, header + 3 * ISIZE_BYTES);
+        }
     }
 
     #[test]

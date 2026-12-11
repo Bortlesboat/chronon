@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::RemoteAddress;
 
-/// Marker string used for synthetic frames without a source location.
+/// Conventional filename for synthetic frames without a source location.
 pub const SYNTHETIC_FILENAME: &str = "~";
 
 /// Source code location information. Negative values mean unknown.
@@ -122,8 +122,9 @@ pub struct FrameInfo {
     pub opcode: Option<u8>,
     /// Python entry-frame grouping state.
     pub entry_frame: EntryFrameState,
-    /// Byte offset of the basename, or `u32::MAX` when the offset did not fit.
+    /// Byte offset of the basename, or `u32::MAX` for an uncached offset.
     /// Other values must be valid UTF-8 boundaries within `file_name`.
+    /// Use [`FrameInfo::source_basename_start`] for Python source filenames.
     pub basename_start: u32,
 }
 
@@ -148,6 +149,19 @@ impl FrameInfo {
 
     #[inline]
     #[must_use]
+    /// Encode the basename offset of a filename read from a Python code object.
+    /// Historical marker frames use `("~", 0)`. An actual source file named
+    /// `~` uses the uncached offset so it stays distinct in live stacks.
+    pub fn source_basename_start(filename: &str) -> u32 {
+        if filename == SYNTHETIC_FILENAME {
+            u32::MAX
+        } else {
+            u32::try_from(crate::basename_start(filename)).unwrap_or(u32::MAX)
+        }
+    }
+
+    #[inline]
+    #[must_use]
     /// Return the source basename cached by `basename_start`.
     ///
     /// # Panics
@@ -160,7 +174,7 @@ impl FrameInfo {
     #[inline]
     #[must_use]
     pub fn basename_start(&self) -> usize {
-        // Long paths use the sentinel and pay for a fresh scan only on access.
+        // Uncached paths compute the basename only on access.
         if self.basename_start == u32::MAX {
             crate::basename_start(&self.file_name)
         } else {
@@ -183,7 +197,7 @@ impl FrameInfo {
     #[inline]
     #[must_use]
     pub fn is_synthetic(&self) -> bool {
-        self.file_name.as_ref() == SYNTHETIC_FILENAME
+        self.file_name.as_ref() == SYNTHETIC_FILENAME && self.basename_start != u32::MAX
     }
 }
 

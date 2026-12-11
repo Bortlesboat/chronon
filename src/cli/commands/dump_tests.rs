@@ -362,6 +362,7 @@ fn python_only_render_hides_native_omissions() {
             width: 120,
             color: false,
         },
+        true,
     );
 
     // THEN

@@ -183,7 +183,7 @@ fn code_id_for<P: ProcessMemory>(
     let meta = CodeMeta {
         func_name: interner.intern(&func)?,
         file_name,
-        basename_start: u32::try_from(chronon_process::basename_start(&file)).unwrap_or(u32::MAX),
+        basename_start: FrameInfo::source_basename_start(&file),
         first_lineno,
         linetable: linetable.into(),
         addr_code_adaptive,
