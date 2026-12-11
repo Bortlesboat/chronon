@@ -33,7 +33,7 @@ gimli = { version = "0.34", default-features = false, features = ["read-all"] }
 smallvec = "1.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mach2 = "0.7"
+mach2 = "0.8"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 flate2 = { version = "1", features = ["zlib-rs"] }

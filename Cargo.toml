@@ -149,7 +149,7 @@ nix = { workspace = true, features = ["process", "fs", "signal", "socket"], opti
 tracing = { workspace = true, features = ["release_max_level_debug"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"], optional = true }
 tracing-error = { version = "0.2", optional = true }
-colored = { version = "2.1", optional = true }
+colored = { version = "3.1.1", optional = true }
 unicode-width = { version = "0.2.2", optional = true }
 indicatif = { version = "0.18", optional = true }
 clap = { version = "4", features = ["derive", "wrap_help", "suggestions", "error-context"], optional = true }
@@ -171,7 +171,7 @@ rustix = { version = "1", features = ["process"], optional = true }
 chronon-formats = { version = "=0.17.1", path = "crates/chronon-formats" }
 chronon-suspend = { version = "=0.17.1", path = "crates/chronon-suspend" }
 chronon-test-support = { path = "crates/chronon-test-support", features = ["chrometrace"] }
-colored = "2.1"
+colored = "3.1.1"
 divan = "0.1"
 libc.workspace = true
 perfetto_protos.workspace = true

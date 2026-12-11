@@ -30,7 +30,7 @@ tracing.workspace = true
 tracing-error = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-mach2 = "0.7"
+mach2 = "0.8"
 
 [dev-dependencies]
 chronon-test-support = { path = "../chronon-test-support" }

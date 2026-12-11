@@ -13,7 +13,7 @@ use mach2::mach_types::thread_act_t;
 use mach2::message::MACH_SEND_INVALID_DEST;
 use mach2::port::mach_port_t;
 use mach2::task::task_threads;
-use mach2::thread_act::{thread_resume, thread_suspend};
+use mach2::thread_act;
 use mach2::traps::mach_task_self;
 use mach2::vm::mach_vm_deallocate;
 use mach2::vm_types::mach_vm_address_t;
@@ -25,6 +25,14 @@ use super::{next_controller_id, ControllerLivenessHint, ThreadStopped};
 
 extern "C" {
     fn mach_port_deallocate(task: mach_port_t, name: mach_port_t) -> i32;
+}
+
+fn resume_thread(port: thread_act_t) -> i32 {
+    // SAFETY: the controller owns the send right for this stopped thread.
+    #[expect(deprecated, reason = "macOS 15 does not provide thread_resume2")]
+    unsafe {
+        thread_act::thread_resume(port)
+    }
 }
 
 /// Whether this controller owns a Mach suspension for a tracked thread.
@@ -117,7 +125,8 @@ impl ProcessController {
 
         trace!(target: "chronon::mach::thread", tid, "suspending thread");
         // SAFETY: the controller owns a send right for this tracked thread port.
-        let kr = unsafe { thread_suspend(tid) };
+        #[expect(deprecated, reason = "macOS 15 does not provide thread_suspend2")]
+        let kr = unsafe { thread_act::thread_suspend(tid) };
         if kr != KERN_SUCCESS {
             return Err(Error::NativeOperationFailed {
                 operation: "thread_suspend",
@@ -135,9 +144,7 @@ impl ProcessController {
         stopped: ThreadStopped,
         _signal: Option<nix::sys::signal::Signal>,
     ) -> Result<()> {
-        // SAFETY: continue_thread_with checks that the token names the current
-        // stop for a thread port whose send right the controller owns.
-        self.continue_thread_with(stopped, |port| unsafe { thread_resume(port) })
+        self.continue_thread_with(stopped, resume_thread)
     }
 
     fn continue_thread_with(
@@ -214,12 +221,10 @@ impl ProcessController {
     }
 
     fn detach_all(&mut self) -> Result<()> {
-        // SAFETY: both closures receive ports from the controller's owned map.
-        // A port is resumed only while its state says stopped, then released once.
-        self.detach_all_with(
-            |port| unsafe { thread_resume(port) },
-            |port| unsafe { mach_port_deallocate(mach_task_self(), port) },
-        )
+        self.detach_all_with(resume_thread, |port| {
+            // SAFETY: detach_all_with releases each owned send right once.
+            unsafe { mach_port_deallocate(mach_task_self(), port) }
+        })
     }
 
     fn detach_all_with(
