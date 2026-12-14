@@ -1,6 +1,8 @@
 //! Integration tests for `GeckoCollector`.
 
-use chronon_formats::collectors::{Collector, FrameFilters, GeckoCollector, GeckoOptions};
+use chronon_formats::collectors::{
+    Collector, FrameFilters, GeckoCollector, GeckoOptions, SampleRun,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use chronon_model::FrameList;
 use chronon_model::ThreadStatus;
@@ -289,35 +291,80 @@ mod gecko_collector {
     }
 
     #[test]
-    fn test_gecko_idle_samples_coalesce_into_weight() {
-        // GIVEN
+    fn test_gecko_preserves_both_edges_of_an_idle_run() {
         let (_temp, output_path) = temp_output_path();
         let mut collector = new_gecko_collector(&output_path);
-        let frames = vec![make_frame("func", "test.py", 1)];
-        let frame_list = make_frame_list(&frames);
+        let mut metadata = capture_metadata_with_names(&[(0, "python")]);
+        metadata.set_sample_interval_ns(1_500_000.0);
+        collector.set_capture_metadata(&metadata);
+        let build = make_frame_list(&[make_frame("build_venv", "test.py", 1)]);
+        let idle = make_frame_list(&[make_frame("wait", "test.py", 2)]);
+        for (timestamp, stack, status) in [
+            (18_000_000, &build, ThreadStatus::HAS_GIL),
+            (18_001_000, &idle, ThreadStatus::empty()),
+            (18_002_500, &idle, ThreadStatus::empty()),
+            (104_000_000, &idle, ThreadStatus::empty()),
+            (104_001_000, &build, ThreadStatus::HAS_GIL),
+        ] {
+            collector.collect(0, 1, timestamp, stack, status).unwrap();
+        }
+        Box::new(collector).finish().unwrap();
 
-        // WHEN
-        collector
-            .collect(0, 1, 1_000_000, &frame_list, ThreadStatus::empty())
-            .unwrap();
-        collector
-            .collect(0, 1, 1_001_000, &frame_list, ThreadStatus::empty())
-            .unwrap();
-        collector
-            .collect(0, 1, 1_002_500, &frame_list, ThreadStatus::empty())
-            .unwrap();
-        Box::new(collector).finish().expect("Failed to finish");
-
-        // THEN
         let json = read_json_file(&output_path);
         let samples = &json["threads"][0]["samples"];
         assert_eq!(
-            samples["length"].as_u64(),
-            Some(1),
-            "Repeated idle samples should coalesce into one logical record"
+            samples["timeDeltas"],
+            serde_json::json!([17000, 1, 85999, 1])
         );
-        assert_eq!(samples["weight"][0].as_u64(), Some(3));
-        assert_eq!(samples["timeDeltas"][0].as_f64(), Some(2.5));
+        assert_eq!(samples["stack"], serde_json::json!([0, 1, 1, 0]));
+        assert_eq!(samples["length"], 4);
+        assert_eq!(samples["weight"], serde_json::json!([1.5, 3, 1.5, 1.5]));
+    }
+
+    #[test]
+    fn test_gecko_idle_pair_keeps_unit_weights() {
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let stack = make_frame_list(&[make_frame("wait", "test.py", 1)]);
+        collect_n_samples(&mut collector, 2, 1, &stack, ThreadStatus::empty());
+        Box::new(collector).finish().unwrap();
+        let profile = read_json_file(&output_path);
+        let samples = &profile["threads"][0]["samples"];
+        assert_eq!(samples["timeDeltas"], serde_json::json!([0, 1]));
+        assert!(samples["weight"].is_null());
+    }
+
+    #[test]
+    fn test_gecko_snapshot_keeps_a_million_tick_run_compact() {
+        let (_temp, output_path) = temp_output_path();
+        let mut collector = new_gecko_collector(&output_path);
+        let stack = make_frame_list(&[make_frame("wait", "test.py", 1)]);
+        let run = SampleRun {
+            first_timestamp_us: 1_001_000,
+            last_timestamp_us: 1_000_999_999,
+            count: 1_000_000,
+            status: ThreadStatus::empty(),
+        };
+        collector.collect_run(0, 1, run, &stack).unwrap();
+        assert_eq!(collector.sample_count(), 1_000_000);
+        let (_snapshot, snapshot_path) = temp_output_path();
+        collector.snapshot(&snapshot_path).unwrap();
+        let snapshot = read_json_file(&snapshot_path);
+        let samples = &snapshot["threads"][0]["samples"];
+        assert_eq!(samples["timeDeltas"], serde_json::json!([1, 999998.999]));
+        assert_eq!(samples["weight"], serde_json::json!([500000, 500000]));
+
+        collector
+            .collect(0, 1, 1_001_000_499, &stack, ThreadStatus::HAS_GIL)
+            .unwrap();
+        Box::new(collector).finish().unwrap();
+        let json = read_json_file(&output_path);
+        let samples = &json["threads"][0]["samples"];
+        assert_eq!(
+            samples["timeDeltas"],
+            serde_json::json!([1, 999998.999, 0.5])
+        );
+        assert_eq!(samples["weight"], serde_json::json!([500000, 500000, 1]));
     }
 
     #[test]

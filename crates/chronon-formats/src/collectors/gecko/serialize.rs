@@ -200,24 +200,28 @@ impl GeckoCollector {
         };
         let mut delta_sep = Separator::default();
         let mut weight_sep = Separator::default();
-        let actual_len = match spool {
+        let mut row_count = 0u64;
+        let record_count = match spool {
             Some(spool) => spool.for_each_record(|record| {
-                stack_sep.next(writer)?;
-                match record.stack_idx {
-                    Some(v) => write!(writer, "{v}")?,
-                    None => writer.write_all(b"null")?,
-                }
+                for (delta_us, weight) in record.rows() {
+                    stack_sep.next(writer)?;
+                    match record.stack_idx {
+                        Some(v) => write!(writer, "{v}")?,
+                        None => writer.write_all(b"null")?,
+                    }
 
-                if let Some(delta_writer) = delta_writer.as_mut() {
-                    delta_sep.next(delta_writer)?;
-                    Self::write_millis_from_us(delta_writer, record.delta_us)?;
-                }
+                    if let Some(delta_writer) = delta_writer.as_mut() {
+                        delta_sep.next(delta_writer)?;
+                        Self::write_millis_from_us(delta_writer, delta_us)?;
+                    }
 
-                if let Some(weight_writer) = weight_writer.as_mut() {
-                    weight_sep.next(weight_writer)?;
-                    write!(weight_writer, "{}", record.weight as f64 * weight_scale)?;
-                }
+                    if let Some(weight_writer) = weight_writer.as_mut() {
+                        weight_sep.next(weight_writer)?;
+                        write!(weight_writer, "{}", weight as f64 * weight_scale)?;
+                    }
 
+                    row_count += 1;
+                }
                 Ok(())
             })?,
             None => 0,
@@ -246,13 +250,10 @@ impl GeckoCollector {
         }
 
         debug_assert_eq!(
-            actual_len, sample_len,
+            record_count, sample_len,
             "spool records vs sample_len mismatch"
         );
-        write!(
-            writer,
-            r#","weightType":"samples","length":{actual_len}}},"#
-        )?;
+        write!(writer, r#","weightType":"samples","length":{row_count}}},"#)?;
         Ok(())
     }
 

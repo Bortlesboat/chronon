@@ -1056,6 +1056,10 @@ Firefox Profiler shows colored timeline markers for GIL state, CPU activity, and
 Select a time range to analyze that part of the capture.
 Call tree, flamegraph, and marker views provide other ways to inspect the same data.
 
+Chronon splits the sample count of each merged run between its first and
+last timestamps. A selection with only one endpoint can overcount or
+undercount samples. A selection strictly between them counts no samples from the run.
+
 !!! tip
 
     Use `--gecko-skip-idle` to exclude idle threads from the output.

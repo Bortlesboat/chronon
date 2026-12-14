@@ -9,16 +9,34 @@ use crate::collectors::spool::{
     read_i32, read_u64, read_u64_opt, SpoolDir, SpoolRecord, ThreadSpool,
 };
 
-const GECKO_THREAD_SPOOL_MAGIC: &[u8] = b"CHGTSPL2";
+const GECKO_THREAD_SPOOL_MAGIC: &[u8] = b"CHGTSPL3";
 
 /// A single sample record, used both as in-flight pending state and as
 /// deserialized spool data.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct SampleRecord {
-    pub(super) delta_us: u64,
+    // Delta from the previous run's end to this run's first observation.
+    delta_us: u64,
+    span_us: u64,
     pub(super) stack_idx: Option<StackIdx>,
-    pub(super) weight: u64,
+    weight: u64,
     can_merge: bool,
+}
+
+impl SampleRecord {
+    fn extend(&mut self, delta_us: u64, count: u64) {
+        debug_assert!(count > 0);
+        self.span_us = self.span_us.saturating_add(delta_us);
+        self.weight = self.weight.saturating_add(count);
+    }
+
+    /// Yield (delta in microseconds, weight) for the first and last samples.
+    /// Firefox uses neighboring timestamps to draw the activity graph.
+    pub(super) fn rows(&self) -> impl Iterator<Item = (u64, u64)> {
+        let first = (self.delta_us, self.weight.div_ceil(2));
+        let last = (self.weight > 1).then_some((self.span_us, self.weight / 2));
+        std::iter::once(first).chain(last)
+    }
 }
 
 impl SpoolRecord for SampleRecord {
@@ -34,7 +52,11 @@ impl SpoolRecord for SampleRecord {
         };
         writer.write_all(&self.delta_us.to_le_bytes())?;
         writer.write_all(&stack.to_le_bytes())?;
-        writer.write_all(&self.weight.to_le_bytes())
+        writer.write_all(&self.weight.to_le_bytes())?;
+        if self.weight > 1 {
+            writer.write_all(&self.span_us.to_le_bytes())?;
+        }
+        Ok(())
     }
 
     fn read_from<R: Read>(reader: &mut R, record: &mut Self) -> io::Result<bool> {
@@ -56,6 +78,16 @@ impl SpoolRecord for SampleRecord {
             }
         };
         record.weight = read_u64(reader)?;
+        record.span_us = match record.weight {
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "empty Gecko sample run",
+                ))
+            }
+            1 => 0,
+            _ => read_u64(reader)?,
+        };
         record.can_merge = false;
         Ok(true)
     }
@@ -100,7 +132,7 @@ impl GeckoThread {
         });
         self.last_timestamp_us = Some(timestamp_us);
         Ok(usize::from(
-            self.push_record(delta_us, stack_idx, 1, can_merge)?,
+            self.push_record(delta_us, stack_idx, can_merge)?,
         ))
     }
 
@@ -108,7 +140,6 @@ impl GeckoThread {
         &mut self,
         delta_us: u64,
         stack_idx: Option<StackIdx>,
-        weight: u64,
         can_merge: bool,
     ) -> io::Result<bool> {
         let spool = self
@@ -117,26 +148,23 @@ impl GeckoThread {
             .ok_or_else(|| io::Error::other("thread spool was not initialized"))?;
         if spool.coalesce_pending_with(|pending| {
             if can_merge && pending.can_merge && pending.stack_idx == stack_idx {
-                pending.delta_us = pending.delta_us.saturating_add(delta_us);
-                pending.weight = pending.weight.saturating_add(weight);
+                pending.extend(delta_us, 1);
+                self.has_non_default_weight |= pending.weight > 2;
                 true
             } else {
                 false
             }
         })? {
-            self.has_non_default_weight = true;
             return Ok(false);
         }
 
         spool.replace_pending_with(|_| SampleRecord {
             delta_us,
+            span_us: 0,
             stack_idx,
-            weight,
+            weight: 1,
             can_merge,
         })?;
-        if weight != 1 {
-            self.has_non_default_weight = true;
-        }
         Ok(true)
     }
 
@@ -153,11 +181,10 @@ impl GeckoThread {
             .as_mut()
             .ok_or_else(|| io::Error::other("thread spool was not initialized"))?;
         if spool.coalesce_pending_with(|pending| {
-            pending.delta_us = pending.delta_us.saturating_add(delta_us);
-            pending.weight = pending.weight.saturating_add(count);
+            pending.extend(delta_us, count);
+            self.has_non_default_weight |= pending.weight > 2;
             true
         })? {
-            self.has_non_default_weight = true;
             Ok(())
         } else {
             Err(io::Error::other("Gecko run was already flushed"))
