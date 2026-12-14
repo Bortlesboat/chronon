@@ -71,6 +71,19 @@ fn reads_thread_local_bytecode_array() {
 }
 
 #[test]
+fn reads_tlbc_array_without_a_code_header() {
+    let process = MockProcess::new(1);
+    let mut offsets = crate::offsets::test_offsets();
+    offsets.code_object.co_tlbc = Some(StructOffset::new(16));
+    process.set_value(0x1010, 0x2000usize);
+    process.set_value(0x2000, [1usize, 0x3000]);
+
+    let code = CodeObjectAddr::new(0x1000);
+    let entries = RemoteCodeObject::read_tlbc_array_at(&process, code, &offsets, 1).unwrap();
+    assert_eq!(entries, [RemoteAddress::new(0x3000)]);
+}
+
+#[test]
 fn rejects_unavailable_or_invalid_thread_local_bytecode_arrays() {
     let process = MockProcess::new(1);
     let (code, process) = tlbc_code_object(&process, None);

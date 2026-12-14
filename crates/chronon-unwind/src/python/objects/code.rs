@@ -14,16 +14,6 @@ use chronon_python_engine::objects::remote::{RemoteCodeObject, TlbcArrayError};
 use chronon_python_engine::objects::{read_py_bytes_raw, read_py_unicode_raw};
 use chronon_python_engine::{CodeObjectAddr, FrameInfo, LocationInfo, TLBCIndex};
 
-/// Specific error types for TLBC operations.
-/// Failure while reading a free-threaded code object's TLBC array.
-#[derive(Debug, thiserror::Error)]
-enum TlbcError {
-    #[error("failed to read code object")]
-    CodeObjectRead(#[source] Error),
-    #[error(transparent)]
-    Array(#[from] TlbcArrayError),
-}
-
 #[derive(Debug, thiserror::Error)]
 #[error("code object at 0x{address:x} contains an interior NUL in {field}")]
 struct TornCodeObject {
@@ -55,24 +45,23 @@ fn get_tlbc_bytecode_addr<P: ProcessMemory>(
         }
     }
 
-    let tlbc_array = match read_tlbc_array(state, code_addr) {
+    let tlbc_array = match RemoteCodeObject::read_tlbc_array_at(
+        &state.handle,
+        code_addr,
+        &state.debug_offsets,
+        crate::cache::MAX_TLBC_SIZE,
+    ) {
         Ok(result) => result,
         Err(e) => {
             debug_log!("TLBC lookup failed", "TLBC lookup failed: {:?}", e);
             if state.collect_stats {
                 state.stats.tlbc_lookup_failures += 1;
             }
-            match e {
-                TlbcError::Array(TlbcArrayError::Unavailable) => {
-                    state.record_sample_error(SampleErrorKind::CodeObjectTlbcNull);
-                }
-                TlbcError::Array(TlbcArrayError::InvalidSize) => {
-                    state.record_sample_error(SampleErrorKind::CodeObjectTlbcInvalidSize);
-                }
-                TlbcError::CodeObjectRead(_) | TlbcError::Array(TlbcArrayError::Read(_)) => {
-                    state.record_sample_error(SampleErrorKind::CodeObjectReadFailure);
-                }
-            }
+            state.record_sample_error(match e {
+                TlbcArrayError::Unavailable => SampleErrorKind::CodeObjectTlbcNull,
+                TlbcArrayError::InvalidSize => SampleErrorKind::CodeObjectTlbcInvalidSize,
+                TlbcArrayError::Read(_) => SampleErrorKind::CodeObjectReadFailure,
+            });
             return None;
         }
     };
@@ -93,19 +82,6 @@ fn get_tlbc_bytecode_addr<P: ProcessMemory>(
     }
 
     result
-}
-
-/// Read the TLBC array for a code object from remote memory.
-fn read_tlbc_array<P: ProcessMemory>(
-    state: &RemoteUnwinderState<P>,
-    code_addr: CodeObjectAddr,
-) -> std::result::Result<Vec<RemoteAddress>, TlbcError> {
-    let code_object = RemoteCodeObject::read(&state.handle, code_addr, &state.debug_offsets)
-        .map_err(|error| TlbcError::CodeObjectRead(error.into()))?;
-
-    code_object
-        .read_tlbc_array(&state.handle, crate::cache::MAX_TLBC_SIZE)
-        .map_err(TlbcError::from)
 }
 
 /// Return the name of the first field containing an interior NUL byte, if any.

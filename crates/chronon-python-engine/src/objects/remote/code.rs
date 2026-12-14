@@ -148,8 +148,31 @@ impl RemoteCodeObject {
         handle: &P,
         max_entries: usize,
     ) -> std::result::Result<Vec<RemoteAddress>, TlbcArrayError> {
-        let field_address = match self.offsets.co_tlbc {
-            Some(offset) => crate::types::checked_remote_offset(self.address.as_remote(), offset)
+        Self::read_tlbc_array_from_field(handle, self.address, self.offsets.co_tlbc, max_entries)
+    }
+
+    /// Read the thread-local bytecode array directly from its code object address.
+    ///
+    /// # Errors
+    /// Returns an error when the array is unavailable, its size is invalid or exceeds
+    /// `max_entries`, or a remote read fails.
+    pub fn read_tlbc_array_at<P: ProcessMemory>(
+        handle: &P,
+        address: CodeObjectAddr,
+        offsets: &PyDebugOffsets,
+        max_entries: usize,
+    ) -> std::result::Result<Vec<RemoteAddress>, TlbcArrayError> {
+        Self::read_tlbc_array_from_field(handle, address, offsets.code_object.co_tlbc, max_entries)
+    }
+
+    fn read_tlbc_array_from_field<P: ProcessMemory>(
+        handle: &P,
+        address: CodeObjectAddr,
+        co_tlbc: Option<StructOffset>,
+        max_entries: usize,
+    ) -> std::result::Result<Vec<RemoteAddress>, TlbcArrayError> {
+        let field_address = match co_tlbc {
+            Some(offset) => crate::types::checked_remote_offset(address.as_remote(), offset)
                 .map_err(TlbcArrayError::Read)?,
             None => RemoteAddress::NULL,
         };
