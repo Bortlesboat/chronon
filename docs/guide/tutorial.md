@@ -30,7 +30,7 @@ For an unreleased checkout, follow the
 If you only need the CLI, you can install it with Cargo:
 
 ```bash
-cargo install chronon-profiler
+cargo install --locked chronon-profiler
 ```
 
 You can also download a prebuilt archive from
