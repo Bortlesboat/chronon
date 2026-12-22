@@ -5,9 +5,8 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 2
-    groups:
-      cargo:
-        patterns: ["*"]
+    # Grouped updates lose the root Cargo.toml in a package workspace.
+    # https://github.com/dependabot/dependabot-core/issues/17352
 
   - package-ecosystem: github-actions
     directories:
