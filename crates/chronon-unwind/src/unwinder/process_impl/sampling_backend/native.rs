@@ -245,6 +245,7 @@ mod quiet_tests {
     use crate::unwinder::process_impl::quiet::QuietRead;
     use chronon_process::{LinuxProcess, NativeThreadId};
     use chronon_python_engine::{InterpreterStateAddr, ThreadStateAddr};
+    use std::io::{pipe, Read, Write};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -276,20 +277,28 @@ mod quiet_tests {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
+        let (mut wait, mut wake) = pipe().unwrap();
         let sleeper = std::thread::spawn(move || {
             // SAFETY: gettid has no pointer arguments or additional preconditions.
             let tid = NativeThreadId::try_from(unsafe { libc::gettid() }).unwrap();
             for _ in 0..2 {
                 tx.send(tid).unwrap();
-                std::thread::park();
+                wait.read_exact(&mut [0]).unwrap();
             }
         });
         let tid = rx.recv().unwrap();
+        // The thread can be off CPU between the notification and the pipe read.
+        // Wait for the read itself before taking the scheduler snapshot.
+        let syscall = format!("/proc/self/task/{tid}/syscall");
+        let read_syscall = format!("{} ", libc::SYS_read);
         let begin_read = || {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                if let Some(read) = QuietRead::begin(pid, tid) {
-                    break read;
+                if std::fs::read_to_string(&syscall)
+                    .unwrap()
+                    .starts_with(&read_syscall)
+                {
+                    break QuietRead::begin(pid, tid).unwrap();
                 }
                 assert!(Instant::now() < deadline, "thread never went to sleep");
                 std::thread::yield_now();
@@ -353,7 +362,7 @@ mod quiet_tests {
             stop: SamplingThreadStop::Quiet(begin_read()),
             ..Default::default()
         };
-        sleeper.thread().unpark();
+        wake.write_all(&[1]).unwrap();
         assert_eq!(rx.recv().unwrap(), tid);
         let after_wake = StoppedThreadState {
             stop: SamplingThreadStop::Quiet(begin_read()),
@@ -368,7 +377,7 @@ mod quiet_tests {
             .caches
             .predicted_tstate(interpreter)
             .is_none());
-        sleeper.thread().unpark();
+        wake.write_all(&[1]).unwrap();
         sleeper.join().unwrap();
         assert!(matches!(
             unwinder.finish_thread_unwind(after_wake, Some(tid)),
