@@ -12,7 +12,7 @@ reading garbage, or spinning on a dead process.
 This page follows the target process through its entire lifecycle: from
 spawn, through Python runtime discovery, to the
 exit detection that cleanly terminates the profiling session. When the
-target is already running (`chronon --pid`), the startup phase is skipped
+target is already running (`chronon run --pid`), the startup phase is skipped
 and the profiler begins with runtime discovery.
 
 ---
@@ -555,7 +555,7 @@ The whole lifecycle looks like this:
 
 ```mermaid
 flowchart TD
-    A["chronon run / chronon --pid"] --> B{"Spawned by<br/>Chronon?"}
+    A["chronon run / chronon run --pid"] --> B{"Spawned by<br/>Chronon?"}
     B -->|Yes| C["Poll for Python<br/>until ready or timeout"]
     B -->|No| D["Skip startup;<br/>attach directly"]
     C --> E["Find _PyRuntime in<br/>memory mappings"]

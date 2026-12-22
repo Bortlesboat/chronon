@@ -99,11 +99,11 @@ these come directly from `chronon run` options in
 | `--format` | Yes; with `--merge`, workers write binary spools for root replay |
 | `--binary-compression` | Yes, same binary compression setting |
 | `--rate` | Yes, same sample rate |
-| `--mode` | Yes, same profiling mode (wall, cpu, gil, etc.) |
+| `--mode` | Yes. For merged Gecko output, workers use `--mode all` for the binary spools |
 | `--native` / `--native-only` | Yes |
 | `--no-gc` | Yes |
 | `--blocking` | Yes |
-| `--gecko-skip-idle` | Yes |
+| `--gecko-skip-idle` | Only for direct Gecko output. With `--merge`, the root applies the filter during replay |
 | `--show-stats` | No; child profilers run as internal helpers, and user-facing stats are owned by the root run |
 | `--subprocesses` | No; the root owns discovery |
 | `--poll-interval` | No; only the root runs a tracker |
@@ -130,9 +130,9 @@ All worker output paths derive from the root output path and the worker PID.
 
 ```
 chronon (root, --subprocesses)
-  ├── chronon --pid 1001
-  ├── chronon --pid 2001
-  └── chronon --pid 1002
+  ├── chronon run --pid 1001
+  ├── chronon run --pid 2001
+  └── chronon run --pid 1002
 ```
 
 ### Runtime control

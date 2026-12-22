@@ -17,6 +17,8 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ### Fixed
 
+- Correct the Gecko examples and notes that combined `--format gecko` with an
+  explicit non-wall `--mode`.
 - Preserve the source filename and frame locals in dumps of Python files named `~`.
 - Read sets and frozensets on free-threaded CPython 3.13 when the runtime omits
   the set offsets.

@@ -147,7 +147,7 @@ To combine child processes in one profile, use `--merge`. This example also
 records the target's `JOB_ID` environment variable as a label.
 
 ```bash
-chronon run --subprocesses --merge --label-from-env JOB_ID -- python3 worker.py
+chronon run --subprocesses --merge -f binary --label-from-env JOB_ID -- python3 worker.py
 ```
 
 ### Perf mode (Linux)

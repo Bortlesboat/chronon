@@ -105,8 +105,8 @@ The markers show sampled lock state for each thread:
 chronon run --duration 60 --format gecko -o gil.gecko.json --pid 12345
 ```
 
-Gecko output requires the default wall mode.
-Chronon collects full thread-state data internally for its timeline markers.
+Omit `--mode gil` for this view. Chronon records both the intervals when a
+thread holds the GIL and the intervals when it does not.
 
 !!! warning "Do not read GIL mode as total CPU cost"
 
@@ -1062,14 +1062,15 @@ undercount samples. A selection strictly between them counts no samples from the
 
 !!! tip
 
-    Use `--gecko-skip-idle` to exclude idle threads from the output.
-    This produces smaller files and cleaner visualizations for processes
-    with many idle threads (web servers, thread pools).
+    Use `--gecko-skip-idle` to reduce the file size. Chronon skips stack
+    samples that have neither the GIL flag nor the on-CPU flag.
+    It keeps the thread-state markers.
 
 !!! note
 
-    Gecko output collects thread state metadata (GIL, CPU, GC) regardless of `--mode`.
-    Firefox Profiler uses these flags for its timeline markers.
+    With the default sampler, omit `--mode` or use `--mode wall` for Gecko
+    output. Chronon collects full thread state for GIL, CPU, and GC markers.
+    On Linux, `--perf` records CPU time only and does not accept `--mode`.
 
 ---
 
@@ -1151,10 +1152,12 @@ For a timeline or phase analysis, retain a binary capture and use
 ## How to capture binary profiles for later analysis
 
 You want low-overhead production capture or several output formats from one session.
-Capture a binary profile and convert it later.
+For CPU activity markers in Firefox Profiler, use `--mode all` during
+binary capture. The default wall mode omits CPU state. Replay cannot
+recover it.
 
 ```bash
-chronon run --format binary -o profile.bin -- python3 pipeline.py
+chronon run --mode all --format binary -o profile.bin -- python3 pipeline.py
 ```
 
 Use replay or the Python API to read a binary profile.

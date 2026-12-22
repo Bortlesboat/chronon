@@ -129,11 +129,10 @@ displays state transitions as timeline markers.
 
 !!! note
 
-    `--format gecko` requires the default `--mode wall` (or no `--mode`
-    flag at all). Internally, Chronon captures with full `all`-mode thread
-    state so the Firefox Profiler can render GIL/CPU/idle transitions.
-    Chronon rejects an explicit non-wall `--mode` with `--format gecko`. If you need CPU/GIL/exception
-    filtering, choose a different format.
+    With the default sampler, `--format gecko` selects full thread state
+    internally. Omit `--mode` or use `--mode wall`. Chronon rejects other
+    explicit modes, including `--mode all`. To filter samples by CPU, GIL,
+    or exception state, choose a different format.
 
 ### Exception mode
 
