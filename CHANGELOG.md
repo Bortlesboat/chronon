@@ -17,6 +17,9 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 
 ### Fixed
 
+- Keep tracking a subprocess that still shares its parent's memory when `kcmp`
+  is unavailable (for example under Docker's default seccomp profile), instead
+  of attaching to the parent's interpreter in its place.
 - Correct the Gecko examples and notes that combined `--format gecko` with an
   explicit non-wall `--mode`.
 - Preserve the source filename and frame locals in dumps of Python files named `~`.

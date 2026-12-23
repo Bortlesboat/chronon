@@ -120,7 +120,10 @@ visible to the user.
 
 Under the default Yama `ptrace_scope` of 1, a process can only access its own
 descendants. The targets descend from the root profiler, but not from the child
-profilers. The kernel checks this when a process opens `/proc/<pid>/mem`, not
+profilers, as long as they stay within its process subtree. A worker re-parented
+to `init` after an intervening process such as a launching shell exits is no
+longer a descendant, and the root cannot open its `/proc/<pid>/mem` under
+`ptrace_scope` 1. The kernel checks this when a process opens `/proc/<pid>/mem`, not
 when it reads from the open file. The root therefore opens the file and passes
 it to the child profiler as stdin. A child profiler that can open the file
 itself ignores the one it received and uses `process_vm_readv`.
