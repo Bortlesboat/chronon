@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use colored::Colorize;
 
+#[cfg(target_os = "linux")]
+use crate::cli::child_env::TARGET_MEMORY_ON_STDIN_ENV;
 use crate::cli::child_env::{
     encode_pyroscope_headers, INTERNAL_SUBPROCESS_PROFILER_ENV, MERGE_BUNDLE_DIR_ENV,
     PYROSCOPE_BASIC_AUTH_ENV, PYROSCOPE_BEARER_TOKEN_ENV, PYROSCOPE_HEADERS_ENV,
@@ -198,6 +200,23 @@ pub(crate) fn build_profiler_command(
     cmd
 }
 
+/// Give the child profiler access to a target that only we may attach to.
+///
+/// With Yama's `ptrace_scope=1`, a process may only access its descendants. The
+/// target descends from us but not from the child profiler, so we open the
+/// target's memory and pass it on as stdin. That does not let the child profiler
+/// stop threads or read their syscalls, so captures that do are left to fail.
+#[cfg(target_os = "linux")]
+pub(crate) fn pass_target_memory(cmd: &mut Command, child_pid: i32, capture: CaptureOptions) {
+    cmd.env_remove(TARGET_MEMORY_ON_STDIN_ENV);
+    if capture.blocking() || capture.native_enabled() || capture.syscalls() {
+        return;
+    }
+    if let Ok(memory) = chronon_process::open_memory(child_pid) {
+        cmd.stdin(memory).env(TARGET_MEMORY_ON_STDIN_ENV, "1");
+    }
+}
+
 /// Start an internal profiler with the derived child output path.
 pub(crate) fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> io::Result<Child> {
     let output = config.bundle_dir.as_ref().map_or_else(
@@ -230,6 +249,8 @@ pub(crate) fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> io::R
     })?;
 
     let mut cmd = build_profiler_command(&chronon_exe, child_pid, &output, config);
+    #[cfg(target_os = "linux")]
+    pass_target_memory(&mut cmd, child_pid, config.opts.capture);
     tracing::debug!(
         target: "chronon::subprocess",
         child_pid,

@@ -124,7 +124,10 @@ pub fn process_id_from_u32(pid: u32) -> Result<i32> {
 }
 
 #[cfg(target_os = "linux")]
-pub use process::linux::{resolve_reader, LinuxMemoryReader, LinuxProcess, UnknownMemoryReader};
+pub use process::linux::{
+    inherit_memory, open_memory, resolve_reader, LinuxMemoryReader, LinuxProcess,
+    UnknownMemoryReader,
+};
 
 #[cfg(target_os = "linux")]
 pub use process::corefile::{CoreFileProcess, LibDiscoveryMethod};

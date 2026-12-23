@@ -112,8 +112,22 @@ these come directly from `chronon run` options in
 | `--subprocesses` | No; the root owns discovery |
 | `--poll-interval` | No; only the root runs a tracker |
 
-The child's stdin and stdout are redirected to null; stderr is inherited so
-status messages are visible to the user.
+The child's stdin and stdout are redirected to null, except when stdin carries
+the target's memory file, see below. stderr is inherited so status messages are
+visible to the user.
+
+### Access to the target on Linux
+
+Under the default Yama `ptrace_scope` of 1, a process can only access its own
+descendants. The targets descend from the root profiler, but not from the child
+profilers. The kernel checks this when a process opens `/proc/<pid>/mem`, not
+when it reads from the open file. The root therefore opens the file and passes
+it to the child profiler as stdin. A child profiler that can open the file
+itself ignores the one it received and uses `process_vm_readv`.
+
+The open file covers memory access only. With `--blocking`, `--native`,
+`--native-only`, or `--syscalls`, child profilers need a `ptrace_scope` of 0,
+`CAP_SYS_PTRACE`, or root.
 
 ### Output file naming
 

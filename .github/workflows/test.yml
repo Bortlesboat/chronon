@@ -255,6 +255,18 @@ jobs:
           target/nextest/default/junit.xml
           "Linux / Python ${{ matrix.python-version.name }}"
 
+      # This job sets ptrace_scope to 0. Ubuntu's default is 1, where only an
+      # ancestor of a process can access it. The follows_python tests attach to a
+      # process that is not a descendant.
+      - name: Run subprocess tests with the default ptrace scope
+        run: |
+          sudo sysctl -w kernel.yama.ptrace_scope=1
+          cargo nextest run --locked --workspace -E 'test(test_run_subprocesses) & !test(follows_python)'
+        env:
+          CHRONON_TEST_PYTHON: ${{ matrix.python-version.executable }}
+          PYO3_PYTHON: ${{ matrix.python-version.executable }}
+          PYTHON_SYS_EXECUTABLE: ${{ matrix.python-version.executable }}
+
   test-linux-arm:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60

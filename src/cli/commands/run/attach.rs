@@ -12,6 +12,8 @@ use chronon_process::Pid;
 use colored::Colorize;
 
 use crate::cli::child_command::subprocess_mode_tag;
+#[cfg(target_os = "linux")]
+use crate::cli::child_env::TARGET_MEMORY_ON_STDIN_ENV;
 use crate::cli::output::target_error_diagnostic;
 use crate::cli::output::write_status_line;
 use crate::cli::output::{
@@ -67,6 +69,19 @@ fn replace_with_nonblocking_stderr_pipe() -> nix::Result<bool> {
     )?;
     dup2_stderr(private_fd)?;
     Ok(true)
+}
+
+/// Take over the target's memory file if the parent profiler passed one.
+#[cfg(target_os = "linux")]
+fn inherit_target_memory(pid: i32) {
+    use std::os::fd::AsFd;
+
+    if std::env::var_os(TARGET_MEMORY_ON_STDIN_ENV).is_none() {
+        return;
+    }
+    if let Ok(memory) = std::io::stdin().as_fd().try_clone_to_owned() {
+        chronon_process::inherit_memory(pid, memory.into());
+    }
 }
 
 fn extract_cpython_version(text: &str) -> Option<&str> {
@@ -217,6 +232,8 @@ pub(super) fn run_attach(pid: i32, running: Arc<AtomicBool>, config: &RunConfig)
     let internal_subprocess = internal_subprocess_profiler_active();
 
     if internal_subprocess {
+        #[cfg(target_os = "linux")]
+        inherit_target_memory(pid);
         match process_liveness(Pid::from_raw(pid)) {
             Ok(ProcessLiveness::Gone) => exit_internal_subprocess(
                 pid,

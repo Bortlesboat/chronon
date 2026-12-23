@@ -2,6 +2,10 @@ use super::*;
 use std::path::Path;
 
 use crate::cli::child_command::build_profiler_command;
+#[cfg(target_os = "linux")]
+use crate::cli::child_command::pass_target_memory;
+#[cfg(target_os = "linux")]
+use crate::cli::child_env::TARGET_MEMORY_ON_STDIN_ENV;
 use crate::cli::child_env::{
     MERGE_BUNDLE_DIR_ENV, PYROSCOPE_BASIC_AUTH_ENV, PYROSCOPE_BEARER_TOKEN_ENV,
     PYROSCOPE_HEADERS_ENV,
@@ -240,6 +244,30 @@ fn profiler_command_inherits_syscall_leaf_frames() {
 
     // THEN
     assert!(cmd.get_args().any(|arg| arg == "--syscalls"));
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn profiler_command_passes_target_memory_unless_it_needs_more() {
+    // GIVEN
+    let own_pid = i32::try_from(std::process::id()).unwrap();
+    let python = subprocess_config(OutputFormat::Binary);
+    let mut native = subprocess_config(OutputFormat::Binary);
+    native.opts.capture.enable_native_only();
+    let mut syscalls = subprocess_config(OutputFormat::Binary);
+    syscalls.opts.capture.enable_syscalls();
+
+    // WHEN
+    let passes_memory = [python, native, syscalls].map(|config| {
+        let mut cmd =
+            build_profiler_command(Path::new("/tmp/chronon"), own_pid, "profile.bin", &config);
+        pass_target_memory(&mut cmd, own_pid, config.opts.capture);
+        cmd.get_envs()
+            .any(|(key, value)| key == TARGET_MEMORY_ON_STDIN_ENV && value.is_some())
+    });
+
+    // THEN
+    assert_eq!(passes_memory, [true, false, false]);
 }
 
 #[test]

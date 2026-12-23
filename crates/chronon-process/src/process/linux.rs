@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{IoSlice, IoSliceMut};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Map I/O errors from /proc file operations to appropriate Error types.
 #[inline]
@@ -22,6 +22,41 @@ fn map_proc_file_error(pid: i32, e: std::io::Error) -> Error {
     } else {
         Error::Io(e)
     }
+}
+
+/// The one target whose memory file another process opened for us.
+static INHERITED_MEMORY: OnceLock<(i32, File)> = OnceLock::new();
+
+/// Open a process's memory for reading and writing.
+///
+/// The file can go to a process that may not open it itself, see
+/// [`inherit_memory`].
+///
+/// # Errors
+/// Returns an error if the process is gone or this process may not access it.
+pub fn open_memory(pid: i32) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/proc/{pid}/mem"))
+}
+
+/// Access `pid` through `memory`, a file that a parent process opened with
+/// [`open_memory`].
+///
+/// With Yama's `ptrace_scope=1`, only an ancestor of a process may access its
+/// memory. The kernel checks this when the file is opened, so an open file
+/// works for other processes too. If this process may open the memory itself,
+/// `memory` is dropped because `process_vm_readv` is faster.
+pub fn inherit_memory(pid: i32, memory: File) {
+    if open_memory(pid).is_err() {
+        let _ = INHERITED_MEMORY.set((pid, memory));
+    }
+}
+
+fn inherited_memory(pid: i32) -> Option<&'static File> {
+    let (owner, memory) = INHERITED_MEMORY.get()?;
+    (*owner == pid).then_some(memory)
 }
 
 /// A handle to a Linux process for memory reading.
@@ -47,6 +82,8 @@ struct MemoryAccessState {
     memory_tid: AtomicI32,
     reader: RwLock<Option<File>>,
     writer: RwLock<Option<File>>,
+    /// Replaces both handles when this process may not open them.
+    inherited: Option<&'static File>,
 }
 
 impl MemoryAccessState {
@@ -56,6 +93,7 @@ impl MemoryAccessState {
             memory_tid: AtomicI32::new(pid),
             reader: RwLock::new(None),
             writer: RwLock::new(None),
+            inherited: inherited_memory(pid),
         }
     }
 
@@ -65,6 +103,10 @@ impl MemoryAccessState {
         write: bool,
         operation: impl FnOnce(&File) -> Result<T>,
     ) -> Result<T> {
+        if let Some(file) = self.inherited {
+            return operation(file);
+        }
+
         let cached = cell
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -310,9 +352,12 @@ impl LinuxProcess {
     }
 
     /// The reader actually in use: the caller's choice narrowed by whether this
-    /// kernel has `process_vm_readv`.
+    /// kernel has `process_vm_readv` and lets this process use it.
     #[must_use]
     pub fn effective_reader(&self) -> LinuxMemoryReader {
+        if self.memory.inherited.is_some() {
+            return LinuxMemoryReader::ProcMem;
+        }
         resolve_reader(self.chosen_reader)
     }
 
@@ -925,6 +970,40 @@ mod tests {
         let addr = RemoteAddress::new((&raw mut value) as usize);
 
         assert_eq!(process.read_u64(addr).unwrap(), value);
+        process
+            .write(addr, &0xfedc_ba98_7654_3210_u64.to_ne_bytes())
+            .unwrap();
+        assert_eq!(value, 0xfedc_ba98_7654_3210_u64);
+    }
+
+    /// The handle names a process that is not ours, so only the inherited file
+    /// can lead to our own values.
+    #[test]
+    fn inherited_memory_replaces_access_by_pid() {
+        let own_pid = i32::try_from(std::process::id()).expect("pid must fit in i32");
+        let memory: &'static File = Box::leak(Box::new(open_memory(own_pid).unwrap()));
+        let init_pid = 1;
+        let process = LinuxProcess {
+            pid: init_pid,
+            memory: Arc::new(MemoryAccessState {
+                inherited: Some(memory),
+                ..MemoryAccessState::new(init_pid)
+            }),
+            chosen_reader: LinuxMemoryReader::ProcessVmReadv,
+        };
+        let mut value = 0x1234_5678_9abc_def0_u64;
+        let addr = RemoteAddress::new((&raw mut value) as usize);
+        let mut partial = [0u8; 8];
+        let mut vectored = [0u8; 8];
+
+        assert_eq!(process.effective_reader(), LinuxMemoryReader::ProcMem);
+        assert_eq!(process.read_u64(addr).unwrap(), value);
+        assert_eq!(process.read_partial(addr, &mut partial).unwrap(), 8);
+        process
+            .read_vectored(&mut [RemoteRead::new(addr, &mut vectored)])
+            .unwrap();
+        assert_eq!([partial, vectored], [value.to_ne_bytes(); 2]);
+
         process
             .write(addr, &0xfedc_ba98_7654_3210_u64.to_ne_bytes())
             .unwrap();

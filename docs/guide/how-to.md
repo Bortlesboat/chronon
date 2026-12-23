@@ -544,6 +544,10 @@ have to be Python: a worker started through a shell script or another
 launcher is found too. Each profiler runs until its own process exits,
 even if the parent that started it is already gone.
 
+On Linux, `--subprocesses` with `--blocking`, `--native`, `--native-only`, or
+`--syscalls` needs more privileges than a run without `--subprocesses`. See
+[Platform permissions](#how-to-set-up-platform-permissions).
+
 In `--perf` mode, `--subprocesses` uses perf inheritance without separate child Chronon profilers. Child process samples are written into the same output
 as the root process.
 

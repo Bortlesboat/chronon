@@ -5,6 +5,9 @@ use crate::pyroscope::{PyroscopeConfigError, PyroscopeHeader};
 
 pub(crate) const INTERNAL_SUBPROCESS_PROFILER_ENV: &str = "CHRONON_SUBPROCESS_PROFILER";
 pub(crate) const SUBPROCESS_CONTROL_DIR_ENV: &str = "CHRONON_SUBPROCESS_CONTROL_DIR";
+/// Set when the child profiler's stdin is its target's memory file.
+#[cfg(target_os = "linux")]
+pub(crate) const TARGET_MEMORY_ON_STDIN_ENV: &str = "CHRONON_TARGET_MEMORY_ON_STDIN";
 pub(crate) const MERGE_BUNDLE_DIR_ENV: &str = "CHRONON_MERGE_BUNDLE_DIR";
 pub(crate) const PYROSCOPE_BASIC_AUTH_ENV: &str = "CHRONON_PYROSCOPE_BASIC_AUTH";
 pub(crate) const PYROSCOPE_BEARER_TOKEN_ENV: &str = "CHRONON_PYROSCOPE_BEARER_TOKEN";
