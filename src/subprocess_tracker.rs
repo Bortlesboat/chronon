@@ -197,6 +197,18 @@ fn record_python_poll_outcome(
     }
 }
 
+/// Whether `pid` runs Python itself, not only on memory it shares with its parent.
+fn is_ready_python_process(
+    pid: i32,
+    config: &SubprocessConfig,
+) -> chronon_python_engine::Result<bool> {
+    #[cfg(target_os = "linux")]
+    if chronon_process::children::shares_parent_memory(Pid::from_raw(pid)) {
+        return Ok(false);
+    }
+    chronon::is_python_process_with_options(pid, config.opts.capture.attach_options())
+}
+
 fn finalize_pending_python(
     run: &mut TrackerRun,
     pending_python: &mut PendingPythonSubprocesses,
@@ -208,7 +220,7 @@ fn finalize_pending_python(
         Instant::now(),
         grace_timeout,
         |pid| chronon_process::state::process_liveness(Pid::from_raw(pid)),
-        |pid| chronon::is_python_process_with_options(pid, config.opts.capture.attach_options()),
+        |pid| is_ready_python_process(pid, config),
     );
     let ready = record_pre_attach_outcome(run, drained, grace_timeout, config.opts.capture);
     let ready_on_shutdown = ready.len();
@@ -338,12 +350,7 @@ pub(crate) fn spawn_tracker(
                     now,
                     subprocess_startup_timeout,
                     |pid| chronon_process::state::process_liveness(Pid::from_raw(pid)),
-                    |pid| {
-                        chronon::is_python_process_with_options(
-                            pid,
-                            config.opts.capture.attach_options(),
-                        )
-                    },
+                    |pid| is_ready_python_process(pid, &config),
                 );
                 record_python_poll_outcome(&mut run, outcome, &config, subprocess_startup_timeout);
 

@@ -188,6 +188,28 @@ fn parse_parent_pid_from_stat(stat: &str) -> Option<i32> {
         .ok()
 }
 
+/// Whether a process still runs on its parent's memory.
+///
+/// A child started with `vfork` or `posix_spawn` does so until it calls `exec`.
+/// Until then, its memory shows the parent.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn shares_parent_memory(pid: Pid) -> bool {
+    // `enum kcmp_type` in linux/kcmp.h
+    const KCMP_VM: libc::c_int = 1;
+
+    let pid = pid.as_raw();
+    let Some(parent) = std::fs::read_to_string(proc_pid_path(pid).join("stat"))
+        .ok()
+        .and_then(|stat| parse_parent_pid_from_stat(&stat))
+    else {
+        return false;
+    };
+    // SAFETY: kcmp only takes integers. It returns 0 if both processes use the
+    // same memory. Any other result, including -1 for an error, counts as no.
+    unsafe { libc::syscall(libc::SYS_kcmp, pid, parent, KCMP_VM, 0, 0) == 0 }
+}
+
 /// Discover direct child PIDs of the given process.
 #[cfg(target_os = "macos")]
 pub fn discover_children(pid: Pid) -> crate::Result<Vec<Pid>> {

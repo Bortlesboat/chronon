@@ -76,6 +76,10 @@ shutdown summary. When
 `--native-only` is active, this gating is bypassed and all children
 are profiled regardless of whether they run Python.
 
+In the default mode on Linux, a child started with `vfork` or `posix_spawn` is
+not ready until it calls `exec`. Until then it runs on its parent's memory, and
+a profiler would capture the parent's stacks.
+
 **Shutdown signaling.** The wait between polls also receives shutdown
 signals. When the main profiling session ends, it signals the tracker
 thread to exit without waiting for the next poll interval to elapse.

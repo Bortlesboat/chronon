@@ -22,6 +22,8 @@ page](https://hudson-trading.github.io/chronon/changelog/).
 - Preserve the source filename and frame locals in dumps of Python files named `~`.
 - Read sets and frozensets on free-threaded CPython 3.13 when the runtime omits
   the set offsets.
+- On Linux, `--subprocesses` could profile the parent in place of a Python child
+  that had not called `exec` yet. Chronon now waits for the `exec`.
 
 ## 0.17.1 - 2026-11-26
 

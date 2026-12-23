@@ -3908,6 +3908,70 @@ profiled_sleep()
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn test_run_subprocesses_waits_for_exec_of_spawned_child() {
+        let python = common::python_path();
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+        let output_path = temp_dir.path().join("profile.svg");
+        let fifo_path = temp_dir.path().join("exec.fifo");
+        let child_script_path = temp_dir.path().join("child_script.py");
+        let root_script_path = temp_dir.path().join("root_script.py");
+        write_script(
+            &child_script_path,
+            "import time\ndef profiled_sleep():\n    time.sleep(4)\nprofiled_sleep()\n",
+        );
+        // The child opens the FIFO before it calls exec, and waits there for the
+        // shell to open the other end. Until then it runs on our memory.
+        write_script(
+            &root_script_path,
+            &format!(
+                r#"
+import os, subprocess, sys
+
+fifo = {fifo_path:?}
+os.mkfifo(fifo)
+subprocess.Popen(['sh', '-c', 'sleep 1; : > "$0"', fifo])
+child = os.posix_spawn(
+    sys.executable,
+    [sys.executable, {child_script_path:?}],
+    os.environ,
+    file_actions=[(os.POSIX_SPAWN_OPEN, 0, fifo, os.O_RDONLY, 0)],
+)
+os.waitpid(child, 0)
+"#
+            ),
+        );
+
+        let output = run_chronon(&[
+            "run",
+            "--subprocesses",
+            "--poll-interval",
+            "50ms",
+            "--startup-timeout",
+            "10s",
+            "-o",
+            &output_path.to_string_lossy(),
+            "--",
+            &python,
+            &root_script_path.to_string_lossy(),
+        ]);
+
+        assert_chronon_success(&output, "Subprocess that calls exec late");
+        let profiles = std::fs::read_dir(temp_dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "svg"))
+            .filter(|path| *path != output_path)
+            .collect::<Vec<_>>();
+        assert_eq!(profiles.len(), 1, "one Python child should be profiled");
+        super::assert_file_contains(
+            &profiles[0],
+            PROFILED_FUNC_NAME,
+            "subprocess profile should show the child, not its parent",
+        );
+    }
+
+    #[test]
     fn test_run_quiet_subprocesses_suppress_info_and_summaries() {
         assert_subprocess_wrapper_exec_chain_with_delay(
             "0.3",
