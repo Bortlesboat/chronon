@@ -690,6 +690,122 @@ where
     fallback.map(|value| (value, attempts, false))
 }
 
+#[derive(Debug, Eq, PartialEq)]
+/// Descendant process selected for a dump, with its formatted ancestry.
+pub struct DescendantDump {
+    pub pid: i32,
+    pub lineage: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+/// Failure while discovering descendants for a multi-process dump.
+pub enum DescendantDiscoveryError {
+    #[error("could not inspect the target process tree: {0}")]
+    ProcessTree(#[source] chronon_process::Error),
+    #[error("could not represent the profiler process ID: {0}")]
+    ProfilerPid(#[source] chronon_process::Error),
+}
+
+#[derive(Clone, Copy)]
+/// One child-to-parent step used to format process ancestry.
+pub struct SiblingRelation {
+    pub index: usize,
+    pub count: usize,
+    pub parent_pid: i32,
+}
+
+fn write_relation(output: &mut String, relation: SiblingRelation) {
+    let _ = write!(
+        output,
+        "{}/{} of {}",
+        relation.index, relation.count, relation.parent_pid
+    );
+}
+
+pub fn format_lineage(lineage: &[SiblingRelation]) -> String {
+    let mut output = String::from("(child ");
+    if lineage.len() > MAX_LINEAGE_RELATIONSHIPS {
+        write_relation(&mut output, lineage[lineage.len() - 1]);
+        output.push_str("; ");
+        write_relation(&mut output, lineage[lineage.len() - 2]);
+        output.push_str("; …; ");
+        write_relation(&mut output, lineage[0]);
+    } else {
+        for (index, &relation) in lineage.iter().rev().enumerate() {
+            if index > 0 {
+                output.push_str("; ");
+            }
+            write_relation(&mut output, relation);
+        }
+    }
+    output.push(')');
+    output
+}
+
+#[must_use]
+fn plan_descendant_dumps(process_tree: &ProcessTree) -> Vec<DescendantDump> {
+    plan_descendant_dumps_with(process_tree.root().as_raw(), |parent| {
+        process_tree.children(parent)
+    })
+}
+
+pub fn discover_descendant_dumps(
+    root: i32,
+) -> Result<Vec<DescendantDump>, DescendantDiscoveryError> {
+    let process_tree = chronon_process::children::discover_process_tree(Pid::from_raw(root))
+        .map_err(DescendantDiscoveryError::ProcessTree)?;
+    let mut descendants = plan_descendant_dumps(&process_tree);
+    let profiler_pid = chronon_process::process_id_from_u32(std::process::id())
+        .map_err(DescendantDiscoveryError::ProfilerPid)?;
+    descendants.retain(|descendant| descendant.pid != profiler_pid);
+    Ok(descendants)
+}
+
+pub fn plan_descendant_dumps_with<'a>(
+    root: i32,
+    children_of: impl Fn(Pid) -> &'a [Pid],
+) -> Vec<DescendantDump> {
+    struct Frame<'a> {
+        parent: Pid,
+        children: &'a [Pid],
+        next_child: usize,
+    }
+
+    // Re-push each parent before its child. This preserves sibling order and
+    // avoids recursion on deep process trees.
+    let mut dumps = Vec::new();
+    let mut lineage = Vec::new();
+    let root = Pid::from_raw(root);
+    let mut pending = vec![Frame {
+        parent: root,
+        children: children_of(root),
+        next_child: 0,
+    }];
+    while let Some(mut frame) = pending.pop() {
+        lineage.truncate(pending.len());
+        let Some(&child) = frame.children.get(frame.next_child) else {
+            continue;
+        };
+        lineage.push(SiblingRelation {
+            index: frame.next_child + 1,
+            count: frame.children.len(),
+            parent_pid: frame.parent.as_raw(),
+        });
+        frame.next_child += 1;
+        pending.push(frame);
+        dumps.push(DescendantDump {
+            pid: child.as_raw(),
+            lineage: format_lineage(&lineage),
+        });
+        pending.push(Frame {
+            parent: child,
+            children: children_of(child),
+            next_child: 0,
+        });
+    }
+    dumps
+}
+
 #[cfg(test)]
 mod retry_tests {
     use super::*;
@@ -955,120 +1071,4 @@ mod retry_tests {
         // THEN
         assert_eq!((attempts, count, complete), (1, 1, true));
     }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-/// Descendant process selected for a dump, with its formatted ancestry.
-pub struct DescendantDump {
-    pub pid: i32,
-    pub lineage: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-/// Failure while discovering descendants for a multi-process dump.
-pub enum DescendantDiscoveryError {
-    #[error("could not inspect the target process tree: {0}")]
-    ProcessTree(#[source] chronon_process::Error),
-    #[error("could not represent the profiler process ID: {0}")]
-    ProfilerPid(#[source] chronon_process::Error),
-}
-
-#[derive(Clone, Copy)]
-/// One child-to-parent step used to format process ancestry.
-pub struct SiblingRelation {
-    pub index: usize,
-    pub count: usize,
-    pub parent_pid: i32,
-}
-
-fn write_relation(output: &mut String, relation: SiblingRelation) {
-    let _ = write!(
-        output,
-        "{}/{} of {}",
-        relation.index, relation.count, relation.parent_pid
-    );
-}
-
-pub fn format_lineage(lineage: &[SiblingRelation]) -> String {
-    let mut output = String::from("(child ");
-    if lineage.len() > MAX_LINEAGE_RELATIONSHIPS {
-        write_relation(&mut output, lineage[lineage.len() - 1]);
-        output.push_str("; ");
-        write_relation(&mut output, lineage[lineage.len() - 2]);
-        output.push_str("; …; ");
-        write_relation(&mut output, lineage[0]);
-    } else {
-        for (index, &relation) in lineage.iter().rev().enumerate() {
-            if index > 0 {
-                output.push_str("; ");
-            }
-            write_relation(&mut output, relation);
-        }
-    }
-    output.push(')');
-    output
-}
-
-#[must_use]
-fn plan_descendant_dumps(process_tree: &ProcessTree) -> Vec<DescendantDump> {
-    plan_descendant_dumps_with(process_tree.root().as_raw(), |parent| {
-        process_tree.children(parent)
-    })
-}
-
-pub fn discover_descendant_dumps(
-    root: i32,
-) -> Result<Vec<DescendantDump>, DescendantDiscoveryError> {
-    let process_tree = chronon_process::children::discover_process_tree(Pid::from_raw(root))
-        .map_err(DescendantDiscoveryError::ProcessTree)?;
-    let mut descendants = plan_descendant_dumps(&process_tree);
-    let profiler_pid = chronon_process::process_id_from_u32(std::process::id())
-        .map_err(DescendantDiscoveryError::ProfilerPid)?;
-    descendants.retain(|descendant| descendant.pid != profiler_pid);
-    Ok(descendants)
-}
-
-pub fn plan_descendant_dumps_with<'a>(
-    root: i32,
-    children_of: impl Fn(Pid) -> &'a [Pid],
-) -> Vec<DescendantDump> {
-    struct Frame<'a> {
-        parent: Pid,
-        children: &'a [Pid],
-        next_child: usize,
-    }
-
-    // Re-push each parent before its child. This preserves sibling order and
-    // avoids recursion on deep process trees.
-    let mut dumps = Vec::new();
-    let mut lineage = Vec::new();
-    let root = Pid::from_raw(root);
-    let mut pending = vec![Frame {
-        parent: root,
-        children: children_of(root),
-        next_child: 0,
-    }];
-    while let Some(mut frame) = pending.pop() {
-        lineage.truncate(pending.len());
-        let Some(&child) = frame.children.get(frame.next_child) else {
-            continue;
-        };
-        lineage.push(SiblingRelation {
-            index: frame.next_child + 1,
-            count: frame.children.len(),
-            parent_pid: frame.parent.as_raw(),
-        });
-        frame.next_child += 1;
-        pending.push(frame);
-        dumps.push(DescendantDump {
-            pid: child.as_raw(),
-            lineage: format_lineage(&lineage),
-        });
-        pending.push(Frame {
-            parent: child,
-            children: children_of(child),
-            next_child: 0,
-        });
-    }
-    dumps
 }

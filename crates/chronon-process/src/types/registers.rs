@@ -86,27 +86,6 @@ impl Aarch64Regs {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Aarch64Regs;
-
-    #[test]
-    fn aarch64_code_pointer_mask_defaults_to_all_bits() {
-        assert_eq!(Aarch64Regs::new(1, 2, 3, 4).code_pointer_mask, u64::MAX);
-    }
-
-    #[test]
-    fn aarch64_code_pointer_mask_can_be_set() {
-        let expected = !0x007f_0000_0000_0000;
-        assert_eq!(
-            Aarch64Regs::new(1, 2, 3, 4)
-                .with_code_pointer_mask(expected)
-                .code_pointer_mask,
-            expected
-        );
-    }
-}
-
 /// Architecture-independent container for captured registers.
 ///
 /// This enum allows code to work with registers from either architecture
@@ -165,5 +144,26 @@ impl CapturedRegs {
             regs.regs[29], // x29 = FP
             regs.regs[30], // x30 = LR
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Aarch64Regs;
+
+    #[test]
+    fn aarch64_code_pointer_mask_defaults_to_all_bits() {
+        assert_eq!(Aarch64Regs::new(1, 2, 3, 4).code_pointer_mask, u64::MAX);
+    }
+
+    #[test]
+    fn aarch64_code_pointer_mask_can_be_set() {
+        let expected = !0x007f_0000_0000_0000;
+        assert_eq!(
+            Aarch64Regs::new(1, 2, 3, 4)
+                .with_code_pointer_mask(expected)
+                .code_pointer_mask,
+            expected
+        );
     }
 }
