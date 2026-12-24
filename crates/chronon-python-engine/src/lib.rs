@@ -182,3 +182,77 @@ fn classify_python_runtime(result: Result<usize>) -> Result<bool> {
         Err(error) => Err(error),
     }
 }
+
+/// Check a fork child when Linux cannot compare its address space with the
+/// parent's. CPython updates the surviving thread's native ID after fork.
+/// A vfork child still sees the parent's thread IDs until exec.
+///
+/// Return false if no Python thread matches the child's PID, or if the child
+/// and parent use different PID namespaces. The caller checks for exec first.
+/// Return an error if the process or the runtime data cannot be read.
+#[cfg(target_os = "linux")]
+pub fn forked_python_child_ready(
+    pid: i32,
+    options: chronon_process::ProcessAttachOptions,
+) -> Result<bool> {
+    use chronon_process::{LinuxProcess, RemoteAddress};
+
+    let process = LinuxProcess::without_liveness_check_with_options(pid, options);
+    let runtime = match runtime::get_py_runtime_address_with_process(&process) {
+        Ok(addr) => RemoteAddress::new(addr),
+        Err(err) if err.is_not_python() => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let (offsets, _) = offsets::probe_debug_offsets(&process, runtime)
+        .map_err(|err| Error::InvalidData(err.to_string()))?;
+    let head = read_interpreters_head(&process, runtime, &offsets)?;
+    if head.is_null() {
+        return Ok(false);
+    }
+
+    // CPython reports the ID in the target's innermost PID namespace.
+    let status =
+        std::fs::read(format!("/proc/{pid}/status")).map_err(chronon_process::Error::from)?;
+    let status = String::from_utf8_lossy(&status);
+    let Some(leader) = status
+        .lines()
+        .find_map(|line| line.strip_prefix("NSpid:"))
+        .and_then(|ids| ids.split_whitespace().last())
+        .and_then(|id| id.parse::<u64>().ok())
+    else {
+        return Ok(false);
+    };
+    let main = find_main_interpreter(&process, head, &offsets)?;
+    let spec = RemoteInterpreterStateReadSpec::new(
+        &offsets,
+        PythonRuntime::from_debug_offsets(&offsets),
+        false,
+    )?;
+    let mut next = spec.read(&process, main)?.threads_head;
+    let mut threads = ThreadStateWalk::default();
+    while let Some(addr) = threads
+        .visit(next)
+        .map_err(|err| Error::InvalidData(err.to_string()))?
+    {
+        let state = RemoteThreadState::read(&process, addr, &offsets)?;
+        if state.interp()? == main
+            && state
+                .native_thread_id()?
+                .is_some_and(|id| id.as_u64() == leader)
+        {
+            let Some(parent) = status
+                .lines()
+                .find_map(|line| line.strip_prefix("PPid:"))
+                .and_then(|id| id.trim().parse::<i32>().ok())
+            else {
+                return Ok(false);
+            };
+            // IDs can repeat across PID namespaces. Check only after a match,
+            // since a waiting vfork child has no match on each poll.
+            return Ok(std::fs::read_link(format!("/proc/{pid}/ns/pid"))?
+                == std::fs::read_link(format!("/proc/{parent}/ns/pid"))?);
+        }
+        next = state.next()?;
+    }
+    Ok(false)
+}

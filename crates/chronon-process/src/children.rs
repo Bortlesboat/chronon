@@ -188,127 +188,39 @@ fn parse_parent_pid_from_stat(stat: &str) -> Option<i32> {
         .ok()
 }
 
-/// Whether a process still runs on its parent's memory.
-///
-/// A child started with `vfork` or `posix_spawn` does so until it calls `exec`.
-/// Until then, its memory shows the parent.
+/// Compare a child's address space with its parent's before the first exec.
+/// Return `None` if the kernel cannot compare them. A fork worker and a
+/// vfork child can have identical maps even though only the latter shares memory.
 #[cfg(target_os = "linux")]
-#[must_use]
-pub fn shares_parent_memory(pid: Pid) -> bool {
-    // `enum kcmp_type` in linux/kcmp.h
+pub fn shares_parent_memory(pid: Pid) -> crate::Result<Option<bool>> {
+    const PF_FORKNOEXEC: u32 = 0x40;
     const KCMP_VM: libc::c_int = 1;
 
-    let pid = pid.as_raw();
-    let Some(parent) = std::fs::read_to_string(proc_pid_path(pid).join("stat"))
-        .ok()
-        .and_then(|stat| parse_parent_pid_from_stat(&stat))
-    else {
-        return false;
+    let stat = std::fs::read(proc_pid_path(pid.as_raw()).join("stat"))?;
+    let Some(fields) = crate::state::proc_stat_fields_after_comm(&stat) else {
+        return Err(crate::Error::InvalidData(format!("invalid stat for {pid}")));
     };
-    // SAFETY: kcmp only takes integers.
-    let result = unsafe { libc::syscall(libc::SYS_kcmp, pid, parent, KCMP_VM, 0, 0) };
-    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-    match classify_vm_comparison(result, errno) {
-        VmComparison::Shared => true,
-        VmComparison::Separate => false,
-        // kcmp is missing on this kernel (ENOSYS) or blocked by seccomp, as in
-        // Docker's default profile (EPERM/EACCES). It cannot answer, so fall
-        // back to the observable effects of the share in /proc.
-        VmComparison::Unknown => shares_parent_memory_without_kcmp(pid, parent),
+    let mut fields = fields.split(|b| b.is_ascii_whitespace());
+    let number = |field: &[u8]| std::str::from_utf8(field).ok()?.parse::<u32>().ok();
+    let parent = fields.nth(1).and_then(number);
+    let flags = fields.nth(4).and_then(number);
+    let (Some(parent), Some(flags)) = (parent, flags) else {
+        return Err(crate::Error::InvalidData(format!("invalid stat for {pid}")));
+    };
+    if flags & PF_FORKNOEXEC == 0 {
+        return Ok(Some(false));
     }
-}
 
-/// How a process's address space compares with its parent's, per `kcmp`.
-#[cfg(target_os = "linux")]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum VmComparison {
-    /// They share one address space; the child has not called `exec` yet.
-    Shared,
-    /// They have separate address spaces.
-    Separate,
-    /// `kcmp` could not answer.
-    Unknown,
-}
-
-/// Classify a `kcmp(KCMP_VM)` call from its return value and `errno`.
-///
-/// `kcmp` returns 0 when the address spaces are the same and a positive ordering
-/// value when they differ. On failure it returns -1; a missing syscall
-/// (`ENOSYS`) or one blocked by seccomp (`EPERM`/`EACCES`, as under Docker's
-/// default profile) leaves the comparison undecided rather than proving the
-/// memory separate. Any other error keeps the prior behavior of a definite no.
-#[cfg(target_os = "linux")]
-fn classify_vm_comparison(result: libc::c_long, errno: libc::c_int) -> VmComparison {
-    match result {
-        0 => VmComparison::Shared,
-        r if r > 0 => VmComparison::Separate,
-        _ if matches!(errno, libc::ENOSYS | libc::EPERM | libc::EACCES) => VmComparison::Unknown,
-        _ => VmComparison::Separate,
-    }
-}
-
-/// Approximate [`shares_parent_memory`] from `/proc` when `kcmp` is unavailable.
-///
-/// `kcmp` is the only exact test for a shared address space, so fall back to the
-/// two observable effects of `vfork`/`posix_spawn`: the child borrows the
-/// parent's memory, and the kernel suspends the parent in an uninterruptible
-/// wait until the child `exec`s or exits. An ordinary `fork` worker instead
-/// gets its own copy-on-write image and leaves the parent running, yet still
-/// shows the parent's memory map until it diverges — so identical maps alone
-/// cannot tell the two apart, and the blocked parent is what distinguishes
-/// them. Require both signals, and treat anything unreadable as not shared, to
-/// match the other error paths here.
-#[cfg(target_os = "linux")]
-fn shares_parent_memory_without_kcmp(pid: i32, parent: i32) -> bool {
-    parent_blocked_for_vfork(parent) && maps_match_parent(pid, parent)
-}
-
-/// A parent that waits for a vfork child is in state `D`. Check the syscall
-/// too, because unrelated disk I/O can put a thread in the same state.
-#[cfg(target_os = "linux")]
-fn parent_blocked_for_vfork(parent: i32) -> bool {
-    let Ok(threads) = std::fs::read_dir(proc_pid_path(parent).join("task")) else {
-        return false;
-    };
-    threads.flatten().any(|thread| {
-        let thread = thread.path();
-        let state = std::fs::read_to_string(thread.join("stat"))
-            .ok()
-            .and_then(|stat| parse_state_from_stat(&stat));
-        state == Some('D') && in_spawn_syscall(&thread)
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn in_spawn_syscall(thread: &Path) -> bool {
-    let Ok(syscall) = std::fs::read_to_string(thread.join("syscall")) else {
-        return false;
-    };
-    let call = syscall
-        .split_whitespace()
-        .next()
-        .and_then(|nr| nr.parse().ok())
-        .and_then(syscalls::Sysno::new);
-    call.is_some_and(|call| matches!(call.name(), "clone" | "clone3" | "vfork"))
-}
-
-/// The run state from a `/proc/<pid>/stat` line: the single character after the
-/// parenthesised comm, e.g. `R`, `S`, or `D`.
-#[cfg(target_os = "linux")]
-fn parse_state_from_stat(stat: &str) -> Option<char> {
-    let after_comm = stat.rfind(')')?;
-    stat.get(after_comm + 2..)?.chars().next()
-}
-
-/// Whether `pid` and `parent` expose the same `/proc/<pid>/maps`. One of the two
-/// signals in [`shares_parent_memory_without_kcmp`]; a read that fails counts as
-/// a no, matching the other error paths here.
-#[cfg(target_os = "linux")]
-fn maps_match_parent(pid: i32, parent: i32) -> bool {
-    let maps = |p: i32| std::fs::read_to_string(proc_pid_path(p).join("maps")).ok();
-    match (maps(pid), maps(parent)) {
-        (Some(child_maps), Some(parent_maps)) => child_maps == parent_maps,
-        _ => false,
+    // SAFETY: KCMP_VM takes integer arguments and ignores both indices.
+    match unsafe { libc::syscall(libc::SYS_kcmp, pid.as_raw(), parent, KCMP_VM, 0, 0) } {
+        -1 => {
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ENOSYS | libc::EPERM | libc::EACCES) => Ok(None),
+                _ => Err(error.into()),
+            }
+        }
+        result => Ok(Some(result == 0)),
     }
 }
 
@@ -870,196 +782,5 @@ mod tests {
             [Pid::from_raw(20), Pid::from_raw(40), Pid::from_raw(30)]
         );
         Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn classify_vm_comparison_treats_unavailable_kcmp_as_unknown() {
-        // Docker's default seccomp profile blocks kcmp (EPERM/EACCES); a kernel
-        // without the syscall fails with ENOSYS. None of these prove separate
-        // memory, so they are undecided, not a definite "not shared".
-        for errno in [libc::EPERM, libc::EACCES, libc::ENOSYS] {
-            assert_eq!(classify_vm_comparison(-1, errno), VmComparison::Unknown);
-        }
-        // A real answer stays definitive.
-        assert_eq!(classify_vm_comparison(0, 0), VmComparison::Shared);
-        assert_eq!(classify_vm_comparison(1, 0), VmComparison::Separate);
-        // Any other failure keeps the prior behavior of a definite no, so a
-        // vanished process (ESRCH) is not mistaken for a shared one.
-        assert_eq!(
-            classify_vm_comparison(-1, libc::ESRCH),
-            VmComparison::Separate
-        );
-    }
-
-    // A `fork` worker that never `exec`s has its own copy-on-write memory and
-    // leaves its parent running. The kcmp-free fallback must not mistake it for
-    // a `vfork` child on the parent's memory, which would stall or drop its
-    // profile. This is the regression a maps-only fallback would cause, so the
-    // test shows the worker's map still matches the parent's yet is not shared.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn fork_worker_is_not_shared_without_kcmp() {
-        let mut fds = [0 as libc::c_int; 2];
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe failed");
-        let [read_fd, write_fd] = fds;
-
-        // Fork an isolated, single-threaded parent so no unrelated thread of the
-        // multi-threaded test harness can sit in `D`. It forks a worker that
-        // idles without ever exec-ing, then idles itself.
-        // SAFETY: the parent and worker call only async-signal-safe functions.
-        let parent = unsafe { libc::fork() };
-        assert!(parent >= 0, "fork failed");
-        if parent == 0 {
-            unsafe { libc::close(read_fd) };
-            let worker = unsafe { libc::fork() };
-            if worker == 0 {
-                unsafe {
-                    libc::pause();
-                    libc::_exit(0);
-                }
-            }
-            unsafe {
-                libc::write(
-                    write_fd,
-                    std::ptr::addr_of!(worker).cast(),
-                    std::mem::size_of::<libc::pid_t>(),
-                );
-                libc::pause();
-                libc::_exit(0);
-            }
-        }
-        unsafe { libc::close(write_fd) };
-        let mut worker: libc::pid_t = 0;
-        let n = unsafe {
-            libc::read(
-                read_fd,
-                std::ptr::addr_of_mut!(worker).cast(),
-                std::mem::size_of::<libc::pid_t>(),
-            )
-        };
-        assert_eq!(
-            n,
-            std::mem::size_of::<libc::pid_t>() as isize,
-            "did not receive the worker pid"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-
-        // A maps-only check would call this shared; the real fallback does not,
-        // because the idle parent is not suspended in a vfork clone.
-        assert!(
-            maps_match_parent(worker, parent),
-            "the worker should start with the parent's memory map"
-        );
-        assert!(
-            !parent_blocked_for_vfork(parent),
-            "the idle parent is not waiting on a vfork"
-        );
-        let shared = shares_parent_memory_without_kcmp(worker, parent);
-
-        // SAFETY: tear down the worker and the parent we forked.
-        unsafe {
-            libc::kill(worker, libc::SIGKILL);
-            libc::kill(parent, libc::SIGKILL);
-            libc::waitpid(parent, std::ptr::null_mut(), 0);
-            libc::close(read_fd);
-        }
-        assert!(
-            !shared,
-            "a fork worker must not look like it shares the parent's memory"
-        );
-    }
-
-    // The child of this entry point borrows its parent's address space and holds
-    // the parent suspended in `clone` until it `exec`s — what `posix_spawn` does.
-    // Built with CLONE_VM | CLONE_VFORK so the test can observe the share. It
-    // reports its pid, then waits on a release pipe so the test controls the
-    // window with no timing race, and only then execs.
-    #[cfg(target_os = "linux")]
-    extern "C" fn vfork_hold_then_exec(arg: *mut libc::c_void) -> libc::c_int {
-        // SAFETY: `arg` points at [notify_write_fd, release_read_fd].
-        let fds = unsafe { *(arg as *const [libc::c_int; 2]) };
-        let pid = unsafe { libc::getpid() };
-        let mut release = 0u8;
-        unsafe {
-            libc::write(
-                fds[0],
-                std::ptr::addr_of!(pid).cast(),
-                std::mem::size_of::<libc::pid_t>(),
-            );
-            libc::read(fds[1], std::ptr::addr_of_mut!(release).cast(), 1);
-            let argv = [c"true".as_ptr(), std::ptr::null()];
-            libc::execve(c"/bin/true".as_ptr(), argv.as_ptr(), std::ptr::null());
-            libc::_exit(0);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn vfork_child_is_shared_without_kcmp() {
-        let mut notify = [0 as libc::c_int; 2]; // child -> test: its pid
-        let mut release = [0 as libc::c_int; 2]; // test -> child: resume to exec
-        assert_eq!(unsafe { libc::pipe(notify.as_mut_ptr()) }, 0, "pipe failed");
-        assert_eq!(
-            unsafe { libc::pipe(release.as_mut_ptr()) },
-            0,
-            "pipe failed"
-        );
-        // Allocate before forking so the blocked parent needs no allocator.
-        let mut stack = vec![0u8; 1 << 20];
-        let stack_top = unsafe { stack.as_mut_ptr().add(stack.len()) }.cast::<libc::c_void>();
-
-        // SAFETY: the forked parent only calls async-signal-safe functions.
-        let blocked_parent = unsafe { libc::fork() };
-        assert!(blocked_parent >= 0, "fork failed");
-        if blocked_parent == 0 {
-            let mut child_fds = [notify[1], release[0]];
-            unsafe {
-                libc::close(notify[0]);
-                libc::close(release[1]);
-                // CLONE_VFORK suspends this process until the child execs/exits.
-                let child = libc::clone(
-                    vfork_hold_then_exec,
-                    stack_top,
-                    libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
-                    std::ptr::addr_of_mut!(child_fds).cast(),
-                );
-                libc::waitpid(child, std::ptr::null_mut(), 0); // reap it, no zombie
-                libc::_exit(0);
-            }
-        }
-        unsafe {
-            libc::close(notify[1]);
-            libc::close(release[0]);
-        }
-        let mut child: libc::pid_t = 0;
-        let n = unsafe {
-            libc::read(
-                notify[0],
-                std::ptr::addr_of_mut!(child).cast(),
-                std::mem::size_of::<libc::pid_t>(),
-            )
-        };
-        assert_eq!(
-            n,
-            std::mem::size_of::<libc::pid_t>() as isize,
-            "did not receive the vfork child's pid"
-        );
-
-        // The child is parked before exec with the parent suspended in clone.
-        let shared = shares_parent_memory_without_kcmp(child, blocked_parent);
-
-        // SAFETY: release the child to exec, then reap the parent.
-        unsafe {
-            let go = 1u8;
-            libc::write(release[1], std::ptr::addr_of!(go).cast(), 1);
-            libc::waitpid(blocked_parent, std::ptr::null_mut(), 0);
-            libc::close(notify[0]);
-            libc::close(release[1]);
-        }
-        assert!(
-            shared,
-            "a vfork child on the parent's memory must be detected as shared"
-        );
     }
 }

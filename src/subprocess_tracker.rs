@@ -197,16 +197,18 @@ fn record_python_poll_outcome(
     }
 }
 
-/// Whether `pid` runs Python itself, not only on memory it shares with its parent.
 fn is_ready_python_process(
     pid: i32,
     config: &SubprocessConfig,
 ) -> chronon_python_engine::Result<bool> {
+    let options = config.opts.capture.attach_options();
     #[cfg(target_os = "linux")]
-    if chronon_process::children::shares_parent_memory(Pid::from_raw(pid)) {
-        return Ok(false);
+    match chronon_process::children::shares_parent_memory(Pid::from_raw(pid))? {
+        Some(true) => return Ok(false),
+        Some(false) => {}
+        None => return chronon_python_engine::forked_python_child_ready(pid, options),
     }
-    chronon::is_python_process_with_options(pid, config.opts.capture.attach_options())
+    chronon::is_python_process_with_options(pid, options)
 }
 
 fn finalize_pending_python(
