@@ -1,5 +1,7 @@
 //! Mutable pause and snapshot state for one profiling session.
 
+use std::str::FromStr;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Command accepted by the live session control channel.
 pub enum SessionCommand {
@@ -59,6 +61,41 @@ impl SessionControl {
     }
 }
 
+impl SessionCommand {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resume => "enable",
+            Self::Pause => "disable",
+            Self::Snapshot => "snapshot",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+impl FromStr for SessionCommand {
+    type Err = ParseSessionCommandError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let token = s.trim();
+        if token.eq_ignore_ascii_case("enable") {
+            Ok(Self::Resume)
+        } else if token.eq_ignore_ascii_case("disable") {
+            Ok(Self::Pause)
+        } else if token.eq_ignore_ascii_case("snapshot") {
+            Ok(Self::Snapshot)
+        } else if token.eq_ignore_ascii_case("stop") {
+            Ok(Self::Stop)
+        } else {
+            Err(ParseSessionCommandError)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, thiserror::Error)]
+#[error("invalid control command")]
+/// Input line that does not name a supported control command.
+pub struct ParseSessionCommandError;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,39 +133,3 @@ mod tests {
         assert_eq!(control.reserve_snapshot_checked(), None);
     }
 }
-
-use std::str::FromStr;
-impl SessionCommand {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Resume => "enable",
-            Self::Pause => "disable",
-            Self::Snapshot => "snapshot",
-            Self::Stop => "stop",
-        }
-    }
-}
-
-impl FromStr for SessionCommand {
-    type Err = ParseSessionCommandError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let token = s.trim();
-        if token.eq_ignore_ascii_case("enable") {
-            Ok(Self::Resume)
-        } else if token.eq_ignore_ascii_case("disable") {
-            Ok(Self::Pause)
-        } else if token.eq_ignore_ascii_case("snapshot") {
-            Ok(Self::Snapshot)
-        } else if token.eq_ignore_ascii_case("stop") {
-            Ok(Self::Stop)
-        } else {
-            Err(ParseSessionCommandError)
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, thiserror::Error)]
-#[error("invalid control command")]
-/// Input line that does not name a supported control command.
-pub struct ParseSessionCommandError;
