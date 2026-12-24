@@ -208,7 +208,6 @@ pub(crate) fn build_profiler_command(
 /// stop threads or read their syscalls, so captures that do are left to fail.
 #[cfg(target_os = "linux")]
 pub(crate) fn pass_target_memory(cmd: &mut Command, child_pid: i32, capture: CaptureOptions) {
-    cmd.env_remove(TARGET_MEMORY_ON_STDIN_ENV);
     if capture.blocking() || capture.native_enabled() || capture.syscalls() {
         return;
     }
@@ -250,7 +249,14 @@ pub(crate) fn spawn_profiler(child_pid: i32, config: &SubprocessConfig) -> io::R
 
     let mut cmd = build_profiler_command(&chronon_exe, child_pid, &output, config);
     #[cfg(target_os = "linux")]
-    pass_target_memory(&mut cmd, child_pid, config.opts.capture);
+    {
+        cmd.env_remove(TARGET_MEMORY_ON_STDIN_ENV);
+        if !std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+            .is_ok_and(|scope| scope.trim() == "0")
+        {
+            pass_target_memory(&mut cmd, child_pid, config.opts.capture);
+        }
+    }
     tracing::debug!(
         target: "chronon::subprocess",
         child_pid,

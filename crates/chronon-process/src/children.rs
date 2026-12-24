@@ -263,17 +263,8 @@ fn shares_parent_memory_without_kcmp(pid: i32, parent: i32) -> bool {
     parent_blocked_for_vfork(parent) && maps_match_parent(pid, parent)
 }
 
-/// Whether any thread of `parent` is suspended in the `clone` that started a
-/// `vfork`/`posix_spawn` child, where the kernel holds the parent until the
-/// child `exec`s or exits.
-///
-/// A thread qualifies only when it is both in an uninterruptible wait (`/proc`
-/// state `D`) and, per `/proc/<tid>/syscall`, inside `clone`/`clone3`. The state
-/// alone is not enough: a thread blocked on unrelated disk I/O is also `D`, and
-/// counting it could hold back a real `fork` worker whose maps have not yet
-/// diverged. Both files read under ordinary Docker procfs permissions (the
-/// syscall needs ptrace access to `parent`, which a profiler of it already
-/// has); anything unreadable counts as no, matching the other error paths here.
+/// A parent that waits for a vfork child is in state `D`. Check the syscall
+/// too, because unrelated disk I/O can put a thread in the same state.
 #[cfg(target_os = "linux")]
 fn parent_blocked_for_vfork(parent: i32) -> bool {
     let Ok(threads) = std::fs::read_dir(proc_pid_path(parent).join("task")) else {
@@ -284,26 +275,21 @@ fn parent_blocked_for_vfork(parent: i32) -> bool {
         let state = std::fs::read_to_string(thread.join("stat"))
             .ok()
             .and_then(|stat| parse_state_from_stat(&stat));
-        state == Some('D') && thread_waiting_in_clone(&thread)
+        state == Some('D') && in_spawn_syscall(&thread)
     })
 }
 
-/// Whether the thread directory's `syscall` file reports it suspended in
-/// `clone` or `clone3`, the syscall `vfork`/`posix_spawn` enter (`vfork` itself
-/// is issued as `clone` with `CLONE_VFORK`). The file's first field is the
-/// syscall number, or `running`/`-1` when the thread is not in a syscall.
 #[cfg(target_os = "linux")]
-fn thread_waiting_in_clone(thread: &Path) -> bool {
+fn in_spawn_syscall(thread: &Path) -> bool {
     let Ok(syscall) = std::fs::read_to_string(thread.join("syscall")) else {
         return false;
     };
-    matches!(
-        syscall
-            .split_whitespace()
-            .next()
-            .and_then(|nr| nr.parse::<libc::c_long>().ok()),
-        Some(nr) if nr == libc::SYS_clone || nr == libc::SYS_clone3
-    )
+    let call = syscall
+        .split_whitespace()
+        .next()
+        .and_then(|nr| nr.parse().ok())
+        .and_then(syscalls::Sysno::new);
+    call.is_some_and(|call| matches!(call.name(), "clone" | "clone3" | "vfork"))
 }
 
 /// The run state from a `/proc/<pid>/stat` line: the single character after the
